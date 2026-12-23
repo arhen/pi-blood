@@ -1,0 +1,110 @@
+namespace pi.parity.program_status_reporter
+
+// `coding-agent/test/program-status-reporter.test.ts`. A report is checked through the sequence written.
+
+fn expect(state: str, message: str = "", kind: str = "") -> str { pi.program.status_report(pi.program.Status { state: state.clone(), message: message.clone(), kind: kind.clone() }) }
+
+struct Probe { r: pi.program.Reporter, last: str = "", count: u64 = 0 }
+
+fn Probe.take(mut p: Probe, sent: Option<str>) { if sent is .Some(s) { p.last = s.clone(); p.count += 1 } }
+
+fn Probe.send(mut p: Probe, json: str) { let v = std.json.Value.parse(json) ?? std.json.Value.Null; p.take(p.r.event(v)) }
+
+fn probe(name: str) -> Probe { Probe { r: pi.program.Reporter { name: name.clone() } } }
+
+fn ended(stop: str, why: str) -> str { "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"secret assistant output\"}],\"stopReason\":\"$stop\",\"errorMessage\":${pi.tool.quoted(why)}}}" }
+
+fn settled(aborted: bool) -> str { "{\"type\":\"agent_settled\",\"aborted\":$aborted}" }
+
+fn start() -> str { r#"{"type":"agent_start"}"# }
+
+fn compacting(reason: str) -> str { "{\"type\":\"compaction_start\",\"reason\":\"$reason\"}" }
+
+fn compacted(reason: str, aborted: bool, why: str) -> str { "{\"type\":\"compaction_end\",\"reason\":\"$reason\",\"aborted\":$aborted,\"willRetry\":false,\"errorMessage\":${pi.tool.quoted(why)}}" }
+
+test "reports idle, working during a run, and done once it settles" {
+    let p = probe("Fix login")
+    p.take(p.r.report())
+    assert p.last == "\x1b]7501;state=idle:app=pi\x1b\\"
+    p.send(start())
+    assert p.last == expect("working", "Fix login")
+    p.send(ended("toolUse", ""))
+    p.send(ended("stop", ""))
+    assert p.last == expect("working", "Fix login")
+    p.send(settled(false))
+    assert p.last == expect("done", "Fix login")
+    assert p.count == 3
+}
+
+test "reports only the outcome of the run: retried errors, final errors, and aborts" {
+    let p = probe("")
+    for e in [start(), ended("error", "overloaded"), ended("stop", ""), settled(false)] { p.send(e) }
+    assert p.last == expect("done")
+    for e in [start(), ended("error", "Invalid API key\n{details}"), settled(false)] { p.send(e) }
+    assert p.last == expect("error", "Invalid API key")
+    for e in [start(), ended("aborted", ""), settled(true)] { p.send(e) }
+    assert p.last == expect("idle")
+    for e in [start(), ended("stop", ""), settled(true)] { p.send(e) }
+    assert p.last == expect("idle")
+}
+
+test "reports a failed recovery compaction as the run's error unless a later response succeeds" {
+    let p = probe("")
+    for e in [start(), ended("length", ""), compacting("overflow"), compacted("overflow", false, "Compaction failed\nstack"), settled(false)] { p.send(e) }
+    assert p.last == expect("error", "Compaction failed")
+    for e in [start(), compacting("threshold"), compacted("threshold", false, "Compaction failed"), ended("stop", ""), settled(false)] { p.send(e) }
+    assert p.last == expect("done")
+}
+
+test "reports compaction inside a run and the result of a manual compaction" {
+    let p = probe("Session")
+    p.send(start())
+    p.send(compacting("threshold"))
+    assert p.last == expect("working", "Compacting context")
+    p.send(compacted("threshold", false, ""))
+    assert p.last == expect("working", "Session")
+    p.send(ended("stop", ""))
+    p.send(settled(false))
+    p.send(compacting("manual"))
+    p.send(compacted("manual", false, ""))
+    assert p.last == expect("done", "Session")
+    p.send(compacting("manual"))
+    p.send(compacted("manual", false, "No model"))
+    assert p.last == expect("error", "No model")
+    p.send(compacting("manual"))
+    p.send(compacted("manual", true, ""))
+    assert p.last == expect("idle")
+}
+
+test "reports the most recent open dialog and the underlying state once all close" {
+    let p = probe("")
+    p.send(start())
+    p.take(p.r.block(pi.program.blocked("extension-selector", "permission", "Allow bash?")))
+    p.take(p.r.block(pi.program.blocked("login", "auth", "Log in to Anthropic")))
+    assert p.last == expect("blocked", "Log in to Anthropic", "auth")
+    p.take(p.r.unblock("login"))
+    p.send(ended("stop", ""))
+    p.send(settled(false))
+    assert p.last == expect("blocked", "Allow bash?", "permission")
+    p.take(p.r.block(pi.program.blocked("extension-selector", "question", "Pick one")))
+    assert p.last == expect("blocked", "Pick one", "question")
+    p.take(p.r.unblock("extension-selector"))
+    assert p.last == expect("done")
+}
+
+test "sends each status once and follows session name changes" {
+    let p = probe("Old")
+    for e in [start(), r#"{"type":"turn_start"}"#, ended("toolUse", "")] { p.send(e) }
+    p.take(p.r.report())
+    assert p.count == 1
+    p.r.name = "New"
+    p.send(r#"{"type":"session_info_changed","name":"New"}"#)
+    assert p.last == expect("working", "New")
+}
+
+test "returns to idle when the session is replaced" {
+    let p = probe("")
+    for e in [start(), ended("stop", ""), settled(false)] { p.send(e) }
+    p.take(p.r.reset())
+    assert p.last == expect("idle")
+}
