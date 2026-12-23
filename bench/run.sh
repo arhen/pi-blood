@@ -6,7 +6,9 @@ runs=${1:-15}
 upstream=${UPSTREAM:-$HOME/.pi/agent/bin/pi}
 export PORT=${PORT:-8791} ANTHROPIC_API_KEY=x PI_OFFLINE=1
 export ANTHROPIC_BASE_URL=http://127.0.0.1:$PORT
+
 dir=$(mktemp -d)
+export PI_BLOOD_DIR=$dir/blood
 model=claude-opus-5-5
 printf '{"providers":{"anthropic":{"baseUrl":"%s"}}}' "$ANTHROPIC_BASE_URL" >"$dir/models.json"
 trap 'kill $mock 2>/dev/null; rm -rf "$dir"' EXIT
@@ -25,6 +27,6 @@ sample() { # label, command...
 sample "version  upstream" "$upstream" --version
 sample "version  blood" ./pi --version
 sample "print    upstream" "${old[@]}" --model "anthropic/$model" -p hi
-sample "print    blood" ./pi --model $model -p hi
+sample "print    blood" ./pi --no-session --model $model -p hi
 sample "json     upstream" "${old[@]}" --model "anthropic/$model" --mode json hi
-sample "json     blood" ./pi --model $model --mode json hi
+sample "json     blood" ./pi --no-session --model $model --mode json hi
