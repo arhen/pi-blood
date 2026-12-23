@@ -13,6 +13,10 @@ pub struct Options {
     /// A longer wait asked for by the server fails at once; 0 is no limit.
     max_retry_delay_ms: u64 = 60000,
     session_id: str = "",
+    /// llama.cpp only: divides the label log-probabilities.
+    temperature: f64 = 1.0,
+    /// llama.cpp only: label tokens found before, by server, model and label.
+    label_tokens: Vec<(str, str)> = [],
     /// Image generation only.
     aspect_ratio: str = "",
     size: str = "",
@@ -44,6 +48,8 @@ pub struct Outcome {
     response_id: str = "",
     at_ms: u64 = 0,
     attempts: Vec<Attempt> = [],
+    /// llama.cpp only: `Options.label_tokens` with what this call looked up.
+    label_tokens: Vec<(str, str)> = [],
 }
 
 // ---- catalog ----
@@ -73,10 +79,66 @@ pub fn find(kind: str, provider: str, id: str) -> Option<pi.model.Model> {
     .None
 }
 
+const CLASSIFIER_APIS: str = "typesafe-system-one openai-decisions llama-cpp-classify pi-decision";
+const IMAGE_APIS: str = "pi-image";
+
+/// What `models.json` adds or changes for the media models of `kind`: a provider's address, key and headers, and
+/// entries with a `type`.
+fn with_configured(dir: str, kind: str, provider: str, mut list: Vec<pi.model.Model>) needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text("$dir/models.json") ?? return
+    let v = std.json.Value.parse(text) ?? return
+    for (name, p) in members(field(v, "providers")) {
+        if !provider.is_empty() && provider != name { continue }
+        let base = pi.tool.text_at(p, "baseUrl")
+        let key = pi.tool.text_at(p, "apiKey")
+        let headers: Vec<(str, str)> = []
+        for (header, value) in members(field(p, "headers")) { headers.push((header.clone(), value.as_str() ?? "")) }
+        for i in 0..list.len() {
+            if list[i].provider != name { continue }
+            if !base.is_empty() { list[i].base = base.clone() }
+            list[i].key = key.clone()
+            list[i].headers = headers.clone()
+        }
+        for x in items(field(p, "models")) {
+            let id = pi.tool.text_at(x, "id")
+            if pi.tool.text_at(x, "type") != kind || id.is_empty() { continue }
+            let at = list.find_index({ m => m.provider == name && m.id == id })
+            let m = if at is .Some(k) { list[k].clone() } else { pi.model.Model { provider: name.clone(), id: id.clone(), name: id.clone(), api: "", base: base.clone(), context: 0, max_output: 0, key: key.clone(), headers: headers.clone() } }
+            if !pi.tool.text_at(x, "name").is_empty() { m.name = pi.tool.text_at(x, "name") }
+            if !pi.tool.text_at(x, "api").is_empty() { m.api = pi.tool.text_at(x, "api") }
+            if !pi.tool.text_at(x, "baseUrl").is_empty() { m.base = pi.tool.text_at(x, "baseUrl") }
+            if x.get_view("input") is .Some(_) { m.flags = if pi.tool.strings_at(x, "input").contains("image") { "i" } else { "" } }
+            m.context = pi.tool.count_at(x, "contextWindow", m.context)
+            if x.get_view("cost") is .Some(_) {
+                let cost = field(x, "cost")
+                m.input = nano(cost, "input") / 1000000
+                m.output = nano(cost, "output") / 1000000
+                m.cache_read = nano(cost, "cacheRead") / 1000000
+                m.cache_write = nano(cost, "cacheWrite") / 1000000
+            }
+            for compat in [field(p, "compat"), field(x, "compat")] { if is_object(compat) { m.compat = compat.encode() } }
+            let apis: str = if kind == "image" { IMAGE_APIS } else { CLASSIFIER_APIS }
+            if !apis.split(" ").contains(m.api) || m.base.is_empty() { continue }
+            match at { .Some(k) => list[k] = move m, .None => list.push(move m) }
+        }
+    }
+}
+
+/// `models`, with the list of the Radius account in place of the built-in Radius entries once it is known.
+pub fn listed(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    let out = models(kind, provider)
+    if r.listed_radius && (provider.is_empty() || provider == "radius") {
+        out.retain({ m => m.provider != "radius" })
+        for m in pi.radius.media(r.dir, kind) { out.push(m.clone()) }
+    }
+    with_configured(r.dir, kind, provider, mut out)
+    out
+}
+
 /// The models of `kind` that a configured credential can call.
 pub fn available(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
     let out: Vec<pi.model.Model> = []
-    for m in models(kind, provider) {
+    for m in listed(r, kind, provider) {
         let key = r.key(m)
         // A Sign in with ChatGPT token is rejected on the Decisions route.
         if key.is_empty() || (m.api == "openai-decisions" && pi.responses.signed_in(m, key)) { continue }
@@ -104,7 +166,13 @@ pub fn classify_configured(r: pi.model.Registry, m: pi.model.Model, context: std
 }
 
 pub fn images_configured(r: pi.model.Registry, m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.World, std.tasks.Tasks } {
-    generate_images(m, context, authorized(r, m, o), io)
+    let full = authorized(r, m, o)
+    if !full.api_key.is_empty() || io.stop.is_cancelled() { return generate_images(m, context, full, io) }
+    let known = listed(r, "image", m.provider).len() > 0 || listed(r, "classifier", m.provider).len() > 0
+    let why = if known { "Provider ${m.provider} is not configured" } else { "Unknown provider: ${m.provider}" }
+    let out = Outcome { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() }
+    failed(mut out, why, io)
+    out
 }
 
 pub fn classify(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.World, std.tasks.Tasks } {
@@ -113,6 +181,7 @@ pub fn classify(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.a
         "pi-decision" => pi_decision(m, context, o, io, mut out)
         "typesafe-system-one" => system_one(m, context, o, io, mut out)
         "openai-decisions" => openai_decisions(m, context, o, io, mut out)
+        "llama-cpp-classify" => llama_cpp(m, context, o, io, mut out)
         _ => Result<str, str>.Err(if chat(m) { "${m.provider}/${m.id} is not a classifier model" } else { "Unsupported classifier API: ${m.api}" })
     }
     match done {
@@ -120,6 +189,14 @@ pub fn classify(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.a
         .Err(why) => failed(mut out, why, io)
     }
     out
+}
+
+fn llama_cpp(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let known: Map<str, str> = Map.new<str, str>()
+    for (key, token) in o.label_tokens { known.insert(key.clone(), token.clone()) }
+    let answers = pi.classify.llama.classify(m, context, o, io, mut known, mut out)
+    for key in known.keys_view() { out.label_tokens.push((key.clone(), known.get(key) ?? "")) }
+    answers
 }
 
 fn failed(mut out: Outcome, why: str, io: pi.agent.Io) {
@@ -616,8 +693,10 @@ fn delay(headers: Vec<(str, str)>, index: u64) -> u64 {
 
 /// Posts one JSON request with bearer auth and provider retries, and returns the parsed answer.
 fn post(label: str, target: str, m: pi.model.Model, body: str, o: Options, io: pi.agent.Io, final: u16, mut out: Outcome) -> Result<std.json.Value, str> needs { pi.World, std.tasks.Tasks } {
-    if o.api_key.is_empty() { return .Err("No API key for provider: ${m.provider}") }
-    let headers: Vec<(str, str)> = [("authorization", "Bearer ${o.api_key}")]
+    // A local llama-server takes requests without a key.
+    if o.api_key.is_empty() && m.api != "llama-cpp-classify" { return .Err("No API key for provider: ${m.provider}") }
+    let headers: Vec<(str, str)> = []
+    if !o.api_key.is_empty() { headers.push(("authorization", "Bearer ${o.api_key}")) }
     for (name, raw) in m.headers { pi.provider.put_header(mut headers, name, pi.resolve_value(raw)) }
     for (name, value) in o.headers { pi.provider.put_header(mut headers, name, value) }
     let index: u64 = 0

@@ -78,34 +78,19 @@ fn provider_of(v: std.json.Value) -> Result<str, str> {
 
 // ---- the catalog ----
 
-/// A media model with what `models.json` changes for its provider.
-fn configured(dir: str, m: pi.model.Model) -> pi.model.Model needs { pi.World, std.tasks.Tasks } {
-    let out = m.clone()
-    let text = std.sys.Fs.read_text("$dir/models.json") ?? return out
-    let v = std.json.Value.parse(text) ?? return out
-    let p = member(member(v, "providers"), m.provider)
-    let base = pi.tool.text_at(p, "baseUrl")
-    if !base.is_empty() { out.base = base }
-    out.key = pi.tool.text_at(p, "apiKey")
-    if member(p, "headers") is .Object { keys, values } {
-        for i in 0..values.len() { out.headers.push((keys[i].clone(), values[i].as_str() ?? "")) }
-    }
-    out
-}
-
-fn listed(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Model> {
-    if kind != "chat" { return pi.classify.models(kind, provider) }
+fn listed(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    if kind != "chat" { return pi.classify.listed(r, kind, provider) }
     let out: Vec<pi.model.Model> = []
     for m in r.all() { if provider.is_empty() || m.provider == provider { out.push(m.clone()) } }
     out
 }
 
-fn available(dir: str, r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+fn available(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
     let out: Vec<pi.model.Model> = []
     // One lookup per provider: a key may come from a command.
     let keys: Map<str, str> = Map.new<str, str>()
     for m in listed(r, kind, provider) {
-        let own = if kind == "chat" { m.clone() } else { configured(dir, m) }
+        let own = m.clone()
         let at = "${own.provider}\n${own.key}"
         if keys.get_view(at) is .None { keys.insert(at.clone(), r.key(own)) }
         let key = keys.get(at) ?? ""
@@ -128,7 +113,7 @@ fn infos(kind: str, list: Vec<pi.model.Model>) -> str {
     "[${std.text.join(out, ",")}]"
 }
 
-fn find(r: pi.model.Registry, kind: str, provider: str, id: str) -> Option<pi.model.Model> {
+fn find(r: pi.model.Registry, kind: str, provider: str, id: str) -> Option<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
     for m in listed(r, kind, provider) { if m.id == id { return .Some(m.clone()) } }
     .None
 }
@@ -206,7 +191,7 @@ fn images_options(options: std.json.Value, docs: str) -> Result<pi.classify.Opti
 
 // ---- calls ----
 
-fn run_model(dir: str, session: str, name: str, args: std.json.Value, stop: std.tasks.CancelSource) -> Result<Done, str> needs { pi.World, std.tasks.Tasks } {
+fn run_model(dir: str, session: str, name: str, args: std.json.Value, stop: std.tasks.CancelSource, mut labels: Vec<(str, str)>) -> Result<Done, str> needs { pi.World, std.tasks.Tasks } {
     let kind = if name == "models.classify" { "classifier" } else { "image" }
     let docs = "$dir/docs/README.md"
     let hint = "List the $kind models you can use with models.getAvailableOfType(\"$kind\")."
@@ -225,7 +210,7 @@ fn run_model(dir: str, session: str, name: str, args: std.json.Value, stop: std.
         }
         return .Err("Unknown $kind model \"$reference\". $hint")
     }
-    let m = configured(dir, found)
+    let m = found.clone()
     let context = arg(args, 1)
     let problem = if kind == "classifier" { classifier_problem(context) } else { images_problem(context) }
     if !problem.is_empty() {
@@ -234,9 +219,11 @@ fn run_model(dir: str, session: str, name: str, args: std.json.Value, stop: std.
     }
     let o = if kind == "image" { images_options(arg(args, 2), docs)? } else { pi.classify.Options {} }
     o.session_id = session.clone()
+    o.label_tokens = labels.clone()
     let io = pi.agent.Io.new(pi.agent.Out.None, stop)
     let out = if kind == "classifier" { pi.classify.classify_configured(r, m, context, o, io) } else { pi.classify.images_configured(r, m, context, o, io) }
     io.close()
+    if out.label_tokens.len() > 0 { labels = out.label_tokens.clone() }
     let status = if out.stop == pi.message.Stop.Stop { "ok" } else if out.stop == pi.message.Stop.Aborted { "cancelled" } else { "error" }
     let ran = Ran { name: name.clone(), provider: m.provider.clone(), model: m.id.clone(), status }
     if out.usage is .Some(u) {
@@ -248,9 +235,9 @@ fn run_model(dir: str, session: str, name: str, args: std.json.Value, stop: std.
 }
 
 /// Answers one `models.*` call. `.Err` rejects the script's promise; a provider failure is in the value.
-pub fn call(dir: str, session: str, name: str, args: str, stop: std.tasks.CancelSource) -> Result<Done, str> needs { pi.World, std.tasks.Tasks } {
+pub fn call(dir: str, session: str, name: str, args: str, stop: std.tasks.CancelSource, mut labels: Vec<(str, str)>) -> Result<Done, str> needs { pi.World, std.tasks.Tasks } {
     let v = std.json.Value.parse(args) ?? std.json.Value.Null
-    if name == "models.classify" || name == "models.generateImages" { return run_model(dir, session, name, v, stop) }
+    if name == "models.classify" || name == "models.generateImages" { return run_model(dir, session, name, v, stop, mut labels) }
     let kind = kind_of(arg(v, 0))?
     let r = pi.model.Registry.load(dir)
     if name == "models.getModelOfType" {
@@ -260,11 +247,9 @@ pub fn call(dir: str, session: str, name: str, args: str, stop: std.tasks.Cancel
             return .Err("models.getModelOfType(type, provider, id) expects three strings, got (${describe(arg(v, 0))}, ${describe(provider)}, ${describe(id)}). The provider and the id are separate arguments, for example models.getModelOfType(\"classifier\", \"typesafe\", \"jev-latest\").")
         }
         let .Some(m) = find(r, kind, text_of(provider), text_of(id)) else { return .Ok(Done { value: "" }) }
-        return .Ok(Done { value: info(kind, if kind == "chat" { m.clone() } else { configured(dir, m) }) })
+        return .Ok(Done { value: info(kind, m) })
     }
     let provider = provider_of(arg(v, 1))?
-    if name == "models.getAvailableOfType" { return .Ok(Done { value: infos(kind, available(dir, r, kind, provider)) }) }
-    let all: Vec<pi.model.Model> = []
-    for m in listed(r, kind, provider) { all.push(if kind == "chat" { m.clone() } else { configured(dir, m) }) }
-    .Ok(Done { value: infos(kind, all) })
+    if name == "models.getAvailableOfType" { return .Ok(Done { value: infos(kind, available(r, kind, provider)) }) }
+    .Ok(Done { value: infos(kind, listed(r, kind, provider)) })
 }
