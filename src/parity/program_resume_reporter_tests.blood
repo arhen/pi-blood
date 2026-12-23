@@ -1,0 +1,111 @@
+namespace pi.parity.program_resume_reporter
+
+// `coding-agent/test/program-resume-reporter.test.ts`, decoding each report as a terminal does.
+
+const TOKEN: str = "test-token-0123456789abcdef";
+const PID: u64 = 4242;
+const NOW: u64 = 1795608000;
+
+fn text(encoded: str) -> str {
+    let raw = std.enc.base64_decode_vec(std.bytes.of_str(encoded), std.enc.Base64.Standard) ?? return "bad base64"
+    std.text.from_utf8_lossy(raw)
+}
+
+/// "clear", or the arguments and directory; "forged" when the mac, pid or time is wrong.
+fn decode(sequence: str) -> str {
+    if !sequence.starts_with("\x1b]7577;") || !sequence.ends_with("\x1b\\") { return "not a report" }
+    let inner = sequence[7..sequence.len() - 2].clone()
+    let at = inner.find(":mac=") ?? return "no mac"
+    let body = inner[0..at].clone()
+    if std.enc.hex_32(std.crypto.sha256("$body:$TOKEN")) != inner[at + 5..].clone() { return "forged" }
+    if !body.starts_with("pid=$PID:time=$NOW:") { return "forged" }
+    let argv: Vec<str> = []
+    let cwd = ""
+    for pair in body.split(":") {
+        if pair == "clear=1" { return "clear" }
+        if pair.starts_with("argv=") { let rest = pair[5..].clone(); for a in rest.split(",") { argv.push(text(a)) } }
+        if pair.starts_with("cwd=") { let rest = pair[4..].clone(); cwd = " @ ${text(rest)}" }
+    }
+    "${std.text.join(argv, " ")}$cwd"
+}
+
+fn session(id: str) -> Option<pi.program.Command> {
+    let argv: Vec<str> = ["pi", "--session", id.clone()]
+    .Some(pi.program.Command { argv, cwd: "/home/user/project" })
+}
+
+fn none() -> Option<pi.program.Command> { .None }
+
+const A: str = "pi --session a @ /home/user/project";
+const B: str = "pi --session b @ /home/user/project";
+
+struct Probe { r: pi.program.Resume, seen: Vec<str> = [] }
+
+fn Probe.take(mut p: Probe, sent: Option<str>) { if sent is .Some(s) { p.seen.push(decode(s)) } }
+
+fn probe() -> Probe { Probe { r: pi.program.Resume { token: TOKEN, pid: PID } } }
+
+fn all(p: Probe) -> str { std.text.join(p.seen, " | ") }
+
+test "reports the resume command with an authenticated pid and time" {
+    let p = probe()
+    p.take(p.r.report(session("a"), NOW))
+    assert all(p) == A
+}
+
+test "reports only when the command changes" {
+    let p = probe()
+    for id in ["a", "a", "b"] { p.take(p.r.report(session(id), NOW)) }
+    assert all(p) == "$A | $B"
+}
+
+test "sends nothing until there is a session to resume, and clears when it goes away" {
+    let p = probe()
+    p.take(p.r.report(none(), NOW))
+    assert all(p) == ""
+    p.take(p.r.report(session("a"), NOW))
+    p.take(p.r.report(none(), NOW))
+    assert all(p) == "$A | clear"
+}
+
+test "reportIfNone checks only while no command is reported" {
+    let p = probe()
+    assert p.r.wants()
+    p.take(p.r.report(none(), NOW))
+    assert all(p) == "" && p.r.wants()
+    p.take(p.r.report(session("a"), NOW))
+    assert !p.r.wants() && all(p) == A
+    p.take(p.r.report(none(), NOW))
+    assert p.r.wants() && all(p) == "$A | clear"
+}
+
+test "reports an unchanged command again after a suspend" {
+    let p = probe()
+    p.take(p.r.report(session("a"), NOW))
+    p.take(p.r.again(session("a"), NOW))
+    assert all(p) == "$A | $A"
+}
+
+test "does not report again when there was and is nothing to resume" {
+    let p = probe()
+    p.take(p.r.again(none(), NOW))
+    assert all(p) == ""
+}
+
+test "clears the command on quit, once" {
+    let p = probe()
+    p.take(p.r.clear(NOW))
+    assert all(p) == ""
+    p.take(p.r.report(session("a"), NOW))
+    p.take(p.r.clear(NOW))
+    p.take(p.r.clear(NOW))
+    assert all(p) == "$A | clear"
+}
+
+test "clears instead of reporting a command the protocol cannot carry" {
+    let p = probe()
+    p.take(p.r.report(session("a"), NOW))
+    let argv: Vec<str> = ["pi", "--session", "a"]
+    p.take(p.r.report(.Some(pi.program.Command { argv, cwd: "/home/user/line\nbreak" }), NOW))
+    assert all(p) == "$A | clear"
+}

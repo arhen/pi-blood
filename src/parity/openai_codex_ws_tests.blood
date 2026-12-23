@@ -1,0 +1,574 @@
+namespace pi.parity.openai_codex_ws
+
+// The WebSocket cases of `ai/test/openai-codex-stream.test.ts`, against a local server.
+
+/// What the server does with one message: send these events, then close the connection or stay silent.
+struct Step { events: Vec<str>, close: bool = false }
+
+struct Log {
+    /// (connection, message) in order of arrival.
+    sent: Vec<(u64, str)>,
+    upgrades: Vec<str>,
+    posts: Vec<str>,
+    closed: Vec<u64>,
+}
+
+struct Conn { id: u64, open: bool, upgraded: bool, buf: std.bytes.Bytes }
+
+fn header_of(head: str, name: str) -> str {
+    for line in head.split("\n") {
+        if std.text.lower(line).starts_with("$name:") { return line[name.len() + 1..].trim().clone() }
+    }
+    ""
+}
+
+/// Serves upgrades and, for anything else, server-sent events, until `stop` is cancelled. The first
+/// `mute` upgrades get no answer.
+fn serve(listener: std.os.Fd, steps: Vec<Step>, mute: u64, stop: std.tasks.CancelToken) -> Log needs { pi.Crew, std.sys.Net, std.tasks.Tasks } {
+    let log = Log { sent: [], upgrades: [], posts: [], closed: [] }
+    let fds = Vec.new_linear<std.os.Fd>()
+    let conns: Vec<Conn> = []
+    let next: u64 = 0
+    let until = std.sys.Clock.now() + 30000000000
+    while !stop.is_cancelled() && std.sys.Clock.now() < until {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        match move got {
+            .Ok(fd) => {
+                let _ = try std.sys.Net.set_nonblocking(fd, true)
+                fds.push_linear(move fd)
+                conns.push(Conn { id: conns.len() + 1, open: true, upgraded: false, buf: std.bytes.Bytes.new() })
+            }
+            .Err(_) => {}
+        }
+        let i: u64 = 0
+        while i < conns.len() {
+            if !conns[i].open { i += 1; continue }
+            let into = std.bytes.Bytes.new()
+            let read = try std.sys.Net.recv_upto(fds.view_linear()[i], mut into, 65536)
+            if read is .Ok(0) { conns[i].open = false; log.closed.push(conns[i].id) }
+            conns[i].buf.push_bytes(into)
+            if !conns[i].upgraded {
+                let text = std.text.from_utf8_lossy(conns[i].buf)
+                if (try text.find("\r\n\r\n")) is .Ok(at) {
+                    let head = text[0..at].clone()
+                    if head.starts_with("GET ") {
+                        conns[i].upgraded = true
+                        conns[i].buf = std.bytes.Bytes.new()
+                        log.upgrades.push(head.clone())
+                        if log.upgrades.len() > mute {
+                            let accept = http.websocket_accept_key(header_of(head, "sec-websocket-key"))
+                            let _ = try std.sys.Net.send(fds.view_linear()[i], "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: $accept\r\n\r\n")
+                        }
+                    } else if text.len() >= at + 4 + (std.num.parse_u64(header_of(head, "content-length")) ?? 0) {
+                        log.posts.push(text[at + 4..].clone())
+                        let done = r#"{"type":"response.completed","response":{"id":"resp_sse","status":"completed"}}"#
+                        let added = r#"{"type":"response.output_item.added","item":{"type":"message"}}"#
+                        let item = r#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"Hello"}]}}"#
+                        let _ = try std.sys.Net.send(fds.view_linear()[i], "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: $added\n\ndata: $item\n\ndata: $done\n\n")
+                        std.sys.Clock.sleep(std.time.millis(5))
+                        let _ = try std.os.shutdown_write(fds.view_linear()[i])
+                        conns[i].open = false
+                    }
+                }
+            }
+            while conns[i].upgraded && conns[i].open {
+                match http.ws_decode_frame(conns[i].buf, 16777216) {
+                    .Frame { frame, consumed } => {
+                        let rest = std.bytes.Bytes.new()
+                        rest.push_bytes(conns[i].buf.view_of()[consumed..conns[i].buf.len()])
+                        conns[i].buf = move rest
+                        if frame.opcode == 8 { conns[i].open = false; log.closed.push(conns[i].id); continue }
+                        if frame.opcode != 1 { continue }
+                        log.sent.push((conns[i].id, std.text.from_utf8_lossy(frame.payload)))
+                        if next >= steps.len() { continue }
+                        for e in steps[next].events {
+                            let _ = try std.sys.Net.send(fds.view_linear()[i], http.ws_encode_frame(true, 1, e, Option.None).view_of())
+                        }
+                        if steps[next].close {
+                            let _ = try std.os.shutdown_write(fds.view_linear()[i])
+                            conns[i].open = false
+                        }
+                        next += 1
+                    }
+                    _ => break,
+                }
+            }
+            i += 1
+        }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    fds.drain_with { move fd => std.sys.Net.close_quiet(move fd) }
+    log
+}
+
+fn listen() -> std.os.Fd needs { pi.World } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    listener
+}
+
+fn base_of(listener: std.os.Fd) -> str needs { pi.World } { "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}" }
+
+/// Gives the server time to see the client's last frames.
+fn settle(stop: std.tasks.CancelSource) needs { pi.World, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(30))
+    stop.cancel()
+}
+
+fn model(base: str) -> pi.model.Model {
+    pi.model.Model { provider: "openai-codex", id: "gpt-5.1-codex", name: "GPT-5.1 Codex", api: "openai-codex-responses", base: base.clone(), flags: "r", context: 400000, max_output: 128000 }
+}
+
+fn token(account: str) -> str {
+    "aaa.${std.enc.base64_str("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"$account\"}}", std.enc.Base64.Standard)}.bbb"
+}
+
+fn bearer_of(account: str) -> str { "Bearer ${token(account)}" }
+
+fn thought(r: pi.message.Reply) -> str {
+    for b in r.blocks { if b is .Thinking { text, .. } { return text.clone() } }
+    ""
+}
+
+fn hello(session: str) -> pi.provider.Ask {
+    let q = pi.parity.openai_support.ask([pi.parity.openai_support.user("Say hello")])
+    q.system = "You are a helpful assistant."
+    q.session = session.clone()
+    q.transport = "websocket-cached"
+    q
+}
+
+fn ask(mut p: pi.codex_ws.Pool, m: pi.model.Model, q: pi.provider.Ask, account: str) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let (reply, _) = pi.codex_ws.stream(mut p, m, q, token(account), io)
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    reply
+}
+
+/// `q` continued with the reply to it and another question.
+fn then(q: pi.provider.Ask, reply: pi.message.Reply, text: str) -> pi.provider.Ask {
+    let next = q.clone()
+    next.messages.push(pi.message.Message.Assistant { reply: reply.clone() })
+    next.messages.push(pi.parity.openai_support.user(text))
+    next
+}
+
+fn completed(id: str) -> str {
+    "{\"type\":\"response.completed\",\"response\":{\"id\":\"$id\",\"status\":\"completed\",\"usage\":{\"input_tokens\":5,\"output_tokens\":3,\"total_tokens\":8}}}"
+}
+
+fn said(id: str, text: str) -> Vec<str> {
+    [
+        "{\"type\":\"response.created\",\"response\":{\"id\":\"$id\"}}",
+        "{\"type\":\"response.output_item.added\",\"item\":{\"type\":\"message\",\"id\":\"msg_$id\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}",
+        "{\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"id\":\"msg_$id\",\"role\":\"assistant\",\"status\":\"completed\",\"content\":[{\"type\":\"output_text\",\"text\":\"$text\"}]}}",
+        completed(id),
+    ]
+}
+
+fn ok(id: str) -> Step { Step { events: [completed(id)] } }
+
+fn error(code: str) -> str { "{\"type\":\"error\",\"error\":{\"code\":\"$code\"}}" }
+
+/// The text or JSON at `path`, "" when absent.
+fn at(json: str, path: str) -> str {
+    let found = pi.parity.openai_support.at(json, path)
+    if found.starts_with("\"") { found[1..found.len() - 1].clone() } else { found }
+}
+
+fn size(json: str, path: str) -> u64 { pi.parity.openai_support.count(json, path) }
+
+test "scopes cached websockets to the authenticated account" {
+    provide { pi.World } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, [ok("resp_1"), ok("resp_2"), ok("resp_3")], 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            for account in ["account-a", "account-b", "account-a"] {
+                assert ask(mut p, model(base), hello("shared-session"), account).error == ""
+            }
+            assert p.stats.created == 2 && p.stats.reused == 1
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert log.upgrades.len() == 2 && log.posts.len() == 0
+        for (i, account) in [(0u64, "account-a"), (1u64, "account-b")] {
+            assert header_of(log.upgrades[i], "chatgpt-account-id") == account
+            let bearer = bearer_of(account)
+            assert header_of(log.upgrades[i], "authorization") == bearer
+        }
+    }
+}
+
+test "closes one-shot websockets when cacheRetention is none" {
+    provide { pi.World } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, [ok("resp_1"), ok("resp_2")], 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            let q = hello("one-off-summary")
+            q.cache = "none"
+            q.transport = "auto"
+            assert ask(mut p, model(base), q, "acc").error == ""
+            assert ask(mut p, model(base), q, "acc").error == ""
+            assert p.stats.requests == 0
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert log.upgrades.len() == 2 && log.closed.len() == 2 && log.posts.len() == 0
+        assert log.sent.len() == 2
+        for (_, body) in log.sent { assert !body.contains("prompt_cache_key") }
+    }
+}
+
+test "falls back to SSE when websocket connect does not open before the connect timeout" {
+    provide { pi.World } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, [], 1, token) }
+            let p = pi.codex_ws.Pool.new()
+            let q = hello("ws-connect-timeout")
+            q.transport = "auto"
+            q.connect_ms = 50
+            assert ask(mut p, model(base), q, "acc").text() == "Hello"
+            assert p.stats.failures == 1 && p.stats.fallbacks == 1 && p.failed.contains("ws-connect-timeout")
+            assert p.stats.last_error == "WebSocket connect timeout after 50ms"
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert log.posts.len() == 1
+    }
+}
+
+test "reconnects once when the websocket connection limit is reached before output starts" {
+    provide { pi.World } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, [Step { events: [error("websocket_connection_limit_reached")] }, ok("resp_1")], 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            let q = hello("")
+            q.transport = "auto"
+            let r = ask(mut p, model(base), q, "acc")
+            assert r.stop == pi.message.Stop.Stop
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert log.upgrades.len() == 2 && log.posts.len() == 0
+    }
+}
+
+test "retries a connection lifetime limit after $name on a fresh websocket" {
+    provide { pi.World } {
+        let limit = r#"{"type":"error","error":{"code":"websocket_connection_limit_reached","message":"Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."}}"#
+        let cases: Vec<(str, Vec<str>)> = [
+            ("response metadata", [r#"{"type":"response.created","response":{"id":"resp_expired"}}"#]),
+            ("rate-limit metadata", [r#"{"type":"codex.rate_limits","rate_limits":{"allowed":true,"limit_reached":false}}"#]),
+            ("partial thinking", [
+                r#"{"type":"response.output_item.added","item":{"type":"reasoning","id":"rs_1","summary":[]}}"#,
+                r#"{"type":"response.reasoning_summary_part.added","part":{"type":"summary_text","text":""}}"#,
+                r#"{"type":"response.reasoning_summary_text.delta","delta":"unfinished thinking"}"#,
+            ]),
+        ]
+        for (name, events) in cases {
+            let first = events.clone()
+            first.push(limit.clone())
+            let listener = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let base = base_of(listener)
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let token = stop.token()
+            let log = scope {
+                let server = fork { serve(listener, [Step { events: first.clone() }, Step { events: said("resp_2", "Recovered") }], 0, token) }
+                let p = pi.codex_ws.Pool.new()
+                let q = hello("connection-limit-$name")
+                let failed = ask(mut p, model(base), q, "acc")
+                assert failed.stop == pi.message.Stop.Error && pi.retry.retryable(failed.error)
+                if name == "partial thinking" { assert thought(failed) == "unfinished thinking" }
+                let r = ask(mut p, model(base), q, "acc")
+                assert r.stop == pi.message.Stop.Stop && r.text() == "Recovered"
+                p.close()
+                settle(stop)
+            std.tasks.Task.join_ok(move server)
+            }
+            assert log.upgrades.len() == 2 && log.closed.contains(1) && log.posts.len() == 0
+            assert log.sent.len() == 2 && at(log.sent[1].1, "previous_response_id") == ""
+        }
+    }
+}
+
+test "falls back to SSE when a websocket is idle before the first event" {
+    provide { pi.World } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, [Step { events: [] }], 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            let q = hello("ws-idle-before-start")
+            q.transport = "auto"
+            q.idle_ms = 50
+            assert ask(mut p, model(base), q, "acc").text() == "Hello"
+            assert p.stats.failures == 1 && p.stats.fallbacks == 1 && p.failed.contains("ws-idle-before-start")
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert log.sent.len() == 1 && log.posts.len() == 1
+    }
+}
+
+test "errors when a websocket is idle after the stream started" {
+    provide { pi.World } {
+        let added = r#"{"type":"response.output_item.added","item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}"#
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, [Step { events: [added.clone()] }], 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            let q = hello("")
+            q.transport = "auto"
+            q.idle_ms = 50
+            let r = ask(mut p, model(base), q, "acc")
+            assert r.stop == pi.message.Stop.Error && r.error == "WebSocket idle timeout after 50ms"
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert log.posts.len() == 0
+    }
+}
+
+/// Makes every kept connection `ms` older.
+fn age(mut p: pi.codex_ws.Pool, ms: u64) needs { pi.World, std.tasks.Tasks } {
+    let aged = Vec.new_linear<pi.codex_ws.Socket>()
+    loop {
+        let .Ok(s) = try p.sockets.pop_linear() else { break }
+        s.born_ms -= ms
+        aged.push_linear(move s)
+    }
+    loop { let .Ok(s) = try aged.pop_linear() else { break }; p.sockets.push_linear(move s) }
+    aged.drain_with { move s => s.close() }
+}
+
+test "opens a fresh cached websocket before the backend connection age limit" {
+    provide { pi.World } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, [ok("resp_1"), ok("resp_2")], 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            let q = hello("aged-ws-session")
+            let first = ask(mut p, model(base), q, "acc")
+            age(mut p, 46 * 60 * 1000)
+            assert ask(mut p, model(base), then(q, first, "Now finish"), "acc").error == ""
+            assert p.stats.created == 2 && p.stats.reused == 0
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert log.upgrades.len() == 2
+        assert log.sent[0].0 == 1 && log.sent[1].0 == 2
+    }
+}
+
+/// "role" or "type:effort" of each input item.
+fn summary(body: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..size(body, "input") {
+        let role = at(body, "input.$i.role")
+        out.push(if role.is_empty() { "${at(body, "input.$i.type")}:${at(body, "input.$i.reasoning.effort")}" } else { role })
+    }
+    std.text.join(out, ",")
+}
+
+test "keeps sending input deltas in websocket-cached mode when the thinking level changes" {
+    provide { pi.World } {
+        let steps: Vec<Step> = [Step { events: said("resp_1", "OK") }, Step { events: said("resp_2", "OK") }, Step { events: said("resp_3", "OK") }]
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, steps, 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            let m = model(base)
+            m.id = "gpt-6.2-sol"
+            m.compat = r#"{"supportsMidConvoEffort":true}"#
+            let q = pi.parity.openai_support.ask([])
+            q.session = "session-effort-deltas"
+            q.transport = "websocket-cached"
+            for (turn, effort) in [(1u64, "low"), (2u64, "high"), (3u64, "high")] {
+                q.messages.push(pi.parity.openai_support.user("Turn $turn"))
+                q.thinking = effort.clone()
+                let r = ask(mut p, m, q, "acc")
+                q.messages.push(pi.message.Message.Assistant { reply: r })
+            }
+            assert p.stats.full == 1 && p.stats.delta == 2
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert log.sent.len() == 3
+        for (_, body) in log.sent { assert at(body, "reasoning.effort") == "low" && at(body, "reasoning.summary") == "auto" }
+        assert at(log.sent[0].1, "previous_response_id") == ""
+        assert at(log.sent[1].1, "previous_response_id") == "resp_1"
+        assert at(log.sent[2].1, "previous_response_id") == "resp_2"
+        assert summary(log.sent[0].1) == "user"
+        assert summary(log.sent[1].1) == "user,configuration_update:high"
+        assert summary(log.sent[2].1) == "user"
+    }
+}
+
+test "sends only the new input of a function call turn in websocket-cached mode" {
+    provide { pi.World } {
+        let call = r#"{"type":"function_call","id":"fc_1","call_id":"call_1","name":"sample_tool","arguments":"{}"}"#
+        let events: Vec<str> = [
+            r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+            "{\"type\":\"response.output_item.added\",\"item\":$call}",
+            "{\"type\":\"response.output_item.done\",\"item\":$call}",
+            completed("resp_1"),
+        ]
+        let replies: Vec<Step> = [Step { events }, ok("resp_2")]
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, replies, 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            let q = hello("session-1")
+            let first = ask(mut p, model(base), q, "acc")
+            let next = q.clone()
+            next.messages.push(pi.message.Message.Assistant { reply: first })
+            next.messages.push(pi.message.Message.Result { call: "call_1|fc_1", tool: "sample_tool", text: "real result", images: [], failed: false, at_ms: 2 })
+            next.messages.push(pi.parity.openai_support.user("Now finish"))
+            assert ask(mut p, model(base), next, "acc").error == ""
+            let s = p.stats
+            assert s.requests == 2 && s.created == 1 && s.reused == 1 && s.cached == 2
+            assert s.full == 1 && s.delta == 1 && s.last_delta == 2 && s.last_previous == "resp_1"
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        let first = log.sent[0].1
+        let second = log.sent[1].1
+        assert at(first, "type") == "response.create" && at(first, "store") == "false" && at(first, "previous_response_id") == ""
+        assert size(first, "input") == 2
+        assert at(second, "store") == "false" && at(second, "previous_response_id") == "resp_1"
+        assert size(second, "input") == 2
+        assert at(second, "input.0.type") == "function_call_output" && at(second, "input.0.call_id") == "call_1" && at(second, "input.0.output") == "real result"
+        assert at(second, "input.1.content.0.text") == "Now finish"
+    }
+}
+
+test "recovers a missing cached websocket continuation via %s" {
+    provide { pi.World } {
+        let limits = r#"{"type":"codex.rate_limits","plan_type":"plus","rate_limits":{"allowed":true,"limit_reached":false}}"#
+        let gone = r#"{"type":"error","status":400,"error":{"code":"previous_response_not_found","message":"Previous response with id 'resp_1' not found.","param":"previous_response_id"}}"#
+        for recovery in ["websocket", "sse"] {
+            let third = if recovery == "sse" { Step { events: [], close: true } } else { Step { events: said("resp_2", "Recovered") } }
+            let listener = listen()?
+            defer std.sys.Net.close_quiet(move listener)
+            let base = base_of(listener)
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let token = stop.token()
+            let log = scope {
+                let server = fork { serve(listener, [Step { events: said("resp_1", "Hello") }, Step { events: [limits.clone(), gone.clone()] }, third.clone()], 0, token) }
+                let p = pi.codex_ws.Pool.new()
+                let q = hello("missing-continuation-$recovery")
+                let first = ask(mut p, model(base), q, "acc")
+                let second = ask(mut p, model(base), then(q, first, "Now finish"), "acc")
+                assert second.stop == pi.message.Stop.Stop
+                assert second.text() == if recovery == "sse" { "Hello" } else { "Recovered" }
+                let s = p.stats
+                let lost: u64 = if recovery == "sse" { 1 } else { 0 }
+                assert s.requests == 3 && s.created == 2 && s.reused == 1 && s.full == 2 && s.delta == 1
+                assert s.failures == lost && s.fallbacks == lost
+                p.close()
+                settle(stop)
+            std.tasks.Task.join_ok(move server)
+            }
+            assert log.upgrades.len() == 2 && log.sent.len() == 3
+            assert log.sent[0].0 == 1 && log.sent[1].0 == 1 && log.sent[2].0 == 2
+            assert at(log.sent[1].1, "previous_response_id") == "resp_1"
+            assert size(log.sent[1].1, "input") == 1 && at(log.sent[1].1, "input.0.content.0.text") == "Now finish"
+            assert at(log.sent[2].1, "previous_response_id") == ""
+            assert size(log.sent[2].1, "input") == 4 && at(log.sent[2].1, "input.3.content.0.text") == "Now finish"
+            assert log.posts.len() == if recovery == "sse" { 1 } else { 0 }
+        }
+    }
+}
+
+test "streams a grammar tool's input over a websocket as its arguments" {
+    provide { pi.World } {
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let added = r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"custom_tool_call","call_id":"call_1","id":"ctc_1","name":"codemode","input":""}}"#
+        let item = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","call_id":"call_1","id":"ctc_1","name":"codemode","input":"return 1"}}"#
+        let events: Vec<str> = [added, item, completed("resp_1")]
+        let log = scope {
+            let server = fork { serve(listener, [Step { events: events.clone() }], 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            let m = model(base)
+            m.compat = r#"{"supportsOpenAIGrammarTools":true}"#
+            let q = hello("grammar-session")
+            q.tools = [pi.builtin.codemode()]
+            q.observe = true
+            let reply = ask(mut p, m, q, "acc")
+            let calls = reply.calls()
+            assert reply.error == "" && calls.len() == 1 && calls[0].args == r#"{"code":"return 1"}"#
+            assert reply.raw.len() == 3
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        assert log.sent.len() == 1 && log.sent[0].1.contains(r#"{"type":"custom","name":"codemode""#)
+    }
+}
