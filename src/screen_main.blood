@@ -1,0 +1,321 @@
+/// The regular mode: the document goes into the terminal's own screen and scrollback, and only what
+/// changed is written again.
+namespace pi.screen
+
+pub struct Inline {
+    on: bool = false,
+    previous: Vec<str> = [],
+    /// What `previous` was made from, and how many of its rows were above the screen. Those rows
+    /// depend only on their line, so an unchanged one is not made ready again.
+    raw: Vec<str> = [],
+    pure: u64 = 0,
+    /// Rows made ready so far.
+    prepared: u64 = 0,
+    cols: i64 = 0,
+    rows: i64 = 0,
+    /// The last row of the content and the row the terminal's cursor is on.
+    cursor_row: i64 = 0,
+    hardware_row: i64 = 0,
+    most: i64 = 0,
+    top: i64 = 0,
+    clear_on_shrink: bool = false,
+    /// Termux changes the height for its keyboard: the history is not printed again for that.
+    keep_on_height: bool = false,
+    full_redraws: u64 = 0,
+    hardware_cursor: bool = false,
+}
+
+pub fn Screen.start_inline(mut s: Screen) {
+    s.inline.on = true
+    s.write("\x1b[?25l")
+    s.change_content()
+}
+
+/// Leaves the cursor below what was drawn, unless `keep`.
+pub fn Screen.stop_inline(mut s: Screen, keep: bool = false) {
+    if !s.inline.on { return }
+    s.inline.on = false
+    if !keep && s.inline.previous.len() > 0 {
+        s.write(" ")
+        s.move_rows(count(s.inline.previous.len()) - s.inline.hardware_row)
+        s.write("\r\n")
+    }
+    s.write("\x1b[?25h")
+}
+
+/// Forgets what is on the terminal: the next frame clears it and writes everything.
+pub fn Screen.reset_inline(mut s: Screen) {
+    s.inline.previous.clear()
+    s.inline.raw.clear()
+    s.inline.pure = 0
+    s.inline.cols = -1
+    s.inline.rows = -1
+    s.inline.cursor_row = 0
+    s.inline.hardware_row = 0
+    s.inline.most = 0
+    s.inline.top = 0
+}
+
+fn Screen.move_rows(mut s: Screen, diff: i64) {
+    if diff > 0 { s.write("\x1b[${diff}B") } else if diff < 0 { s.write("\x1b[${0 - diff}A") }
+}
+
+struct Drawn { lines: Vec<str>, raw: Vec<str>, pure: u64, cursor: Option<(i64, u64)> }
+
+/// The cursor mark gone, tabs and marks as a terminal takes them, no wider than the screen.
+fn Screen.ready(mut s: Screen, line: str, width: u64) -> str {
+    s.inline.prepared += 1
+    if pi.term_image.is_image_line(line) { return line.clone() }
+    let bare = if line.contains(CURSOR) { line.replace(CURSOR, "") } else { line.clone() }
+    let out = pi.ansi.normalize_output(bare)
+    // A line wider than the terminal would wrap and put every row below it out of place.
+    if pi.ansi.width(out) <= width { out } else { pi.ansi.slice(out, 0, width, true) }
+}
+
+fn Screen.prepare(mut s: Screen, width: u64, height: u64) -> Drawn {
+    let raw = s.render(s.document, width)
+    let pure = if raw.len() > height { raw.len() - height } else { 0 }
+    let reuse = std.num.min<u64>(s.inline.pure, pure)
+    let lines: Vec<str> = []
+    for i in 0..raw.len() {
+        if i < reuse && raw[i] == s.inline.raw[i] { lines.push(s.inline.previous[i].clone()); continue }
+        let line = without_marks(resolve_cursor(raw[i], s.inline.hardware_cursor))
+        lines.push(if i < pure { s.ready(line, width) } else { line })
+    }
+    if s.overlays.len() > 0 {
+        let before: Vec<(u64, str)> = []
+        for i in pure - std.num.min<u64>(pure, s.tallest + 1)..pure { if pi.term_image.is_image_line(lines[i]) { before.push((i, lines[i].clone())) } }
+        s.composite(mut lines)
+        // An image an overlay hid must be made ready again once the overlay goes.
+        for (i, line) in before { if lines[i] != line { pure = i; break } }
+    }
+    let cursor: Option<(i64, u64)> = Option.None
+    for k in 0..std.num.min<u64>(lines.len(), height) {
+        let row = lines.len() - 1 - k
+        if at_of(lines[row], CURSOR) is .Some(at) { cursor = .Some((count(row), pi.ansi.width(lines[row][0..at].clone()))); break }
+    }
+    for i in pure..lines.len() { lines[i] = s.ready(lines[i], width) }
+    Drawn { lines: move lines, raw: move raw, pure, cursor }
+}
+
+fn Screen.commit(mut s: Screen, mut d: Drawn) {
+    s.inline.previous = std.mem.take(mut d.lines)
+    s.inline.raw = std.mem.take(mut d.raw)
+    s.inline.pure = d.pure
+}
+
+fn closed(line: str) -> str { if pi.term_image.is_image_line(line) { line.clone() } else { "$line${pi.ansi.SEGMENT_RESET}" } }
+
+/// The rows an image at `at` takes: its own and the empty ones it covers.
+fn Screen.reserved(mut s: Screen, lines: Vec<str>, at: i64, last: i64) -> i64 {
+    let rows = count(s.image_rows(lines[size(at)]) ?? 1)
+    if rows <= 1 { return 1 }
+    let most = std.num.min<i64>(rows, std.num.min<i64>(last - at + 1, count(lines.len()) - at))
+    let n: i64 = 1
+    while n < most {
+        let line = lines[size(at + n)]
+        if pi.term_image.is_image_line(line) || pi.ansi.width(line) > 0 { break }
+        n += 1
+    }
+    n
+}
+
+/// The Kitty ids of a line's commands.
+fn image_ids(line: str, mut out: Vec<u64>) {
+    let rest = line.clone()
+    while at_of(rest, "\x1b_G") is .Some(at) {
+        rest = rest[at + 3..rest.len()].clone()
+        let end = at_of(rest, ";") ?? return
+        if control_of(rest[0..end].clone(), "i") is .Some(id) { if !out.contains(id) { out.push(id) } }
+    }
+}
+
+fn freed(lines: Vec<str>, from: i64, to: i64) -> str {
+    let ids: Vec<u64> = []
+    let i = std.num.max<i64>(0, from)
+    while i <= to && i < count(lines.len()) { image_ids(lines[size(i)], mut ids); i += 1 }
+    let out = ""
+    for id in ids { out.push(pi.term_image.delete_kitty(id)) }
+    out
+}
+
+fn Screen.full_render(mut s: Screen, mut d: Drawn, width: i64, height: i64, clear: bool) {
+    s.inline.full_redraws += 1
+    let out = "\x1b[?2026h"
+    if clear {
+        out.push(freed(s.inline.previous, 0, count(s.inline.previous.len()) - 1))
+        out.push("\x1b[2J\x1b[H\x1b[3J")
+    }
+    let n = count(d.lines.len())
+    let i: i64 = 0
+    while i < n {
+        if i > 0 { out.push("\r\n") }
+        let line = d.lines[size(i)].clone()
+        let rows = if pi.term_image.is_image_line(line) { s.reserved(d.lines, i, n - 1) } else { 1 }
+        if rows > 1 && rows <= height {
+            for _ in 1..rows { out.push("\r\n") }
+            out.push("\x1b[${rows - 1}A$line\x1b[${rows - 1}B")
+            i += rows
+            continue
+        }
+        out.push(closed(line))
+        i += 1
+    }
+    out.push("\x1b[?2026l")
+    s.write(out)
+    s.inline.cursor_row = std.num.max<i64>(0, n - 1)
+    s.inline.hardware_row = s.inline.cursor_row
+    s.inline.most = if clear { n } else { std.num.max<i64>(s.inline.most, n) }
+    s.inline.top = std.num.max<i64>(0, std.num.max<i64>(height, n) - height)
+    s.place_cursor(d.cursor, n)
+    s.commit(mut d)
+    s.inline.cols = width
+    s.inline.rows = height
+}
+
+fn Screen.place_cursor(mut s: Screen, cursor: Option<(i64, u64)>, total: i64) {
+    let .Some(c) = cursor else { s.write("\x1b[?25l"); return }
+    if total <= 0 { s.write("\x1b[?25l"); return }
+    let row = std.num.max<i64>(0, std.num.min<i64>(c.0, total - 1))
+    s.move_rows(row - s.inline.hardware_row)
+    s.write("\x1b[${c.1 + 1}G")
+    s.inline.hardware_row = row
+    s.write(if s.inline.hardware_cursor { "\x1b[?25h" } else { "\x1b[?25l" })
+}
+
+fn Screen.render_inline(mut s: Screen) {
+    s.dirty = false
+    s.stale = false
+    let width = count(std.num.max<u64>(1, s.cols))
+    let height = count(std.num.max<u64>(1, s.rows))
+    let width_changed = s.inline.cols != 0 && s.inline.cols != width
+    let height_changed = s.inline.rows != 0 && s.inline.rows != height
+    let length = if s.inline.rows > 0 { s.inline.top + s.inline.rows } else { height }
+    let prev_top = if height_changed { std.num.max<i64>(0, length - height) } else { s.inline.top }
+    let view_top = prev_top
+    let hardware = s.inline.hardware_row
+    let d = s.prepare(size(width), size(height))
+    let n = count(d.lines.len())
+    let before = count(s.inline.previous.len())
+
+    if before == 0 && !width_changed && !height_changed { s.full_render(mut d, width, height, false); return }
+    if width_changed || (height_changed && !s.inline.keep_on_height) { s.full_render(mut d, width, height, true); return }
+    if s.inline.clear_on_shrink && n < s.inline.most && s.overlays.len() == 0 { s.full_render(mut d, width, height, true); return }
+
+    let first: i64 = -1
+    let last: i64 = -1
+    for i in 0..std.num.max<i64>(n, before) {
+        let same = i < n && i < before && d.lines[size(i)] == s.inline.previous[size(i)]
+        if same { continue }
+        if first == -1 { first = i }
+        last = i
+    }
+    let appended = n > before
+    if first != -1 {
+        // A change inside or above an image block draws the whole block again.
+        let low = first
+        let high = last
+        for i in 0..before { s.grow(s.inline.previous, i, low, high, mut first, mut last) }
+        for i in 0..n { s.grow(d.lines, i, low, high, mut first, mut last) }
+    }
+    let append_start = appended && first == before && first > 0
+
+    if first == -1 {
+        s.place_cursor(d.cursor, n)
+        s.commit(mut d)
+        s.inline.top = prev_top
+        s.inline.rows = height
+        return
+    }
+
+    if first >= n {
+        if before > n {
+            let target = std.num.max<i64>(0, n - 1)
+            let extra = before - n
+            if target < prev_top || extra > height { s.full_render(mut d, width, height, true); return }
+            s.write("\x1b[?2026h${freed(s.inline.previous, first, last)}")
+            s.move_rows((target - view_top) - (hardware - prev_top))
+            s.write("\r")
+            let offset: i64 = if n == 0 { 0 } else { 1 }
+            if extra > 0 && offset > 0 { s.write("\x1b[${offset}B") }
+            for i in 0..extra { s.write("\r\x1b[2K"); if i < extra - 1 { s.write("\x1b[1B") } }
+            let back = std.num.max<i64>(0, extra - 1 + offset)
+            if back > 0 { s.write("\x1b[${back}A") }
+            s.write("\x1b[?2026l")
+            s.inline.cursor_row = target
+            s.inline.hardware_row = target
+        }
+        s.place_cursor(d.cursor, n)
+        s.commit(mut d)
+        s.inline.cols = width
+        s.inline.rows = height
+        s.inline.top = prev_top
+        return
+    }
+
+    // Only what is on the screen can be written again.
+    if first < prev_top { s.full_render(mut d, width, height, true); return }
+
+    let out = "\x1b[?2026h${freed(s.inline.previous, first, last)}"
+    let bottom = prev_top + height - 1
+    let target = if append_start { first - 1 } else { first }
+    if target > bottom {
+        let row = std.num.max<i64>(0, std.num.min<i64>(height - 1, hardware - prev_top))
+        if height - 1 - row > 0 { out.push("\x1b[${height - 1 - row}B") }
+        let scroll = target - bottom
+        for _ in 0..scroll { out.push("\r\n") }
+        prev_top += scroll
+        view_top += scroll
+        hardware = target
+    }
+    let diff = (target - view_top) - (hardware - prev_top)
+    if diff > 0 { out.push("\x1b[${diff}B") } else if diff < 0 { out.push("\x1b[${0 - diff}A") }
+    out.push(if append_start { "\r\n" } else { "\r" })
+
+    let end = std.num.min<i64>(last, n - 1)
+    let i = first
+    while i <= end {
+        if i > first { out.push("\r\n") }
+        let line = d.lines[size(i)].clone()
+        let rows = if pi.term_image.is_image_line(line) { s.reserved(d.lines, i, end) } else { 1 }
+        if rows > 1 {
+            if rows > height { s.full_render(mut d, width, height, true); return }
+            out.push("\x1b[2K")
+            for _ in 1..rows { out.push("\r\n\x1b[2K") }
+            out.push("\x1b[${rows - 1}A$line\x1b[${rows - 1}B")
+            i += rows
+            continue
+        }
+        out.push("\x1b[2K${closed(line)}")
+        i += 1
+    }
+    let at = end
+    if before > n {
+        if end < n - 1 { out.push("\x1b[${n - 1 - end}B"); at = n - 1 }
+        for _ in n..before { out.push("\r\n\x1b[2K") }
+        out.push("\x1b[${before - n}A")
+    }
+    out.push("\x1b[?2026l")
+    s.write(out)
+    s.inline.cursor_row = std.num.max<i64>(0, n - 1)
+    s.inline.hardware_row = at
+    s.inline.most = std.num.max<i64>(s.inline.most, n)
+    s.inline.top = std.num.max<i64>(prev_top, at - height + 1)
+    s.place_cursor(d.cursor, n)
+    s.commit(mut d)
+    s.inline.cols = width
+    s.inline.rows = height
+}
+
+fn Screen.grow(mut s: Screen, lines: Vec<str>, i: i64, low: i64, high: i64, mut first: i64, mut last: i64) {
+    let line = lines[size(i)]
+    if !line.contains("\x1b_G") { return }
+    let ids: Vec<u64> = []
+    image_ids(line, mut ids)
+    if ids.len() == 0 { return }
+    let end = i + s.reserved(lines, i, count(lines.len()) - 1) - 1
+    if i >= low || (i <= high && end >= low) {
+        first = std.num.min<i64>(first, i)
+        last = std.num.max<i64>(last, end)
+    }
+}

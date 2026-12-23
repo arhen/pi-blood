@@ -1,0 +1,107 @@
+/// `coding-agent/test/suite/regressions/9789-context-handler-system-messages.test.ts`.
+namespace pi.parity.context_handler_system_messages
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn play(p: pi.parity.loop_kit.Play) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { pi.parity.loop_kit.play(p)? }
+
+/// Every `role` of the messages of one Anthropic request.
+fn roles(body: str) -> str {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let out: Vec<str> = []
+    if v.get_view("messages") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(pi.tool.text_at(x, "role")) } } }
+    std.text.join(out, " ")
+}
+
+fn system_text(body: str) -> str {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let out: Vec<str> = []
+    if v.get_view("system") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(pi.tool.text_at(x, "text")) } } }
+    std.text.join(out, "\n")
+}
+
+fn tool_names(body: str) -> Vec<str> {
+    let v = std.json.Value.parse(body) ?? std.json.Value.Null
+    let out: Vec<str> = []
+    if v.get_view("tools") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(pi.tool.text_at(x, "name")) } } }
+    out
+}
+
+fn last(r: pi.parity.loop_kit.Ran) -> str { r.requests[r.requests.len() - 1].clone() }
+
+/// Cuts everything before the compaction summary, and reports whether a system message was among them.
+const SLICE: str = "pi.on('context', (e) => { pi.notify('system ' + e.messages.some((m) => m.role === 'system')); const at = e.messages.findIndex((m) => JSON.stringify(m.content).includes('conversation history before this point')); if (at >= 0) return { messages: e.messages.slice(at) } });"
+
+/// Two turns and a compaction, then a third prompt. The summary is the third request.
+fn compacted(extension: str) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play {
+        turns: [text("one"), text("two"), text("extension summary"), text("after compaction")],
+        prompts: ["first", "second", "/pack", "third"], scripted: true,
+        extension: std.text.replace(extension, "export default (pi) => {", "export default (pi) => { pi.registerCommand('pack', { description: 'd', handler: (a, ctx) => ctx.compact() });"),
+        settings: "{\"compaction\":{\"keepRecentTokens\":1}}",
+    })?
+}
+
+test "keeps the prompt and tools when a handler slices from the compaction summary" {
+    provide { pi.World } {
+        let r = compacted("export default (pi) => { $SLICE }")?
+        let request = last(r)
+        assert pi.parity.loop_kit.of(r, "extension_notice").all({ n => pi.tool.text_at(n, "text") == "system false" })
+        assert system_text(request).contains("You are a coding assistant")
+        assert tool_names(request).contains("bash") && tool_names(request).contains("read")
+        assert !request.contains("\"first\"") && request.contains("conversation history before this point")
+        assert pi.transcript.changes(r.messages).len() == 1
+    }
+}
+
+const PLAN: str = "export default (pi) => { let turn = 0; pi.on('before_agent_start', (e) => { if (++turn === 2) e.systemPromptOptions.sections.plan_mode = 'Plan only.' }); pi.on('context', (e) => ({ messages: e.messages })) }";
+
+test "keeps mid-conversation system messages in place when a handler leaves the conversation unchanged" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [text("one"), text("two")], prompts: ["first", "second"], extension: PLAN.clone() })?
+        // The model of this test takes no system message mid-conversation, so the request holds the replayed text.
+        assert system_text(last(r)).contains("<plan_mode>\nPlan only.\n</plan_mode>")
+        let seen = pi.transcript.changes(r.messages)
+        assert seen.len() == 2 && seen[1].sections.names == ["plan_mode"]
+        assert seen[1].sections.get("plan_mode") == .Some("<plan_mode>\nPlan only.\n</plan_mode>")
+    }
+}
+
+test "applies in-place edits to event.messages without a return value" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [text("done")], prompts: ["hello"], extension: "export default (pi) => pi.on('context', (e) => { e.messages.splice(0, 0, { role: 'user', content: [{ type: 'text', text: 'injected' }], timestamp: 0 }) })" })?
+        assert roles(last(r)) == "user user"
+        assert last(r).contains("injected") && system_text(last(r)).contains("You are a coding assistant")
+        assert tool_names(last(r)).contains("bash")
+    }
+}
+
+test "keeps system messages a handler adds after the replayed head" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [text("done")], prompts: ["hello"], extension: "export default (pi) => pi.on('context', (e) => ({ messages: [{ role: 'system', content: 'ephemeral reminder', timestamp: 0 }, ...e.messages] }))" })?
+        assert system_text(last(r)).contains("You are a coding assistant") && system_text(last(r)).contains("ephemeral reminder")
+        assert tool_names(last(r)).contains("bash")
+    }
+}
+
+test "runs after context handlers on the restored transcript and sends its output verbatim" {
+    provide { pi.World } {
+        let extension = "export default (pi) => { pi.on('context_with_system', (e) => { pi.notify('cws ' + e.messages[0].role + ' ' + JSON.stringify(e.messages[1].content).includes('conversation history')); return { messages: e.messages.map((m) => m.role === 'system' && m.toolsAdded ? { ...m, toolsAdded: m.toolsAdded.filter((t) => t.name !== 'bash') } : m) } }); $SLICE }"
+        let r = compacted(extension)?
+        let said: Vec<str> = []
+        for n in pi.parity.loop_kit.of(r, "extension_notice") { if pi.tool.text_at(n, "text").starts_with("cws ") { said.push(pi.tool.text_at(n, "text")) } }
+        assert said[said.len() - 1] == "cws system true"
+        assert !tool_names(last(r)).contains("bash") && tool_names(last(r)).contains("read")
+    }
+}
+
+test "reports a handler that drops the leading system message but honors its output" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [text("done")], prompts: ["hello"], extension: "export default (pi) => pi.on('context_with_system', (e) => ({ messages: e.messages.filter((m) => m.role !== 'system') }))" })?
+        assert roles(last(r)) == "user"
+        assert system_text(last(r)) == ""
+        let errors = pi.parity.loop_kit.of(r, "extension_error")
+        assert errors.len() == 1 && pi.tool.text_at(errors[0], "event") == "context_with_system"
+        assert pi.tool.text_at(errors[0], "error").starts_with("Handler removed the leading system message")
+    }
+}

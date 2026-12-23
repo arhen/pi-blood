@@ -158,16 +158,22 @@ fn told(m: pi.message.Message, mut out: str) {
 }
 
 /// Files the summarized part read and changed, as upstream appends them.
-fn files(messages: Vec<pi.message.Message>, until: u64) -> str {
+pub fn files(messages: Vec<pi.message.Message>, until: u64) -> str {
     let seen: Set<str> = Set.new<str>()
     let changed: Set<str> = Set.new<str>()
     for i in 0..until {
-        let .Assistant { reply } = messages[i] else { continue }
-        for c in reply.calls() {
-            let v = std.json.Value.parse(c.args) ?? continue
+        // The calls a tool made itself, as codemode scripts do, are on its result.
+        let calls: Vec<(str, std.json.Value)> = []
+        if messages[i] is .Assistant { reply } {
+            for c in reply.calls() { calls.push((c.name.clone(), std.json.Value.parse(c.args) ?? std.json.Value.Null)) }
+        } else if messages[i] is .Result { calls: nested, .. } {
+            let v = std.json.Value.parse(nested) ?? std.json.Value.Null
+            for c in pi.schema.elements(v, "calls") { calls.push((pi.tool.text_at(c, "name"), pi.schema.member(c, "arguments"))) }
+        }
+        for (name, v) in calls {
             let path = pi.tool.text_at(v, "path")
             if path.is_empty() { continue }
-            if c.name == "read" { let _ = seen.insert(path) } else if c.name == "edit" || c.name == "write" { let _ = changed.insert(path) }
+            if name == "read" { let _ = seen.insert(path) } else if name == "edit" || name == "write" { let _ = changed.insert(path) }
         }
     }
     let read_only: Vec<str> = []
@@ -212,12 +218,19 @@ fn compact(mut a: pi.agent.Agent, reason: str, focus: str, again: bool, io: pi.a
         return "Compaction cancelled"
     }
     if !proposed.1.is_empty() { return store(mut a, reason, proposed.1, proposed.2, before, "null", io, true, again) }
+    let by = match a.summarizer() {
+        .Ok(found) => found.clone()
+        .Err(why) => {
+            io.emit("{\"type\":\"compaction_end\",\"reason\":\"$reason\",\"aborted\":false,\"willRetry\":false,\"errorMessage\":${pi.tool.quoted(why)}}")
+            return "Compaction failed: $why"
+        }
+    }
     let quiet = pi.agent.Io.new(pi.agent.Out.None, io.stop)
-    let q = pi.provider.Ask { system: SYSTEM, tools: [], messages: [pi.message.Message.User { text: ask, images: [], at_ms: 0 }], max_tokens: std.num.min<u64>(13107, a.model.max_output) }
-    let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone() }
-    let reply = pi.retry.run(a.retry, a.model.context, blank, { step, mut reply =>
+    let q = pi.provider.Ask { system: SYSTEM, tools: [], messages: [pi.message.Message.User { text: ask, images: [], at_ms: 0 }], max_tokens: std.num.min<u64>(13107, by.model.max_output), thinking: by.thinking.clone() }
+    let blank = pi.message.Reply { api: by.model.api.clone(), provider: by.model.provider.clone(), model: by.model.id.clone() }
+    let reply = pi.retry.run(a.retry, by.model.context, blank, { step, mut reply =>
         match step {
-            .Call => { let (got, _) = pi.login.stream(a.models, a.model, q, quiet); reply = move got }
+            .Call => { let (got, _) = pi.login.stream(a.models, by.model, q, quiet); reply = move got }
             .Scheduled { attempt, max, delay_ms } => io.emit("{\"type\":\"summarization_retry_scheduled\",\"attempt\":$attempt,\"maxAttempts\":$max,\"delayMs\":$delay_ms,\"errorMessage\":${pi.tool.quoted(reply.error)}}"),
             .Started => io.emit("{\"type\":\"summarization_retry_attempt_start\",\"source\":\"compaction\",\"reason\":\"$reason\"}"),
             .Finished { .. } => io.emit("{\"type\":\"summarization_retry_finished\"}"),

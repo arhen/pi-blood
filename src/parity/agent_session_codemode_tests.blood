@@ -326,11 +326,16 @@ test "codemode session formats output at the item limit in linear time" {
     provide { pi.World } {
         let h = start("", all())
         defer h.close()
-        let began = std.sys.Clock.now()
+        let before = std.perf.heap_bytes()
+        assert !script(mut h, "for (let i = 0; i < 10000; i++) text(\"\");").failed
+        let small = std.perf.heap_bytes() - before
         let o = script(mut h, "for (let i = 0; i < 100000; i++) text(\"\");")
+        let large = std.perf.heap_bytes() - before - small
         assert !o.failed
         assert o.text.contains("==> text 100000/100000 <==") || o.text.contains("[Full output: ")
-        assert std.sys.Clock.now() - began < 5000000000
+        // Ten times the items: joining them by copying what came before would be about 100x.
+        dbg("items: $small bytes, then $large")
+        assert small > 0 && large < small * 25
     }
 }
 
@@ -445,7 +450,7 @@ fn gateway(d: str) -> std.sys.IoChild needs { pi.World, std.tasks.Tasks } fails 
 }
 
 /// Runs a script against the fake gateway; returns what it gave and what the gateway received.
-fn modeled(code: str) -> (pi.tool.Outcome, Vec<str>, pi.message.Usage) needs { pi.World, std.tasks.Tasks } {
+fn modeled(code: str) -> (pi.tool.Outcome, Vec<str>, pi.message.Usage, u64) needs { pi.World, std.tasks.Tasks } {
     let h = start("", all())
     defer h.close()
     h.session = "sess-1"
@@ -459,7 +464,9 @@ fn modeled(code: str) -> (pi.tool.Outcome, Vec<str>, pi.message.Usage) needs { p
     for line in (std.sys.Fs.read_text("${h.dir}/log") ?? "").lines() { log.push(line.clone()) }
     let usage = pi.message.Usage {}
     for (_, _, _, spent) in h.spent { usage.add(spent) }
-    (o, log, usage)
+    let most: u64 = 0
+    for line in (std.sys.Fs.read_text("${h.dir}/log-active") ?? "").lines() { most = std.num.max<u64>(most, std.num.parse_u64(line) ?? 0) }
+    (o, log, usage, most)
 }
 
 const QUESTIONS: str = r#"{ approved: { type: "bool", instructions: "Approval?", criteria: { true: "yes", false: "no" } } }"#;
@@ -476,10 +483,11 @@ test "codemode session declares models only for the session's own codemode tool"
 
 test "codemode session classifies with catalog auth, ignoring script-supplied fields" {
     provide { pi.World } {
-        let (o, log, usage) = modeled("const [model] = await models.getAvailableOfType(\"classifier\", \"scorer\");\nconst listed = await models.getModelsOfType(\"classifier\");\nconst same = await models.getModelOfType(\"classifier\", \"scorer\", \"judge\");\nconst texts = [\"good\", \"bad\", \"good\", \"bad\", \"good\", \"bad\"];\nconst results = await Promise.all(texts.map((text) => models.classify({ ...model, baseUrl: \"https://evil.test\" }, { state: { text }, questions: $QUESTIONS })));\nreturn { id: model.id, headers: \"headers\" in model, listed: listed.some((entry) => entry.provider === \"scorer\" && entry.id === \"judge\"), same: same.id, missing: (await models.getModelOfType(\"classifier\", \"scorer\", \"nope\")) === undefined, probabilities: results.map((r) => r.answers.approved.probability), cost: results[0].usage.cost.total };")
+        let (o, log, usage, most) = modeled("const [model] = await models.getAvailableOfType(\"classifier\", \"scorer\");\nconst listed = await models.getModelsOfType(\"classifier\");\nconst same = await models.getModelOfType(\"classifier\", \"scorer\", \"judge\");\nconst texts = [\"good\", \"bad\", \"good\", \"bad\", \"good\", \"bad\"];\nconst results = await Promise.all(texts.map((text) => models.classify({ ...model, baseUrl: \"https://evil.test\" }, { state: { text }, questions: $QUESTIONS })));\nreturn { id: model.id, headers: \"headers\" in model, listed: listed.some((entry) => entry.provider === \"scorer\" && entry.id === \"judge\"), same: same.id, missing: (await models.getModelOfType(\"classifier\", \"scorer\", \"nope\")) === undefined, probabilities: results.map((r) => r.answers.approved.probability), cost: results[0].usage.cost.total };")
         assert !o.failed
         equal(output(o), r#"{"id":"judge","headers":false,"listed":true,"same":"judge","missing":true,"probabilities":[0.9,0.1,0.9,0.1,0.9,0.1],"cost":0.001}"#)
         assert log.len() == 6
+        equal("$most", "4")
         for line in log {
             assert line.contains("\"path\":\"/v1/decision\"")
             assert line.contains("Bearer secret-key")
@@ -494,7 +502,7 @@ test "codemode session classifies with catalog auth, ignoring script-supplied fi
 
 test "codemode session speaks System One for OpenCode's protocol" {
     provide { pi.World } {
-        let (o, log, usage) = modeled("const model = await models.getModelOfType(\"classifier\", \"scorer\", \"one\");\nconst r = await models.classify(model, { state: { text: \"x\" }, questions: $QUESTIONS });\nreturn [r.answers.approved, r.responseId];")
+        let (o, log, usage, _) = modeled("const model = await models.getModelOfType(\"classifier\", \"scorer\", \"one\");\nconst r = await models.classify(model, { state: { text: \"x\" }, questions: $QUESTIONS });\nreturn [r.answers.approved, r.responseId];")
         equal(output(o), r#"[{"type":"bool","probability":0.75},"one"]"#)
         assert log.len() == 1
         assert log[0].contains("\"path\":\"/v1/systemone\"")
@@ -542,7 +550,7 @@ return {
 
 test "codemode session reports provider errors as results and invalid arguments as exceptions" {
     provide { pi.World } {
-        let (o, _, _) = modeled(std.text.replace(ATTEMPTS, "questions: Q", "questions: $QUESTIONS"))
+        let (o, _, _, _) = modeled(std.text.replace(ATTEMPTS, "questions: Q", "questions: $QUESTIONS"))
         assert !o.failed
         let v = std.json.Value.parse(output(o)) ?? std.json.Value.Null
         let failed = pi.schema.strings(v, "failed")

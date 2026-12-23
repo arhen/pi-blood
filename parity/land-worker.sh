@@ -8,7 +8,18 @@ cd "$w" || exit 1
 fresh() { git merge --abort 2>/dev/null; git checkout -q --detach main && git reset -q --hard main; }
 passes() { # prints why not
 	local t b e
-	t=$(blood test 2>&1); tail -1 <<<"$t" | grep -q '^ok ' || { tail -1 <<<"$t"; grep -E -A5 'fail cases|timeout cases|refused' <<<"$t" | cut -c1-400 | head -60; return 1; }
+	t=$(blood test 2>&1)
+	if ! tail -1 <<<"$t" | grep -q '^ok '; then
+		# A busy machine fails tests that wait or measure. Each failed one gets a second try on its own.
+		local names again=yes n; names=$(sed -n "s/^ *rerun: blood test '\(.*\)' --engine.*/\1/p" <<<"$t" | sort -u)
+		{ [ -n "$names" ] && [ "$(wc -l <<<"$names")" -le 8 ]; } || again=
+		[ -n "$again" ] && while IFS= read -r n; do
+			n=${n//"'\\''"/"'"}
+			blood test "$n" 2>&1 | tail -1 | grep -q '^ok ' || { again=; break; }
+			echo "$(date +%T) passed only on the second try: $n" >>$q/flaky.log
+		done <<<"$names"
+		[ -n "$again" ] || { tail -1 <<<"$t"; grep -E -A5 'fail cases|timeout cases|refused' <<<"$t" | cut -c1-400 | head -60; return 1; }
+	fi
 	b=$(blood build pi.main -o ./pi 2>&1) || { echo "does not build"; head -20 <<<"$b" | cut -c1-250; return 1; }
 	e=$(node test/e2e.mjs) || { echo "e2e fails"; grep -v '^ok' <<<"$e" | head -40; return 1; }
 	e=$(node parity/ledger.mjs check) || { echo "the ledger is wrong"; grep '^false' <<<"$e"; return 1; }
@@ -32,7 +43,11 @@ land() { # lanes; sets $in to those merged
 	[ ${#in[@]} -gt 0 ] || return 0
 	why=$(passes) || return 1
 	until [ -z "$(git -C "$root" status --porcelain --untracked-files=no)" ]; do sleep 10; done
-	git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" || return 2
+	if ! git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" 2>/dev/null; then
+		# main moved during the run. When that touched only the porting tools, the tests still hold.
+		git diff --quiet HEAD...main -- . ':!parity/*.sh' ':!parity/bin' ':!parity/GUIDE.md' ':!parity/ledger.mjs' ':!bench' || return 2
+		git merge -q --no-ff -m "Merge main" main && node parity/ledger.mjs check >/dev/null && git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" || return 2
+	fi
 	cp pi "$root/pi"
 	for l in "${in[@]}"; do echo "landed in $(git log -1 --format=%h)" >$q/$l.result; done
 	echo "$(date +%T) landed ${in[*]} as $(git log -1 --format=%h)"

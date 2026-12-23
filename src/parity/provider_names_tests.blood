@@ -1,0 +1,83 @@
+/// Provider names and sign-in options, from upstream's `model-registry.test.ts` and `model-runtime-auth-options.test.ts`.
+namespace pi.parity.provider_names
+
+fn registry(dir: str, providers: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/models.json", std.bytes.of_str("{\"providers\":$providers}"))?
+    pi.model.Registry.offline(dir)
+}
+
+test "getProviderDisplayName resolves registered, OAuth, built-in, and fallback names" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let models = registry(tmp.path(), "{}")?
+        assert models.display_name("openai") == "OpenAI" && models.display_name("github-copilot") == "GitHub Copilot"
+        assert models.display_name("zai") == "Z.AI" && models.display_name("unknown-provider") == "unknown-provider"
+        pi.model.add_provider(mut models, "named-provider", std.json.Value.parse(r#"{"name":"Named Provider","baseUrl":"https://provider.test/v1","apiKey":"test-key","api":"openai-completions","models":[{"id":"demo-model"}]}"#)?)
+        assert models.display_name("named-provider") == "Named Provider"
+        assert registry(tmp.path(), r#"{"gate":{"name":"My Gate","baseUrl":"https://gate.example","oauth":"radius"}}"#)?.display_name("gate") == "My Gate"
+    }
+}
+
+test "constructs an API key method for an extension API-key provider" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let models = registry(tmp.path(), "{}")?
+        pi.model.add_provider(mut models, "extension-api-key", std.json.Value.parse(r#"{"name":"Extension API Key","baseUrl":"https://example.test/v1","apiKey":"$EXTENSION_TEST_API_KEY","api":"openai-completions","models":[{"id":"extension-model"}]}"#)?)
+        assert pi.login.others(models).contains("extension-api-key") && pi.login.label_in(models, "extension-api-key") == "Extension API Key"
+        let ways = pi.login.choices_in(tmp.path(), "extension-api-key")
+        assert ways.len() == 1 && ways[0] == ("extension-api-key", "api_key", "API key")
+    }
+}
+
+test "attaches the provider's active auth status to every method option" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert pi.login.save(tmp.path(), "openai", "{\"type\":\"oauth\",\"access\":\"a\",\"refresh\":\"r\",\"expires\":99999999999999}") == ""
+        let models = pi.model.Registry.offline(tmp.path())
+        let ways = pi.login.choices_in(tmp.path(), "openai")
+        assert ways.len() == 4 && models.status("openai").configured
+        for (id, how, label) in ways {
+            if id != "openai" { continue }
+            let detail = pi.login.row(models, id, if how == "api_key" { "api_key" } else { "oauth" }, label).detail
+            assert detail == if how == "api_key" { "subscription configured" } else { "✓ configured" }
+        }
+    }
+}
+
+test "distinguishes subscription OAuth from generic OAuth sign-in" {
+    assert pi.footer.billing("openai-codex", true) == "(sub)" && pi.footer.billing("openai", true) == "(sub)"
+    assert pi.footer.billing("openrouter", true) == "" && pi.footer.billing("radius", true) == ""
+}
+
+test "stored API key env reaches models.json headers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert pi.login.save(tmp.path(), "gate", r#"{"type":"api_key","key":"$TOKEN","env":{"TOKEN":"stored-token","ACCOUNT":"stored-account"}}"#) == ""
+        let models = registry(tmp.path(), r#"{"gate":{"baseUrl":"http://127.0.0.1:9","api":"openai-completions","headers":{"x-account":"$ACCOUNT"},"models":[{"id":"m"}]}}"#)?
+        for m in models.all() {
+            if m.provider != "gate" { continue }
+            let auth = models.request_auth(m)
+            assert auth is .Ok(a) && a.key == "stored-token" && a.headers.contains(("x-account", "stored-account"))
+        }
+    }
+}
+
+test "a session starts the model list refresh and does not wait for it" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/program"), std.sys.OpenHow.CreateNew, 0o700)?
+        { defer std.sys.Fs.close_quiet(move file); std.sys.Fs.write_all(file, "#!/bin/sh\nsleep 2\necho \"$$* $$PI_BLOOD_DIR\" > \"$$PI_BLOOD_DIR/ran\"\n")? }
+        let began = std.sys.Clock.now()
+        pi.remote_catalog.in_background("$dir/program", dir)
+        assert std.sys.Clock.now() - began < 1500000000
+        while !(std.sys.Fs.exists("$dir/ran") ?? false) && std.sys.Clock.now() - began < 8000000000 { std.sys.Clock.sleep(std.time.millis(50)) }
+        std.sys.Clock.sleep(std.time.millis(50))
+        assert std.sys.Fs.read_text("$dir/ran")? == "update --models $dir\n"
+    }
+}
