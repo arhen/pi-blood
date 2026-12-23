@@ -1,0 +1,204 @@
+namespace pi.parity.openai_codex_oauth
+
+const CLIENT: str = "app_EMoamEEZ73f0CkXaXp7hrann";
+
+fn answer(status: u16, body: str) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.Turn { status, body: body.clone() } }
+
+fn access_token(account: str) -> str {
+    "aaa.${std.enc.base64_str("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"$account\"}}", std.enc.Base64.Standard)}.signature"
+}
+
+fn tokens(account: str) -> pi.parity.ai_mock.Turn {
+    answer(200, "{\"access_token\":\"${access_token(account)}\",\"refresh_token\":\"refresh-token\",\"expires_in\":3600}")
+}
+
+fn user_code(code: str, interval: str) -> pi.parity.ai_mock.Turn {
+    answer(200, "{\"device_auth_id\":\"device-auth-id\",\"user_code\":\"$code\",\"interval\":\"$interval\"}")
+}
+
+fn approved() -> pi.parity.ai_mock.Turn { answer(200, r#"{"authorization_code":"oauth-code","code_challenge":"device-code-challenge","code_verifier":"device-code-verifier"}"#) }
+
+const PENDING: str = r#"{"error":{"message":"Device authorization is pending. Please try again.","type":"invalid_request_error","param":null,"code":"deviceauth_authorization_pending"}}"#;
+
+struct Run { problem: str, stored: str, seen: Vec<pi.parity.ai_mock.Seen>, told: str, base: str }
+
+fn signed_in(dir: str, method: str, stop: std.tasks.CancelSource) -> str needs { pi.World, std.tasks.Tasks } {
+    pi.login.sign_in(dir, "openai-codex", method, stop, { line => keep(dir, line) }, { => .Some(pasted(dir)) })
+}
+
+/// Signs in with `method` against a local server that answers each request with the next of `turns`;
+/// `cancel` stops the sign-in once they are all answered.
+fn login(dir: str, method: str, turns: Vec<pi.parity.ai_mock.Turn>, cancel: bool) -> Run needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    std.sys.Env.Test.set("PI_CODEX_AUTH_URL", base)
+    std.sys.Env.Test.set("BROWSER", "true")
+    let problem = ""
+    let stop = std.tasks.CancelSource.new()
+    let seen = scope {
+        let server = fork {
+            let got: Vec<pi.parity.ai_mock.Seen> = []
+            for t in turns {
+                // The shared server gives up after five seconds, which is one poll interval.
+                let seen = pi.parity.ai_mock.serve(listener, t.clone())
+                if seen.head.is_empty() { seen = pi.parity.ai_mock.serve(listener, t.clone()) }
+                got.push(move seen)
+            }
+            if cancel { stop.cancel() }
+            got
+        }
+        problem = signed_in(dir, method, stop)
+        std.tasks.Task.join_ok(move server)
+    }
+    std.tasks.CancelSource.close(move stop)
+    let stored = if pi.login.stored(dir, "openai-codex") is .Some(v) { v.encode() } else { "" }
+    Run { problem, stored, seen, told: std.sys.Fs.read_text("$dir/told") ?? "", base }
+}
+
+fn pasted(dir: str) -> str needs { std.sys.Fs } {
+    let told = std.sys.Fs.read_text("$dir/told") ?? return ""
+    let state = pi.oauth.query(told, "state")
+    if state.is_empty() { return "" }
+    "http://localhost:1455/auth/callback?code=pasted-code&state=$state"
+}
+
+fn keep(dir: str, line: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.write_atomic("$dir/told", line)
+}
+
+fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+fn form(run: Run, i: u64, name: str) -> str { pi.oauth.query("?${run.seen[i].body}", name) }
+fn path(run: Run, i: u64) -> str { run.seen[i].head.split(" ")[1].clone() }
+
+fn holds(run: Run, account: str) -> bool {
+    run.problem == "" && at(run.stored, "type") == "\"oauth\"" && at(run.stored, "access") == "\"${access_token(account)}\""
+        && at(run.stored, "refresh") == "\"refresh-token\"" && at(run.stored, "accountId") == "\"$account\""
+}
+
+test "logs in with the OpenAI Codex device code flow" {
+    provide { pi.World } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        provide { std.sys.Env.Test } {
+            let began = pi.now_ms()
+            let run = login(dir.path(), "device_code", [user_code("ABCD-1234", "5"), answer(403, PENDING), approved(), tokens("account-123")], false)?
+            assert holds(run, "account-123")
+            assert pi.now_ms() - began >= 5000
+            assert run.told.contains("${run.base}/codex/device") && run.told.contains("ABCD-1234")
+            assert path(run, 0) == "/api/accounts/deviceauth/usercode"
+            assert run.seen[0].head.starts_with("POST ") && run.seen[0].head.contains("application/json")
+            assert run.seen[0].body == "{\"client_id\":\"$CLIENT\"}"
+            for i in [1u64, 2] {
+                assert path(run, i) == "/api/accounts/deviceauth/token"
+                assert run.seen[i].body == r#"{"device_auth_id":"device-auth-id","user_code":"ABCD-1234"}"#
+            }
+            assert path(run, 3) == "/oauth/token" && run.seen[3].head.contains("application/x-www-form-urlencoded")
+            assert form(run, 3, "grant_type") == "authorization_code"
+            assert form(run, 3, "client_id") == CLIENT
+            assert form(run, 3, "code") == "oauth-code"
+            assert form(run, 3, "redirect_uri") == "${run.base}/deviceauth/callback"
+            assert form(run, 3, "code_verifier") == "device-code-verifier"
+            let expires = std.num.parse_u64(at(run.stored, "expires")) ?? 0
+            assert expires >= began + 5000 + 3600000 && expires <= pi.now_ms() + 3600000
+        }
+    }
+}
+
+test "offers browser login first as the default, and an app ignoring it uses the selected device code flow" {
+    let offered = pi.login.methods("openai-codex")
+    assert offered.len() == 2
+    assert offered[0].0 == "browser" && offered[0].1 == "Browser login (default)"
+    assert offered[1].0 == "device_code" && offered[1].1 == "Device code login (headless)"
+    provide { pi.World } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        provide { std.sys.Env.Test } {
+            let run = login(dir.path(), "device_code", [user_code("WXYZ-7890", "5"), approved(), tokens("account-456")], false)?
+            assert holds(run, "account-456")
+            assert run.seen[0].body == "{\"client_id\":\"$CLIENT\"}"
+            assert run.told.contains("WXYZ-7890") && !run.told.contains("code_challenge")
+        }
+    }
+}
+
+test "cancels the OpenAI Codex device code flow while waiting" {
+    provide { pi.World } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        provide { std.sys.Env.Test } {
+            let run = login(dir.path(), "device_code", [user_code("ABCD-1234", "5"), answer(403, PENDING)], true)?
+            assert run.problem.ends_with("Login cancelled")
+            assert run.stored == ""
+        }
+    }
+}
+
+test "treats OpenAI Codex device auth 403 and 404 responses as pending" {
+    provide { pi.World } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        provide { std.sys.Env.Test } {
+            let turns: Vec<pi.parity.ai_mock.Turn> = [user_code("ABCD-1234", "1"), answer(403, r#"{"error":"access_denied","error_description":"denied"}"#), answer(404, "not ready"), approved(), tokens("account-403-404")]
+            let run = login(dir.path(), "device_code", turns, false)?
+            assert holds(run, "account-403-404")
+            for i in [1u64, 2, 3] { assert path(run, i) == "/api/accounts/deviceauth/token" }
+        }
+    }
+}
+
+test "includes the response body in OpenAI Codex device auth poll failures" {
+    provide { pi.World } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        provide { std.sys.Env.Test } {
+            let body = r#"{"error":"server_error","error_description":"try again later"}"#
+            let run = login(dir.path(), "device_code", [user_code("ABCD-1234", "5"), answer(500, body)], false)?
+            assert run.problem.contains("OpenAI Codex device auth failed with status 500: $body")
+        }
+    }
+}
+
+test "does not write token refresh failures to stderr" {
+    provide { pi.World } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let _ = try std.sys.Net.set_nonblocking(listener, true)
+            std.sys.Env.Test.set("PI_CODEX_AUTH_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}")
+            let _ = pi.login.save(dir.path(), "openai-codex", r#"{"type":"oauth","access":"invalid-access-token","refresh":"invalid-refresh-token","expires":0}"#)
+            let refused = answer(401, r#"{"error":{"message":"Could not validate your token. Please try signing in again.","type":"invalid_request_error"}}"#)
+            let problem = ""
+            scope {
+                let server = fork { pi.parity.ai_mock.serve(listener, refused) }
+                if pi.login.token(dir.path(), "openai-codex", "") is .Err(why) { problem = why.clone() }
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            assert problem.contains("OpenAI (ChatGPT Plus/Pro)") && problem.contains("401") && problem.contains("Could not validate your token")
+            assert !problem.contains("invalid-refresh-token") && !problem.contains("invalid-access-token")
+            assert std.sys.Stdio.Capture.stderr_text()? == ""
+        }
+    }
+}
+
+test "falls back to the pasted redirect URL when the fixed callback port is taken" {
+    provide { pi.World } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        provide { std.sys.Env.Test } {
+            let blocker = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move blocker)
+            let taken = std.sys.Net.local_port(blocker)?
+            std.sys.Env.Test.set("PI_OAUTH_CALLBACK_PORT", "$taken")
+            let run = login(dir.path(), "browser", [tokens("acct")], false)?
+            assert holds(run, "acct")
+            assert pi.oauth.query(run.told, "redirect_uri") == "http://localhost:$taken/auth/callback"
+            assert pi.oauth.query(run.told, "originator") == "pi"
+            assert form(run, 0, "code") == "pasted-code"
+            assert form(run, 0, "redirect_uri") == "http://localhost:$taken/auth/callback"
+        }
+    }
+}
