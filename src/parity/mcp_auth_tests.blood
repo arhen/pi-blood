@@ -1,0 +1,119 @@
+namespace pi.parity.mcp_auth
+
+// `test/fake-auth.mjs` and what the OAuth parity tests do with it.
+
+pub const ROUTE: str = "https://app.example/mcp/callback";
+pub const OTHER_ROUTE: str = "https://relay.example/mcp/callback";
+pub const LOOPBACK: str = "http://127.0.0.1:1/callback";
+
+pub struct Auth { dir: str, origin: str }
+
+pub fn serve(body: str) -> (std.sys.IoChild, Auth) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let d = pi.parity.mcp_fake.dir()
+    let script = "{\"log\":${pi.tool.quoted("$d/auth.log")},\"port\":${pi.tool.quoted("$d/auth.port")}${if body.is_empty() { "" } else { ",$body" }}}"
+    let cmd = std.sys.command("node")
+    cmd.args = ["test/fake-auth.mjs", script]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let port = ""
+    for _ in 0..500 {
+        port = std.sys.Fs.read_text("$d/auth.port") ?? ""
+        if port.ends_with("\n") { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    (child, Auth { dir: d.clone(), origin: "http://127.0.0.1:${port.trim()}" })
+}
+
+/// The client `app` of the MCP server, as upstream's tests sign in.
+pub fn client(a: Auth) -> pi.oauth.Client { pi.oauth.Client { dir: a.dir.clone(), name: "test", url: "${a.origin}/mcp", app: "app" } }
+
+/// Documents that list `/callback` on 127.0.0.1, like pi's on pi.dev.
+pub fn documented(a: Auth) -> pi.oauth.Client {
+    let c = client(a)
+    c.documents = pi.oauth.Documents { base: "https://app.example/oauth" }
+    c
+}
+
+/// Follows the address like a browser, up to the redirect back to the application.
+pub fn browse(url: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let s = try http.HttpStream.open(http.ClientRequest.get(url), pi.mcp.policy(url))
+    match s {
+        .Ok(r) => {
+            let out = r.header("location") ?? ""
+            let kept = out.clone()
+            http.HttpStream.close(move r)
+            kept
+        }
+        .Err(_) => "",
+    }
+}
+
+pub fn param(url: str, name: str) -> str {
+    let at = url.find("?") ?? return ""
+    for pair in url[at + 1..].clone().split("&") {
+        if !pair.starts_with("$name=") { continue }
+        let out = ""
+        std.enc.push_percent_decode_form_lossy(mut out, pair[name.len() + 1..])
+        return out
+    }
+    ""
+}
+
+pub fn start(cl: pi.oauth.Client, redirect: str, challenge: pi.oauth.Challenge) -> Result<pi.oauth.Start, str> needs { pi.World, std.tasks.Tasks } {
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    let tried = try pi.oauth.start(cl, redirect, challenge, never)
+    match tried { .Ok(s) => .Ok(pi.oauth.Start { url: s.url.clone(), redirect: s.redirect.clone(), state: s.state.clone(), scope: s.scope.clone() }), .Err(e) => .Err(e.text.clone()) }
+}
+
+/// The browser step's address, "" when none was needed, the error otherwise.
+pub fn begin(cl: pi.oauth.Client, redirect: str, challenge: pi.oauth.Challenge) -> pi.oauth.Start needs { pi.World, std.tasks.Tasks } {
+    match start(cl, redirect, challenge) { .Ok(s) => s, .Err(e) => pi.oauth.Start { url: "error: $e" } }
+}
+
+/// Completes `pending` with the response at `location`; "" or why not.
+pub fn finish(cl: pi.oauth.Client, redirect: str, pending: pi.oauth.Start, location: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let done = try pi.oauth.complete(cl, redirect, pending, param(location, "code"), param(location, "state"), param(location, "iss"), "")
+    match done { .Ok(_) => "", .Err(e) => e.text.clone() }
+}
+
+/// Start, follow the browser step, and complete.
+pub fn sign_in(cl: pi.oauth.Client, redirect: str, challenge: pi.oauth.Challenge) -> pi.oauth.Start needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let pending = begin(cl, redirect, challenge)
+    assert finish(cl, redirect, pending, browse(pending.url)) == ""
+    pending
+}
+
+/// What the server recorded: registrations, authorization requests or token requests, one JSON each.
+pub fn seen(a: Auth, kind: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for line in (std.sys.Fs.read_text("${a.dir}/auth.log") ?? "").lines() {
+        let v = std.json.Value.parse(line) ?? continue
+        if v.get_view(kind) is .Some(x) { out.push(x.encode()) }
+    }
+    out
+}
+
+pub fn text(json: str, name: str) -> str {
+    let v = std.json.Value.parse(json) ?? return ""
+    pi.tool.text_at(v, name)
+}
+
+pub fn each(a: Auth, kind: str, name: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for entry in seen(a, kind) { out.push(text(entry, name)) }
+    std.text.join(out, " ")
+}
+
+pub fn control(a: Auth, path: str) needs { pi.World, std.tasks.Tasks } { let _ = browse("${a.origin}/control/$path") }
+
+pub fn stored(cl: pi.oauth.Client) -> pi.oauth.State needs { pi.World, std.tasks.Tasks } { pi.oauth.load(cl.dir, cl.name, cl.url) }
+
+pub fn token_of(cl: pi.oauth.Client, name: str) -> str needs { pi.World, std.tasks.Tasks } { text(stored(cl).tokens, name) }
+
+pub fn client_id_of(cl: pi.oauth.Client) -> str needs { pi.World, std.tasks.Tasks } { text(stored(cl).client, "client_id") }
+
+/// Renews after `stale` was rejected; "", "required" or the error.
+pub fn refresh(cl: pi.oauth.Client, stale: str, challenge: pi.oauth.Challenge) -> str needs { pi.World, std.tasks.Tasks } {
+    let done = try pi.oauth.refresh(cl, stale, challenge)
+    match done { .Ok(_) => "", .Err(e) => if e.code == "required" { "required" } else { e.text.clone() } }
+}

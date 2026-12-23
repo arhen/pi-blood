@@ -1,0 +1,334 @@
+namespace pi.parity.mcp_sign_in
+
+// `mcp/test/sign-in.test.ts`
+
+fn none() -> pi.oauth.Challenge { pi.oauth.Challenge {} }
+
+fn step_up(scope: str) -> pi.oauth.Challenge { pi.oauth.Challenge { error: "insufficient_scope", scope: scope.clone() } }
+
+const DOCUMENT: str = "https://app.example/oauth/client.json";
+
+fn id_of(url: str) -> str {
+    let hash = std.crypto.sha256(url)
+    let nine: Vec<u8> = []
+    for i in 0..9 { nine.push(hash[i]) }
+    std.enc.base64_str(nine, std.enc.Base64.UrlNoPad)
+}
+
+fn a_client(a: pi.parity.mcp_auth.Auth) -> pi.oauth.Client { pi.parity.mcp_auth.client(a) }
+
+fn documented(a: pi.parity.mcp_auth.Auth) -> pi.oauth.Client { pi.parity.mcp_auth.documented(a) }
+
+test "completes in a second call with the same store and a persisted redirect" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        cl.scope = "issues:read"
+        let pending = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none())
+        assert pending.redirect == pi.parity.mcp_auth.ROUTE && pending.scope == "issues:read"
+        assert pi.parity.mcp_auth.param(pending.url, "state") == pending.state
+        let registered = pi.parity.mcp_auth.seen(a, "registration")
+        assert registered.len() == 1 && pi.parity.mcp_auth.text(registered[0], "client_name") == "app" && pi.parity.mcp_auth.text(registered[0], "application_type") == "web"
+        assert pi.parity.mcp_fake.at(registered[0], "redirect_uris") == "[\"${pi.parity.mcp_auth.ROUTE}\"]"
+        assert pi.parity.mcp_auth.finish(cl, pi.parity.mcp_auth.ROUTE, pending, pi.parity.mcp_auth.browse(pending.url)) == ""
+        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-1" && pi.parity.mcp_auth.token_of(cl, "scope") == "issues:read"
+        assert pi.parity.mcp_auth.each(a, "token", "redirect_uri") == pi.parity.mcp_auth.ROUTE
+        assert pi.parity.mcp_auth.each(a, "token", "client_id") == "client-1"
+    }
+}
+
+test "refreshes the stored tokens instead of redirecting" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.ROUTE, none())
+        assert pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none()).url == ""
+        assert pi.parity.mcp_auth.seen(a, "authorization").len() == 1
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code refresh_token"
+        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-2"
+    }
+}
+
+test "refreshes under the store's refresh lock" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, a) = pi.parity.mcp_auth.serve("\"lock\":${pi.tool.quoted("$d/lock")}")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        cl.dir = d.clone()
+        // The server looks at this link when it gets a token request.
+        std.sys.Fs.symlink(pi.oauth.lock_path(cl), "$d/lock")?
+        let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.ROUTE, none())
+        assert pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none()).url == ""
+        let locked: Vec<str> = []
+        for line in std.sys.Fs.read_text("${a.dir}/auth.log")?.lines() {
+            if line.contains("\"grant_type\":\"refresh_token\"") { locked.push(pi.parity.mcp_fake.at(line, "locked")) }
+        }
+        assert locked.len() == 1 && locked[0] == "true"
+        assert !(std.sys.Fs.exists(pi.oauth.lock_path(cl)) ?? true)
+    }
+}
+
+test "goes to the browser step when another process holds the refresh lock for too long" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.ROUTE, none())
+        pi.write_private(pi.oauth.lock_path(cl), std.bytes.of_str("${pi.now_ms()}"))?
+        cl.lock_ms = 300
+        assert pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none()).url.starts_with("${a.origin}/authorize")
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code"
+    }
+}
+
+test "fails when the refresh lock fails for another reason" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        std.sys.Fs.write("${a.dir}/file", std.bytes.of_str("x"))?
+        // Nothing can be created below a file.
+        cl.dir = "${a.dir}/file/sub"
+        let r = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none())
+        assert r.url.starts_with("error: could not lock ")
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 0 && pi.parity.mcp_auth.seen(a, "authorization").len() == 0
+    }
+}
+
+test "refuses to complete with another redirect URI than the authorization request" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = documented(a)
+        let pending = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.LOOPBACK, none())
+        let location = pi.parity.mcp_auth.browse(pending.url)
+        // Another loopback port than the one passed to start: the server-specific variant differs too.
+        assert pi.parity.mcp_auth.finish(cl, "http://127.0.0.1:2/callback", pending, location).contains("but the authorization request used ${pending.redirect}")
+        assert pi.parity.mcp_auth.seen(a, "token").len() == 0
+    }
+}
+
+test "gives every sign-in a fresh state and refuses to complete a superseded one" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        let first = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none())
+        let location = pi.parity.mcp_auth.browse(first.url)
+        let second = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none())
+        assert second.state != first.state
+        assert pi.parity.mcp_auth.finish(cl, pi.parity.mcp_auth.ROUTE, first, location).contains("Another sign-in to this MCP server started since")
+        assert pi.parity.mcp_auth.seen(a, "token").len() == 0
+    }
+}
+
+test "refuses a response with another state" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        let pending = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none())
+        let location = pi.parity.mcp_auth.browse(pending.url)
+        let other = std.text.replace(location, pending.state, "other")
+        assert pi.parity.mcp_auth.finish(cl, pi.parity.mcp_auth.ROUTE, pending, other).contains("belongs to a different sign-in")
+        assert pi.parity.mcp_auth.seen(a, "token").len() == 0
+    }
+}
+
+test "refreshes with the stored client from another redirect URI" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.ROUTE, none())
+        assert pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.OTHER_ROUTE, none()).url == ""
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 1
+        assert pi.parity.mcp_auth.each(a, "token", "client_id") == "client-1 client-1"
+        assert pi.parity.mcp_auth.client_id_of(cl) == "client-1"
+    }
+}
+
+test "keeps the client for a browser step on its redirect URI" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.ROUTE, none())
+        pi.parity.mcp_auth.control(a, "revoke")
+        let pending = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none())
+        assert pi.parity.mcp_auth.param(pending.url, "client_id") == "client-1"
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 1
+    }
+}
+
+test "drops the client and its tokens for a browser step on another redirect URI" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.ROUTE, none())
+        pi.parity.mcp_auth.control(a, "revoke")
+        let pending = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.OTHER_ROUTE, none())
+        assert pi.parity.mcp_auth.param(pending.url, "client_id") == "client-2"
+        assert pi.parity.mcp_fake.at(pi.parity.mcp_auth.seen(a, "registration")[1], "redirect_uris") == "[\"${pi.parity.mcp_auth.OTHER_ROUTE}\"]"
+        assert pi.parity.mcp_auth.client_id_of(cl) == "client-2" && pi.parity.mcp_auth.stored(cl).tokens == ""
+    }
+}
+
+test "does not refresh with a registered client that cimd replaces" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = documented(a)
+        cl.registration = "dcr"
+        let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.LOOPBACK, none())
+        assert pi.parity.mcp_auth.client_id_of(cl) == "client-1"
+        cl.registration = "cimd"
+        let pending = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.LOOPBACK, none())
+        assert pi.parity.mcp_auth.param(pending.url, "client_id") == DOCUMENT
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code"
+        assert pi.parity.mcp_auth.stored(cl).client == "" && pi.parity.mcp_auth.stored(cl).tokens == ""
+    }
+}
+
+test "asks for the granted scope plus the challenged one on a step-up, without refreshing" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.ROUTE, pi.oauth.Challenge { scope: "issues:read" })
+        assert pi.parity.mcp_auth.token_of(cl, "scope") == "issues:read"
+        // The challenge lists only the missing scope; requesting just that would lose issues:read.
+        let pending = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.ROUTE, step_up("issues:write"))
+        assert pending.scope == "issues:read issues:write"
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code authorization_code"
+        assert pi.parity.mcp_auth.token_of(cl, "scope") == "issues:read issues:write"
+    }
+}
+
+test "uses a document when the server supports them and the documents list the redirect URI" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = documented(a)
+        let pending = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.LOOPBACK, none())
+        assert pi.parity.mcp_auth.param(pending.url, "client_id") == DOCUMENT
+        assert pending.redirect == pi.parity.mcp_auth.LOOPBACK
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 0
+        assert pi.parity.mcp_auth.each(a, "token", "client_id") == DOCUMENT
+        assert pi.parity.mcp_auth.stored(cl).client == ""
+    }
+}
+
+test "uses a document and redirect URI specific to the MCP server without the iss parameter" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = documented(a)
+        let pending = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.LOOPBACK, none())
+        let id = id_of(cl.url)
+        assert pi.parity.mcp_auth.param(pending.url, "client_id") == "https://app.example/oauth/$id/client.json"
+        assert pending.redirect == "${pi.parity.mcp_auth.LOOPBACK}/$id"
+        assert pi.parity.mcp_auth.each(a, "token", "redirect_uri") == "${pi.parity.mcp_auth.LOOPBACK}/$id"
+    }
+}
+
+test "appends the server-specific path without doubling a trailing slash" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = a_client(a)
+        cl.documents = pi.oauth.Documents { base: "https://app.example/oauth", only: "*" }
+        let pending = pi.parity.mcp_auth.begin(cl, "${pi.parity.mcp_auth.LOOPBACK}/", none())
+        assert pending.redirect == "${pi.parity.mcp_auth.LOOPBACK}/${id_of(cl.url)}"
+    }
+}
+
+fn registers(body: str, redirect: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let (child, a) = pi.parity.mcp_auth.serve(body)?
+    defer std.sys.IoChild.abort(move child)
+    let cl = documented(a)
+    let _ = pi.parity.mcp_auth.sign_in(cl, redirect, none())
+    assert pi.parity.mcp_auth.seen(a, "registration").len() == 1
+    assert pi.parity.mcp_auth.each(a, "authorization", "client_id") == "client-1"
+}
+
+test "registers dynamically when the server does not support documents" {
+    provide { pi.World } { registers("\"iss\":true", pi.parity.mcp_auth.LOOPBACK)? }
+}
+
+test "registers dynamically when the documents do not list the redirect URI" {
+    provide { pi.World } { registers("\"cimd\":true,\"iss\":true", pi.parity.mcp_auth.ROUTE)? }
+}
+
+test "registers dynamically without documents or with a client name" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let _ = pi.parity.mcp_auth.sign_in(a_client(a), pi.parity.mcp_auth.LOOPBACK, none())
+        let named = documented(a)
+        named.dir = pi.parity.mcp_fake.dir()
+        named.client_name = "Other"
+        let _ = pi.parity.mcp_auth.sign_in(named, pi.parity.mcp_auth.LOOPBACK, none())
+        assert pi.parity.mcp_auth.each(a, "registration", "client_name") == "app Other"
+    }
+}
+
+fn refreshes_route(registration: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+    defer std.sys.IoChild.abort(move child)
+    let cl = a_client(a)
+    cl.documents = pi.oauth.Documents { base: "https://app.example/oauth", only: pi.parity.mcp_auth.ROUTE }
+    cl.registration = registration.clone()
+    let pending = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.ROUTE, none())
+    assert pi.parity.mcp_auth.param(pending.url, "client_id") == DOCUMENT
+    assert pi.parity.mcp_auth.stored(cl).client == ""
+    assert pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.ROUTE, none()).url == ""
+    assert pi.parity.mcp_auth.seen(a, "authorization").len() == 1
+    assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code refresh_token"
+    assert pi.parity.mcp_auth.each(a, "token", "client_id") == "$DOCUMENT $DOCUMENT"
+    assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-2"
+}
+
+test "refreshes the tokens of a document that lists only an https route" {
+    provide { pi.World } {
+        refreshes_route("auto")?
+        refreshes_route("cimd")?
+    }
+}
+
+fn refuses(body: str, redirect: str, message: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let (child, a) = pi.parity.mcp_auth.serve(body)?
+    defer std.sys.IoChild.abort(move child)
+    let cl = documented(a)
+    cl.registration = "cimd"
+    assert pi.parity.mcp_auth.begin(cl, redirect, none()).url.contains(message)
+    assert pi.parity.mcp_auth.seen(a, "registration").len() == 0
+}
+
+test "fails with cimd when the server does not support documents" {
+    provide { pi.World } { refuses("\"iss\":true", pi.parity.mcp_auth.LOOPBACK, "does not support Client ID Metadata Documents")? }
+}
+
+test "fails with cimd when the documents do not list the redirect URI" {
+    provide { pi.World } { refuses("\"cimd\":true,\"iss\":true", pi.parity.mcp_auth.ROUTE, "needs Client ID Metadata Documents that list the redirect URI")? }
+}
+
+test "fails at once with an aborted signal" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        let tried = try pi.oauth.start(a_client(a), pi.parity.mcp_auth.ROUTE, none(), stop)
+        match tried {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.text == "cancelled",
+        }
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 0
+    }
+}
