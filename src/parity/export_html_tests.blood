@@ -1,0 +1,251 @@
+namespace pi.parity.export_html
+
+fn session(entries: Vec<str>) -> pi.session.Session {
+    let s = pi.session.Session { id: "test", path: "", cwd: "/tmp", header: "{}" }
+    for raw in entries {
+        let v = std.json.Value.parse(raw) ?? continue
+        let id = pi.tool.text_at(v, "id")
+        s.entries.push(pi.session.Entry { id: id.clone(), parent: pi.tool.text_at(v, "parentId"), kind: pi.tool.text_at(v, "type"), raw: raw.clone() })
+        s.leaf = id
+    }
+    s
+}
+
+fn entry(id: str, parent: str, rest: str) -> str {
+    let up = if parent.is_empty() { "null" } else { pi.tool.quoted(parent) }
+    "{\"id\":${pi.tool.quoted(id)},\"parentId\":$up,\"timestamp\":\"1970-01-01T00:00:00.000Z\",$rest}"
+}
+
+fn message(id: str, parent: str, message: str) -> str { entry(id, parent, "\"type\":\"message\",\"message\":$message") }
+
+fn render(entries: Vec<str>) -> str { pi.export_html.page(session(entries), "", []) }
+
+fn says(markdown: str) -> str { pi.export_html.markdown(markdown) }
+
+const EVIL: str = "\"><script>x</script>"
+
+fn clean_of_scripts(html: str) -> bool { !html.contains("<script") }
+
+test "overrides the marked link renderer to use scheme allow-list sanitization" {
+    assert says("[a](https://x.test) [b](mailto:a@x.test) [c](tel:1) [d](ftp://x) [e](#top) [f](notes.md)").contains("<a href=\"notes.md\">f</a>")
+    assert says("[a](https://x.test)") == "<p><a href=\"https://x.test\">a</a></p>\n"
+    for bad in ["javascript:alert(1)", "JavaScript:alert(1)", "vbscript:x", "data:text/html,x", "file:///etc/passwd"] {
+        assert says("[go]($bad)") == "<p>go</p>\n"
+    }
+}
+
+test "overrides the marked image renderer to use scheme allow-list sanitization" {
+    assert says("![a](https://x.test/i.png)").contains("<img class=\"picture\" src=\"https://x.test/i.png\" alt=\"a\">")
+    assert says("![a](javascript:alert(1))") == "<p>a</p>\n"
+}
+
+test "strips C0 controls before checking and emitting markdown URLs" {
+    assert pi.export_html.safe_url("java\x01script:alert(1)") == .None
+    assert pi.export_html.safe_url("  \x00javascript:alert(1)") == .None
+    assert pi.export_html.safe_url("https://x.test/\x1bpath\x7f") == .Some("https://x.test/path")
+}
+
+test "escapes href attributes in the custom link renderer" {
+    let html = says("[a](https://x.test/\"onmouseover=\"y)")
+    assert html.contains("href=\"https://x.test/&quot;onmouseover=&quot;y\"")
+}
+
+test "escapes image mimeType attributes" {
+    let html = render([message("u1", "", "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":${pi.tool.quoted(EVIL)},\"data\":\"AAAA\"}]}")])
+    assert clean_of_scripts(html) && html.contains("src=\"data:&quot;&gt;&lt;script&gt;")
+}
+
+test "escapes image data attributes" {
+    let html = render([message("u1", "", "{\"role\":\"user\",\"content\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":${pi.tool.quoted(EVIL)}}]}")])
+    assert clean_of_scripts(html) && html.contains(";base64,&quot;&gt;&lt;script&gt;")
+}
+
+test "escapes entry IDs before inserting them into attributes" {
+    let html = render([message(EVIL, "", "{\"role\":\"user\",\"content\":\"hi\"}")])
+    assert clean_of_scripts(html)
+    assert html.contains("id=\"entry-&quot;&gt;&lt;script&gt;") && html.contains("data-entry-id=\"&quot;&gt;&lt;script&gt;")
+}
+
+test "escapes tree metadata rendered from session fields" {
+    let bad = pi.tool.quoted(EVIL)
+    let html = render([
+        message("1", "", "{\"role\":\"toolResult\",\"toolName\":$bad,\"content\":[]}"),
+        message("2", "1", "{\"role\":$bad,\"content\":\"x\"}"),
+        entry("3", "2", "\"type\":\"model_change\",\"provider\":$bad,\"modelId\":$bad"),
+        entry("4", "3", "\"type\":\"thinking_level_change\",\"thinkingLevel\":$bad"),
+        entry("5", "4", "\"type\":$bad"),
+    ])
+    assert clean_of_scripts(html)
+    for shown in ["[&quot;&gt;&lt;script&gt;x&lt;/script&gt;]", "[model: &quot;&gt;", "[thinking: &quot;&gt;"] { assert html.contains(shown) }
+}
+
+test "escapes model names in the exported header" {
+    let bad = pi.tool.quoted(EVIL)
+    let html = render([message("1", "", "{\"role\":\"assistant\",\"provider\":$bad,\"model\":$bad,\"content\":[]}")])
+    assert clean_of_scripts(html) && html.contains("<b>Models:</b> &quot;&gt;")
+}
+
+test "preserves whitespace for plain-text tool output lines without preserving template whitespace" {
+    let html = render([message("1", "", "{\"role\":\"toolResult\",\"content\":[{\"type\":\"text\",\"text\":\"a   b\"}]}")])
+    assert html.contains(".output-preview > div:not(.expand-hint),\n.output-full > div:not(.expand-hint) {\n  white-space: pre-wrap;")
+    assert html.contains(".ansi-line {\n  white-space: pre;")
+    assert html.contains("<div class=\"output-full\"><div>a   b</div></div>")
+}
+
+test "does not insert source whitespace between ANSI-rendered lines" {
+    assert pi.export_html.ansi_lines(["one", "two"]) == "<div class=\"ansi-line\">one</div><div class=\"ansi-line\">two</div>"
+}
+
+test "trims TUI spacing lines from custom tool result HTML" {
+    assert pi.export_html.trimmed_ansi(["", "\x1b[31mone\x1b[0m", "two", "\x1b[0m\x1b]8;;\x07"]) == "<div class=\"ansi-line\"><span style=\"color:#800000\">one</span></div><div class=\"ansi-line\">two</div>"
+}
+
+fn link(url: str, text: str, end: str) -> str { "\x1b]8;;$url$end$text\x1b]8;;$end" }
+
+test "converts OSC 8 hyperlinks to anchors" {
+    assert pi.export_html.ansi("see ${link("https://example.com/a?b=1&c=2", "\x1b[4mdocs\x1b[24m", "\x1b\\")}.") == "see <a href=\"https://example.com/a?b=1&amp;c=2\"><span style=\"text-decoration:underline\">docs</span></a>."
+    assert pi.export_html.ansi(link("mailto:me@example.com", "mail", "\x07")) == "<a href=\"mailto:me@example.com\">mail</a>"
+}
+
+test "keeps styled text nested inside the anchor and closes an unterminated link" {
+    assert pi.export_html.ansi("\x1b[31mred \x1b]8;;https://example.com\x1b\\link") == "<span style=\"color:#800000\">red </span><a href=\"https://example.com\"><span style=\"color:#800000\">link</span></a>"
+}
+
+test "drops links with unsafe schemes and other escape sequences" {
+    assert pi.export_html.ansi(link("javascript:alert(1)", "x", "\x1b\\")) == "x"
+    assert pi.export_html.ansi(link("java\x01script:alert(1)", "x", "\x1b\\")) == "x"
+    assert pi.export_html.ansi("\x1b]0;title\x07a\x1b[2Kb\x1b]133;A\x1b\\c\x1b_pi:c\x07d\x1be") == "abcde"
+}
+
+test "renders emphasis delimited next to CJK punctuation" {
+    assert says("**这是测试。**后面") == "<p><strong>这是测试。</strong>后面</p>\n"
+    assert says("**一句话说清：**一台机器") == "<p><strong>一句话说清：</strong>一台机器</p>\n"
+    assert says("**要点到此为止。**20 小时") == "<p><strong>要点到此为止。</strong>20 小时</p>\n"
+    assert says("字**「引用」**字") == "<p>字<strong>「引用」</strong>字</p>\n"
+    assert says("*斜体。*后面") == "<p><em>斜体。</em>后面</p>\n"
+}
+
+test "keeps CommonMark flanking rules for non-CJK text" {
+    assert says("**end.**Then next") == "<p>**end.**Then next</p>\n"
+}
+
+test "markdown of the export: blocks and spans" {
+    assert says("# T\n\nsome `a<b` and ~~old~~ *x* **y** ***z***") == "<h1>T</h1>\n<p>some <code>a&lt;b</code> and <del>old</del> <em>x</em> <strong>y</strong> <em><strong>z</strong></em></p>\n"
+    assert says("```js\nif (a < b) {}\n```") == "<pre><code class=\"language-js\">if (a &lt; b) {}\n</code></pre>\n"
+    assert says("- a\n  - b\n- c") == "<ul>\n<li>a<ul>\n<li>b</li>\n</ul>\n</li>\n<li>c</li>\n</ul>\n"
+    assert says("1. a\n2. b") == "<ol>\n<li>a</li>\n<li>b</li>\n</ol>\n"
+    assert says("> q <img>") == "<blockquote>\n<p>q &lt;img&gt;</p>\n</blockquote>\n"
+    assert says("|a|b|\n|-|-|\n|1|2|") == "<table>\n<tr><th>a</th><th>b</th></tr>\n<tr><td>1</td><td>2</td></tr>\n</table>\n"
+    assert says("see https://x.test/a.") == "<p>see <a href=\"https://x.test/a\">https://x.test/a</a>.</p>\n"
+    assert says("a_b_c 2 * 3") == "<p>a_b_c 2 * 3</p>\n"
+}
+
+fn close_to(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+test "uses recorded totals while falling back to component sums for old sessions" {
+    let stats = pi.export_html.stats([
+        r#"{"type":"message","message":{"role":"assistant","content":[],"usage":{"cost":{"input":0.1,"output":0.2,"cacheRead":0,"cacheWrite":0,"total":0.9}}}}"#,
+        r#"{"type":"message","message":{"role":"assistant","content":[],"usage":{"cost":{"input":0.4,"output":0.1,"cacheRead":0,"cacheWrite":0}}}}"#,
+    ])
+    assert close_to(stats.cost_input, 0.5) && close_to(stats.cost_output, 0.3) && close_to(stats.cost_total, 1.4)
+}
+
+fn usage(input: u64, output: u64, total: str) -> str { "\"usage\":{\"input\":$input,\"output\":$output,\"cacheRead\":0,\"cacheWrite\":0,\"cost\":{\"total\":$total}}" }
+
+test "counts the usage /session counts besides assistant replies" {
+    let stats = pi.export_html.stats([
+        "{\"type\":\"message\",\"message\":{\"role\":\"assistant\",\"content\":[],${usage(1000, 100, "0.1")}}}",
+        "{\"type\":\"message\",\"message\":{\"role\":\"toolResult\",\"content\":[],${usage(300, 30, "0.01")}}}",
+        "{\"type\":\"usage\",${usage(2000, 10, "0.02")}}",
+        "{\"type\":\"compaction\",${usage(4000, 400, "0.05")}}",
+        "{\"type\":\"branch_summary\",${usage(500, 50, "0.004")}}",
+        r#"{"type":"compaction"}"#,
+        r#"{"type":"message","message":{"role":"toolResult","content":[]}}"#,
+    ])
+    assert stats.tokens.input == 7800 && stats.tokens.output == 590 && close_to(stats.cost_total, 0.184)
+}
+
+const INITIAL: str = r#"{"role":"system","content":"You are a helpful assistant.","sections":{"rules":"<rules>\nbe concise\n</rules>","project_context":"<project_context>\nv1\n</project_context>"},"toolsAdded":[{"name":"read","description":"Read a file","parameters":{"type":"object","properties":{}}}]}"#
+const UPDATE: str = r#"{"role":"system","content":[{"type":"text","text":"Extra instructions"}],"sections":{"project_context":"<project_context>\nv2\n</project_context>","rules":null},"toolsAdded":[{"name":"bash","description":"Run a command","parameters":{"type":"object","properties":{}}}],"toolsRemoved":[{"name":"read"}]}"#
+
+fn system_entries() -> Vec<str> { [message("s1", "", INITIAL), message("u1", "s1", r#"{"role":"user","content":"hi"}"#), message("s2", "u1", UPDATE)] }
+
+fn value(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+test "renders system message text the same way the model receives it" {
+    assert pi.export_html.system_text(value(INITIAL)) == "You are a helpful assistant.\n\n<rules>\nbe concise\n</rules>\n\n<project_context>\nv1\n</project_context>"
+    assert pi.export_html.system_update(value(UPDATE)) == "Extra instructions\n\nUpdated system prompt section \"project_context\":\n\n<project_context>\nv2\n</project_context>\n\nRemoved system prompt section \"rules\"."
+}
+
+test "renders the first system entry on a branch as the prompt and later ones as updates" {
+    let s = session(system_entries())
+    assert pi.export_html.leading_system(s, "s1") && !pi.export_html.leading_system(s, "s2")
+    assert pi.export_html.describe_update(value(UPDATE)) == "instructions, project_context, -rules, tools +bash -read"
+}
+
+test "treats a compaction snapshot as earlier system state" {
+    let s = session([entry("c1", "", "\"type\":\"compaction\",\"systemMessage\":$INITIAL"), message("s2", "c1", UPDATE)])
+    assert !pi.export_html.leading_system(s, "s2")
+}
+
+test "renders system entries in the transcript" {
+    let html = render(system_entries())
+    assert html.contains("<div class=\"title\">System Prompt</div>") && html.contains("<div class=\"title\">Available Tools</div>")
+    assert html.contains("System prompt update: instructions, project_context, -rules, tools +bash -read")
+}
+
+test "keeps the dollar sign in the header cost" {
+    assert render([]).contains("<b>Cost:</b> $$0.000")
+}
+
+test "builds and flattens a single-child chain deeper than the call stack" {
+    let depth: u64 = 20000
+    let entries: Vec<str> = []
+    for i in 0..depth { entries.push(message("e$i", if i == 0 { "" } else { "e${i - 1}" }, r#"{"role":"user","content":"x"}"#)) }
+    let s = session(entries)
+    let flat = pi.export_html.flat_tree(s)
+    let leaf = "e${depth - 1}"
+    assert flat.len() == depth && flat[0].1 == 0 && flat[depth - 1].1 == 0
+    assert s.entries[flat[depth - 1].0].id == leaf
+    assert pi.export_html.newest_leaf(s, "e0") == leaf
+    let path = s.path_to(leaf)
+    assert path.len() == depth && s.entries[path[0]].id == "e0" && s.entries[path[depth - 1]].id == leaf
+}
+
+test "adds presentation data without changing conversation IDs or links" {
+    provide { pi.World } {
+        let dir = "/tmp/pi-share-test-${pi.random_hex(8)}"
+        let s = pi.session.Session.new(dir, dir, "", "")
+        let user = s.add("message", r#""message":{"role":"user","content":"hello","timestamp":1}"#)
+        let assistant = s.add("message", r#""message":{"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"share_tool","arguments":{"value":"example"}}],"stopReason":"toolUse","timestamp":1}"#)
+        let result = s.add("message", r#""message":{"role":"toolResult","toolCallId":"call-1","toolName":"share_tool","content":[{"type":"text","text":"done"}],"isError":false,"timestamp":1}"#)
+        let tools: Vec<pi.tool.Def> = [pi.tool.Def { name: "share_tool", about: "Render a value for sharing", schema: "{\"type\":\"object\"}", reach: pi.tool.Reach.Direct }]
+        assert !pi.share.jsonl(s, "").contains("pi.share")
+        let lines = pi.share.jsonl(s, pi.share.presentation("the prompt", tools)).trim().lines()
+        assert lines.len() == 5
+        let parsed: Vec<std.json.Value> = []
+        for l in lines { parsed.push(value(l)) }
+        let ids: Vec<str> = [user.clone(), assistant.clone(), result.clone()]
+        for i in 0..3 {
+            assert pi.tool.text_at(parsed[i + 1], "id") == ids[i]
+            let parent = pi.tool.raw_at(parsed[i + 1], "parentId")
+            assert parent == if i == 0 { "null" } else { pi.tool.quoted(ids[i - 1]) }
+        }
+        let share = parsed[4].clone()
+        assert pi.tool.text_at(share, "type") == "custom" && pi.tool.text_at(share, "customType") == "pi.share"
+        assert pi.tool.text_at(share, "parentId") == result && !pi.tool.text_at(share, "timestamp").is_empty()
+        let data = pi.tool.raw_at(share, "data")
+        assert data == "{\"systemPrompt\":\"the prompt\",\"tools\":[{\"name\":\"share_tool\",\"description\":\"Render a value for sharing\",\"parameters\":{\"type\":\"object\"}}]}"
+        let path = "$dir/share.jsonl"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, "${std.text.join(lines, "\n")}\n")?
+        let imported = pi.session.Session.open(path) ?? { assert false; s.clone() }
+        assert imported.leaf == pi.tool.text_at(share, "id")
+        let roles: Vec<str> = []
+        for m in imported.context().messages {
+            match m { .User { .. } => roles.push("user"), .Assistant { .. } => roles.push("assistant"), .Result { .. } => roles.push("toolResult") }
+        }
+        assert roles == ["user", "assistant", "toolResult"]
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
