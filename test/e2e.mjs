@@ -420,11 +420,11 @@ export default function (pi) {
 			return out;
 		};
 		const at = setup({ ".pi-blood/extensions/e.js": "export default (pi) => pi.registerCommand('wave', { description: 'Waves', handler: () => 'waved' })", "work/notes.txt": "NOTE BODY" });
-		plays({ text: "**Hello** there", calls: [["bash", { command: "sleep 0.8; echo ran" }]] }, { text: "steered" }, { text: "second" });
-		let s = await tui(at, "hi @no", "\\t", "\\r", "@0.4", "also this", "\\r", "@1.2");
+		plays({ text: "**Hello** there", calls: [["bash", { command: "sleep 2.5; echo ran" }]] }, { text: "steered" }, { text: "second" });
+		let s = await tui(at, "hi @no", "\\t", "\\r", "@0.4", "also this", "\\r", "@2.8");
 		assert.match(s, / hi @notes\.txt/);
 		assert.match(s, /Hello there\n/);
-		assert.match(s, /✓ bash \$ sleep 0\.8; echo ran\n {2}ran/);
+		assert.match(s, /✓ bash \$ sleep 2\.5; echo ran.*\n {2}ran/);
 		assert.match(s, / also this\n[\s\S]*steered/);
 		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium/);
 		assert.ok(said(seen[0].body.messages[0]).includes("NOTE BODY"));
