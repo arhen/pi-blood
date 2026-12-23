@@ -1,0 +1,194 @@
+namespace pi.parity.find_regressions
+
+fn scratch() -> str needs { pi.World } {
+    let dir = "/tmp/pi-find-${std.sys.Clock.wall().ns}-${pi.random_hex(4)}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    pi.paths.canonical(dir)
+}
+
+fn gone(dir: str) needs { pi.World } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+fn put(path: str, content: str = "") needs { pi.World } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")
+    let _ = try std.sys.Fs.write_atomic(path, content)
+}
+
+fn find(cwd: str, pattern: str, limit: u64) -> pi.tool.Outcome needs { pi.World } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    pi.search.find(pattern, cwd, limit, stop)
+}
+
+/// The sorted result lines of one `find` call.
+fn run(cwd: str, pattern: str) -> Vec<str> needs { pi.World } {
+    let text = find(cwd, pattern, 1000).text.clone()
+    let out: Vec<str> = []
+    if text == "No files found matching pattern" { return out }
+    for l in text.split("\n") { if !l.is_empty() && !l.starts_with("[") { out.push(l.clone()) } }
+    out.sort_by({ (a: str, b: str) -> Ordering => a.cmp(b) })
+    out
+}
+
+fn is(got: Vec<str>, want: Vec<str>) -> bool { std.text.join(got, "|") == std.text.join(want, "|") }
+
+fn project(root: str) needs { pi.World } {
+    for f in ["src/a.ts", "lib/b.ts", "test/c.ts", "pkg/src/d.ts"] { put("$root/$f") }
+}
+
+test "does not match through an ancestor folder with the same name" {
+    provide { pi.World } {
+        let d = scratch()
+        project("$d/src/app")
+        assert is(run("$d/src/app", "src/**/*.ts"), ["src/a.ts"])
+        assert is(run("$d/src/app", "app/**/*.ts"), [])
+        gone(d)
+    }
+}
+
+test "anchors path patterns at the search path; a leading **/ matches at any depth" {
+    provide { pi.World } {
+        let d = scratch()
+        let p = "$d/src/app"
+        project(p)
+        assert is(run(p, "src/*.ts"), ["src/a.ts"])
+        assert is(run(p, "./src/*.ts"), ["src/a.ts"])
+        assert is(run(p, "pkg/src/*.ts"), ["pkg/src/d.ts"])
+        assert is(run(p, "**/src/*.ts"), ["pkg/src/d.ts", "src/a.ts"])
+        assert is(run(p, "**/src/**/*.ts"), ["pkg/src/d.ts", "src/a.ts"])
+        assert is(run(p, "*.ts"), ["lib/b.ts", "pkg/src/d.ts", "src/a.ts", "test/c.ts"])
+        assert is(run(p, "$p/lib/*.ts"), ["lib/b.ts"])
+        gone(d)
+    }
+}
+
+test "treats glob characters in the search path literally" {
+    provide { pi.World } {
+        let d = scratch()
+        let p = "$d/w*?[1]{x,y}/src"
+        project(p)
+        assert is(run(p, "src/*.ts"), ["src/a.ts"])
+        gone(d)
+    }
+}
+
+test "keeps smart case when the search path has upper-case letters" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/Upper/src/A.ts")
+        put("$d/Upper/src/b.ts")
+        assert is(run("$d/Upper", "src/a.ts"), ["src/A.ts"])
+        assert is(run("$d/Upper", "src/B.ts"), [])
+        gone(d)
+    }
+}
+
+test "works through a symlinked search path" {
+    provide { pi.World } {
+        let d = scratch()
+        project("$d/src/app")
+        let cmd = std.sys.command("/bin/ln")
+        cmd.args = ["-s", "$d/src/app", "$d/src/link"]
+        assert try { let _ = std.sys.run_bytes(cmd, 1000)?; true } catch { std.sys.IoError { .. } => false }
+        assert is(run("$d/src/link", "src/**/*.ts"), ["src/a.ts"])
+        gone(d)
+    }
+}
+
+fn specs() -> str needs { pi.World } {
+    let d = scratch()
+    for f in ["some/parent/child/file.ext", "some/parent/child/test.spec.ts", "src/foo/bar/example.spec.ts", "src/direct.spec.ts"] { put("$d/$f") }
+    d
+}
+
+test "basename pattern still matches (regression-safe)" {
+    provide { pi.World } {
+        let d = specs()
+        assert is(run(d, "*.spec.ts"), ["some/parent/child/test.spec.ts", "src/direct.spec.ts", "src/foo/bar/example.spec.ts"])
+        gone(d)
+    }
+}
+
+test "directory-prefixed pattern with ** tail matches subtree" {
+    provide { pi.World } {
+        let d = specs()
+        let got = run(d, "some/parent/child/**")
+        assert got.contains("some/parent/child/file.ext") && got.contains("some/parent/child/test.spec.ts") && !got.contains("some/parent/child/")
+        gone(d)
+    }
+}
+
+test "leading ** wildcard with path segments matches" {
+    provide { pi.World } {
+        let d = specs()
+        let got = run(d, "**/parent/child/*")
+        assert got.contains("some/parent/child/file.ext") && got.contains("some/parent/child/test.spec.ts")
+        gone(d)
+    }
+}
+
+test "src/**/*.spec.ts matches direct and nested spec files" {
+    provide { pi.World } {
+        let d = specs()
+        assert is(run(d, "src/**/*.spec.ts"), ["src/direct.spec.ts", "src/foo/bar/example.spec.ts"])
+        gone(d)
+    }
+}
+
+test "src/*.spec.ts does not cross directories" {
+    provide { pi.World } {
+        let d = specs()
+        assert is(run(d, "src/*.spec.ts"), ["src/direct.spec.ts"])
+        gone(d)
+    }
+}
+
+test "path patterns support braces, classes, and literal regex characters" {
+    provide { pi.World } {
+        let d = specs()
+        put("$d/src/a&b (1).ts")
+        assert is(run(d, "{src,some}/**/[et]*.spec.ts"), ["some/parent/child/test.spec.ts", "src/foo/bar/example.spec.ts"])
+        assert is(run(d, "src/[!x]&b (1).ts"), ["src/a&b (1).ts"])
+        gone(d)
+    }
+}
+
+test "path patterns stop at the result limit" {
+    provide { pi.World } {
+        let d = specs()
+        let o = find(d, "src/**/*.spec.ts", 1)
+        assert o.details == "{\"resultLimitReached\":1}"
+        assert o.text.starts_with("src/direct.spec.ts\n") || o.text.starts_with("src/foo/bar/example.spec.ts\n")
+        gone(d)
+    }
+}
+
+test "POSIX backslash still escapes glob characters" {
+    provide { pi.World } {
+        let d = specs()
+        put("$d/src/*.ts")
+        put("$d/src/other.ts")
+        assert is(run(d, "src/\\*.ts"), ["src/*.ts"])
+        gone(d)
+    }
+}
+
+test "applies a/.gitignore only inside a/ and leaves b/ untouched" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/a/.gitignore", "ignored.txt\n")
+        for f in ["a/ignored.txt", "a/kept.txt", "b/ignored.txt", "b/kept.txt", "root.txt"] { put("$d/$f") }
+        assert is(run(d, "**/*.txt"), ["a/kept.txt", "b/ignored.txt", "b/kept.txt", "root.txt"])
+        gone(d)
+    }
+}
+
+test "scopes each .gitignore to its own subtree" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/a/.gitignore", "ignored.txt\n")
+        put("$d/a/deep/.gitignore", "secret.txt\n")
+        for f in ["a/ignored.txt", "a/kept.txt", "a/deep/ignored.txt", "a/deep/secret.txt", "a/deep/kept.txt", "b/ignored.txt", "b/kept.txt", "root.txt"] { put("$d/$f") }
+        assert is(run(d, "**/*.txt"), ["a/deep/kept.txt", "a/kept.txt", "b/ignored.txt", "b/kept.txt", "root.txt"])
+        gone(d)
+    }
+}
