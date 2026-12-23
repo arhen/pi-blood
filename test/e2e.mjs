@@ -460,6 +460,27 @@ export default function (pi) {
 		s = await tui(at, "\\x03", "\\x03", "@0.3");
 		assert.match(s, /--- exited 0/);
 	},
+	async "terminal: steering and follow-up queues, and taking them back"() {
+		const at = setup({});
+		const run = async (...steps) => {
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
+			let out = "";
+			child.stdout.on("data", (d) => (out += d));
+			child.stderr.on("data", (d) => (out += d));
+			await new Promise((ok) => child.on("close", ok));
+			return out;
+		};
+		plays({ calls: [["bash", { command: "sleep 2.5" }]] }, { text: "steered" }, { text: "followed" });
+		let s = await run("start\r", "@0.6", "afterwards\x1b\r", "now\r", "@0.4", "?", "@3.5");
+		assert.match(s, /next: now\n {2}later: afterwards/);
+		assert.equal(said(seen[1].body.messages.at(-1)), "now");
+		assert.equal(said(seen[2].body.messages.at(-1)), "afterwards");
+		assert.match(s, / now\n[\s\S]*steered[\s\S]* afterwards\n[\s\S]*followed/);
+		plays({ hang: true });
+		s = await run("start\r", "@0.6", "afterwards\x1b\r", "now\r", "@0.4", "\x1b[1;3A", "@0.4", "?");
+		assert.match(s, /\nnow\n\nafterwards\n/);
+		assert.doesNotMatch(s.split("---")[0], /later: |next: /);
+	},
 	async "terminal: extension dialogs, status, widgets and shortcuts"() {
 		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
   pi.on("session_start", (e, ctx) => { ctx.ui.setStatus("s", "STATUS-ON"); ctx.ui.setWidget("w", ["WIDGET-LINE"]); });

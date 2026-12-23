@@ -46,6 +46,8 @@ struct Ui {
     began: u64 = 0,
     busy: bool = false,
     queued: Vec<str> = [],
+    /// Follow-ups the run takes once it has answered.
+    later: Vec<str> = [],
     /// Prompts to send once the run ends.
     follow: Vec<str> = [],
     facts: pi.footer.Facts,
@@ -74,6 +76,7 @@ enum Act {
     Suspend,
     External,
     Paste,
+    Later { text: str },
     Thinking,
     Model,
     Cycle { by: i64 },
@@ -205,7 +208,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         let .Some(m) = v.get_view("message") else { return }
         if pi.tool.text_at(m, "role") != "user" { return }
         let .Some(x) = pi.message.Message.read(m) else { return }
-        if x is .User { text, .. } { u.add(Item.User { text: text.clone() }); u.say(""); if u.queued.len() > 0 { let _ = try u.queued.remove(0) } }
+        if x is .User { text, .. } { u.add(Item.User { text: text.clone() }); u.say("") }
         return
     }
     if kind == "message_end" {
@@ -260,6 +263,11 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         u.status = "Working"
         let why = pi.tool.text_at(v, "errorMessage")
         u.note(if why.is_empty() { "Older messages were summarized." } else { "Compaction failed: $why" }, if why.is_empty() { "muted" } else { "error" })
+        return
+    }
+    if kind == "queue_update" {
+        u.queued = pi.tool.strings_at(v, "steering")
+        u.later = pi.tool.strings_at(v, "followUp")
         return
     }
     if kind == "extension_notice" { u.note(pi.tool.text_at(v, "text"), "warning") }
@@ -337,6 +345,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         out.push("")
         out.push("${u.paint("accent", spin[at..at + 3].clone())} ${u.status} ${u.paint("dim", "${secs}s · esc stops")}")
         for q in u.queued { out.push(pi.ansi.fit(u.paint("dim", "  next: ${first_line(q)}"), u.cols - 1)) }
+        for q in u.later { out.push(pi.ansi.fit(u.paint("dim", "  later: ${first_line(q)}"), u.cols - 1)) }
         for q in u.follow { out.push(pi.ansi.fit(u.paint("dim", "  later: ${first_line(q)}"), u.cols - 1)) }
     }
     if u.sel is .Some(s) {
@@ -475,7 +484,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         if text.is_empty() { return Act.None }
         u.editor.remember(text)
         u.editor.set_text("")
-        if u.busy { u.follow.push(text); return Act.None }
+        if u.busy { u.later.push(text.clone()); return Act.Later { text } }
         return Act.Submit { text }
     }
     if keys.matches(data, "app.message.dequeue") { return Act.Command { line: "/dequeue" } }
@@ -623,7 +632,7 @@ fn poller() -> std.sys.Poller needs { pi.Crew } fails { std.sys.IoError } {
 // ---- running ----
 
 /// Keeps the screen alive while the agent works, until `busy` clears.
-fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
+fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
     let u = move ui
     let p = poller() ?? { while busy.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(20)) }; return u }
     loop {
@@ -636,8 +645,10 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
             .Abort => { u.status = "Stopping"; stop.cancel() }
             .Answer { line } => { let _ = answers.try_send(line.clone()) }
             .Quit => { quit.store(true, std.sync.Ordering.Release); stop.cancel() }
+            .Later { text } => { let _ = steer.try_send(pi.agent.follow_up(text)) }
             .Command { line } => if line == "/dequeue" {
                 while steer.try_recv() is .Ok(_) {}
+                let _ = pi.agent.empty_queues(queues)
                 u.dequeue()
             },
             _ => (),
@@ -651,14 +662,38 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
 fn Ui.dequeue(mut u: Ui) {
     let parts: Vec<str> = []
     for q in u.queued { parts.push(q.clone()) }
+    for q in u.later { parts.push(q.clone()) }
     for q in u.follow { parts.push(q.clone()) }
     if parts.len() == 0 { return }
     u.queued.clear()
+    u.later.clear()
     u.follow.clear()
     let typed = u.editor.text()
     if !typed.trim().is_empty() { parts.push(typed) }
     u.editor.set_text(std.text.join(parts, "\n\n"))
     u.dirty = true
+}
+
+/// What the run did not take: a stopped run puts everything back into the editor; otherwise steering goes
+/// there, since its turn is gone, and follow-ups are sent next.
+fn Ui.left_over(mut u: Ui, steer: std.sync.Channel<str>, move held: pi.agent.Queues, stopped: bool) {
+    let mark = pi.agent.follow_up("")
+    while steer.try_recv() is .Ok(s) {
+        if s == pi.agent.abort_retry() { continue }
+        if s.starts_with(mark) { held.follow_up.push(s[mark.len()..].clone()) } else { held.steering.push(s.clone()) }
+    }
+    u.queued = held.steering.clone()
+    u.later.clear()
+    if stopped {
+        u.later = held.follow_up.clone()
+        u.dequeue()
+        return
+    }
+    let after = u.follow.clone()
+    u.follow.clear()
+    u.dequeue()
+    for q in held.follow_up { u.follow.push(q.clone()) }
+    for q in after { u.follow.push(q.clone()) }
 }
 
 /// What was typed while the program started is sent once it is ready.
@@ -709,15 +744,17 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     let answer = ""
     let back: Vec<Ui> = []
     let answers = a.host.post.share()
+    let queues = a.queues()
     a.host.screen.push_linear(move pi.agent.Io.queued(events, stop))
     let starting = job is .Start
     scope {
-        let screen = fork { attend(hand.recv() ?? blank(), events, answers, steer, stop, busy, quit) }
+        let screen = fork { attend(hand.recv() ?? blank(), events, answers, steer, queues, stop, busy, quit) }
         answer = perform(mut a, job, io, steer)
         busy.store(false, std.sync.Ordering.Release)
         back.push(std.tasks.Task.join_ok(move screen))
     }
     std.sync.Sink.release(move answers)
+    std.sync.Shared.release_mutex(move queues)
     io.close()
     while a.host.screen.len() > 0 { let s = a.host.screen.pop_linear() ?? break; s.close() }
     let done = back.pop() ?? blank()
@@ -726,8 +763,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     done.dirty = true
     done.tools.clear()
     if starting { done.hold_early() }
-    // Prompts typed too late to join the run go back to the editor.
-    if done.queued.len() > 0 { let late = done.queued.clone(); done.queued.clear(); let keep = done.follow.clone(); done.follow.clear(); for l in late { done.queued.push(l.clone()) }; done.dequeue(); for k in keep { done.follow.push(k.clone()) } }
+    if !starting { done.left_over(steer, a.clear_queue(), stop.is_cancelled()) }
     let left = quit.load(std.sync.Ordering.Acquire)
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move steer)
