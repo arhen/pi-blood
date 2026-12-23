@@ -41,6 +41,17 @@ const shapes = {
 		out.push({ type: "response.completed", response: { usage: { input_tokens: 20, output_tokens: 5, input_tokens_details: { cached_tokens: 8 } } } });
 		return sse(out, true);
 	},
+	gateway(r) {
+		const out = [{ type: "start" }];
+		let i = 0;
+		if (r.text) out.push({ type: "text_start", contentIndex: i }, { type: "text_delta", contentIndex: i, delta: r.text }, { type: "text_end", contentIndex: i++, content: r.text });
+		for (const [name, args] of r.calls ?? []) {
+			const toolCall = { type: "toolCall", id: "r" + i, name, arguments: args };
+			out.push({ type: "toolcall_start", contentIndex: i, id: toolCall.id, toolName: name }, { type: "toolcall_delta", contentIndex: i, delta: JSON.stringify(args) }, { type: "toolcall_end", contentIndex: i++, toolCall });
+		}
+		out.push({ type: "done", reason: r.calls ? "toolUse" : "stop", usage: { input: 10, output: 5, cacheRead: 0, cacheWrite: 0, totalTokens: 15, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, providerThinkingLevel: "high" });
+		return sse(out);
+	},
 	google(r) {
 		const parts = [];
 		if (r.text) parts.push({ text: r.text });
@@ -53,11 +64,13 @@ const model = createServer((req, res) => {
 	req.on("data", (d) => (body += d)).on("end", async () => {
 		const sent = JSON.parse(body);
 		// Effort markers of models with mid-conversation effort are not part of the conversation.
-		if (req.url.includes("/messages")) sent.messages = sent.messages.filter((m) => m.role !== "system");
+		if (req.url.includes("/messages") && sent.messages) sent.messages = sent.messages.filter((m) => m.role !== "system");
+		const names = req.rawHeaders.filter((_, i) => i % 2 === 0).map((n) => n.toLowerCase());
+		if (new Set(names).size !== names.length) return res.writeHead(400).end("a header was sent twice: " + names);
 		seen.push({ url: req.url, headers: req.headers, body: sent });
 		const r = script.shift() ?? { text: "(script ran out)" };
 		if (r.status) return res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: r.error } }));
-		const shape = req.url.includes("/messages") ? "anthropic" : req.url.includes("/responses") ? "responses" : req.url.includes("GenerateContent") ? "google" : "completions";
+		const shape = req.url.startsWith("/radius/") ? "gateway" : req.url.includes("/messages") ? "anthropic" : req.url.includes("/responses") ? "responses" : req.url.includes("GenerateContent") ? "google" : "completions";
 		res.writeHead(200, { "content-type": "text/event-stream" });
 		if (r.hang) return void res.write(shapes[shape]({ text: "partial" }).split("event: content_block_stop")[0]);
 		res.end(shapes[shape](r));
@@ -66,8 +79,10 @@ const model = createServer((req, res) => {
 await new Promise((ok) => model.listen(0, "127.0.0.1", ok));
 const base = `http://127.0.0.1:${model.address().port}`;
 
+const homes = [];
 function setup(files = {}) {
 	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
+	homes.push(home);
 	const cwd = join(home, "work");
 	mkdirSync(cwd);
 	for (const [path, text] of Object.entries(files)) {
@@ -136,6 +151,26 @@ const tests = {
 			if (api === "openai-completions") assert.ok(sent.includes('"tool_call_id":"c0"') && sent.includes('"reasoning_content":"deep"') && seen[1].headers.authorization === "Bearer secret");
 			if (api === "google-generative-ai") assert.ok(sent.includes('"thoughtSignature":"SIGN"') && sent.includes('"functionResponse"') && seen[1].headers["x-goog-api-key"] === "secret");
 		}
+	},
+	async "a pi-messages gateway streams tools, replays its effort and reports errors"() {
+		const at = setup({ ".pi-blood/models.json": { providers: { gate: { baseUrl: base + "/radius/v1", api: "pi-messages", apiKey: "secret", models: [{ id: "auto", reasoning: true }] } } } });
+		plays({ calls: [["bash", { command: "echo out" }]] }, { text: "done" });
+		const r = await run(at, ["-p", "--model", "gate/auto", "--thinking", "high", "go"]);
+		assert.equal(r.out, "done\n", r.err);
+		assert.equal(seen[0].url, "/radius/v1/messages");
+		assert.equal(seen[0].headers.authorization, "Bearer secret");
+		assert.equal(seen[0].body.model, "auto");
+		assert.equal(seen[0].body.options.reasoning, "high");
+		assert.ok(seen[0].body.context.messages[0].toolsAdded.some((t) => t.name === "bash"));
+		const [, , reply, result] = seen[1].body.context.messages;
+		assert.equal(reply.providerThinkingLevel, "high");
+		assert.equal(reply.content[0].type, "toolCall");
+		assert.equal(result.role, "toolResult");
+		assert.match(JSON.stringify(result.content), /out/);
+		plays({ status: 401, error: "Token expired" });
+		const bad = await run(at, ["-p", "--model", "gate/auto", "hi"]);
+		assert.equal(bad.code, 1);
+		assert.match(bad.err, /401: Token expired/);
 	},
 	async "overload is retried and a bad request is not"() {
 		const at = setup();
@@ -384,4 +419,5 @@ for (const [name, test] of Object.entries(tests)) {
 }
 model.close();
 model.closeAllConnections();
+for (const home of homes) rmSync(home, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);

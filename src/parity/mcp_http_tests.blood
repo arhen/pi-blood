@@ -1,0 +1,298 @@
+namespace pi.parity.mcp_http
+
+// `mcp/test/streamable-http.test.ts`
+
+const ECHO: str = r#"{"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}"#;
+const HELLO: str = r#"{"content":[{"type":"text","text":"hello"}]}"#;
+const REPLY: str = "{\"sse\":[\"id: tool-result\\ndata: {\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":\\\"$$id\\\",\\\"result\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"hello\\\"}]}}\\n\\n\"]}";
+
+/// A connected HTTP server of the fake, or why it did not connect.
+fn open(d: str, on: str) -> (std.sys.IoChild, pi.mcp.Server, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{$on}")?
+    let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
+    let why = pi.parity.mcp_fake.connect(mut s)
+    (child, s, why)
+}
+
+fn events(chunks: Vec<str>) -> str {
+    let e = pi.mcp.Events {}
+    let out: Vec<str> = []
+    for chunk in chunks {
+        let bytes = std.bytes.of_str(chunk)
+        let got = try e.feed(bytes.view_of())
+        match got {
+            .Ok(list) => for ev in list { out.push("${ev.id}|${ev.data}") },
+            .Err(f) => { out.push(f.text.clone()); break }
+        }
+    }
+    std.text.join(out, " ; ")
+}
+
+test "parses chunked CRLF events, comments, IDs, and multiline data" {
+    assert events([": keepalive\r\nid: 7\r\ndata: {\"one\":\r\n", "data: 1}\r\n\r\n"]) == "7|{\"one\":\n1}"
+}
+
+test "recognizes CR, LF, and CRLF line endings, including CRLF split across chunks" {
+    let expected = "1|a\nb ; |c"
+    for separator in ["\n", "\r\n", "\r"] {
+        let text = std.text.join(["id: 1", "data: a", "data: b", "", "data: c", "", ""], separator)
+        assert events([text.clone()]) == expected
+        let single: Vec<str> = []
+        for i in 0..text.len() { single.push(text[i..i + 1].clone()) }
+        assert events(single) == expected
+    }
+    assert events(["id: 1\rdata: a\r\ndata: b\n\r", "\ndata: c\r\r"]) == expected
+}
+
+test "reads a large event split across many chunks in linear time" {
+    let text = "data: ${"x".repeat(1048576)}\n\n"
+    let chunks: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        chunks.push(text[at..std.num.min<u64>(at + 4096, text.len())].clone())
+        at += 4096
+    }
+    provide { pi.World } {
+        let start = std.sys.Clock.now()
+        assert events(chunks) == "|${"x".repeat(1048576)}"
+        assert std.sys.Clock.now() - start < 5000000000
+    }
+}
+
+test "dispatches CR-terminated events while the stream stays open" {
+    assert events(["data: first\r\r"]) == "|first"
+}
+
+fn limited(max: u64, chunk: str, repeat: str, times: u64) -> (str, u64) {
+    let e = pi.mcp.Events { max }
+    let fed: u64 = 0
+    for i in 0..times {
+        let bytes = std.bytes.of_str(if i == 0 { chunk } else { repeat })
+        fed += 1
+        let got = try e.feed(bytes.view_of())
+        if got is .Err(f) { return (f.text.clone(), fed) }
+    }
+    ("", fed)
+}
+
+test "rejects events whose data lines exceed the limit without a blank line" {
+    let (why, sent) = limited(256, "data: xxxxxxxxxxxxxxxx\n", "data: xxxxxxxxxxxxxxxx\n", 1000)
+    assert why == "MCP SSE event exceeds 256 bytes" && sent < 100
+}
+
+test "rejects a line that exceeds the limit before its line ending arrives" {
+    let (why, sent) = limited(256, "data: ", "xxxxxxxxxxxxxxxx", 1000)
+    assert why == "MCP SSE event exceeds 256 bytes" && sent < 100
+}
+
+test "cancels the stream when an event exceeds the limit" {
+    // The request fails, so its response stream is closed with it.
+    let (why, sent) = limited(128, "data: ${"x".repeat(512)}\n\n", "", 1)
+    assert why == "MCP SSE event exceeds 128 bytes" && sent == 1
+}
+
+test "handles JSON and SSE responses with session and protocol headers" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, s, why) = open(d, "\"tools/list\":[$ECHO],\"tools/call\":[$REPLY]")?
+        defer std.sys.IoChild.abort(move child)
+        assert why == "" && s.session == "s1"
+        assert pi.parity.mcp_fake.tool_names(mut s) == "echo"
+        assert pi.parity.mcp_fake.call(mut s, "echo", r#"{"text":"hello"}"#) == HELLO
+        s.close()
+        let listed = ""
+        let deleted = false
+        for line in pi.parity.mcp_fake.received(d) {
+            if pi.parity.mcp_fake.at(line, "message method") == "\"tools/list\"" { listed = line.clone() }
+            if pi.parity.mcp_fake.at(line, "http") == "\"DELETE\"" { deleted = true }
+        }
+        assert pi.parity.mcp_fake.at(listed, "headers mcp-session-id") == "\"s1\""
+        assert pi.parity.mcp_fake.at(listed, "headers mcp-protocol-version") == "\"2025-11-25\"" && deleted
+    }
+}
+
+test "classifies authentication failures" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, s, why) = open(d, r#""initialize":[{"status":401,"headers":{"www-authenticate":"Bearer resource_metadata=\"https://example.com/meta\""},"body":"login required"}]"#)?
+        defer std.sys.IoChild.abort(move child)
+        assert why == "MCP HTTP request failed with status 401: login required"
+        assert s.challenge == "Bearer resource_metadata=\"https://example.com/meta\""
+        s.close()
+    }
+}
+
+test "resumes a response stream the server closed before answering" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, s, why) = open(d, r#""tools/call":[{"sse":["id: 1\nretry: 5\ndata:\n\n"]}],"GET":[{"sse":["id: 2\ndata: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"resumed\"}]}}\n\n"]}]"#)?
+        defer std.sys.IoChild.abort(move child)
+        assert why == ""
+        assert pi.parity.mcp_fake.call(mut s, "echo", "") == r#"{"content":[{"type":"text","text":"resumed"}]}"#
+        let resumed: Vec<str> = []
+        for line in pi.parity.mcp_fake.received(d) { if pi.parity.mcp_fake.at(line, "http") == "\"GET\"" { resumed.push(pi.parity.mcp_fake.at(line, "headers last-event-id")) } }
+        assert resumed.len() == 1 && resumed[0] == "\"1\""
+        assert s.problems.len() == 0
+        s.close()
+    }
+}
+
+test "matches a streamed response that echoes the request id as a string" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, s, why) = open(d, "\"tools/call\":[$REPLY]")?
+        defer std.sys.IoChild.abort(move child)
+        assert why == "" && pi.parity.mcp_fake.call(mut s, "echo", "{}") == HELLO
+        for line in pi.parity.mcp_fake.received(d) { assert pi.parity.mcp_fake.at(line, "http") != "\"GET\"" }
+        assert s.problems.len() == 0
+        s.close()
+    }
+}
+
+fn call_fails(step: str, message: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let d = pi.parity.mcp_fake.dir()
+    let (child, s, why) = open(d, "\"tools/call\":[$step]")?
+    defer std.sys.IoChild.abort(move child)
+    assert why == ""
+    assert pi.parity.mcp_fake.call(mut s, "echo", "{}").contains(message)
+    s.close()
+}
+
+test "fails a request whose response stream ends without an answer" {
+    provide { pi.World } { call_fails(r#"{"sse":[": nothing here\n\n"]}"#, "MCP response stream failed: stream ended without a response")? }
+}
+
+test "rejects a request the server accepts without a response" {
+    provide { pi.World } { call_fails(r#"{"status":202}"#, "without a response")? }
+}
+
+test "includes the response body in HTTP errors" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, s, why) = open(d, r#""initialize":[{"status":400,"body":"Invalid Accept header"}]"#)?
+        defer std.sys.IoChild.abort(move child)
+        assert why == "MCP HTTP request failed with status 400: Invalid Accept header"
+        s.close()
+    }
+}
+
+test "reads only an excerpt of HTTP error bodies and cancels the rest" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, s, why) = open(d, r#""initialize":[{"status":501,"endless":true}]"#)?
+        defer std.sys.IoChild.abort(move child)
+        let head = "MCP HTTP request failed with status 501: "
+        assert why.starts_with(head) && why.len() == head.len() + 8192
+        s.close()
+    }
+}
+
+test "decodes JSON responses split inside a BOM and a multi-byte character" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let body = "{\"body\":\"\u{feff}{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"é€\\\"}]}}\"}"
+        let (child, s, why) = open(d, "\"tools/call\":[$body]")?
+        defer std.sys.IoChild.abort(move child)
+        assert why == "" && pi.parity.mcp_fake.call(mut s, "echo", "{}") == r#"{"content":[{"type":"text","text":"é€"}]}"#
+        s.close()
+    }
+}
+
+test "closes the session with the last request's token, without asking the auth provider" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, url) = pi.parity.mcp_fake.serve(d, "")?
+        defer std.sys.IoChild.abort(move child)
+        std.sys.Fs.write("$d/auth.json", std.bytes.of_str(r#"{"p":{"type":"api_key","key":"token-1"}}"#))?
+        let c = pi.parity.mcp_fake.http_config(url)
+        c.auth_provider = "p"
+        let s = pi.mcp.Server.new(c, ".", d)
+        let why = pi.parity.mcp_fake.connect(mut s)
+        let changed = try std.sys.Fs.write("$d/auth.json", std.bytes.of_str(r#"{"p":{"type":"api_key","key":"token-2"}}"#))
+        s.close()
+        assert why == "" && changed is .Ok(_)
+        let deletes: Vec<str> = []
+        for line in pi.parity.mcp_fake.received(d) {
+            if pi.parity.mcp_fake.at(line, "http") == "\"DELETE\"" { deletes.push("${pi.parity.mcp_fake.at(line, "headers authorization")} ${pi.parity.mcp_fake.at(line, "headers mcp-session-id")}") }
+        }
+        assert deletes.len() == 1 && deletes[0] == "\"Bearer token-1\" \"s1\""
+    }
+}
+
+// ---- the stateless revision ----
+
+const REFUSAL: str = r#"{"status":400,"headers":{"mcp-session-id":"ignored"},"body":"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"Unsupported protocol version\",\"data\":{\"supported\":[\"2026-07-28\"]}}}"}"#;
+const DISCOVER: str = r#"{"headers":{"mcp-session-id":"ignored"},"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}"#;
+const DEPLOY: str = r#"{"result":{"tools":[{"name":"deploy","inputSchema":{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}}]}}"#;
+
+fn methods(d: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for line in pi.parity.mcp_fake.received(d) {
+        let m = pi.parity.mcp_fake.at(line, "message method")
+        let shown = if m.is_empty() { pi.parity.mcp_fake.at(line, "http") } else { m }
+        out.push(shown[1..shown.len() - 1].clone())
+    }
+    std.text.join(out, " ")
+}
+
+test "falls back from a rejected initialize and sends requests without a session" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let missing = r#"{"status":404,"body":"{\"jsonrpc\":\"2.0\",\"id\":5,\"error\":{\"code\":-32602,\"message\":\"Unknown resource\"}}"}"#
+        let done = r#"{"sse":["id: 1\ndata: {\"jsonrpc\":\"2.0\",\"id\":4,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"done\"}]}}\n\n"]}"#
+        let (child, s, why) = open(d, "\"initialize\":[$REFUSAL],\"server/discover\":[$DISCOVER],\"tools/list\":[$DEPLOY],\"tools/call\":[$done],\"resources/read\":[$missing]")?
+        defer std.sys.IoChild.abort(move child)
+        assert why == "" && s.version == "2026-07-28"
+        assert pi.parity.mcp_fake.tool_names(mut s) == "deploy"
+        assert pi.parity.mcp_fake.call(mut s, "deploy", r#"{"region":"Zürich"}"#) == r#"{"content":[{"type":"text","text":"done"}]}"#
+        let read = try s.read("file:///missing")
+        match read {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == -32602 && e.text == "Unknown resource",
+        }
+        assert s.session == ""
+        s.close()
+        // No GET stream, no session to delete, no handshake notification.
+        assert methods(d) == "initialize server/discover tools/list tools/call resources/read"
+        let got = pi.parity.mcp_fake.received(d)
+        assert pi.parity.mcp_fake.at(got[0], "headers mcp-method") == ""
+        for i in 1..got.len() {
+            assert pi.parity.mcp_fake.at(got[i], "headers mcp-protocol-version") == "\"2026-07-28\""
+            assert pi.parity.mcp_fake.at(got[i], "headers mcp-method") == pi.parity.mcp_fake.at(got[i], "message method")
+            assert pi.parity.mcp_fake.at(got[i], "headers mcp-session-id") == ""
+        }
+        assert pi.parity.mcp_fake.at(got[3], "headers mcp-name") == "\"deploy\"" && pi.parity.mcp_fake.at(got[3], "headers mcp-param-region") == "\"=?base64?WsO8cmljaA==?=\""
+        assert pi.parity.mcp_fake.at(got[4], "headers mcp-name") == "\"file:///missing\""
+    }
+}
+
+test "drops the session of an initialize answered with the stateless revision" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let answer = r#"{"headers":{"mcp-session-id":"session-1"},"result":{"protocolVersion":"2026-07-28","capabilities":{},"serverInfo":{"name":"s","version":"1"}}}"#
+        let (child, s, why) = open(d, "\"initialize\":[$answer],\"server/discover\":[$DISCOVER],\"tools/list\":[$DEPLOY]")?
+        defer std.sys.IoChild.abort(move child)
+        assert why == ""
+        let _ = pi.parity.mcp_fake.tool_names(mut s)
+        s.close()
+        assert methods(d) == "initialize server/discover tools/list"
+        let got = pi.parity.mcp_fake.received(d)
+        for i in 1..got.len() { assert pi.parity.mcp_fake.at(got[i], "headers mcp-session-id") == "" }
+    }
+}
+
+test "reports a sign-in a stateless server requires after rejecting initialize" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let refusal = r#"{"status":400,"body":"{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32020,\"message\":\"Missing MCP-Protocol-Version header\"}}"}"#
+        let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{\"initialize\":[$refusal],\"server/discover\":[{\"status\":401,\"headers\":{\"www-authenticate\":\"Bearer resource_metadata=\\\"https://example.com/meta\\\"\"}}]}")?
+        defer std.sys.IoChild.abort(move child)
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
+        let tried = try { let id = s.begin("/")?; s.finish(id, "/")? }
+        match tried {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.status == 401,
+        }
+        s.close()
+    }
+}

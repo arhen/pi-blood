@@ -17,6 +17,10 @@ pub linear struct Host {
     /// Problems worth telling the user once.
     notes: Vec<str>,
     codemode: bool,
+    /// The `codemode.mode` setting is `only`.
+    only_scripts: bool,
+    /// Estimated tokens the `codemode` section may spend on declarations.
+    inline_budget: u64,
     /// Extra patterns from `--tools` and `--exclude-tools`; empty means no filter.
     only: Vec<str>,
     without: Vec<str>,
@@ -28,7 +32,7 @@ pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
     Host {
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [],
         servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), store: Map.new<str, str>(),
-        writes: [], notes: [], codemode: false, only: [], without: [], stop: std.tasks.CancelSource.new(),
+        writes: [], notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [], stop: std.tasks.CancelSource.new(),
     }
 }
 
@@ -233,6 +237,15 @@ pub fn Host.reconnect(mut h: Host, name: str) -> bool needs { pi.World, std.task
     false
 }
 
+/// Saves a server's `enabled` or `exposure` in the file that defines or overrides it. The caller
+/// reloads. Returns "" or what went wrong.
+pub fn Host.configure(h: Host, name: str, key: str, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let .Some(k) = h.server(name) else { return "No MCP server is named $name" }
+    if key == "exposure" && pi.tool.Reach.parse(value) is .None { return "exposure must be codemode, deferred, direct or hidden" }
+    let c = h.servers[k].config
+    pi.mcp.update(if c.override_file.is_empty() { c.file } else { c.override_file }, name, key, value)
+}
+
 /// Signs in to a server through the browser and connects it. Returns "" or what went wrong.
 pub fn Host.sign_in(mut h: Host, name: str, tell: str -> ()) -> str needs { pi.World, std.tasks.Tasks } {
     let .Some(k) = h.server(name) else { return "No MCP server is named $name" }
@@ -258,7 +271,6 @@ fn Host.server(h: Host, name: str) -> Option<u64> {
     .None
 }
 
-fn parsed(args: str) -> str { if args.trim().is_empty() { "{}" } else { args.clone() } }
 
 /// Finds a tool by name, or by the one name equal to it but for case and punctuation.
 fn Host.locate(h: Host, name: str) -> Option<pi.tool.Def> {
@@ -291,12 +303,12 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         let c = calls[i]
         let .Some(d) = h.locate(c.name) else { out[i] = pi.tool.bad("Tool ${c.name} not found"); continue }
         if !nested && d.reach != pi.tool.Reach.Direct {
-            out[i] = pi.tool.bad("Tool ${d.name} is not available as a direct tool call: call it from a codemode script, as `await tools.${d.name}(args)`")
+            out[i] = pi.tool.bad(if h.codemode { "Tool ${d.name} is not available as a direct tool call: call it from a codemode script, as `await tools.${pi.declare.ident(d.name)}(args)`" } else { "Tool ${d.name} not found" })
             continue
         }
         if nested && d.name == "codemode" { out[i] = pi.tool.bad("Scripts cannot start other scripts"); continue }
-        let args = parsed(c.args)
-        if (try std.json.Value.parse(args)) is .Err(_) { out[i] = pi.tool.bad("Invalid arguments for tool \"${d.name}\": the arguments are not valid JSON"); continue }
+        let (args, problem) = pi.json_repair.tool_arguments(c.args)
+        if !problem.is_empty() { out[i] = pi.tool.bad("Invalid arguments for tool \"${d.name}\": $problem"); continue }
         let checked = pi.schema.check(d.name, d.schema, args)
         if !checked.ok { out[i] = pi.tool.bad(checked.text); continue }
         args = checked.text.clone()
@@ -344,9 +356,14 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
     }
     if h.ext.hears("tool_result") {
         for i in 0..calls.len() {
-            let event = "{\"type\":\"tool_result\",\"toolCallId\":${pi.tool.quoted(calls[i].id)},\"toolName\":${pi.tool.quoted(calls[i].name)},\"input\":${parsed(calls[i].args)},\"text\":${pi.tool.quoted(out[i].text)},\"isError\":${if out[i].failed { "true" } else { "false" }}}"
+            let event = "{\"type\":\"tool_result\",\"toolCallId\":${pi.tool.quoted(calls[i].id)},\"toolName\":${pi.tool.quoted(calls[i].name)},\"input\":${pi.json_repair.tool_arguments(calls[i].args).0},\"text\":${pi.tool.quoted(out[i].text)},\"isError\":${if out[i].failed { "true" } else { "false" }}}"
             let answer = h.emit("tool_result", event)
-            if answer.get_view("text") is .Some(_) { out[i].text = pi.tool.text_at(answer, "text") }
+            if answer.get_view("text") is .Some(_) {
+                out[i].text = pi.tool.text_at(answer, "text")
+                out[i].structured = ""
+            }
+            let structured = pi.tool.raw_at(answer, "structuredContent")
+            if !structured.is_empty() { out[i].structured = structured }
             out[i].failed = pi.tool.flag_at(answer, "isError", out[i].failed)
         }
     }
@@ -439,6 +456,8 @@ pub fn Host.keep(mut h: Host, writes: str) {
 
 /// Replays one stored `codemode-store` entry.
 pub fn Host.recall(mut h: Host, data: std.json.Value) {
+    // Data without both members is not a store entry.
+    if !(data.get_view("set") is .Some(.Object { .. })) || data.get_view("delete") is .None { return }
     if data.get_view("set") is .Some(.Object { keys, values }) {
         for i in 0..values.len() { h.store.insert(keys[i].clone(), values[i].encode()) }
     }
@@ -464,24 +483,53 @@ pub fn Host.mcp_section(h: Host) -> str {
     pi.mcp.servers_section(rest)
 }
 
-/// The `codemode` section of the system prompt: which namespaces scripts can reach.
-pub fn Host.section(h: Host) -> str {
-    if !h.codemode { return "" }
-    let out = ""
-    let loose: Vec<str> = []
-    for d in h.defs { if d.reach == pi.tool.Reach.Codemode && d.server.is_empty() { loose.push(d.name.clone()) } }
-    if loose.len() > 0 { out.push("Tools scripts can call: ${std.text.join(loose, ", ")}\n") }
-    let head = false
-    for i in 0..h.servers.len_linear() {
-        let s = h.servers[i]
-        if !s.config.enabled || s.config.reach == pi.tool.Reach.Hidden { continue }
-        if s.state == pi.mcp.State.Failed || s.state == pi.mcp.State.SignIn || searched_only(s.config) { continue }
-        if !head {
-            out.push("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n")
-            head = true
+/// The tools a model request declares. With `codemode.mode` `on`, a declared tool that does not resolve to text in
+/// scripts says what it resolves to; with `only`, the direct tools are left to scripts.
+pub fn Host.declared(h: Host) -> Vec<pi.tool.Def> {
+    let out: Vec<pi.tool.Def> = []
+    for d in h.defs {
+        let copy = d.clone()
+        if h.codemode && d.name != "codemode" && d.reach == pi.tool.Reach.Direct {
+            if h.only_scripts {
+                copy.reach = pi.tool.Reach.Codemode
+            } else if pi.declare.describe_output(d.name, d.output) is .Some(shape) {
+                copy.about = "${d.about.trim()}\n\nCodemode: `tools.${pi.declare.ident(d.name)}(args)` resolves to $shape."
+            }
         }
-        let about = pi.mcp.summary(s.config, s.instructions)
-        out.push("- ${pi.mcp.namespace_of(s.config.name)}${if about.is_empty() { "" } else { ": $about" }}\n")
+        out.push(copy)
     }
     out
+}
+
+/// The `codemode` section of the system prompt: the tools and namespaces only scripts reach, with `only` also the
+/// direct ones.
+pub fn Host.section(h: Host) -> str {
+    if !h.codemode { return "" }
+    let all = pi.codemode.catalog(h)
+    let cat = pi.discovery.Catalog {}
+    let inline: Vec<str> = []
+    let named: Vec<str> = []
+    for t in all.tools {
+        let .Some(d) = h.find(t.name) else { continue }
+        let hidden = h.only_scripts && d.reach == pi.tool.Reach.Direct
+        if !(hidden || d.reach == pi.tool.Reach.Codemode || d.reach == pi.tool.Reach.Deferred) { continue }
+        if !t.space.is_empty() { named.push(t.space.clone()) }
+        if d.reach == pi.tool.Reach.Deferred { continue }
+        if hidden { inline.push(t.name.clone()) }
+        cat.tools.push(pi.discovery.copy(t))
+    }
+    for s in all.spaces {
+        // A server whose tools only `tool_search` reaches is listed with the other MCP servers.
+        let searched = false
+        let server = false
+        for i in 0..h.servers.len_linear() {
+            if pi.mcp.namespace_of(h.servers[i].config.name) != s.name { continue }
+            server = true
+            searched = searched_only(h.servers[i].config)
+        }
+        if searched || (!server && !named.contains(s.name)) { continue }
+        // Not marked as connecting: a server connects at the first script, and the prompt must not change then.
+        cat.spaces.push(pi.discovery.Space { name: s.name.clone(), about: s.about.clone(), instructions: s.instructions.clone() })
+    }
+    pi.discovery.section(cat, h.inline_budget, inline)
 }

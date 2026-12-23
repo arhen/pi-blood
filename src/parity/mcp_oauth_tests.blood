@@ -1,0 +1,326 @@
+namespace pi.parity.mcp_oauth
+
+// `mcp/test/oauth.test.ts`, `mcp/test/loopback.test.ts` and `coding-agent/test/mcp-oauth-*.test.ts`.
+
+fn none() -> pi.oauth.Challenge { pi.oauth.Challenge {} }
+
+const BACK: str = "http://127.0.0.1:1/callback";
+
+/// What the server's tools are, or why it did not connect.
+fn connect(a: pi.parity.mcp_auth.Auth) -> str needs { pi.World, std.tasks.Tasks } {
+    let c = pi.mcp.Config { name: "test", url: "${a.origin}/mcp", timeout_ms: 5000 }
+    let s = pi.mcp.Server.new(c, ".", a.dir)
+    let why = pi.parity.mcp_fake.connect(mut s)
+    let out = if why.is_empty() { pi.parity.mcp_fake.tool_names(mut s) } else { why }
+    s.close()
+    out
+}
+
+test "discovers, registers, authorizes with PKCE, and refreshes on 401" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.oauth.client_of(a.dir, pi.mcp.Config { name: "test", url: "${a.origin}/mcp" })
+        cl.scope = "org:read"
+        assert connect(a).starts_with("MCP HTTP request failed with status 401")
+        let pending = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        assert pi.parity.mcp_auth.param(pending.url, "scope") == "org:read" && pi.parity.mcp_auth.param(pending.url, "resource") == "${a.origin}/mcp"
+        assert connect(a) == "issues"
+        // Neither token response names a scope, so the grant has the requested scope.
+        pi.parity.mcp_auth.control(a, "expire")
+        assert connect(a) == "issues"
+        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-3" && pi.parity.mcp_auth.token_of(cl, "scope") == "org:read"
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code refresh_token"
+    }
+}
+
+test "asks for authorization instead of refreshing when the server needs more scope" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, pi.oauth.Challenge { scope: "repo read:org" })
+        let wants = pi.oauth.challenge_of("Bearer error=\"insufficient_scope\", scope=\"repo admin\"")
+        assert pi.parity.mcp_auth.refresh(cl, "access-1", wants) == "required"
+        // The challenge may list only the missing scopes; the new grant keeps the old ones too.
+        let pending = pi.parity.mcp_auth.begin(cl, BACK, wants)
+        assert pi.parity.mcp_auth.param(pending.url, "scope") == "repo read:org admin"
+        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-1"
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code"
+    }
+}
+
+test "binds persisted credentials to the exact MCP server URL" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = pi.oauth.load(d, "test", "https://one.example/mcp")
+        s.tokens = r#"{"access_token":"secret","token_type":"Bearer"}"#
+        assert pi.oauth.save(d, "test", s) == ""
+        assert pi.oauth.stored_token(d, "test", "https://one.example/mcp") == "secret"
+        assert pi.oauth.stored_token(d, "test", "https://two.example/mcp") == ""
+        assert pi.oauth.load(d, "test", "https://two.example/mcp").tokens == ""
+    }
+}
+
+fn refused(body: str, message: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let (child, a) = pi.parity.mcp_auth.serve(body)?
+    defer std.sys.IoChild.abort(move child)
+    let r = pi.parity.mcp_auth.begin(pi.parity.mcp_auth.client(a), BACK, none())
+    assert r.url.starts_with("error: ") && r.url.contains(message)
+}
+
+test "rejects authorization metadata whose issuer does not match discovery" {
+    provide { pi.World } { refused("\"issuer\":\"https://attacker.example\"", "OAuth issuer mismatch")? }
+}
+
+test "rejects non-HTTP authorization endpoints, which the platform URL handler would launch" {
+    provide { pi.World } {
+        for endpoint in ["file:///etc/passwd", "javascript:alert(1)", "vscode://open"] {
+            refused("\"authorize\":\"$endpoint\"", "Invalid authorization endpoint")?
+        }
+    }
+}
+
+test "uses a configured authorization server metadata document as is" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        // Its issuer is not where it was found, which discovery would refuse.
+        cl.metadata_url = "${a.origin}/tenant/metadata"
+        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-1"
+        assert pi.parity.mcp_auth.stored(cl).discovery == ""
+    }
+}
+
+test "exchanges a code only when its iss parameter names the authorization server" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        let pending = pi.parity.mcp_auth.begin(cl, BACK, none())
+        let location = pi.parity.mcp_auth.browse(pending.url)
+        let issuer = pi.parity.mcp_auth.param(location, "iss")
+        let wrong = std.text.replace(location, "iss=", "iss=x")
+        assert pi.parity.mcp_auth.finish(cl, BACK, pending, wrong).contains("OAuth issuer mismatch")
+        let missing = location[0..location.find("&iss=") ?? location.len()].clone()
+        assert pi.parity.mcp_auth.finish(cl, BACK, pending, missing).contains("received none")
+        assert pi.parity.mcp_auth.seen(a, "token").len() == 0 && issuer == a.origin
+        assert pi.parity.mcp_auth.finish(cl, BACK, pending, location) == ""
+    }
+}
+
+// ---- the loopback callback ----
+
+fn back(path: str, state: str) -> str { "http://127.0.0.1:1$path?code=c&state=$state" }
+
+test "reads the code, state, and issuer" {
+    let r = try pi.oauth.response_from_url("http://127.0.0.1:1/callback?code=c&state=s&iss=https%3A%2F%2Fas.example", BACK, "s")
+    match r {
+        .Ok(x) => assert x.code == "c" && x.state == "s" && x.iss == "https://as.example",
+        .Err(_) => assert false,
+    }
+}
+
+fn why(input: str) -> str {
+    let r = try pi.oauth.response_from_url(input, BACK, "s")
+    match r { .Ok(_) => "", .Err(e) => e.text.clone() }
+}
+
+test "rejects another state, another redirect path, and errors" {
+    assert why(back("/callback", "other")).contains("different sign-in")
+    assert why(back("/elsewhere", "s")).contains("does not match this sign-in's redirect URI")
+    assert why("http://127.0.0.1:1/callback?error=access_denied&error_description=No&state=s") == "No"
+    assert why("nonsense").contains("Expected the full redirect URL")
+    assert why("http://127.0.0.1:1/callback?state=s").contains("does not contain an authorization code")
+}
+
+// ---- credentials ----
+
+fn put(d: str, name: str, token: str) needs { pi.World, std.tasks.Tasks } {
+    let s = pi.oauth.load(d, name, SERVER)
+    s.tokens = "{\"access_token\":\"$token\",\"token_type\":\"Bearer\"}"
+    let _ = pi.oauth.save(d, name, s)
+}
+
+const SERVER: str = "https://mcp.example.com/mcp";
+
+fn keys(d: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(pi.oauth.file_of(d)) ?? "{}") ?? std.json.Value.Null
+    let out: Vec<str> = []
+    if v is .Object { keys: names, .. } { for i in 0..names.len() { out.push(names[i].clone()) } }
+    std.text.join(out, " ")
+}
+
+fn legacy(d: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = try std.sys.Fs.write(pi.oauth.file_of(d), std.bytes.of_str("{\"$SERVER\":{\"serverUrl\":\"$SERVER\",\"tokens\":{\"access_token\":\"legacy-token\",\"token_type\":\"Bearer\"}}}"))
+}
+
+test "keeps separate credentials for servers sharing a SERVER_URL" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        put(d, "work", "work-token")
+        put(d, "personal", "personal-token")
+        assert pi.oauth.stored_token(d, "work", SERVER) == "work-token" && pi.oauth.stored_token(d, "personal", SERVER) == "personal-token"
+        assert pi.oauth.remove(d, "work", SERVER)
+        assert pi.oauth.load(d, "work", SERVER).tokens == ""
+        assert pi.oauth.stored_token(d, "personal", SERVER) == "personal-token"
+    }
+}
+
+test "moves credentials stored by SERVER_URL to the first server that loads them" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        legacy(d)
+        // Reading tokens does not take the legacy state over.
+        assert pi.oauth.stored_token(d, "work", SERVER) == "legacy-token" && keys(d) == SERVER
+        assert pi.oauth.load(d, "my_work", SERVER).tokens.contains("legacy-token")
+        // Names differing only in `-` and `_` are the same server.
+        assert pi.oauth.stored_token(d, "my-work", SERVER) == "legacy-token"
+        assert pi.oauth.load(d, "personal", SERVER).tokens == ""
+        assert keys(d) == "mcp__my_work|$SERVER"
+    }
+}
+
+test "signs out of credentials stored by SERVER_URL" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        legacy(d)
+        assert pi.oauth.remove(d, "work", SERVER)
+        assert keys(d) == ""
+        assert !pi.oauth.remove(d, "work", SERVER)
+    }
+}
+
+test "rejects an authorization response from another issuer" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"wrongIss\":\"https://attacker.example\"")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        let pending = pi.parity.mcp_auth.begin(cl, BACK, none())
+        assert pi.parity.mcp_auth.finish(cl, BACK, pending, pi.parity.mcp_auth.browse(pending.url)).contains("OAuth issuer mismatch")
+        assert pi.parity.mcp_auth.seen(a, "token").len() == 0
+    }
+}
+
+test "keeps the granted scope when the server asks for more" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, pi.oauth.Challenge { scope: "issues:read" })
+        // The token response names no scope, so the grant has the requested one.
+        assert pi.parity.mcp_auth.token_of(cl, "scope") == "issues:read"
+        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, pi.oauth.Challenge { error: "insufficient_scope", scope: "issues:write" })
+        assert pi.parity.mcp_auth.each(a, "authorization", "scope") == "issues:read issues:read issues:write"
+        assert pi.parity.mcp_auth.token_of(cl, "scope") == "issues:read issues:write"
+    }
+}
+
+test "uses the configured authorization server metadata URL" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        cl.metadata_url = "${a.origin}/missing"
+        assert pi.parity.mcp_auth.begin(cl, BACK, none()).url.contains("HTTP 404 loading authorization server metadata")
+    }
+}
+
+/// A client that signs in with pi's documents when `registration` allows it.
+fn pi_client(a: pi.parity.mcp_auth.Auth, registration: str) -> pi.oauth.Client {
+    let c = pi.parity.mcp_auth.client(a)
+    c.documents = pi.oauth.Documents { base: "https://pi.dev/oauth" }
+    c.registration = registration.clone()
+    c
+}
+
+test "registers dynamically with dcr, even when the server supports documents" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let _ = pi.parity.mcp_auth.sign_in(pi_client(a, "dcr"), BACK, none())
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 1
+        assert pi.parity.mcp_auth.each(a, "authorization", "client_id") == "client-1"
+    }
+}
+
+test "registers dynamically by default when the server does not support documents" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.oauth.client_of(a.dir, pi.mcp.Config { name: "test", url: "${a.origin}/mcp" })
+        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 1
+        assert pi.parity.mcp_auth.each(a, "authorization", "client_id") == "client-1"
+    }
+}
+
+test "registers dynamically by default with a client name" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.oauth.client_of(a.dir, pi.mcp.Config { name: "test", url: "${a.origin}/mcp", client_name: "Claude Code" })
+        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        assert pi.parity.mcp_auth.each(a, "registration", "client_name") == "Claude Code"
+    }
+}
+
+test "keeps a registered client by default" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi_client(a, "dcr")
+        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        cl.registration = ""
+        // The registered client's tokens are refreshed instead of signing in with the document.
+        assert pi.parity.mcp_auth.begin(cl, BACK, none()).url == ""
+        assert pi.parity.mcp_auth.seen(a, "authorization").len() == 1
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code refresh_token"
+        assert pi.parity.mcp_auth.each(a, "token", "client_id") == "client-1 client-1"
+        assert pi.parity.mcp_auth.client_id_of(cl) == "client-1"
+    }
+}
+
+test "uses a document and callback path specific to the MCP server without the iss parameter" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi_client(a, "cimd")
+        let pending = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        // Computed like Codex: the first 9 bytes of the SHA-256 of the MCP server URL.
+        let hash = std.crypto.sha256(cl.url)
+        let nine: Vec<u8> = []
+        for i in 0..9 { nine.push(hash[i]) }
+        let id = std.enc.base64_str(nine, std.enc.Base64.UrlNoPad)
+        assert pi.parity.mcp_auth.param(pending.url, "client_id") == "https://pi.dev/oauth/$id/client.json"
+        assert pending.redirect == "$BACK/$id"
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 0
+        assert pi.parity.mcp_auth.each(a, "token", "redirect_uri") == "$BACK/$id"
+    }
+}
+
+test "replaces a registered client when switching to the document" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi_client(a, "dcr")
+        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        assert pi.parity.mcp_auth.client_id_of(cl) == "client-1"
+        cl.registration = "cimd"
+        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        // The registered client's tokens are not refreshed with another client.
+        assert pi.parity.mcp_auth.each(a, "authorization", "client_id") == "client-1 https://pi.dev/oauth/client.json"
+        assert pi.parity.mcp_auth.stored(cl).client == ""
+    }
+}
+
+test "fails instead of registering when the server does not support documents" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        assert pi.parity.mcp_auth.begin(pi_client(a, "cimd"), BACK, none()).url.contains("does not support Client ID Metadata Documents")
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 0
+    }
+}
