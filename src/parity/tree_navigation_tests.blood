@@ -1,0 +1,128 @@
+namespace pi.parity.tree_navigation
+
+// The regressions for #12576 and #11451: going back in the session tree.
+
+const REQUEST: str = "migrate the parser to streaming, keep the public API";
+
+const PREPARED: str = r#"export default function (pi) {
+    pi.on("session_before_tree", (event) => pi.notify("prepared " + JSON.stringify(event.preparation)));
+}"#;
+
+fn user(id: str, parent: str, text: str) -> str { pi.parity.session_kit.user(id, parent, text) }
+fn answer(id: str, parent: str, text: str) -> str { pi.parity.session_kit.answer(id, parent, text) }
+
+/// Goes to `target` from the last of `lines`, asking for a summary.
+fn went(lines: Vec<str>, target: str) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.text("branch summary text")], prompts: [], session: pi.parity.session_kit.file(lines), go: target.clone(), summarize: true, extension: PREPARED })?
+}
+
+struct Prepared { ids: Vec<str>, common: str }
+
+fn prepared(r: pi.parity.loop_kit.Ran) -> Prepared {
+    for line in r.events {
+        let text = pi.tool.text_at(std.json.Value.parse(line) ?? std.json.Value.Null, "text")
+        if !text.starts_with("prepared ") { continue }
+        let v = std.json.Value.parse(text[9..].clone()) ?? std.json.Value.Null
+        let ids: Vec<str> = []
+        if v.get_view("entriesToSummarize") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(e) { ids.push(pi.tool.text_at(e, "id")) } } }
+        return Prepared { ids, common: pi.tool.text_at(v, "commonAncestorId") }
+    }
+    Prepared { ids: [], common: "" }
+}
+
+fn summary_parent(r: pi.parity.loop_kit.Ran) -> str {
+    for raw in r.entries {
+        let v = std.json.Value.parse(raw) ?? continue
+        if pi.tool.text_at(v, "type") == "branch_summary" { return pi.tool.raw_at(v, "parentId") }
+    }
+    ""
+}
+
+fn asked() -> Vec<str> { [user("u1", "", "hello"), answer("a1", "u1", "hi"), user("u2", "a1", REQUEST), answer("a2", "u2", "Done.")] }
+
+test "includes the selected user message, which leaves the context" {
+    provide { pi.World } {
+        let r = went(asked(), "u2")?
+        assert r.moved.editor == REQUEST
+        assert prepared(r.clone()).ids.contains("u2")
+        assert r.requests.len() == 1 && r.requests[0].contains(REQUEST)
+    }
+}
+
+test "includes the selected first user message when navigating to the root" {
+    provide { pi.World } {
+        let r = went([user("u1", "", REQUEST), answer("a1", "u1", "Done.")], "u1")?
+        assert summary_parent(r.clone()) == "null"
+        assert r.requests.len() == 1 && r.requests[0].contains(REQUEST)
+    }
+}
+
+test "includes a selected custom message, which leaves the context" {
+    provide { pi.World } {
+        let note = pi.parity.session_kit.line("custom_message", "c1", "a1", "\"customType\":\"note\",\"content\":${pi.tool.quoted(REQUEST)},\"display\":true")
+        let r = went([user("u1", "", "hello"), answer("a1", "u1", "hi"), note, answer("a2", "c1", "Done.")], "c1")?
+        assert r.moved.editor == REQUEST
+        assert r.requests.len() == 1 && r.requests[0].contains(REQUEST)
+    }
+}
+
+test "moves a user message at the leaf back to the editor and summarizes it" {
+    provide { pi.World } {
+        let r = went([user("u1", "", "hello"), answer("a1", "u1", "hi"), user("u2", "a1", REQUEST)], "u2")?
+        assert r.moved.editor == REQUEST
+        assert summary_parent(r.clone()) == "\"a1\""
+        assert r.requests.len() == 1 && r.requests[0].contains(REQUEST)
+    }
+}
+
+test "keeps selecting an assistant message at the leaf a no-op" {
+    provide { pi.World } {
+        let r = went([user("u1", "", "hello"), answer("a1", "u1", "hi")], "a1")?
+        assert !r.moved.cancelled && r.moved.error == "" && r.moved.summary == ""
+        assert r.leaf == "a1" && r.requests.len() == 0
+    }
+}
+
+test "summarizes only the abandoned branch when the target is on a sibling branch" {
+    provide { pi.World } {
+        // b - c - d is where the user is; e - f hangs beside it.
+        let lines: Vec<str> = [user("a", "", "hello"), answer("b", "a", "hi"), user("e", "b", "other prompt"), answer("f", "e", "other reply"), user("c", "b", REQUEST), answer("d", "c", "Done.")]
+        for target in ["e", "f"] {
+            let p = prepared(went(lines.clone(), target)?)
+            assert p.common == "b" && p.ids == ["c", "d"]
+        }
+    }
+}
+
+test "still summarizes only the entries after a selected assistant message" {
+    provide { pi.World } {
+        let r = went([user("u1", "", "hello"), answer("a1", "u1", "kept reply"), user("u2", "a1", REQUEST), answer("a2", "u2", "Done.")], "a1")?
+        assert r.requests.len() == 1 && r.requests[0].contains(REQUEST) && !r.requests[0].contains("kept reply")
+    }
+}
+
+fn levels(r: pi.parity.loop_kit.Ran) -> Vec<str> needs { pi.Crew } {
+    let s = pi.session.Session.parse(pi.parity.session_kit.file(r.entries.clone())) ?? return []
+    let out: Vec<str> = []
+    for i in s.branch() {
+        let v = std.json.Value.parse(s.entries[i].raw) ?? continue
+        if pi.tool.text_at(v, "type") == "thinking_level_change" { out.push(pi.tool.text_at(v, "thinkingLevel")) }
+    }
+    out
+}
+
+test "records the live thinking level on the new branch before the next prompt" {
+    provide { pi.World } {
+        // "one" was asked at high; the branch that was left went on to low.
+        let lines: Vec<str> = [pi.parity.session_kit.thinking("t1", "", "high"), user("u1", "t1", "one"), answer("a1", "u1", "one"), pi.parity.session_kit.thinking("t2", "a1", "low"), user("u2", "t2", "two"), answer("a2", "u2", "two")]
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.text("three")], prompts: ["three"], session: pi.parity.session_kit.file(lines), leaf: "a1", thinking: "low" })?
+        assert levels(r) == ["high", "low"]
+    }
+}
+
+test "does not record a level that only differs from the branch by clamping" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.text("one")], prompts: ["one"], session: pi.parity.session_kit.file([pi.parity.session_kit.thinking("t1", "", "xhigh")]), thinking: "high" })?
+        assert levels(r) == ["xhigh"]
+    }
+}

@@ -296,10 +296,10 @@ pub fn Host.command_shell(h: Host) -> pi.tools.Shell needs { std.sys.Env } {
 }
 
 /// Runs a command the user asked for, as text for the screen and the session.
-pub fn Host.run_shell(h: Host, command: str, timeout_s: u64, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew, std.sys.Env } {
+pub fn Host.run_shell(h: Host, command: str, timeout_s: u64, stop: std.tasks.CancelSource, each: |str| -> ()) -> pi.tool.Outcome needs { pi.Crew, std.sys.Env } {
     let shell = h.command_shell()
     shell.clean = true
-    pi.tools.bash(command, h.cwd, timeout_s, 0, stop, shell)
+    pi.tools.bash_streamed(command, h.cwd, timeout_s, 0, stop, shell, { (_: str, _: str) -> () => () }, { (d: str) -> () => each(d) })
 }
 
 /// Connects every enabled server that is not connected yet, side by side.
@@ -605,6 +605,8 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
     let jobs: Vec<pi.builtin.Job> = []
     let waits: Vec<(u64, u64, u64)> = []
     let late: Vec<(u64, pi.tool.Def, str)> = []
+    // The calls that got as far as running: only their results go to the `tool_result` handlers.
+    let ran: Vec<u64> = []
     for i in 0..calls.len() {
         out.push(pi.tool.bad("Tool did not run"))
         let c = calls[i]
@@ -654,14 +656,13 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
                 let sent = try h.servers[k].send_until("tools/call", pi.mcp.call_params(d.remote, args), h.stop.token())
                 match sent {
                     .Ok(id) => waits.push((i, k, id)),
-                    .Err(e) => { out[i] = pi.tool.bad("MCP server ${d.server}: ${e.text}"); h.dropped(k, e) },
+                    .Err(e) => { ran.push(i); out[i] = pi.tool.bad("MCP server ${d.server}: ${e.text}"); h.dropped(k, e) },
                 }
             }
             .Meta | .Extension => late.push((i, d.clone(), args)),
         }
     }
-    let unstarted = h.stop.is_cancelled() && (!nested || h.ext.hears("tool_call"))
-    if unstarted {
+    if h.stop.is_cancelled() && (!nested || h.ext.hears("tool_call")) {
         for job in jobs { out[job.at] = pi.tool.bad("Operation aborted") }
         for (i, _, _) in late { out[i] = pi.tool.bad("Operation aborted") }
         for i in 0..calls.len() { if out[i].text == "Tool did not run" { out[i] = pi.tool.bad("Operation aborted") } }
@@ -679,8 +680,9 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
             h.live[0].emit("$head,\"partialResult\":{\"content\":[$content]$more}}")
         }))
     } else { done = pi.builtin.run_all(jobs, h.stop) }
-    for i in 0..jobs.len() { out[jobs[i].at] = done[i].clone() }
+    for i in 0..jobs.len() { ran.push(jobs[i].at); out[jobs[i].at] = done[i].clone() }
     for (i, k, id) in waits {
+        ran.push(i)
         let server = h.servers[k].config.name.clone()
         let reply = try { pi.mcp.call_result(h.servers[k].wait_unless(id, h.stop)?)? }
         match reply {
@@ -694,6 +696,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         let caller = std.mem.replace(mut h.caller, calls[i].id.clone())
         let made = std.mem.replace(mut h.made, 0)
         if h.stop.is_cancelled() && !nested { out[i] = pi.tool.bad("Operation aborted"); h.caller = caller; h.made = made; continue }
+        ran.push(i)
         out[i] = if d.runner == pi.tool.Runner.Extension { h.call_extension(d.name, args) } else { h.meta(d.name, args) }
         h.caller = caller
         h.made = made
@@ -707,8 +710,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
     }
     if h.ext.hears("tool_result") {
         for i in 0..calls.len() {
-            // A call that never started has no result for a handler to see.
-            if unstarted && out[i].text == "Operation aborted" { continue }
+            if !ran.contains(i) { continue }
             out[i] = h.tool_result(calls[i].clone(), out[i].clone())
         }
     }
