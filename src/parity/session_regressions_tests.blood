@@ -1,0 +1,199 @@
+namespace pi.parity.session_regressions
+
+// The files of `coding-agent/test/suite/regressions` and `interactive-mode-tree-navigation.test.ts`.
+
+const BUSY: str = "Wait for the current response to finish before navigating the session tree.";
+
+fn user(id: str, parent: str, text: str) -> str { pi.parity.session_kit.user(id, parent, text) }
+fn answer(id: str, parent: str, text: str) -> str { pi.parity.session_kit.answer(id, parent, text) }
+fn file(lines: Vec<str>) -> str { pi.parity.session_kit.file(lines) }
+fn said(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn history() -> str { file([user("u1", "", "first prompt"), answer("a1", "u1", "first reply"), user("u2", "a1", "second prompt"), answer("a2", "u2", "second reply")]) }
+
+/// Keeps the context of `/hold` and goes to `target` with it when `event` fires.
+fn holds(event: str, target: str) -> str {
+    r#"export default function (pi) {
+    let held;
+    pi.registerCommand("hold", { handler: async (_args, ctx) => { held = ctx; } });
+    pi.on("EVENT", async () => { if (held) await held.navigateTree("TARGET"); });
+}"#.replace("EVENT", event).replace("TARGET", target)
+}
+
+fn texts(messages: Vec<pi.message.Message>) -> (Vec<str>, Vec<str>) {
+    let users: Vec<str> = []
+    let replies: Vec<str> = []
+    for m in messages {
+        match m {
+            .User { text, .. } => users.push(text.clone()),
+            .Assistant { reply } => replies.push(reply.text()),
+            _ => {}
+        }
+    }
+    (users, replies)
+}
+
+fn refused(r: pi.parity.loop_kit.Ran) -> bool { r.events.any({ e => e.contains(BUSY) }) }
+
+test "rejects navigation without changing the active leaf" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [said("response")], prompts: ["/hold", "second"], scripted: true, session: file([user("u1", "", "first")]), extension: holds("turn_start", "u1") })?
+        assert refused(r.clone())
+        let (users, replies) = texts(r.messages)
+        assert users == ["first", "second"] && replies == ["response"]
+    }
+}
+
+test "rejects navigation during an awaited input or before_agent_start hook" {
+    provide { pi.World } {
+        for hook in ["input", "before_agent_start"] {
+            let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [said("response to racing prompt")], prompts: ["/hold", "racing prompt"], scripted: true, session: history(), extension: holds(hook, "a1"), go: "a1" })?
+            assert refused(r.clone())
+            // Once the run is over the same navigation goes through.
+            assert !r.moved.cancelled && r.moved.error == "" && r.leaf == "a1"
+            assert r.entries.any({ e => e.contains("racing prompt") }) && r.entries.any({ e => e.contains("response to racing prompt") })
+        }
+    }
+}
+
+test "allows navigation after a prompt is handled during preflight" {
+    provide { pi.World } {
+        let handles = r#"export default function (pi) { pi.on("input", async () => ({ action: "handled" })); }"#
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { prompts: ["not sent to the model"], session: history(), extension: handles, go: "a1" })?
+        assert r.requests.len() == 0 && !r.moved.cancelled && r.moved.error == "" && r.leaf == "a1"
+    }
+}
+
+test "allows navigation from an extension command or agent_settled" {
+    provide { pi.World } {
+        let rewinds = r#"export default function (pi) { pi.registerCommand("rewind", { handler: async (_args, ctx) => { await ctx.navigateTree("a1"); } }); }"#
+        let command = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { prompts: ["/rewind"], scripted: true, session: history(), extension: rewinds })?
+        assert command.leaf == "a1" && !refused(command.clone())
+        let settled = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [said("done")], prompts: ["/hold", "finish then rewind"], scripted: true, session: history(), extension: holds("agent_settled", "a1") })?
+        assert settled.leaf == "a1" && !refused(settled.clone())
+    }
+}
+
+test "allows a prompt from session_tree after the selected context is installed" {
+    provide { pi.World } {
+        let continues = r#"export default function (pi) { pi.on("session_tree", async () => { pi.sendUserMessage("continue on the selected branch"); }); }"#
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [said("continued")], prompts: [], session: history(), extension: continues, go: "a1" })?
+        let (users, replies) = texts(r.messages)
+        assert users == ["first prompt", "continue on the selected branch"]
+        assert replies.len() == 2 && replies[1] == "continued"
+        assert r.requests.len() == 1 && !r.requests[0].contains("second prompt")
+    }
+}
+
+test "clears branch summary state when session_before_tree cancels navigation" {
+    provide { pi.World } {
+        let cancels = r#"export default function (pi) { pi.on("session_before_tree", () => ({ cancel: true })); }"#
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { prompts: [], session: file([user("u1", "", "first"), answer("a1", "u1", "reply"), user("u2", "a1", "second")]), extension: cancels, go: "u1" })?
+        assert r.moved.cancelled && !r.moved.aborted && r.leaf == "u2"
+        assert pi.parity.loop_kit.of(r.clone(), "compaction_start").len() == 0
+    }
+}
+
+test "summarizes tree branches when request auth has no API key" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [said("branch summary text")], prompts: [], keyless: true, summarize: true, go: "u1",
+            session: file([user("u1", "", "first branch"), answer("a1", "u1", "first reply"), user("u2", "a1", "abandoned branch work"), answer("a2", "u2", "abandoned reply")]) })?
+        assert !r.moved.cancelled && r.moved.error == "" && r.requests.len() == 1
+        let made = r.entries[r.entries.len() - 1].clone()
+        assert made.contains("\"branch_summary\"") && made.contains("branch summary text") && made.contains("\"usage\"")
+    }
+}
+
+const RECORDS: str = r#"export default function (pi) {
+    const record = (event) => pi.notify(event.type + " " + event.reason + " " + event.willRetry);
+    pi.on("session_before_compact", (event) => {
+        record(event);
+        return { compaction: { summary: "summary from extension", firstKeptEntryId: event.preparation.firstKeptEntryId } };
+    });
+    pi.on("session_compact", record);
+}"#;
+
+fn recorded(manual: bool, auto: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [said("one"), said("two")], prompts: ["first", "second"], settings: "{\"compaction\":{\"keepRecentTokens\":1}}", extension: RECORDS, compact: manual, auto: auto.clone() })?
+    let out: Vec<str> = []
+    for v in pi.parity.loop_kit.of(r, "extension_notice") { out.push(pi.tool.text_at(v, "text")) }
+    out
+}
+
+test "reports manual reason for compact()" {
+    provide { pi.World } {
+        assert recorded(true, "")? == ["session_before_compact manual false", "session_compact manual false"]
+    }
+}
+
+test "reports threshold reason for auto-compaction" {
+    provide { pi.World } {
+        assert recorded(false, "threshold")? == ["session_before_compact threshold false", "session_compact threshold false"]
+    }
+}
+
+test "reports overflow reason and willRetry for overflow recovery" {
+    provide { pi.World } {
+        assert recorded(false, "overflow")? == ["session_before_compact overflow true", "session_compact overflow true"]
+    }
+}
+
+test "preserves compaction context when a fork removes the boundary label" {
+    provide { pi.World } {
+        let labelled = pi.parity.session_kit.line("label", "l1", "u1", "\"targetId\":\"u1\",\"label\":\"checkpoint\"")
+        let s = pi.parity.session_kit.of([user("u1", "", "old"), labelled, user("u2", "l1", "kept"), pi.parity.session_kit.compaction("c1", "u2", "summary", "l1"), user("u3", "c1", "after")])
+        let forked = s.branched("u3", "") ?? pi.parity.session_kit.of([])
+        let i = forked.at("c1") ?? 0
+        assert pi.tool.text_at(forked.value(i), "firstKeptEntryId") == "u2"
+        let (users, _) = texts(forked.context().messages)
+        assert users.len() == 3 && users[0].contains("summary") && users[1] == "kept" && users[2] == "after"
+    }
+}
+
+test "preserves global provider settings not overridden by the project" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/project/.pi-blood")?
+        std.sys.Fs.write_atomic("$dir/settings.json", "{\"retry\":{\"provider\":{\"timeoutMs\":30000,\"maxRetryDelayMs\":45000}}}")?
+        std.sys.Fs.write_atomic("$dir/project/.pi-blood/settings.json", "{\"retry\":{\"provider\":{\"maxRetries\":2}}}")?
+        let set = pi.settings.Settings.open(dir, "$dir/project", true)
+        assert set.provider_retry() == (2, 45000)
+        assert set.value(["retry", "provider", "timeoutMs"]).as_u64() == .Some(30000)
+    }
+}
+
+const QUEUES: str = r#"export default function (pi) {
+    pi.registerCommand("testcmd", { handler: async () => { pi.notify("command ran"); } });
+    pi.registerTool({ name: "wait", label: "Wait", description: "Wait", parameters: { type: "object", properties: {} },
+        execute: async () => {
+            pi.sendUserMessage("/testcmd queued", { deliverAs: "followUp" });
+            return { content: [{ type: "text", text: "released" }] };
+        } });
+}"#;
+
+test "treats extension-origin queued slash-command follow-ups as raw user text instead of dispatching the command" {
+    provide { pi.World } {
+        let calls = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("t1", "wait", "{}")] })
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [calls, said("first turn complete"), said("queued follow-up handled by model")], prompts: ["start"], extension: QUEUES })?
+        assert pi.parity.loop_kit.of(r.clone(), "extension_notice").len() == 0
+        let (users, replies) = texts(r.messages)
+        assert users == ["start", "/testcmd queued"] && replies.contains("queued follow-up handled by model")
+    }
+}
+
+test "navigates when the selected leaf is a user message" {
+    provide { pi.World } {
+        let lines: Vec<str> = [user("u1", "", "first"), answer("a1", "u1", "reply"), user("u2", "a1", "retry me")]
+        assert !pi.branch.stays(pi.parity.session_kit.of(lines.clone()), "u2")
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { prompts: [], session: file(lines), go: "u2" })?
+        assert r.moved.editor == "retry me" && r.leaf == "a1"
+    }
+}
+
+test "keeps selecting an assistant message at the leaf a no-op" {
+    provide { pi.World } {
+        assert pi.branch.stays(pi.parity.session_kit.of([user("u1", "", "first"), answer("a1", "u1", "reply")]), "a1")
+    }
+}
