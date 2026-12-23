@@ -19476,6 +19476,8 @@ JSValue JS_ThrowOutOfMemory(JSContext *ctx)
     if (!rt->in_out_of_memory) {
         rt->in_out_of_memory = true;
         JS_ThrowInternalError(ctx, "out of memory");
+        /* pi-blood: a script may catch this, as upstream's sandbox lets it. */
+        js_set_uncatchable_error(rt->current_exception, false);
         rt->in_out_of_memory = false;
     }
     return JS_EXCEPTION;
