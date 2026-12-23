@@ -29,7 +29,7 @@ land() { # lanes; sets $in to those merged
 	for l in "$@"; do
 		local prev; prev=$(git rev-parse HEAD)
 		local out tries=0
-		until out=$(git merge -q --no-ff -m "Land $l" "$(cat $q/$l.now)" 2>&1); do
+		until out=$($root/parity/commit.sh merge -q --no-ff -m "Land $l" "$(cat $q/$l.now)" 2>&1); do
 			local files; files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
 			git merge --abort 2>/dev/null; git reset -q --hard "$prev"
 			if [ -n "$files" ]; then echo "conflict with main or a lane that lands now, in: $files. Run land.sh again." >$q/$l.result; continue 2; fi
@@ -46,7 +46,7 @@ land() { # lanes; sets $in to those merged
 	if ! git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" 2>/dev/null; then
 		# main moved during the run. When that touched only the porting tools, the tests still hold.
 		git diff --quiet HEAD...main -- . ':!parity/*.sh' ':!parity/bin' ':!parity/GUIDE.md' ':!parity/ledger.mjs' ':!bench' || return 2
-		git merge -q --no-ff -m "Merge main" main && node parity/ledger.mjs check >/dev/null && git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" || return 2
+		$root/parity/commit.sh merge -q --no-ff -m "Merge main" main && node parity/ledger.mjs check >/dev/null && git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" || return 2
 	fi
 	cp pi "$root/pi"
 	for l in "${in[@]}"; do echo "landed in $(git log -1 --format=%h)" >$q/$l.result; done
