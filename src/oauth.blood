@@ -821,14 +821,15 @@ fn page(status: str, text: str) -> str {
     "HTTP/1.1 $status\r\ncontent-type: text/html; charset=utf-8\r\ncache-control: no-store\r\nconnection: close\r\n\r\n<!doctype html><title>pi-blood</title><p>$text"
 }
 
-/// Waits for the browser to come back on `path`; returns the request target, which carries the code
-/// or the provider's error.
-fn callback(listener: std.os.Fd, path: str, state: str, wait_s: u64, stop: std.tasks.CancelSource) -> str needs { pi.World, std.tasks.Tasks } fails { Refused } {
+/// The browser at the redirect address, still waiting for its page.
+struct Arrival { target: str, fd: std.os.Fd }
+
+/// Waits for the browser to come back on `path` with the code or the provider's error, in the request target.
+fn arrived(listener: std.os.Fd, path: str, state: str, wait_s: u64, stop: std.tasks.CancelSource) -> Arrival needs { pi.World, std.tasks.Tasks } fails { Refused } {
     let deadline = std.sys.Clock.now() + wait_s * 1000000000
     while std.sys.Clock.now() < deadline && !stop.is_cancelled() {
         let got = try std.sys.Net.accept_nonblocking(listener)
         let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(50)); continue }
-        defer std.sys.Net.close_quiet(move fd)
         let _ = try std.sys.Net.set_nonblocking(fd, true)
         let b = std.bytes.Bytes.new()
         let patience = std.sys.Clock.now() + 2000000000
@@ -839,24 +840,39 @@ fn callback(listener: std.os.Fd, path: str, state: str, wait_s: u64, stop: std.t
         let target = if words.len() < 2 { "" } else { words[1].clone() }
         let cut = target.find("?") ?? target.len()
         let asked = target[0..cut].clone()
-        if words.len() < 2 || !target.starts_with("/") { let _ = try std.sys.Net.send(fd, page("400 Bad Request", "Bad request")); continue }
-        // A mixed-up server may answer on the shared path of a server-specific sign-in.
-        if asked != path && asked != CALLBACK_PATH { let _ = try std.sys.Net.send(fd, page("404 Not Found", "Not found")); continue }
-        if query(target, "state") != state { let _ = try std.sys.Net.send(fd, page("400 Bad Request", "Invalid or expired OAuth state")); continue }
-        if asked != path {
-            let _ = try std.sys.Net.send(fd, page("400 Bad Request", "Unexpected redirect URI"))
-            fail refuse("The authorization response arrived on another redirect URI")
-        }
-        if !query(target, "error").is_empty() {
-            let _ = try std.sys.Net.send(fd, page("200 OK", "Authorization failed. You may close this window."))
-        } else if query(target, "code").is_empty() {
-            let _ = try std.sys.Net.send(fd, page("400 Bad Request", "Missing authorization code"))
-        } else {
-            let _ = try std.sys.Net.send(fd, page("200 OK", "Signed in. You may now close this page."))
-        }
-        return target
+        let stray = if words.len() < 2 || !target.starts_with("/") { page("400 Bad Request", "Bad request") }
+            else if words[0] != "GET" { page("404 Not Found", "Not found") }
+            // A mixed-up server may answer on the shared path of a server-specific sign-in.
+            else if asked != path && asked != CALLBACK_PATH { page("404 Not Found", "Not found") }
+            else if query(target, "state") != state { page("400 Bad Request", "Invalid or expired OAuth state") }
+            else if asked != path { page("400 Bad Request", "Unexpected redirect URI") }
+            else if query(target, "error").is_empty() && query(target, "code").is_empty() { page("400 Bad Request", "Missing authorization code") }
+            else { "" }
+        if stray.is_empty() { return Arrival { target, fd: move fd } }
+        let _ = try std.sys.Net.send(fd, stray)
+        std.sys.Net.close_quiet(move fd)
+        if asked != path && asked == CALLBACK_PATH && query(target, "state") == state { fail refuse("The authorization response arrived on another redirect URI") }
     }
     fail refuse(if stop.is_cancelled() { "cancelled" } else { "timed out" })
+}
+
+/// Text of a server on a page of ours.
+fn html_text(text: str) -> str { std.text.replace(std.text.replace(std.text.replace(text, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+/// Sends the page of a finished sign-in, after the code was exchanged so that it can say why that failed.
+/// `name` is the provider on the page, or "".
+fn answer_page(move fd: std.os.Fd, name: str, target: str, failure: str) needs { pi.World, std.tasks.Tasks } {
+    defer std.sys.Net.close_quiet(move fd)
+    let error = query(target, "error")
+    let text = if !error.is_empty() {
+        let more = query(target, "error_description")
+        page("400 Bad Request", "${if name.is_empty() { "Authorization" } else { "$name authorization" }} failed. ${html_text(if more.is_empty() { error } else { more })} You may close this window.")
+    } else if !failure.is_empty() {
+        page("502 Bad Gateway", "${if name.is_empty() { "Sign-in" } else { "$name sign-in" }} failed. ${html_text(failure)}")
+    } else {
+        page("200 OK", "Signed in${if name.is_empty() { "" } else { " to $name" }}. You may now close this page.")
+    }
+    let _ = try std.sys.Net.send(fd, text)
 }
 
 fn browse(url: str) needs { pi.World, std.tasks.Tasks } { run_browser(url, "") }
@@ -880,9 +896,11 @@ fn listen(port: u64) -> std.os.Fd needs { pi.World, std.tasks.Tasks } fails { st
 fn answer(listener: std.os.Fd, pending: Start, wait_s: u64, stop: std.tasks.CancelSource, pasted: || -> Option<str>) -> Response needs { pi.World, std.tasks.Tasks } fails { Refused } {
     let deadline = std.sys.Clock.now() + wait_s * 1000000000
     while std.sys.Clock.now() < deadline {
-        let got = try callback(listener, path_of(pending.redirect), pending.state, 1, stop)
-        match got {
-            .Ok(target) => {
+        let got = try arrived(listener, path_of(pending.redirect), pending.state, 1, stop)
+        match move got {
+            .Ok(came) => {
+                let Arrival { target, fd } = move came
+                answer_page(move fd, "", target, "")
                 let error = query(target, "error")
                 if !error.is_empty() {
                     let more = query(target, "error_description")

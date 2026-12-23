@@ -1,0 +1,142 @@
+namespace pi.parity.oauth_callback
+
+/// The first answer of `listener` to each of `paths`, in turn.
+fn visit(port: u16, paths: Vec<str>) -> Vec<str> needs { pi.Crew, std.sys.Net } {
+    let out: Vec<str> = []
+    for path in paths {
+        let got = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)
+        let .Ok(fd) = got else { out.push("refused"); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let line = if path.starts_with("/") { "GET $path" } else { path.clone() }
+        let _ = try std.sys.Net.send(fd, "$line HTTP/1.1\r\nhost: localhost\r\n\r\n")
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let b = std.bytes.Bytes.new()
+        let deadline = std.sys.Clock.now() + 5000000000
+        while std.sys.Clock.now() < deadline {
+            let n = try std.sys.Net.recv_upto(fd, mut b, 4096)
+            if n is .Ok(count) { if count == 0 { break } } else { std.sys.Clock.sleep(std.time.millis(5)) }
+        }
+        out.push(std.text.from_utf8_lossy(b))
+    }
+    out
+}
+
+/// The sign-in of a Radius gateway whose token endpoint answers `status`; returns the problem and the page.
+fn signed_in(status: u16, answer: str) -> (str, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { std.sys.Env.Test } {
+        pi.parity.login.point(base)
+        scope {
+            let server = fork { pi.parity.login.serve(listener, [(200u16, "{\"authorizationEndpoint\":\"$base/authorize\"}"), (status, answer.clone())]) }
+            let out = pi.parity.login.through_browser(dir, "radius") ?? ("could not write the browser stub", "")
+            std.tasks.Task.join_ok(move server)
+            out
+        }
+    }
+}
+
+test "exchanges the browser callback code before showing the sign-in page" {
+    provide { pi.World } {
+        let (problem, page) = signed_in(400, "{\"error\":\"invalid_grant\",\"error_description\":\"code expired\"}")?
+        assert problem.contains("invalid_grant: code expired")
+        assert page.starts_with("HTTP/1.1 502") && page.contains("Radius sign-in failed.") && page.contains("code expired")
+        let (fine, shown) = signed_in(200, pi.parity.login.tokens("access", "refresh"))?
+        assert fine == "" && shown.starts_with("HTTP/1.1 200") && shown.contains("Signed in to Radius.")
+    }
+}
+
+/// What the browser is answered for each of `paths`, and the target the sign-in ends with.
+fn callback(paths: Vec<str>) -> (Vec<str>, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, _) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let target = ""
+    let pages: Vec<str> = []
+    scope {
+        let browser = fork { visit(port, paths.clone()) }
+        let got = try pi.oauth.arrived(listener, "/callback", "expected-state", 6, stop)
+        if move got is .Ok(came) {
+            let pi.oauth.Arrival { target: asked, fd } = move came
+            target = asked.clone()
+            pi.oauth.answer_page(move fd, "Example", asked, "")
+        }
+        pages = std.tasks.Task.join_ok(move browser)
+    }
+    (pages, target)
+}
+
+test "ignores stray requests and resolves with the completed code" {
+    provide { pi.World } {
+        let (pages, target) = callback([
+            "/other", "/callback?code=c&state=other", "POST /callback?code=c&state=expected-state", "/callback?state=expected-state", "/callback?code=the-code&state=expected-state",
+        ])?
+        assert pages[0].starts_with("HTTP/1.1 404")
+        assert pages[1].starts_with("HTTP/1.1 400") && pages[1].contains("content-type: text/html; charset=utf-8") && pages[1].contains("OAuth state")
+        assert pages[2].starts_with("HTTP/1.1 404") && pages[3].starts_with("HTTP/1.1 400")
+        assert pages[4].starts_with("HTTP/1.1 200") && pages[4].contains("Signed in to Example.")
+        assert pi.oauth.query(target, "code") == "the-code"
+    }
+}
+
+test "shows a provider's redirect error on the page and hands it to the sign-in" {
+    provide { pi.World } {
+        let (pages, target) = callback(["/callback?error=access_denied&error_description=User%20denied%20%3Caccess%3E&state=expected-state"])?
+        assert pages[0].starts_with("HTTP/1.1 400") && pages[0].contains("Example authorization failed. User denied &lt;access&gt;")
+        assert pi.login.denied("Example", target) == "Example authorization failed: User denied <access>"
+    }
+}
+
+fn gave_up(listener: std.os.Fd, wait_s: u64, stop: std.tasks.CancelSource) -> bool needs { pi.World, std.tasks.Tasks } {
+    let got = try pi.oauth.arrived(listener, "/callback", "s", wait_s, stop)
+    if move got is .Ok(came) {
+        let pi.oauth.Arrival { fd, .. } = move came
+        std.sys.Net.close_quiet(move fd)
+        return false
+    }
+    true
+}
+
+test "rejects the wait on abort and on timeout" {
+    provide { pi.World } {
+        let (listener, _) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        assert gave_up(listener, 0, stop)
+        stop.cancel()
+        assert gave_up(listener, 6, stop)
+    }
+}
+
+test "closes a browser's unused connection so a later login on the same port gets its callback" {
+    provide { pi.World } {
+        let (listener, _) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let spare = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move spare)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let pages: Vec<str> = []
+        scope {
+            let browser = fork { visit(port, ["/callback?code=first&state=state-1"]) }
+            let got = try pi.oauth.arrived(listener, "/callback", "state-1", 8, stop)
+            if move got is .Ok(came) {
+                let pi.oauth.Arrival { target, fd } = move came
+                pi.oauth.answer_page(move fd, "Example", target, "")
+            }
+            pages = std.tasks.Task.join_ok(move browser)
+        }
+        assert pages[0].starts_with("HTTP/1.1 200") && pages[0].contains("Signed in to Example.")
+        // The unused connection was answered and closed, so it reads to its end.
+        let b = std.bytes.Bytes.new()
+        while (std.sys.Net.recv_upto(spare, mut b, 4096) ?? 0) > 0 {}
+        assert std.text.from_utf8_lossy(b).starts_with("HTTP/1.1 400")
+    }
+}

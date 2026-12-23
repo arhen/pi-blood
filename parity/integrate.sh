@@ -10,7 +10,7 @@ w=$root/.git/integrate
 [ -d "$w/.blood" ] || cp -cR .blood "$w/.blood"
 cd "$w" && git merge --abort 2>/dev/null; git checkout -q --detach main && git reset -q --hard main || exit 1
 before=$(git rev-parse HEAD)
-for b in $(git branch --list 'subagents/*' --format '%(refname:short)' --sort=committerdate); do
+for b in $({ git branch --list "subagents/*/extensions" --format "%(refname:short)"; git branch --list "subagents/*" --format "%(refname:short)" --sort=committerdate; } | awk "!s[\$0]++"); do
 	l=${b##*/}
 	[ $# = 0 ] || [[ " $* " == *" $l "* ]] || continue
 	# A lane that was restarted continues on its newest branch.

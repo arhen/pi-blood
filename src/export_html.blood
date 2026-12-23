@@ -1,0 +1,610 @@
+namespace pi.export_html
+
+// The HTML export is a static page: no script, so nothing from a session can run in it.
+
+/// The five characters that could leave a text or attribute position, escaped.
+pub fn escape(s: str) -> str {
+    let a = std.text.replace(s, "&", "&amp;")
+    let b = std.text.replace(a, "<", "&lt;")
+    let c = std.text.replace(b, ">", "&gt;")
+    let d = std.text.replace(c, "\"", "&quot;")
+    std.text.replace(d, "'", "&#39;")
+}
+
+fn without_controls(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() { let b = s.byte(i); if b >= 32 && b != 127 { out.push_byte(b) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The address with control characters removed, or `.None` for a scheme that could run something.
+pub fn safe_url(value: str) -> Option<str> {
+    let href = without_controls(value.trim())
+    let colon = href.find(":") ?? return .Some(href)
+    if colon == 0 { return .Some(href) }
+    for i in 0..colon {
+        let b = href.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !letter && !(i > 0 && ((b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-')) { return .Some(href) }
+    }
+    let scheme = std.text.lower(href[0..colon])
+    if scheme == "http" || scheme == "https" || scheme == "mailto" || scheme == "tel" || scheme == "ftp" { .Some(href) } else { .None }
+}
+
+// ---- terminal colors ----
+
+struct Style { fg: str = "", bg: str = "", bold: bool = false, dim: bool = false, italic: bool = false, underline: bool = false }
+
+fn basic(n: u64) -> str {
+    let all: Vec<str> = ["#000000", "#800000", "#008000", "#808000", "#000080", "#800080", "#008080", "#c0c0c0", "#808080", "#ff0000", "#00ff00", "#ffff00", "#0000ff", "#ff00ff", "#00ffff", "#ffffff"]
+    all[n].clone()
+}
+
+fn hex2(n: u64) -> str {
+    let digits = "0123456789abcdef"
+    "${digits[n / 16..n / 16 + 1]}${digits[n % 16..n % 16 + 1]}"
+}
+
+fn cube(v: u64) -> u64 { if v == 0 { 0 } else { 55 + v * 40 } }
+
+fn color256(n: u64) -> str {
+    if n < 16 { return basic(n) }
+    if n < 232 {
+        let i = n - 16
+        return "#${hex2(cube(i / 36))}${hex2(cube(i / 6 % 6))}${hex2(cube(i % 6))}"
+    }
+    let gray = 8 + (std.num.min<u64>(n, 255) - 232) * 10
+    "#${hex2(gray)}${hex2(gray)}${hex2(gray)}"
+}
+
+fn apply(mut s: Style, p: Vec<u64>) {
+    let i: u64 = 0
+    while i < p.len() {
+        let code = p[i]
+        if code == 0 { s = Style {} }
+        else if code == 1 { s.bold = true }
+        else if code == 2 { s.dim = true }
+        else if code == 3 { s.italic = true }
+        else if code == 4 { s.underline = true }
+        else if code == 22 { s.bold = false; s.dim = false }
+        else if code == 23 { s.italic = false }
+        else if code == 24 { s.underline = false }
+        else if code >= 30 && code <= 37 { s.fg = basic(code - 30) }
+        else if code == 39 { s.fg = "" }
+        else if code >= 40 && code <= 47 { s.bg = basic(code - 40) }
+        else if code == 49 { s.bg = "" }
+        else if code >= 90 && code <= 97 { s.fg = basic(code - 90 + 8) }
+        else if code >= 100 && code <= 107 { s.bg = basic(code - 100 + 8) }
+        else if code == 38 || code == 48 {
+            let color = ""
+            if i + 2 < p.len() && p[i + 1] == 5 { color = color256(p[i + 2]); i += 2 }
+            else if i + 4 < p.len() && p[i + 1] == 2 { color = "rgb(${p[i + 2]},${p[i + 3]},${p[i + 4]})"; i += 4 }
+            if !color.is_empty() { if code == 38 { s.fg = color } else { s.bg = color } }
+        }
+        i += 1
+    }
+}
+
+fn css(s: Style) -> str {
+    let parts: Vec<str> = []
+    if !s.fg.is_empty() { parts.push("color:${s.fg}") }
+    if !s.bg.is_empty() { parts.push("background-color:${s.bg}") }
+    if s.bold { parts.push("font-weight:bold") }
+    if s.dim { parts.push("opacity:0.6") }
+    if s.italic { parts.push("font-style:italic") }
+    if s.underline { parts.push("text-decoration:underline") }
+    std.text.join(parts, ";")
+}
+
+struct Ansi { out: str = "", style: Style = Style {}, span: bool = false, link: bool = false }
+
+fn close_span(mut a: Ansi) { if a.span { a.out.push("</span>"); a.span = false } }
+
+fn open_span(mut a: Ansi) {
+    let c = css(a.style)
+    if !c.is_empty() { a.out.push("<span style=\"$c\">"); a.span = true }
+}
+
+/// An OSC payload: `8;params;url` opens or closes a link, anything else is dropped.
+fn hyperlink(mut a: Ansi, payload: str) {
+    if !payload.starts_with("8;") { return }
+    let at = payload.find_from(";", 2) ?? return
+    let url = without_controls(payload[at + 1..payload.len()].trim())
+    close_span(mut a)
+    if a.link { a.out.push("</a>"); a.link = false }
+    let lower = std.text.lower(url)
+    if lower.starts_with("http:") || lower.starts_with("https:") || lower.starts_with("mailto:") {
+        a.out.push("<a href=\"${escape(url)}\">")
+        a.link = true
+    }
+    open_span(mut a)
+}
+
+fn text_run(mut a: Ansi, s: str, from: u64, to: u64) {
+    if to > from { let part = s[from..to].clone(); a.out.push(escape(std.text.replace(part, "\x1b", ""))) }
+}
+
+/// Text with terminal escape sequences as HTML with inline styles and links.
+pub fn ansi(text: str) -> str {
+    let a = Ansi {}
+    let n = text.len()
+    let done: u64 = 0
+    let i: u64 = 0
+    while i + 1 < n {
+        if text.byte(i) != 27 { i += 1; continue }
+        let kind = text.byte(i + 1)
+        if kind == '[' {
+            let j = i + 2
+            while j < n && text.byte(j) >= 0x30 && text.byte(j) <= 0x3f { j += 1 }
+            let params = j
+            while j < n && text.byte(j) >= 0x20 && text.byte(j) <= 0x2f { j += 1 }
+            if j >= n || text.byte(j) < 0x40 || text.byte(j) > 0x7e { i += 1; continue }
+            text_run(mut a, text, done, i)
+            if text.byte(j) == 'm' && params == j {
+                let numbers: Vec<u64> = []
+                let codes = text[i + 2..j].clone()
+                for p in codes.split(";") { numbers.push(std.num.parse_u64(p) ?? 0) }
+                close_span(mut a)
+                apply(mut a.style, numbers)
+                open_span(mut a)
+            }
+            i = j + 1
+            done = i
+            continue
+        }
+        if kind == ']' || kind == '_' {
+            let j = i + 2
+            while j < n && text.byte(j) != 7 && text.byte(j) != 27 { j += 1 }
+            let end: u64 = 0
+            if j < n && text.byte(j) == 7 { end = j + 1 }
+            else if j + 1 < n && text.byte(j + 1) == '\\' { end = j + 2 }
+            if end == 0 { i += 1; continue }
+            text_run(mut a, text, done, i)
+            if kind == ']' { hyperlink(mut a, text[i + 2..j].clone()) }
+            i = end
+            done = i
+            continue
+        }
+        i += 1
+    }
+    text_run(mut a, text, done, n)
+    close_span(mut a)
+    if a.link { a.out.push("</a>") }
+    a.out.clone()
+}
+
+/// One `div` per line, with no white space between them.
+pub fn ansi_lines(lines: Vec<str>) -> str {
+    let out = ""
+    for line in lines {
+        let html = ansi(line)
+        out.push("<div class=\"ansi-line\">${if html.is_empty() { "&nbsp;" } else { html }}</div>")
+    }
+    out
+}
+
+fn blank_line(line: str) -> bool {
+    let html = ansi(line)
+    std.text.replace(std.text.replace(html, "<span", ""), "</span>", "").trim().is_empty() || visible(line).trim().is_empty()
+}
+
+fn visible(line: str) -> str {
+    let out = ""
+    let inside = false
+    for c in ansi(line).chars() {
+        if c == '<' { inside = true }
+        else if c == '>' { inside = false }
+        else if !inside { out.push(std.text.from_utf8_lossy(utf8(c))) }
+    }
+    out
+}
+
+fn utf8(c: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    let n = c.to_u64()
+    if n < 0x80 { b.push_byte(n.to_u8()) }
+    else if n < 0x800 { b.push_byte((0xc0 + n / 64).to_u8()); b.push_byte((0x80 + n % 64).to_u8()) }
+    else if n < 0x10000 { b.push_byte((0xe0 + n / 4096).to_u8()); b.push_byte((0x80 + n / 64 % 64).to_u8()); b.push_byte((0x80 + n % 64).to_u8()) }
+    else { b.push_byte((0xf0 + n / 262144).to_u8()); b.push_byte((0x80 + n / 4096 % 64).to_u8()); b.push_byte((0x80 + n / 64 % 64).to_u8()); b.push_byte((0x80 + n % 64).to_u8()) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Rendered tool lines without the empty ones a terminal layout puts around them.
+pub fn trimmed_ansi(lines: Vec<str>) -> str {
+    let start: u64 = 0
+    let end = lines.len()
+    while start < end && blank_line(lines[start]) { start += 1 }
+    while end > start && blank_line(lines[end - 1]) { end -= 1 }
+    let kept: Vec<str> = []
+    for i in start..end { kept.push(lines[i].clone()) }
+    ansi_lines(kept)
+}
+
+// ---- the session ----
+
+/// Entries as they hang from each other: index and depth, roots first, iteratively because a session is one
+/// long chain.
+pub fn flat_tree(s: pi.session.Session) -> Vec<(u64, u64)> {
+    let known: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..s.entries.len() { known.insert(s.entries[i].id.clone(), i) }
+    let children: Map<str, Vec<u64>> = Map.new<str, Vec<u64>>()
+    let roots: Vec<u64> = []
+    for i in 0..s.entries.len() {
+        let parent = s.entries[i].parent.clone()
+        if parent.is_empty() || parent == s.entries[i].id || !known.contains(parent) { roots.push(i); continue }
+        let list = children.remove(parent) ?? Vec.new<u64>()
+        list.push(i)
+        children.insert(parent, move list)
+    }
+    let out: Vec<(u64, u64)> = []
+    let stack: Vec<(u64, u64)> = []
+    let k = roots.len()
+    while k > 0 { k -= 1; stack.push((roots[k], 0)) }
+    while stack.len() > 0 {
+        let (i, depth) = stack.pop() ?? break
+        out.push((i, depth))
+        if children.remove(s.entries[i].id) is .Some(list) {
+            let deeper = if list.len() > 1 { depth + 1 } else { depth }
+            let j = list.len()
+            while j > 0 { j -= 1; stack.push((list[j], deeper)) }
+        }
+    }
+    out
+}
+
+/// The newest leaf at or below the entry `id`: the branch to show for it.
+pub fn newest_leaf(s: pi.session.Session, id: str) -> str {
+    let below: Set<str> = Set.new<str>()
+    let _ = below.insert(id.clone())
+    let leaf = id.clone()
+    for e in s.entries { if below.contains(e.parent) { let _ = below.insert(e.id.clone()); leaf = e.id.clone() } }
+    leaf
+}
+
+struct Tokens { input: u64 = 0, output: u64 = 0, cache_read: u64 = 0, cache_write: u64 = 0 }
+
+pub struct Stats {
+    tokens: Tokens = Tokens {},
+    cost_input: f64 = 0.0,
+    cost_output: f64 = 0.0,
+    cost_total: f64 = 0.0,
+    users: u64 = 0,
+    replies: u64 = 0,
+    results: u64 = 0,
+    calls: u64 = 0,
+    compactions: u64 = 0,
+    branches: u64 = 0,
+    models: Vec<str> = [],
+}
+
+fn number(v: std.json.Value, key: str) -> Option<f64> {
+    let x = v.get_view(key) ?? return .None
+    x.as_f64()
+}
+
+fn add_usage(mut t: Stats, holder: std.json.Value) {
+    let usage = holder.get_view("usage") ?? return
+    t.tokens.input += pi.tool.count_at(usage, "input", 0)
+    t.tokens.output += pi.tool.count_at(usage, "output", 0)
+    t.tokens.cache_read += pi.tool.count_at(usage, "cacheRead", 0)
+    t.tokens.cache_write += pi.tool.count_at(usage, "cacheWrite", 0)
+    let cost = usage.get_view("cost") ?? return
+    let input = number(cost, "input") ?? 0.0
+    let output = number(cost, "output") ?? 0.0
+    let parts = input + output + (number(cost, "cacheRead") ?? 0.0) + (number(cost, "cacheWrite") ?? 0.0)
+    t.cost_input += input
+    t.cost_output += output
+    // A provider's own total may differ from the parts; old sessions have only the parts.
+    t.cost_total += number(cost, "total") ?? parts
+}
+
+/// What `/session` and the footer count, over the raw entry lines.
+pub fn stats(entries: Vec<str>) -> Stats {
+    let t = Stats {}
+    for raw in entries {
+        let v = std.json.Value.parse(raw) ?? continue
+        let kind = pi.tool.text_at(v, "type")
+        if kind == "message" {
+            let m = v.get_view("message") ?? continue
+            let role = pi.tool.text_at(m, "role")
+            if role == "user" { t.users += 1 }
+            if role == "assistant" {
+                t.replies += 1
+                let model = pi.tool.text_at(m, "model")
+                let provider = pi.tool.text_at(m, "provider")
+                let name = if provider.is_empty() { model.clone() } else { "$provider/$model" }
+                if !model.is_empty() && !t.models.contains(name) { t.models.push(name) }
+                add_usage(mut t, m)
+                if m.get_view("content") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(b) { if pi.tool.text_at(b, "type") == "toolCall" { t.calls += 1 } } } }
+            }
+            if role == "toolResult" { t.results += 1; add_usage(mut t, m) }
+        } else {
+            if kind == "compaction" { t.compactions += 1 }
+            if kind == "branch_summary" { t.branches += 1 }
+            if kind == "usage" || kind == "compaction" || kind == "branch_summary" { add_usage(mut t, v) }
+        }
+    }
+    t
+}
+
+fn content_text(m: std.json.Value) -> str {
+    let c = m.get_view("content") ?? return ""
+    if c.as_str() is .Some(s) { return s.clone() }
+    let parts: Vec<str> = []
+    for i in 0..c.len() {
+        if c.at_view(i) is .Some(b) {
+            let text = pi.tool.text_at(b, "text")
+            if pi.tool.text_at(b, "type") == "text" && !text.is_empty() { parts.push(text) }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+fn sections(m: std.json.Value) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = []
+    if m.get_view("sections") is .Some(.Object { keys, values }) {
+        for i in 0..values.len() { out.push((keys[i].clone(), if values[i].is_null() { .None } else { .Some(values[i].as_str() ?? "") })) }
+    }
+    out
+}
+
+/// The whole prompt text of a system message.
+pub fn system_text(m: std.json.Value) -> str {
+    let parts: Vec<str> = [content_text(m)]
+    for (_, value) in sections(m) { if value is .Some(v) { parts.push(v.clone()) } }
+    let kept: Vec<str> = []
+    for p in parts { if !p.is_empty() { kept.push(p.clone()) } }
+    std.text.join(kept, "\n\n")
+}
+
+/// The text of a later system message, which changes the prompt.
+pub fn system_update(m: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    let text = content_text(m)
+    if !text.is_empty() { parts.push(text) }
+    for (name, value) in sections(m) {
+        match value {
+            .Some(v) => parts.push("Updated system prompt section \"$name\":\n\n$v"),
+            .None => parts.push("Removed system prompt section \"$name\"."),
+        }
+    }
+    std.text.join(parts, "\n\n")
+}
+
+fn tool_names(m: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.get_view(key) is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(t) { out.push(pi.tool.text_at(t, "name")) } } }
+    out
+}
+
+/// What a later system message changes, e.g. "project_context, -rules, tools +bash".
+pub fn describe_update(m: std.json.Value) -> str {
+    let parts: Vec<str> = []
+    if !content_text(m).is_empty() { parts.push("instructions") }
+    for (name, value) in sections(m) { parts.push(if value.is_some() { name.clone() } else { "-$name" }) }
+    let changes: Vec<str> = []
+    for n in tool_names(m, "toolsAdded") { changes.push("+$n") }
+    for n in tool_names(m, "toolsRemoved") { changes.push("-$n") }
+    if changes.len() > 0 { parts.push("tools ${std.text.join(changes, " ")}") }
+    std.text.join(parts, ", ")
+}
+
+fn carries_system(e: pi.session.Entry) -> bool {
+    let v = std.json.Value.parse(e.raw) ?? return false
+    if e.kind == "compaction" { return v.get_view("systemMessage").is_some() }
+    let m = v.get_view("message") ?? return false
+    pi.tool.text_at(m, "role") == "system"
+}
+
+/// Whether the system entry `id` starts the prompt on its branch.
+pub fn leading_system(s: pi.session.Session, id: str) -> bool {
+    let path = s.path_to(id)
+    if path.len() == 0 { return true }
+    for k in 0..path.len() - 1 { if carries_system(s.entries[path[k]]) { return false } }
+    true
+}
+
+fn block(class: str, title: str, body: str) -> str {
+    let head = if title.is_empty() { "" } else { "<div class=\"title\">${escape(title)}</div>" }
+    "<div class=\"$class\">$head$body</div>"
+}
+
+fn output(text: str) -> str {
+    if text.contains("\x1b") {
+        let lines: Vec<str> = []
+        for l in text.split("\n") { lines.push(l.clone()) }
+        return "<div class=\"output-full\">${trimmed_ansi(lines)}</div>"
+    }
+    let shown = "<div class=\"output-full\"><div>${escape(text)}</div></div>"
+    let count = text.split("\n").len()
+    if count <= 12 { return shown }
+    "<details><summary>$count lines</summary>$shown</details>"
+}
+
+fn image(mime: str, data: str) -> str { "<img class=\"picture\" src=\"data:${escape(mime)};base64,${escape(data)}\" alt=\"image\">" }
+
+fn images(content: std.json.Value) -> str {
+    let out = ""
+    for i in 0..content.len() {
+        if content.at_view(i) is .Some(b) {
+            if pi.tool.text_at(b, "type") == "image" { out.push(image(pi.tool.text_at(b, "mimeType"), pi.tool.text_at(b, "data"))) }
+        }
+    }
+    out
+}
+
+fn call_html(b: std.json.Value) -> str {
+    let name = pi.tool.text_at(b, "name")
+    let args = b.get_view("arguments") ?? return block("tool", name, "")
+    let head = name.clone()
+    let body = ""
+    if name == "bash" { head = "$$ ${pi.tool.text_at(args, "command")}" }
+    else if name == "read" || name == "ls" { head = "$name ${pi.tool.text_at(args, "path")}" }
+    else if name == "write" { head = "write ${pi.tool.text_at(args, "path")}"; body = output(pi.tool.text_at(args, "content")) }
+    else if name == "edit" {
+        head = "edit ${pi.tool.text_at(args, "path")}"
+        if args.get_view("edits") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(e) { body.push("<pre class=\"removed\">${escape(pi.tool.text_at(e, "oldText"))}</pre><pre class=\"added\">${escape(pi.tool.text_at(e, "newText"))}</pre>") }
+            }
+        }
+    } else { body = "<pre>${escape(args.encode())}</pre>" }
+    block("tool", head, body)
+}
+
+fn message_html(s: pi.session.Session, id: str, m: std.json.Value) -> str {
+    let role = pi.tool.text_at(m, "role")
+    let content = m.get_view("content") ?? std.json.Value.Null
+    if role == "system" {
+        if leading_system(s, id) {
+            let tools: Vec<str> = []
+            if m.get_view("toolsAdded") is .Some(list) {
+                for i in 0..list.len() { if list.at_view(i) is .Some(t) { tools.push("<li><b>${escape(pi.tool.text_at(t, "name"))}</b> ${escape(pi.tool.text_at(t, "description"))}</li>") } }
+            }
+            let listed = if tools.len() == 0 { "" } else { block("system", "Available Tools", "<ul>${std.text.join(tools, "")}</ul>") }
+            return "${block("system", "System Prompt", "<pre>${escape(system_text(m))}</pre>")}$listed"
+        }
+        return block("system", "System prompt update: ${describe_update(m)}", "<pre>${escape(system_update(m))}</pre>")
+    }
+    if role == "user" || role == "custom" { return block("user", "", "${markdown(content_text(m))}${images(content)}") }
+    if role == "bashExecution" { return block("tool", "$$ ${pi.tool.text_at(m, "command")}", output(pi.tool.text_at(m, "output"))) }
+    if role == "toolResult" {
+        let class = if pi.tool.flag_at(m, "isError", false) { "result failed" } else { "result" }
+        return block(class, "", "${output(content_text(m))}${images(content)}")
+    }
+    if role != "assistant" { return block("meta", "[$role]", "") }
+    let out = ""
+    for i in 0..content.len() {
+        let b = content.at_view(i) ?? continue
+        let kind = pi.tool.text_at(b, "type")
+        if kind == "text" { out.push(markdown(pi.tool.text_at(b, "text"))) }
+        else if kind == "thinking" { out.push("<details class=\"thinking\"><summary>Thinking</summary>${markdown(pi.tool.text_at(b, "thinking"))}</details>") }
+        else if kind == "toolCall" { out.push(call_html(b)) }
+    }
+    let error = pi.tool.text_at(m, "errorMessage")
+    if !error.is_empty() { out.push(block("result failed", "", escape(error))) }
+    block("assistant", "", out)
+}
+
+fn entry_html(s: pi.session.Session, e: pi.session.Entry) -> str {
+    let v = std.json.Value.parse(e.raw) ?? return ""
+    let body = ""
+    if e.kind == "message" { if v.get_view("message") is .Some(m) { body = message_html(s, e.id, m) } }
+    else if e.kind == "compaction" { body = block("meta", "Compacted", markdown(pi.tool.text_at(v, "summary"))) }
+    else if e.kind == "branch_summary" { body = block("meta", "Branch summary", markdown(pi.tool.text_at(v, "summary"))) }
+    else if e.kind == "model_change" { body = block("meta", "Model: ${pi.tool.text_at(v, "provider")}/${pi.tool.text_at(v, "modelId")}", "") }
+    else if e.kind == "custom_message" && pi.tool.flag_at(v, "display", true) { body = block("meta", "[${pi.tool.text_at(v, "customType")}]", markdown(content_text(v))) }
+    if body.is_empty() { "" } else { "<section id=\"entry-${escape(e.id)}\">$body</section>\n" }
+}
+
+fn first_line(text: str) -> str {
+    let line = (text.trim().split("\n"))[0].clone()
+    if line.len() > 90 { "${line[0..line.floor_char_boundary(90)]}…" } else { line }
+}
+
+/// The one line of an entry in the outline.
+fn label(e: pi.session.Entry) -> str {
+    let v = std.json.Value.parse(e.raw) ?? return "[${e.kind}]"
+    if e.kind == "model_change" { return "[model: ${pi.tool.text_at(v, "modelId")}]" }
+    if e.kind == "thinking_level_change" { return "[thinking: ${pi.tool.text_at(v, "thinkingLevel")}]" }
+    if e.kind == "compaction" { return "[compaction]" }
+    if e.kind != "message" { return "[${e.kind}]" }
+    let m = v.get_view("message") ?? return "[${e.kind}]"
+    let role = pi.tool.text_at(m, "role")
+    if role == "toolResult" {
+        let tool = pi.tool.text_at(m, "toolName")
+        return "[${if tool.is_empty() { "tool" } else { tool }}]"
+    }
+    if role != "user" && role != "assistant" { return "[$role]" }
+    let text = first_line(content_text(m))
+    "${role}: ${if text.is_empty() { "…" } else { text }}"
+}
+
+const CSS: str = r#":root { color-scheme: dark; }
+body { margin: 0; background: #18181e; color: #d4d4d4; font: 14px/1.55 ui-monospace, Menlo, Consolas, monospace; display: flex; }
+nav { width: 300px; flex: none; height: 100vh; position: sticky; top: 0; overflow: auto; border-right: 1px solid #3a3a44; padding: 8px 0; }
+nav a { display: block; color: #9a9aa5; text-decoration: none; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding-right: 8px; }
+nav a.active { color: #d4d4d4; }
+main { flex: 1; min-width: 0; max-width: 900px; margin: 0 auto; padding: 24px; }
+a { color: #8abeb7; }
+.info, .system, .user, .tool, .meta, .result { padding: 10px 14px; margin: 10px 0; border-radius: 4px; }
+.info, .system, .meta { background: #2a2a33; }
+.user { background: #343541; }
+.tool { background: #1f2a22; }
+.result { background: #1e1e24; }
+.failed { background: #3c2828; }
+.assistant { margin: 10px 0; }
+.thinking { color: #808080; font-style: italic; }
+.title { font-weight: bold; white-space: pre-wrap; overflow-wrap: anywhere; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: 6px 0; }
+.removed { color: #cc6666; }
+.added { color: #b5bd68; }
+.picture { max-width: 100%; }
+table { border-collapse: collapse; } td, th { border: 1px solid #3a3a44; padding: 2px 8px; }
+.off-branch { display: none; }
+.off-branch:has(:target) { display: block; }
+.output-preview > div:not(.expand-hint),
+.output-full > div:not(.expand-hint) {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.ansi-line {
+  white-space: pre;
+}
+@media (max-width: 800px) { nav { display: none; } }"#
+
+fn money(dollars: f64) -> str {
+    let nano = (dollars * 1000000000.0 + 0.5).to_u64()
+    let thousandths = (nano + 500000) / 1000000
+    "${thousandths / 1000}.${"${1000 + thousandths % 1000}"[1..4]}"
+}
+
+fn row(name: str, value: str) -> str { "<div><b>$name:</b> ${escape(value)}</div>" }
+
+/// The page for a session: what was said on the current branch, an outline of every branch, and totals.
+/// `tools` are (name, description, parameters JSON).
+pub fn page(s: pi.session.Session, system: str, tools: Vec<(str, str, str)>) -> str {
+    let head = std.json.Value.parse(s.header) ?? std.json.Value.Null
+    let raws: Vec<str> = []
+    for e in s.entries { raws.push(e.raw.clone()) }
+    let totals = stats(raws)
+    let on: Set<str> = Set.new<str>()
+    let branch = s.branch()
+    for i in branch { let _ = on.insert(s.entries[i].id.clone()) }
+
+    let out = std.bytes.Bytes.new()
+    out.push_str("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">")
+    out.push_str("<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data: https:\">")
+    out.push_str("<title>Session ${escape(s.id)}</title><style>\n")
+    out.push_str(CSS)
+    out.push_str("\n</style></head><body>\n<nav>")
+    for (i, depth) in flat_tree(s) {
+        let e = s.entries[i]
+        out.push_str("<a class=\"${if on.contains(e.id) { "active" } else { "other" }}\" style=\"padding-left:${8 + depth * 12}px\" data-entry-id=\"${escape(e.id)}\" href=\"#entry-${escape(e.id)}\">${escape(label(e))}</a>\n")
+    }
+    out.push_str("</nav>\n<main>\n<div class=\"info\">")
+    out.push_str("<h1>Session ${escape(s.id)}</h1>")
+    out.push_str(row("Date", pi.tool.text_at(head, "timestamp")))
+    out.push_str(row("Directory", s.cwd))
+    out.push_str(row("Models", if totals.models.len() == 0 { "unknown" } else { std.text.join(totals.models, ", ") }))
+    out.push_str(row("Messages", "${totals.users} user, ${totals.replies} assistant, ${totals.results} tool results"))
+    out.push_str(row("Tool calls", "${totals.calls}"))
+    out.push_str(row("Tokens", "↑${totals.tokens.input} ↓${totals.tokens.output} R${totals.tokens.cache_read} W${totals.tokens.cache_write}"))
+    out.push_str(row("Cost", "$$${money(totals.cost_total)}"))
+    out.push_str("</div>\n")
+    if !system.is_empty() { out.push_str(block("system", "System Prompt", "<pre>${escape(system)}</pre>")) }
+    if tools.len() > 0 {
+        let list = ""
+        for (name, about, schema) in tools { list.push("<details><summary><b>${escape(name)}</b> ${escape(first_line(about))}</summary><pre>${escape(about)}\n\n${escape(schema)}</pre></details>") }
+        out.push_str(block("system", "Available Tools", list))
+    }
+    // An entry of another branch is only shown when its link in the outline is followed.
+    for e in s.entries {
+        if on.contains(e.id) { continue }
+        let html = entry_html(s, e)
+        if !html.is_empty() { out.push_str("<div class=\"off-branch\">$html</div>") }
+    }
+    for i in branch { out.push_str(entry_html(s, s.entries[i])) }
+    out.push_str("</main></body></html>\n")
+    std.text.from_utf8_lossy(out)
+}
