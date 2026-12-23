@@ -177,7 +177,7 @@ test "honors session_before_switch cancellation for new and resume" {
             let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("one")], steps, until: "\"id\":\"s2\"", saved: true, dir: dir.clone(), extensions: [recorder(reason)] })?
             assert pi.parity.rpc_kit.at(h, "r", "cancelled") == "true"
             assert said(h, "s2", "sessionFile") == said(h, "s1", "sessionFile")
-            dbg(named(events(h)))
+    
         assert named(events(h)) == ["session_start startup", "session_before_switch $reason"]
         }
     }
@@ -356,5 +356,172 @@ test "filters newlines when an extension calls pi.setSessionName" {
     provide { pi.World } {
         let (out, _, name) = naming([name_it("a", "from|extension")])?
         assert name == "from extension" && out == ["from extension"]
+    }
+}
+
+// `suite/regressions/10470-rpc-session-replacement-start-once.test.ts`.
+
+const MARKER: str = r#"let starts = 0;
+export default function (pi) {
+    pi.on("session_start", (event) => { pi.appendEntry("start-marker", event.reason + ":" + starts++); });
+}"#;
+
+/// The data of each `entry_appended` for the marker, in order.
+fn markers(h: pi.parity.rpc_kit.Heard) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") != "entry_appended" { continue }
+        let e = v.get_view("entry") ?? continue
+        if pi.tool.text_at(e, "customType") == "start-marker" { out.push(pi.tool.text_at(e, "data")) }
+    }
+    out
+}
+
+/// Runs the commands in `dir`, so that the stored sessions belong to it, and gives the markers.
+fn replaced(dir: str, commands: Vec<str>) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all = commands.clone()
+    all.push(ask("last", "get_state"))
+    let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("reply")], steps: chain(all), until: "\"id\":\"last\"", saved: true, dir: dir.clone(), extensions: [MARKER] })?
+    markers(h)
+}
+
+/// The markers of the commands `of` gives for a stored session.
+fn after_switch(of: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path().clone()
+    let other = stored(dir, "other", dir)
+    let steps: Vec<str> = if of == "fork" { [switch("w", other), fork("f", "u1")] } else if of == "clone" { [switch("w", other), ask("k", "clone")] }
+        else if of == "switch" { [ask("n", "new_session"), switch("w", other)] } else if of == "new" { [ask("n", "new_session")] } else { [] }
+    replaced(dir, steps)?
+}
+
+test "streams entries appended by the startup session_start" {
+    provide { pi.World } { assert after_switch("")? == ["startup:0"] }
+}
+
+test "rpc new_session runs session_start once" {
+    provide { pi.World } { assert after_switch("new")? == ["startup:0", "new:1"] }
+}
+
+test "rpc switch_session runs session_start once" {
+    provide { pi.World } { assert after_switch("switch")? == ["startup:0", "new:1", "resume:2"] }
+}
+
+test "rpc fork runs session_start once" {
+    provide { pi.World } { assert after_switch("fork")? == ["startup:0", "resume:1", "fork:2"] }
+}
+
+test "rpc clone runs session_start once" {
+    provide { pi.World } { assert after_switch("clone")? == ["startup:0", "resume:1", "fork:2"] }
+}
+
+// `rpc-prompt-response-semantics.test.ts`: what input handlers make of a prompt or a queued message.
+
+const INPUT: str = r#"export default function (pi) {
+    pi.registerCommand("handled", { description: "does nothing", handler: async () => {} });
+    pi.on("input", (event) => {
+        if (event.text === "handled input") return { action: "handled" };
+        if (event.text === "A" && event.source === "rpc" && "MODE" === "handle") {
+            pi.sendUserMessage("B", { deliverAs: "DELIVER" });
+            return { action: "handled" };
+        }
+        if (event.text === "A" && "MODE" === "transform") return { action: "transform", text: "B" };
+    });
+}"#;
+
+fn input_ext(mode: str, deliver: str) -> str { std.text.replace(std.text.replace(INPUT, "MODE", mode), "DELIVER", deliver) }
+
+fn lines_with(h: pi.parity.rpc_kit.Heard, type_: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == type_ { out.push(v.clone()) }
+    }
+    out
+}
+
+fn queued_texts(h: pi.parity.rpc_kit.Heard, name: str) -> Vec<str> {
+    for v in lines_with(h, "queue_update") {
+        let texts = pi.tool.strings_at(v, name)
+        if texts.len() > 0 { return texts }
+    }
+    []
+}
+
+fn typed(id: str, type_: str, message: str) -> str { "{\"id\":\"$id\",\"type\":\"$type_\",\"message\":\"$message\"}" }
+
+test "reports extension commands and intercepted input as handled without starting a run" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [("", prompt("command", "/handled")), ("\"id\":\"command\"", prompt("input", "handled input")), ("\"id\":\"input\"", ask("s", "get_state"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", extensions: [input_ext("", "")] })?
+        for id in ["command", "input"] { assert said(h, id, "disposition") == "handled" }
+        assert lines_with(h, "agent_start").len() == 0 && h.requests.len() == 0
+    }
+}
+
+test "reports %s as queued after input transformation" {
+    provide { pi.World } {
+        for type_ in ["steer", "follow_up"] {
+            let steps: Vec<(str, str)> = [("", typed("A", type_, "A")), ("\"id\":\"A\"", ask("s", "get_state"))]
+            let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", extensions: [input_ext("transform", "")] })?
+            assert said(h, "A", "disposition") == "queued"
+            assert queued_texts(h, if type_ == "steer" { "steering" } else { "followUp" }) == ["B"]
+        }
+    }
+}
+
+test "writes the command response before shutting down for a shutdown requested by an extension command" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) { pi.registerCommand("quit-now", { description: "quits", handler: async (args, ctx) => ctx.shutdown() }); }"#
+        // The input stays open; a command sent after the request gets no answer.
+        let steps: Vec<(str, str)> = [("", prompt("q", "/quit-now")), ("\"command_result\"", ask("s", "get_state"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", extensions: [ext] })?
+        assert said(h, "q", "disposition") == "handled"
+        assert pi.parity.rpc_kit.reply(h, "s") == std.json.Value.Null
+    }
+}
+
+// `coding-agent/test/agent-session-concurrent.test.ts`, the part a client sees.
+
+/// A first reply that stays open until it is aborted, then `commands` in turn.
+fn busy(commands: Vec<str>, last: str) -> pi.parity.rpc_kit.Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let steps: Vec<(str, str)> = [("", prompt("p", "First message"))]
+    let want = "\"agent_start\""
+    for c in commands {
+        steps.push((want.clone(), c.clone()))
+        want = "\"type\":\"response\",\"id\":${pi.tool.raw_at(std.json.Value.parse(c) ?? std.json.Value.Null, "id")}"
+    }
+    pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [pi.parity.ai_mock.Turn { body: text("one").body, hold: true }], steps, until: last.clone() })?
+}
+
+test "should throw when prompt() called while streaming" {
+    provide { pi.World } {
+        let h = busy([prompt("q", "Second message"), ask("x", "abort")], "\"agent_settled\"")?
+        assert failed(h, "q") == "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+    }
+}
+
+test "should allow steer() while streaming" {
+    provide { pi.World } {
+        let h = busy([typed("q", "steer", "Steering message"), ask("s", "get_state"), ask("x", "abort")], "\"agent_settled\"")?
+        assert said(h, "q", "disposition") == "queued" && pi.parity.rpc_kit.at(h, "s", "pendingMessageCount") == "1"
+    }
+}
+
+test "should allow followUp() while streaming" {
+    provide { pi.World } {
+        let h = busy([typed("q", "follow_up", "Follow-up message"), ask("s", "get_state"), ask("x", "abort")], "\"agent_settled\"")?
+        assert said(h, "q", "disposition") == "queued" && pi.parity.rpc_kit.at(h, "s", "pendingMessageCount") == "1"
+    }
+}
+
+test "should allow prompt() after previous completes" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [("", prompt("p", "First message")), ("\"agent_settled\"", ask("s", "get_state")), ("\"id\":\"s\"", prompt("q", "Second message"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("Done"), text("Done")], steps, until: "\"id\":\"q\"" })?
+        assert pi.parity.rpc_kit.at(h, "s", "isStreaming") == "false"
+        assert said(h, "q", "disposition") == "started"
     }
 }
