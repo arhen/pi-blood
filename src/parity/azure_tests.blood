@@ -1,0 +1,329 @@
+namespace pi.parity.azure
+
+fn mini() -> pi.model.Model { pi.model.builtin("azure", "gpt-4o-mini") ?? pi.model.Model { provider: "", id: "", name: "", api: "", base: "" } }
+
+fn deepseek() -> pi.model.Model { pi.model.builtin("azure", "deepseek-v4-pro") ?? pi.model.Model { provider: "", id: "", name: "", api: "", base: "" } }
+
+fn hello() -> pi.provider.Ask { pi.provider.Ask { system: "sys", tools: [], messages: [pi.parity.ai_mock.user("hi")], max_tokens: 0 } }
+
+fn normalized(url: str) -> str { match pi.azure.normalize(url) { .Ok(u) => u.clone(), .Err(why) => why.clone() } }
+
+/// The request `q` makes with the Azure variables `env`.
+fn sent(m: pi.model.Model, q: pi.provider.Ask, env: Vec<(str, str)>) -> (str, str) needs { pi.World, std.tasks.Tasks } {
+    provide { std.sys.Env.Test } {
+        for (name, value) in env { std.sys.Env.Test.set(name, value) }
+        pi.provider.payload(m, q, "test-key")
+    }
+}
+
+const RESOURCE: (str, str) = ("AZURE_OPENAI_BASE_URL", "https://my-resource.services.ai.azure.com");
+
+fn body_of(m: pi.model.Model, q: pi.provider.Ask, env: Vec<(str, str)>) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    std.json.Value.parse(sent(m, q, env).1) ?? std.json.Value.Null
+}
+
+fn raw(v: std.json.Value, key: str) -> str { pi.tool.raw_at(v, key) }
+
+fn roles(body: std.json.Value) -> Vec<str> { pi.classify.items(pi.classify.field(body, "messages")).map({ x => pi.tool.text_at(x, "role") }) }
+
+test "normalizes Cognitive Services root endpoints to /openai/v1" {
+    assert normalized("https://marc-quicktests-resource.cognitiveservices.azure.com") == "https://marc-quicktests-resource.cognitiveservices.azure.com/openai/v1"
+}
+
+test "normalizes Microsoft Foundry root endpoints to /openai/v1" {
+    assert normalized("https://marc-quicktests-resource.ai.azure.com") == "https://marc-quicktests-resource.ai.azure.com/openai/v1"
+}
+
+test "normalizes Azure OpenAI root endpoints to /openai/v1" { assert normalized("https://my-resource.openai.azure.com") == "https://my-resource.openai.azure.com/openai/v1" }
+
+test "normalizes /openai to /openai/v1" {
+    assert normalized("https://my-resource.cognitiveservices.azure.com/openai") == "https://my-resource.cognitiveservices.azure.com/openai/v1"
+}
+
+test "preserves /openai/v1 endpoints" {
+    assert normalized("https://my-resource.cognitiveservices.azure.com/openai/v1") == "https://my-resource.cognitiveservices.azure.com/openai/v1"
+}
+
+test "normalizes /openai/v1/responses to /openai/v1" {
+    assert normalized("https://my-resource.services.ai.azure.com/openai/v1/responses") == "https://my-resource.services.ai.azure.com/openai/v1"
+}
+
+test "preserves explicit non-Azure proxy paths" { assert normalized("https://my-proxy.example.com/v1") == "https://my-proxy.example.com/v1" }
+
+test "strips query params when normalizing Azure host URLs" {
+    assert normalized("https://my-resource.openai.azure.com/openai?api-version=2024-12-01") == "https://my-resource.openai.azure.com/openai/v1"
+}
+
+test "preserves query params on non-Azure proxy URLs" {
+    assert normalized("https://my-proxy.example.com/v1?custom=true") == "https://my-proxy.example.com/v1?custom=true"
+    provide { pi.World } {
+        assert sent(mini(), hello(), [("AZURE_OPENAI_BASE_URL", "https://my-proxy.example.com/v1?custom=true")]).0 == "https://my-proxy.example.com/v1/responses?api-version=v1&custom=true"
+    }
+}
+
+test "throws on invalid URLs" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("AZURE_OPENAI_BASE_URL", "not-a-url")
+            let stop = std.tasks.CancelSource.new()
+            let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+            let (r, _) = pi.provider.stream(mini(), hello(), "test-api-key", io)
+            io.close()
+            std.tasks.CancelSource.close(move stop)
+            assert r.stop == pi.message.Stop.Error && r.error.contains("Invalid Azure OpenAI base URL")
+        }
+    }
+}
+
+test "clamps prompt_cache_key to OpenAI's 64-character limit" {
+    provide { pi.World } {
+        let q = hello()
+        q.session = std.text.repeat("x", 67)
+        assert pi.tool.text_at(body_of(mini(), q, [RESOURCE]), "prompt_cache_key") == std.text.repeat("x", 64)
+    }
+}
+
+test "disables server-side response storage" {
+    provide { pi.World } { assert raw(body_of(mini(), hello(), [RESOURCE]), "store") == "false" }
+}
+
+test "honors supportsStrictMode: false" {
+    provide { pi.World } {
+        let m = mini()
+        m.compat = "{\"supportsStrictMode\":false}"
+        let q = hello()
+        q.tools = [pi.tool.Def { name: "preferred", about: "Preferred constrained tool", schema: "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}},\"required\":[\"value\"]}", sampling: "prefer" }]
+        let tools = pi.classify.items(pi.classify.field(body_of(m, q, [RESOURCE]), "tools"))
+        assert tools.len() == 1 && tools[0].get_view("strict").is_none()
+    }
+}
+
+test "builds correct default URL from AZURE_OPENAI_RESOURCE_NAME" {
+    provide { pi.World } {
+        assert sent(mini(), hello(), [("AZURE_OPENAI_RESOURCE_NAME", "my-resource")]).0 == "https://my-resource.openai.azure.com/openai/v1/responses?api-version=v1"
+    }
+}
+
+fn completed() -> pi.parity.ai_mock.Turn {
+    pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse([
+        "{\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_azure\"}}",
+        "{\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_azure\",\"status\":\"completed\"}}",
+    ]) }
+}
+
+test "forwards parsed events in order before normalizing the response" {
+    provide { pi.World } {
+        let q = hello()
+        q.observe = true
+        let (r, seen) = pi.parity.ai_mock.ask(mini(), q, completed())?
+        assert r.raw.len() == 2 && r.raw[0].contains("response.created") && r.raw[1].contains("response.completed")
+        assert r.stop == pi.message.Stop.Stop && r.response_id == "resp_azure"
+        let head = std.text.lower(seen.head)
+        assert seen.head.starts_with("POST /responses?api-version=v1 ") && head.contains("api-key: test-key") && !head.contains("authorization:")
+    }
+}
+
+fn agent_named(q: pi.provider.Ask) -> str {
+    for (name, value) in pi.provider.headers(mini(), q, "test-key", []) { if std.text.lower(name) == "user-agent" { return value.clone() } }
+    ""
+}
+
+test "uses pi's User-Agent by default" { assert agent_named(hello()) == "pi-blood/${pi.VERSION}" }
+
+test "lets explicit headers override the default User-Agent" {
+    let q = hello()
+    q.headers = [("User-Agent", "custom-agent")]
+    assert agent_named(q) == "custom-agent"
+}
+
+// ---- tool choice and reasoning replay ----
+
+fn deployed() -> pi.model.Model {
+    pi.model.Model { provider: "azure", id: "test-deployment", name: "Test Deployment", api: "azure-openai-responses", base: "http://127.0.0.1:9/openai/v1", context: 10000, max_output: 1000 }
+}
+
+fn choice(wanted: str) -> (str, u64) needs { pi.World, std.tasks.Tasks } {
+    let q = hello()
+    q.tools = [pi.parity.ai_mock.tool("read", "Read a file", "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}")]
+    q.tool_choice = "\"$wanted\""
+    let body = body_of(deployed(), q, [])
+    (pi.tool.text_at(body, "tool_choice"), pi.classify.items(pi.classify.field(body, "tools")).len())
+}
+
+test "forwards provider-specific tool choice while preserving tool definitions" {
+    provide { pi.World } { assert choice("required") == ("required", 1) }
+}
+
+test "forwards provider-neutral tool choice from simple options" {
+    provide { pi.World } { assert choice("none") == ("none", 1) }
+}
+
+/// The reasoning item sent back after a reply whose item was `done` while streaming and `last` at completion.
+fn replayed(done: str, last: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let m = pi.model.Model { provider: "azure", id: "gpt-5-mini", name: "GPT-5 Mini", api: "azure-openai-responses", base: "", flags: "r", context: 400000, max_output: 128000 }
+    let turn = pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse([
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[]}}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[]$done}}",
+        "{\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"id\":\"rs\",\"summary\":[]$last}]}}",
+    ]) }
+    let (r, _) = pi.parity.ai_mock.ask(m, pi.parity.ai_mock.question([pi.parity.ai_mock.user("first")]), turn)?
+    let body = body_of(m, pi.parity.ai_mock.question([pi.parity.ai_mock.user("first"), pi.message.Message.Assistant { reply: r }, pi.parity.ai_mock.user("follow-up")]), [RESOURCE])
+    for item in pi.classify.items(pi.classify.field(body, "input")) { if pi.tool.text_at(item, "type") == "reasoning" { return item.clone() } }
+    std.json.Value.Null
+}
+
+test "preserves existing encrypted_content from output_item.done" {
+    provide { pi.World } {
+        let item = replayed(",\"encrypted_content\":\"from-output-item-done\"", ",\"encrypted_content\":\"from-response-completed\"")?
+        assert pi.tool.text_at(item, "id") == "rs" && pi.tool.text_at(item, "encrypted_content") == "from-output-item-done"
+    }
+}
+
+test "fills encrypted_content when output_item.done omitted it" {
+    provide { pi.World } {
+        let item = replayed("", ",\"encrypted_content\":\"from-response-completed\"")?
+        assert pi.tool.text_at(item, "id") == "rs" && pi.tool.text_at(item, "encrypted_content") == "from-response-completed"
+    }
+}
+
+// ---- Chat Completions deployments ----
+
+fn thinking(level: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    let q = hello()
+    q.thinking = level.clone()
+    body_of(deepseek(), q, [RESOURCE])
+}
+
+test "turns thinking on with reasoning_effort instead of DeepSeek's thinking field" {
+    provide { pi.World } {
+        let body = thinking("high")
+        assert pi.tool.text_at(body, "reasoning_effort") == "high" && body.get_view("thinking").is_none()
+    }
+}
+
+test "clamps thinking levels the deployment does not accept" {
+    provide { pi.World } { assert pi.tool.text_at(thinking("max"), "reasoning_effort") == "high" }
+}
+
+test "sends no reasoning_effort when no thinking level is requested" {
+    provide { pi.World } {
+        let body = thinking("off")
+        assert body.get_view("reasoning_effort").is_none() && body.get_view("thinking").is_none()
+    }
+}
+
+fn uncached(body: std.json.Value) -> bool { body.get_view("prompt_cache_key").is_none() && body.get_view("prompt_cache_retention").is_none() }
+
+test "omits prompt cache parameters when long retention comes from PI_CACHE_RETENTION" {
+    provide { pi.World } {
+        let q = hello()
+        q.session = "session-env"
+        assert uncached(body_of(deepseek(), q, [RESOURCE, ("PI_CACHE_RETENTION", "long")]))
+    }
+}
+
+test "omits prompt cache parameters even when long retention is requested" {
+    provide { pi.World } {
+        let q = hello()
+        q.session = "session-1"
+        q.cache = "long"
+        assert uncached(body_of(deepseek(), q, [RESOURCE]))
+    }
+}
+
+test "sends the system prompt under the system role" {
+    provide { pi.World } {
+        let q = hello()
+        q.thinking = "low"
+        let first = pi.classify.items(pi.classify.field(body_of(deepseek(), q, [RESOURCE]), "messages"))[0].clone()
+        assert pi.tool.text_at(first, "role") == "system" && pi.tool.text_at(first, "content") == "sys"
+    }
+}
+
+test "keeps mid-conversation system messages in place" {
+    provide { pi.World } {
+        let q = hello()
+        q.system = "first"
+        q.messages = [pi.parity.ai_mock.user("hi"), pi.message.Message.System { change: pi.transcript.Change { text: "second" }, at_ms: 1 }, pi.parity.ai_mock.user("again")]
+        assert roles(body_of(deepseek(), q, [RESOURCE])) == ["system", "user", "system", "user"]
+    }
+}
+
+test "replays reasoning_content on assistant turns so the cached prefix is unchanged" {
+    provide { pi.World } {
+        let m = deepseek()
+        let reply = pi.message.Reply { api: "openai-completions", provider: "azure", model: "deepseek-v4-pro", stop: pi.message.Stop.Stop, blocks: [pi.message.Block.Thinking { text: "internal reasoning", signature: "reasoning_content" }, pi.message.Block.Text { text: "answer" }] }
+        let q = hello()
+        q.messages = [pi.parity.ai_mock.user("first"), pi.message.Message.Assistant { reply }, pi.parity.ai_mock.user("second")]
+        let turns = pi.classify.items(pi.classify.field(body_of(m, q, [RESOURCE]), "messages")).filter({ x => pi.tool.text_at(x, "role") == "assistant" })
+        assert turns.len() == 1 && pi.tool.text_at(turns[0], "reasoning_content") == "internal reasoning"
+    }
+}
+
+test "normalizes the Azure endpoint the completions client is built with" {
+    provide { pi.World } { assert sent(deepseek(), hello(), [RESOURCE]).0 == "https://my-resource.services.ai.azure.com/openai/v1/chat/completions" }
+}
+
+test "surfaces an unconfigured endpoint as an error event rather than throwing out of stream()" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let stop = std.tasks.CancelSource.new()
+            let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+            let (r, _) = pi.provider.stream(deepseek(), hello(), "test-key", io)
+            io.close()
+            std.tasks.CancelSource.close(move stop)
+            assert r.stop == pi.message.Stop.Error && r.error.contains("Azure OpenAI base URL is required")
+        }
+    }
+}
+
+test "sends the model id as the request model" {
+    provide { pi.World } {
+        assert pi.tool.text_at(body_of(deepseek(), hello(), [RESOURCE]), "model") == "deepseek-v4-pro"
+    }
+}
+
+test "sends the mapped deployment name while keeping the catalog id on the message" {
+    provide { pi.World } {
+        let (url, body) = sent(deepseek(), hello(), [RESOURCE, ("AZURE_OPENAI_DEPLOYMENT_NAME_MAP", "deepseek-v4-pro=my-deepseek")])
+        assert url.ends_with("/chat/completions") && pi.tool.text_at(std.json.Value.parse(body) ?? std.json.Value.Null, "model") == "my-deepseek"
+        assert deepseek().id == "deepseek-v4-pro"
+    }
+}
+
+test "passes the deployment name through a caller's onPayload" {
+    provide { pi.World } {
+        // What an extension is handed is the body `payload` builds, and what it hands back is sent as it is.
+        let env: Vec<(str, str)> = [RESOURCE, ("AZURE_OPENAI_DEPLOYMENT_NAME_MAP", "deepseek-v4-pro=my-deepseek")]
+        let q = hello()
+        let seen = sent(deepseek(), q, env.clone()).1
+        assert seen.contains("\"model\":\"my-deepseek\"")
+        q.payload = "{\"temperature\":0.1,${seen[1..]}"
+        let out = body_of(deepseek(), q, env)
+        assert pi.tool.text_at(out, "model") == "my-deepseek" && raw(out, "temperature") == "0.1"
+    }
+}
+
+test "still routes Responses models to the Responses api" {
+    provide { pi.World } { assert sent(mini(), hello(), [RESOURCE]).0.ends_with("/openai/v1/responses?api-version=v1") }
+}
+
+test "routes openai-completions models to chat completions" {
+    provide { pi.World } { assert sent(deepseek(), hello(), [RESOURCE]).0.ends_with("/openai/v1/chat/completions") }
+}
+
+test "keeps OpenAI's long-context price tier on Azure OpenAI models" {
+    let m = pi.model.builtin("azure", "gpt-6-sol") ?? { assert false; return }
+    let o = pi.model.builtin("openai", "gpt-6-sol") ?? { assert false; return }
+    assert m.api == "azure-openai-responses" && m.context == 1050000
+    assert m.input == o.input && m.output == o.output && m.cache_read == o.cache_read && m.cache_write == o.cache_write
+    assert pi.tool.raw_at(std.json.Value.parse(m.compat) ?? std.json.Value.Null, "tiers") == pi.tool.raw_at(std.json.Value.parse(o.compat) ?? std.json.Value.Null, "tiers")
+}
+
+test "the Azure and Mistral keys are read from their variables" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("AZURE_OPENAI_API_KEY", "az")
+        std.sys.Env.Test.set("MISTRAL_API_KEY", "mi")
+        assert pi.model.env_key("azure") == "az" && pi.model.env_key("mistral") == "mi"
+    }
+}
