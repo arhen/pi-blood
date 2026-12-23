@@ -11,6 +11,8 @@ pub struct Run {
     /// What scripted commands answered.
     answers: Vec<str>,
     models: Vec<pi.model.Model>,
+    /// What extensions showed or asked on the screen.
+    screen: Vec<str>,
 }
 
 pub fn reply(text: str) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.say("anthropic-messages", pi.parity.ai_mock.Say { text: text.clone() }) }
@@ -37,7 +39,27 @@ fn serve(listener: std.os.Fd, turns: Vec<pi.parity.ai_mock.Turn>, done: std.sync
     seen
 }
 
-/// Loads `sources` as one extension directory and gives the agent each of `prompts`.
+/// Takes what extensions put on the screen and answers each dialog with the next of `picks`, a JSON member such as
+/// `"confirmed":true`. A dialog without one is cancelled.
+fn watch(shown: std.sync.Channel<str>, answers: std.sync.Sink<str>, picks: Vec<str>, done: std.sync.Atomic<bool>) -> Vec<str> needs { pi.Crew } {
+    let got: Vec<str> = []
+    let next: u64 = 0
+    loop {
+        if shown.recv_timeout(5000000) is .Ok(line) {
+            got.push(line.clone())
+            let v = std.json.Value.parse(line) ?? continue
+            if !" select confirm input editor ".contains(" ${pi.tool.text_at(v, "method")} ") { continue }
+            let pick = if next < picks.len() { picks[next].clone() } else { "\"cancelled\":true" }
+            next += 1
+            let _ = answers.try_send("{\"type\":\"extension_ui_response\",\"id\":${pi.tool.quoted(pi.tool.text_at(v, "id"))},$pick}")
+        } else if done.load(std.sync.Ordering.Acquire) { break }
+    }
+    got
+}
+
+/// Loads `sources` as one extension directory and gives the agent each of `prompts`. With `picks` somebody is at
+/// the screen. `files` are written below the test directory before the extensions load.
+/// `prompts` can name that directory as `%dir%`.
 pub fn play(
     sources: Vec<str>,
     turns: Vec<pi.parity.ai_mock.Turn>,
@@ -45,6 +67,7 @@ pub fn play(
     mode: str = "print",
     scope: Vec<str> = [],
     settings: str = "",
+    picks: Option<Vec<str>> = Option.None,
 ) -> Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let tmp = std.r#test.TempDir.new()?
     defer { let _ = try std.r#test.TempDir.close(move tmp) }
@@ -66,6 +89,8 @@ pub fn play(
     defer std.sync.Channel.release(move steer)
     let stop = std.tasks.CancelSource.new()
     let io = pi.agent.Io.queued(events, stop)
+    let shown = std.sync.Channel.new<str>(10000)
+    defer std.sync.Channel.release(move shown)
     let answers: Vec<str> = []
     let got = scope {
         let server = fork { serve(listener, turns, done) }
@@ -73,6 +98,10 @@ pub fn play(
         agent.mcp = false
         agent.ui_mode = mode.clone()
         agent.scope = scope.clone()
+        if picks.is_some() { agent.host.screen.push_linear(move pi.agent.Io.queued(shown, stop)) }
+        let answering = agent.host.post.share()
+        let wanted = picks ?? []
+        let watching = fork { watch(shown, answering, wanted, done) }
         agent.reload()
         for p in prompts {
             if pi.commands.scripted(mut agent, p, io) is .Some(o) { answers.push(o.text.clone()) } else { agent.run(p.clone(), [], io, steer) }
@@ -82,12 +111,15 @@ pub fn play(
         for e in agent.session.entries { entries.push(e.raw.clone()) }
         let models = agent.models.all()
         for n in agent.host.notes { answers.push(n.clone()) }
+        while agent.host.screen.len() > 0 { let s = agent.host.screen.pop_linear() ?? break; s.close() }
         agent.close()
         done.store(true, std.sync.Ordering.Release)
         let seen = std.tasks.Task.join_ok(move server)
+        let screen = std.tasks.Task.join_ok(move watching)
+        std.sync.Sink.release(move answering)
         let out: Vec<str> = []
         while events.try_recv() is .Ok(line) { out.push(line.clone()) }
-        Run { seen, events: out, entries, answers, models }
+        Run { seen, events: out, entries, answers, models, screen }
     }
     io.close()
     std.tasks.CancelSource.close(move stop)
