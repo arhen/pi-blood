@@ -1,0 +1,171 @@
+namespace pi.parity.providers
+
+fn get(provider: str, id: str) -> pi.model.Model { pi.parity.openai_support.builtin(provider, id) }
+
+/// The JSON at `key` of `json`, "" when absent.
+fn raw(json: str, key: str) -> str { pi.tool.raw_at(std.json.Value.parse(json) ?? std.json.Value.Null, key) }
+
+fn compat(provider: str, id: str, key: str) -> str { raw(get(provider, id).compat, key) }
+
+fn list() -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } { pi.model.Registry.offline("/nonexistent").all() }
+
+test "builtinModels registers every builtin provider with models" {
+    provide { pi.World } {
+        let all = list()
+        assert all.len() > 500
+        assert pi.model.providers_in_order(all).contains("anthropic")
+        assert get("anthropic", "claude-haiku-4-5").api == "anthropic-messages"
+        let m = get("radius", "deepseek-v4.1-flash")
+        assert m.api == "pi-messages" && m.provider == "radius"
+    }
+}
+
+test "returns empty results for unknown provider ids" {
+    assert pi.model.builtin("not-a-provider", "x").is_none()
+    assert pi.classify.find("image", "not-a-provider", "x").is_none()
+    assert pi.classify.find("classifier", "not-a-provider", "x").is_none()
+    assert pi.classify.models("image", "not-a-provider").len() == 0
+    assert pi.classify.models("classifier", "not-a-provider").len() == 0
+}
+
+test "stores native constrained-sampling capabilities in model metadata" {
+    provide { pi.World } {
+        assert compat("openai", "gpt-4o", "supportsStrictMode") == "true"
+        assert compat("openai", "gpt-4o", "supportsOpenAIGrammarTools") == ""
+        assert compat("openai", "gpt-5.4", "supportsStrictMode") == "true" && compat("openai", "gpt-5.4", "supportsOpenAIGrammarTools") == "true"
+        assert compat("anthropic", "claude-haiku-4-5", "supportsStrictTools") == "true"
+        let copilot: u64 = 0
+        for m in list() {
+            if m.provider != "github-copilot" || m.api != "anthropic-messages" { continue }
+            copilot += 1
+            assert raw(m.compat, "supportsStrictTools") == "true"
+        }
+        assert copilot > 0
+    }
+}
+
+test "sends effort changes in the conversation and warms the cache on GitHub Copilot" {
+    assert compat("github-copilot", "claude-opus-5.5", "supportsMidConvoEffort") == "true"
+    let cache = get("github-copilot", "claude-opus-5.5").prompt_cache
+    assert raw(cache, "short") == "300" && raw(cache, "long") == "3600"
+    assert compat("github-copilot", "gpt-6-sol", "supportsMidConvoEffort") == "true"
+    assert compat("github-copilot", "gpt-5.6-sol", "supportsMidConvoEffort") == ""
+}
+
+test "keeps the conservative resize profile on every vision model" {
+    provide { pi.World } {
+        let seen: u64 = 0
+        for m in list() {
+            if !m.has("i") { continue }
+            seen += 1
+            assert raw(raw(m.limits, "images"), "resize") == r#"{"maxWidth":2000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}"#
+        }
+        assert seen > 0
+    }
+}
+
+fn images(provider: str, id: str, key: str) -> str { raw(raw(get(provider, id).limits, "images"), key) }
+
+test "records known direct-provider image request limits" {
+    provide { pi.World } {
+        assert raw(get("anthropic", "claude-haiku-4-5").limits, "maxRequestBytes") == "33554432"
+        assert images("anthropic", "claude-haiku-4-5", "maxPerRequest") == "100"
+        assert images("anthropic", "claude-opus-5", "maxPerRequest") == "600"
+        for m in list() { if m.provider == "amazon-bedrock" && m.has("i") { assert raw(raw(m.limits, "images"), "maxPerMessage") == "20" } }
+        assert raw(get("openai", "gpt-4o").limits, "maxRequestBytes") == "536870912" && images("openai", "gpt-4o", "maxPerRequest") == "1500"
+        assert raw(get("google", "gemini-2.5-flash").limits, "maxRequestBytes") == "20971520" && images("google", "gemini-2.5-flash", "maxPerRequest") == "3600"
+    }
+}
+
+test "does not infer image limits from gateway API compatibility" {
+    provide { pi.World } {
+        let found = list().find({ m => m.provider == "openrouter" && m.has("i") })
+        assert found.is_some()
+        if found is .Some(m) { assert m.limits == r#"{"images":{"resize":{"maxWidth":2000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}}"# }
+    }
+}
+
+fn levels(provider: str, id: str) -> str { std.text.join(get(provider, id).thinking_levels(), " ") }
+
+test "uses models.dev effort levels for Google thinking models" {
+    // Vertex has no catalog of its own here; its rows come with that provider.
+    assert levels("google", "gemini-3.6-flash").split(" ").contains("minimal")
+    assert levels("google", "gemini-3.8-flash") == "low medium high"
+    assert levels("google", "gemini-3.1-pro-preview") == "low medium high"
+    assert levels("opencode", "gemini-3.8-flash") == "low medium high"
+    assert levels("google", "gemma-4-31b-it") == "minimal high"
+}
+
+fn pairs(text: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for p in text.split(" ") { let cut = p.split(":"); out.push((cut[0].clone(), cut[1].clone())) }
+    out
+}
+
+test "enables mid-conversation system messages only for verified models" {
+    let supported = "moonshotai:kimi-k2.6 moonshotai:kimi-k2.7-code moonshotai:kimi-k2.7-code-highspeed moonshotai:kimi-k3 moonshotai-cn:kimi-k2.6 moonshotai-cn:kimi-k2.7-code moonshotai-cn:kimi-k2.7-code-highspeed moonshotai-cn:kimi-k3 fireworks:accounts/fireworks/models/kimi-k3 fireworks:accounts/fireworks/routers/kimi-k3-fast openai:gpt-5.4 openai:gpt-5.5 openai:gpt-6-astra openai-codex:gpt-5.6-sol anthropic:claude-opus-5 opencode:gpt-5.4 opencode:gpt-5.6-terra opencode-go:gpt-5.6-luna opencode:claude-opus-4-8 opencode:claude-opus-5 opencode:kimi-k3 opencode-go:kimi-k3 github-copilot:gpt-6.1-terra github-copilot:claude-opus-5.5 github-copilot:claude-opus-4.8 github-copilot:gpt-5.3-codex github-copilot:mai-code-2-flash deepseek:deepseek-flash openrouter:openai/gpt-5.6-terra"
+    let unsupported = "fireworks:accounts/fireworks/models/deepseek-v4p1-flash openai:gpt-4.1 openai:gpt-5.2 anthropic:claude-sonnet-4-6 google:gemini-2.5-pro opencode:gpt-5.2 opencode:claude-sonnet-4-6 github-copilot:claude-sonnet-4.6 github-copilot:grok-4.7 deepseek:deepseek-v4-pro openrouter:anthropic/claude-opus-5 openrouter:moonshotai/kimi-k3"
+    for (p, id) in pairs(supported) { assert "${p}/$id ${compat(p, id, "supportsMidConvoSystemMessages")}" == "${p}/$id true" }
+    for (p, id) in pairs(unsupported) { assert "${p}/$id ${compat(p, id, "supportsMidConvoSystemMessages")}" == "${p}/$id " }
+    // `openrouter:openai/gpt-5.6-terra:batch` has a colon of its own.
+    assert compat("openrouter", "openai/gpt-5.6-terra:batch", "supportsMidConvoSystemMessages") == ""
+}
+
+test "routes proxied tool changes through verified transports only" {
+    for (p, id) in pairs("opencode:gpt-5.6-terra github-copilot:gpt-6.1-terra") {
+        assert compat(p, id, "supportsAdditionalTools") == "true" && compat(p, id, "supportsToolSearch") == ""
+    }
+    assert compat("opencode", "claude-opus-5", "supportsMidConvoToolChanges") == ""
+    for (p, id) in pairs("anthropic:claude-opus-5 github-copilot:claude-opus-5.5") { assert compat(p, id, "supportsMidConvoToolChanges") == "true" }
+    for p in "moonshotai moonshotai-cn opencode opencode-go".split(" ") { assert compat(p, "kimi-k3", "supportsMidConvoToolAdditions") == "true" }
+    for p in "moonshotai moonshotai-cn".split(" ") {
+        for id in "kimi-k2.6 kimi-k2.7-code kimi-k2.7-code-highspeed".split(" ") { assert compat(p, id, "supportsMidConvoToolAdditions") == "" }
+    }
+    assert compat("openrouter", "openai/gpt-5.6-terra", "supportsMidConvoToolAdditions") == ""
+}
+
+fn cost(provider: str, id: str) -> str {
+    let m = get(provider, id)
+    "${m.input} ${m.output} ${m.cache_read} ${m.cache_write}"
+}
+
+test "uses official Kimi K3 pricing for Moonshot providers" {
+    for p in "moonshotai moonshotai-cn".split(" ") { assert cost(p, "kimi-k3") == "3000 15000 300 0" }
+}
+
+fn mixed(api: str, id: str) -> pi.model.Model {
+    pi.model.Model { provider: "mixed", id: id.clone(), name: id.clone(), api: api.clone(), base: "http://mixed.invalid", context: 10000, max_output: 1000 }
+}
+
+/// The request line a model's reply was asked for with.
+fn asked(m: pi.model.Model) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let (_, seen) = pi.parity.ai_mock.exchange(m, pi.parity.openai_support.hi(), pi.parity.ai_mock.Turn { body: "" }, io)?
+    seen.head.split("\r\n")[0].clone()
+}
+
+test "dispatches on model.api for mixed-API providers" {
+    provide { pi.World } {
+        assert asked(mixed("openai-completions", "model-a"))?.starts_with("POST /chat/completions ")
+        assert asked(mixed("anthropic-messages", "model-b"))?.starts_with("POST /v1/messages ")
+    }
+}
+
+test "produces a stream error for a model whose api has no implementation" {
+    provide { pi.World } {
+        let stop = std.tasks.CancelSource.new()
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        let (reply, _) = pi.provider.stream(mixed("api-ghost", "model-x"), pi.parity.openai_support.hi(), "key", io)
+        io.close()
+        std.tasks.CancelSource.close(move stop)
+        assert reply.stop == pi.message.Stop.Error && reply.error.contains("no API implementation")
+    }
+}
+
+test "uses API-equivalent implied pricing for Kimi Coding subscription models" {
+    assert cost("kimi-coding", "k3") == "3000 15000 300 0"
+    assert cost("kimi-coding", "kimi-for-coding-highspeed") == "1900 8000 380 0"
+}

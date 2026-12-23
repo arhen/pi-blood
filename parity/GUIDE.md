@@ -49,7 +49,7 @@ refresh for all of them, on the callback server and PKCE code that `src/oauth.bl
 - `ported`: a Blood test asserts the same behavior. Column 4 is its exact name. Several upstream cases may share one
   table-driven Blood test only if every case's own input and expectation is in it.
 - `na`: cannot apply. The note starts with one of `js-runtime`, `js-api`, `live`, `windows`, `repo`, `user-dropped`,
-  then `: ` and why. `ledger.mjs` defines them. "pi-blood does not have this" is never a reason. Neither is an SDK-shaped test: ask what a user would see if
+  `service` or `helper-binary`, then `: ` and why. `ledger.mjs` defines them. "pi-blood does not have this" is never a reason. Neither is an SDK-shaped test: ask what a user would see if
   the behavior were missing (a lost sign-in, an empty list, a frozen screen). If there is anything, port that.
 - `pending`: everything else. Leave honest pending rows, with a note on what is missing. A pending row is fine;
   a false `ported` or `na` is not. Your rows will be spot-checked against the upstream source.
@@ -141,5 +141,7 @@ Docs: `blood guide language|ownership|effects|std|concurrency|testing|traps`, `b
 - A closure with typed parameters needs a return type: `{ (a: T, b: T) -> Ordering => ... }`; otherwise `{ a => ... }`.
 - `for x in move list` owns the items. Array literals are not `Vec`: annotate `let v: Vec<str> = ["a"]`.
 - `a ?? false && b` means `a ?? (false && b)`. Always write `(a ?? false) && b`; the same goes for `==`, `<`, `+`.
+- `if s.opt is .Some(x) { x.n += 1 }`, `let .Some(x) = s.opt else {..}; x.n += 1` and `let x = s.part; x.n += 1` change
+  a **copy**, without any warning. Write `s.part.n += 1`, or take the value out, change it and put it back.
 - Match arms end with a newline, or `,` when the arm is one expression followed by another arm on a new line.
 - Linear values (`Host`, `Agent`, `Io`, `Channel`, `CancelSource`) must be closed: use `defer`.
