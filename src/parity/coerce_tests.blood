@@ -1,0 +1,271 @@
+namespace pi.parity.coerce
+
+// upstream packages/schema/test/coerce.test.ts. `obj()` closes an object and requires what is not `opt()`.
+
+fn equal_json(got: str, want: str) {
+    let x = std.json.Value.parse(got) ?? std.json.Value.Null
+    let y = std.json.Value.parse(want) ?? std.json.Value.Bool { value: false }
+    if !pi.schema.same(x, y) { dbg("got $got, want $want") }
+    assert pi.schema.same(x, y)
+}
+
+fn coerces(schema: str, input: str, want: str) { equal_json(pi.schema.coerced(schema, input), want) }
+
+/// Upstream's `coerceValue`: the schema of the required property `value`.
+fn value(schema: str, input: str, want: str) {
+    let root = "{\"type\":\"object\",\"properties\":{\"value\":$schema},\"required\":[\"value\"]}"
+    coerces(root, "{\"value\":$input}", "{\"value\":$want}")
+}
+
+/// Upstream's `parse()` on success.
+fn parses(schema: str, input: str, want: str) {
+    coerces(schema, input, want)
+    assert pi.schema.accepts(schema, pi.schema.coerced(schema, input))
+}
+
+fn rejects(schema: str, input: str) { assert !pi.schema.accepts(schema, pi.schema.coerced(schema, input)) }
+
+const COUNT_TAGS: str = r#"{"type":"object","properties":{"count":{"type":"number"},"tags":{"type":"array","items":{"type":"string"}}},"required":["count","tags"],"additionalProperties":false}"#;
+
+test "coerce never modifies the value" {
+    let input = r#"{"count":"42","tags":"a"}"#
+    coerces(COUNT_TAGS, input, r#"{"count":42,"tags":["a"]}"#)
+    assert input == r#"{"count":"42","tags":"a"}"#
+}
+
+test "coerce works on frozen schemas" {
+    coerces(r#"{"type":"object","properties":{"n":{"type":"integer"}}}"#, r#"{"n":"7"}"#, r#"{"n":7}"#)
+}
+
+test "coerce leaves values it cannot coerce for the check to report" {
+    let schema = r#"{"type":"object","properties":{"count":{"type":"number"}},"required":["count"],"additionalProperties":false}"#
+    coerces(schema, r#"{"count":"many"}"#, r#"{"count":"many"}"#)
+    rejects(schema, r#"{"count":"many"}"#)
+}
+
+test "coerce parse returns the coerced value when it is valid" {
+    parses(COUNT_TAGS, r#"{"count":"42","tags":"a"}"#, r#"{"count":42,"tags":["a"]}"#)
+}
+
+test "coerce parse returns the errors of the coerced value when it is invalid" {
+    let schema = r#"{"type":"object","properties":{"count":{"type":"number"},"name":{"type":"string"}},"required":["count","name"],"additionalProperties":false}"#
+    let got = pi.schema.faults(schema, pi.schema.coerced(schema, r#"{"count":"many","name":7}"#))
+    assert got.len() == 1
+    assert got[0] == "/count|type|expected number, got string"
+}
+
+test "coerce validate checks without coercing" {
+    assert pi.schema.accepts(COUNT_TAGS, r#"{"count":42,"tags":["a"]}"#)
+    let got = pi.schema.faults(COUNT_TAGS, r#"{"count":"42","tags":"a"}"#)
+    assert got.len() == 2
+    assert got[0] == "/count|type|expected number, got string"
+    assert got[1] == "/tags|type|expected array, got string"
+}
+
+test "coerce drops null in optional non-nullable properties, also nested" {
+    let schema = r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"nullable":{"anyOf":[{"type":"string"},{"type":"null"}]},"metadata":{"type":"object","properties":{"enabled":{"type":"boolean"}},"additionalProperties":false}},"required":["path","metadata"]}"#
+    coerces(schema, r#"{"path":"file.txt","offset":null,"nullable":null,"metadata":{"enabled":null}}"#, r#"{"path":"file.txt","nullable":null,"metadata":{}}"#)
+}
+
+test "coerce keeps a null whose property is a $$ref" {
+    let schema = r##"{"type":"object","properties":{"value":{"$ref":"#/$defs/value"}},"$defs":{"value":{"anyOf":[{"type":"number"},{"type":"null"}]}}}"##
+    coerces(schema, r#"{"value":null}"#, r#"{"value":null}"#)
+}
+
+test "coerce walks array items" {
+    let schema = r#"{"type":"array","items":{"type":"object","properties":{"a":{"type":"string"},"b":{"type":"integer"}},"required":["a"],"additionalProperties":false}}"#
+    coerces(schema, r#"[{"a":"x","b":null}]"#, r#"[{"a":"x"}]"#)
+}
+
+test "coerce converts primitives by type" {
+    value(r#"{"type":"number"}"#, r#""42""#, "42")
+    value(r#"{"type":"number"}"#, r#""""#, "0")
+    value(r#"{"type":"number"}"#, r#""true""#, "1")
+    value(r#"{"type":"integer"}"#, r#""3.5""#, "3")
+    value(r#"{"type":"integer"}"#, "1.5", "1")
+    value(r#"{"type":"boolean"}"#, r#""1""#, "true")
+    value(r#"{"type":"boolean"}"#, r#""FALSE""#, "false")
+    value(r#"{"type":"null"}"#, r#""null""#, "null")
+    value(r#"{"type":"string"}"#, "42", r#""42""#)
+}
+
+test "coerce wraps a single value into an array and converts the items" {
+    value(r#"{"type":"array","items":{"type":"number"}}"#, r#""1""#, "[1]")
+    value(r#"{"type":"array","items":{"type":"string"}}"#, "null", r#"["null"]"#)
+}
+
+test "coerce converts tuple items in place and never wraps for a tuple" {
+    let tuple = r#"{"type":"array","prefixItems":[{"type":"number"},{"type":"boolean"}],"items":false}"#
+    value(tuple, r#"["1","true"]"#, "[1,true]")
+    value(tuple, r#""1""#, r#""1""#)
+}
+
+test "coerce converts const and enum values only when the result is a member" {
+    value(r#"{"const":1}"#, r#""1""#, "1")
+    value(r#"{"const":1}"#, r#""2""#, r#""2""#)
+    value(r#"{"enum":[1,2,"hello"]}"#, r#""2""#, "2")
+    value(r#"{"enum":[1,2,"hello"]}"#, r#""world""#, r#""world""#)
+}
+
+test "coerce keeps a value one union branch accepts, else takes the first accepted conversion" {
+    let union = r#"{"anyOf":[{"type":"number"},{"type":"null"}]}"#
+    value(union, "null", "null")
+    value(union, r#""42""#, "42")
+    value(union, r#""null""#, "null")
+    value(r#"{"oneOf":[{"type":"boolean"},{"type":"number"}]}"#, r#""1""#, "true")
+}
+
+test "coerce converts allOf with each member in turn" {
+    let schema = r#"{"allOf":[{"type":"object","properties":{"a":{"type":"number"}},"required":["a"]},{"type":"object","properties":{"b":{"type":"boolean"}},"required":["b"]}]}"#
+    coerces(schema, r#"{"a":"1","b":"true"}"#, r#"{"a":1,"b":true}"#)
+}
+
+test "coerce follows $$ref" {
+    let schema = r##"{"type":"object","properties":{"item":{"$ref":"#/$defs/item"}},"$defs":{"item":{"type":"object","properties":{"id":{"type":"integer"}}}}}"##
+    coerces(schema, r#"{"item":{"id":"7"}}"#, r#"{"item":{"id":7}}"#)
+}
+
+test "coerce converts patternProperties and additionalProperties" {
+    let schema = r#"{"type":"object","properties":{"a":{"type":"number"}},"patternProperties":{"^n_":{"type":"number"}},"additionalProperties":{"type":"boolean"}}"#
+    coerces(schema, r#"{"a":"1","n_x":"2","other":"true"}"#, r#"{"a":1,"n_x":2,"other":true}"#)
+}
+
+test "coerce coerces like Ajv's coerceTypes" {
+    let cases: Vec<(str, str, str)> = [
+        (r#"{"type":"number"}"#, "true", "1"),
+        (r#"{"type":"number"}"#, "null", "0"),
+        (r#"{"type":"integer"}"#, r#""42""#, "42"),
+        (r#"{"type":"boolean"}"#, r#""true""#, "true"),
+        (r#"{"type":"boolean"}"#, "0", "false"),
+        (r#"{"type":"string"}"#, "true", r#""true""#),
+        (r#"{"type":"null"}"#, r#""""#, "null"),
+        (r#"{"type":"null"}"#, "0", "null"),
+        (r#"{"type":"null"}"#, "false", "null"),
+    ]
+    for (schema, input, want) in cases { value(schema, input, want) }
+}
+
+test "coerce leaves a value that matches one of a type array's types, else takes the first coercible type" {
+    value(r#"{"type":["number","string"]}"#, r#""1""#, r#""1""#)
+    value(r#"{"type":["boolean","number"]}"#, r#""1""#, "1")
+    value(r#"{"type":["integer","null"]}"#, r#""5""#, "5")
+}
+
+test "coerce accepts null for nullable array schemas with items" {
+    value(r#"{"type":["array","null"],"items":{"type":"string"}}"#, "null", "null")
+}
+
+test "coerce coerces nullable unions when the value matches no branch" {
+    value(r#"{"anyOf":[{"type":"number"},{"type":"null"}]}"#, r#""42""#, "42")
+    value(r#"{"oneOf":[{"type":"number"},{"type":"null"}]}"#, "null", "null")
+}
+
+test "coerce leaves values no rule coerces" {
+    let schema = r#"{"type":"object","properties":{"value":{"type":"integer"}},"required":["value"]}"#
+    let inputs: Vec<str> = [r#""abc""#, r#""4x""#, "{}", r#"["1","2"]"#]
+    for input in inputs { rejects(schema, "{\"value\":$input}") }
+}
+
+test "coerce turns null into 'null' for a required string" { value(r#"{"type":"string"}"#, "null", r#""null""#) }
+
+test "coerce turns '' into 0 for a number" { value(r#"{"type":"number"}"#, r#""""#, "0") }
+
+test "coerce turns '1' and '0' into booleans" { value(r#"{"type":"boolean"}"#, r#""0""#, "false") }
+
+test "coerce truncates '42.1' for an integer" { value(r#"{"type":"integer"}"#, r#""42.1""#, "42") }
+
+test "coerce drops an optional null before converting it" {
+    coerces(r#"{"type":"object","properties":{"name":{"type":"string"}},"additionalProperties":false}"#, r#"{"name":null}"#, "{}")
+}
+
+const TREE: str = r##"{"type":"object","properties":{"t":{"$ref":"#/$defs/Tree"}},"$defs":{"Tree":{"anyOf":[{"type":"string"},{"type":"array","items":{"$ref":"#/$defs/Tree"}}]}}}"##;
+
+test "coerce converts through a recursive union by its first accepting branch" {
+    parses(TREE, r#"{"t":["a",["b"]]}"#, r#"{"t":["a",["b"]]}"#)
+    parses(TREE, r#"{"t":5}"#, r#"{"t":"5"}"#)
+    parses(TREE, r#"{"t":[5]}"#, r#"{"t":["5"]}"#)
+    let json = r##"{"type":"object","properties":{"data":{"$ref":"#/$defs/Json"}},"required":["data"],"$defs":{"Json":{"anyOf":[{"type":"string"},{"type":"number"},{"type":"boolean"},{"type":"array","items":{"$ref":"#/$defs/Json"}},{"type":"object","additionalProperties":{"$ref":"#/$defs/Json"}}]}}}"##
+    parses(json, r#"{"data":{"a":[1,null]}}"#, r#"{"data":{"a":[1,"null"]}}"#)
+}
+
+test "coerce leaves a value a recursive schema cannot convert as it is" {
+    rejects(TREE, r#"{"t":{}}"#)
+    coerces(TREE, r#"{"t":{"a":1}}"#, r#"{"t":{"a":1}}"#)
+}
+
+test "coerce converts a scalar-or-array schema that refers to itself" {
+    let schema = r##"{"type":"object","properties":{"value":{"anyOf":[{"type":"number"},{"type":"array","items":{"$ref":"#/properties/value"}}]}},"required":["value"]}"##
+    parses(schema, r#"{"value":"42"}"#, r#"{"value":42}"#)
+    parses(schema, r#"{"value":["1",["2"]]}"#, r#"{"value":[1,[2]]}"#)
+    rejects(schema, r#"{"value":{}}"#)
+}
+
+test "coerce resets the re-entry state between calls" {
+    let schema = r##"{"anyOf":[{"type":"number"},{"type":"array","items":{"$ref":"#"}}]}"##
+    for i in 0..20 {
+        rejects(schema, "{}")
+        parses(schema, r#""42""#, "42")
+        parses(schema, r#"[1,"2",["3"]]"#, "[1,2,[3]]")
+    }
+}
+
+test "coerce converts and explains a deep rejected value in linear time" {
+    let schema = r##"{"type":"object","properties":{"s":{"$ref":"#/$defs/S"}},"$defs":{"S":{"anyOf":[{"type":"object","additionalProperties":{"$ref":"#/$defs/S"},"required":["a"]},{"type":"object","additionalProperties":{"$ref":"#/$defs/S"},"required":["b"]}]}}}"##
+    let value = "{\"x\":1}"
+    for i in 0..40 { value = "{\"c\":$value}" }
+    let got = pi.schema.faults(schema, pi.schema.coerced(schema, "{\"s\":$value}"))
+    assert got.len() == 42
+    for i in 0..41 { assert got[i] == "/s${std.text.repeat("/c", i)}/a|required|missing" }
+    assert got[41] == "/s${std.text.repeat("/c", 40)}/x|type|expected object, got integer"
+}
+
+test "coerce converts a TypeBox Cyclic union" {
+    let schema = r#"{"type":"object","required":["t"],"properties":{"t":{"$defs":{"Tree":{"anyOf":[{"type":"string"},{"type":"array","items":{"$ref":"Tree"}}],"$id":"Tree"}},"$ref":"Tree"}}}"#
+    parses(schema, r#"{"t":[5]}"#, r#"{"t":["5"]}"#)
+    rejects(schema, r#"{"t":{"a":1}}"#)
+}
+
+test "coerce keeps a pattern-matched property from additionalProperties" {
+    let record = r#"{"type":"object","patternProperties":{"^.*$":{"type":"number"}},"additionalProperties":{"type":"string"}}"#
+    parses(record, r#"{"n1":"1"}"#, r#"{"n1":1}"#)
+    let plain = r#"{"type":"object","patternProperties":{"^n_":{"type":["integer","null"]}},"additionalProperties":{"type":"string"}}"#
+    coerces(plain, r#"{"n_a":"5","other":7}"#, r#"{"n_a":5,"other":"7"}"#)
+}
+
+test "coerce drops optional nulls inside declared, pattern and additional property values" {
+    let item = r#"{"type":"object","properties":{"n":{"type":"integer","minimum":1}},"additionalProperties":false}"#
+    let schemas: Vec<str> = [
+        "{\"type\":\"object\",\"properties\":{\"entry\":$item},\"required\":[\"entry\"],\"additionalProperties\":false}",
+        "{\"type\":\"object\",\"additionalProperties\":$item}",
+        "{\"type\":\"object\",\"patternProperties\":{\"^entry$$\":$item},\"additionalProperties\":false}",
+    ]
+    for schema in schemas { parses(schema, r#"{"entry":{"n":null}}"#, r#"{"entry":{}}"#) }
+}
+
+test "coerce keeps a null under pattern and additional properties" {
+    parses(r#"{"type":"object","additionalProperties":{"type":["integer","null"]}}"#, r#"{"n":null}"#, r#"{"n":null}"#)
+}
+
+test "coerce drops optional nulls in tuple items as in array items" {
+    let item = r#"{"type":"object","properties":{"n":{"type":"integer"}},"additionalProperties":false}"#
+    coerces("{\"type\":\"array\",\"items\":$item}", r#"[{"n":null}]"#, "[{}]")
+    coerces("{\"type\":\"array\",\"prefixItems\":[$item],\"items\":false,\"minItems\":1}", r#"[{"n":null}]"#, "[{}]")
+}
+
+test "coerce coerces tuple items by type in pass 3" {
+    coerces(r#"{"type":"array","prefixItems":[{"type":["integer","null"]},{"type":["boolean","null"]}]}"#, r#"["5","true"]"#, "[5,true]")
+}
+
+test "coerce converts the properties a union node declares besides its branches" {
+    let schema = r#"{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"anyOf":[{"required":["a"]},{"required":["b"]}]}"#
+    parses(schema, r#"{"a":"3.5"}"#, r#"{"a":3}"#)
+}
+
+test "coerce checks union candidates after the node's own properties convert" {
+    let branches = r#"[{"type":"object","properties":{"a":{"type":"array","items":{"type":"integer"}}},"required":["a"]},{"type":"object","properties":{"b":{"type":"boolean"}},"required":["b"]}]"#
+    let keywords: Vec<str> = ["anyOf", "oneOf"]
+    for keyword in keywords {
+        let schema = "{\"type\":\"object\",\"$keyword\":$branches,\"properties\":{\"c\":{\"type\":\"integer\"}},\"required\":[\"c\"]}"
+        parses(schema, r#"{"a":"3","c":"2"}"#, r#"{"a":[3],"c":2}"#)
+    }
+}
