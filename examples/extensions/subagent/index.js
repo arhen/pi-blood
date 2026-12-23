@@ -303,7 +303,8 @@ export default function (pi) {
       }
       return result;
     } finally {
-      if (tmp) await pi.exec("rm", ["-rf", tmp]);
+      // `signal: null`: cleaning up must also happen when the run was stopped.
+      if (tmp) await pi.exec("rm", ["-rf", tmp], { signal: null });
     }
   }
 
