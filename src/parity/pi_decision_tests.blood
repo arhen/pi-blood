@@ -1,0 +1,78 @@
+namespace pi.parity.pi_decision
+
+fn model() -> pi.model.Model {
+    pi.model.Model { provider: "radius", id: "jev-latest", name: "Jev Latest", api: "pi-decision", base: "https://radius.example/v1", context: 262144, input: 500, output: 1500 }
+}
+
+const STATE: str = r#"{"message":"Looks good, ship it."}"#;
+const QUESTIONS: str = r#"{"approved":{"type":"bool","instructions":"Does the user approve?","criteria":{"true":"Approved","false":"Not approved"}},"sentiment":{"type":"choice","instructions":"What is the sentiment?","criteria":{"positive":"Positive","negative":"Negative"}},"urgency":{"type":"score","instructions":"How urgent?","criteria":["low","medium","high"]}}"#;
+const IMAGE: str = r#"[{"type":"image","data":"AAAA","mimeType":"image/png"}]"#;
+
+fn context() -> str { "{\"state\":$STATE,\"questions\":$QUESTIONS}" }
+
+fn answers(approved: str, choice: str, probabilities: str) -> str {
+    "{\"answers\":{\"approved\":{\"type\":\"bool\",\"probability\":$approved},\"sentiment\":{\"type\":\"choice\",\"choice\":\"$choice\",\"probabilities\":$probabilities,\"confidence\":0.8},\"urgency\":{\"type\":\"score\",\"score\":1,\"confidence\":0.5}}}"
+}
+
+fn good() -> pi.parity.media_mock.Turn { pi.parity.media_mock.Turn { body: answers("0.9", "positive", r#"{"positive":0.9,"negative":0.1}"#) } }
+
+fn run(m: pi.model.Model, ctx: str, turn: pi.parity.media_mock.Turn) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    pi.parity.media_mock.run(m, ctx, pi.parity.media_mock.keyed(), [turn.clone()], false)?
+}
+
+test "posts canonical context and options to /decision and returns typed answers with authoritative cost" {
+    provide { pi.World } {
+        let reply = r#"{"answers":{"approved":{"type":"bool","probability":0.96},"sentiment":{"type":"choice","choice":"positive","probabilities":{"positive":0.95,"negative":0.05},"confidence":0.9},"urgency":{"type":"score","score":0.4,"confidence":0.8}},"usage":{"input":120,"output":3,"cacheRead":0,"cacheWrite":0,"totalTokens":123,"cost":{"input":0.0001,"output":0.00001,"cacheRead":0,"cacheWrite":0,"total":0.00011}},"responseId":"gen-dec-1"}"#
+        let o = pi.classify.Options { api_key: "radius-key", session_id: "sess-1" }
+        let r = pi.parity.media_mock.run(model(), context(), o, [pi.parity.media_mock.Turn { body: reply }], false)?
+        assert r.seen.len() == 1 && r.seen[0].head.starts_with("POST /v1/decision ")
+        assert pi.parity.media_mock.head(r).contains("authorization: bearer radius-key")
+        assert pi.parity.media_mock.body(r) == "{\"model\":\"jev-latest\",\"context\":{\"state\":$STATE,\"questions\":$QUESTIONS},\"options\":{\"sessionId\":\"sess-1\"}}"
+        assert r.out.api == "pi-decision" && r.out.provider == "radius" && r.out.model == "jev-latest" && r.out.stop == pi.message.Stop.Stop
+        assert r.out.answers == r#"{"approved":{"type":"bool","probability":0.96},"sentiment":{"type":"choice","choice":"positive","probabilities":{"positive":0.95,"negative":0.05},"confidence":0.9},"urgency":{"type":"score","score":0.4,"confidence":0.8}}"#
+        assert r.out.usage is .Some(u) && u.input == 120 && u.output == 3 && u.total() == 123 && u.cost() == 110000
+        assert r.out.response_id == "gen-dec-1"
+    }
+}
+
+test "returns an error result when the backend responds with an error envelope" {
+    provide { pi.World } {
+        let r = run(model(), context(), pi.parity.media_mock.Turn { status: 402, body: r#"{"error":{"message":"Insufficient credits","code":"insufficient_credits"}}"# })?
+        assert r.out.stop == pi.message.Stop.Error && r.out.answers == "{}" && r.out.error.contains("Insufficient credits")
+    }
+}
+
+test "reports an error response to onResponse even when its body fails" {
+    provide { pi.World } {
+        let r = run(model(), context(), pi.parity.media_mock.Turn { status: 503, headers: "retry-after: 7\r\n", cut: true })?
+        assert r.out.stop == pi.message.Stop.Error && r.out.attempts.len() == 1
+        assert r.out.attempts[0].status == 503 && r.out.attempts[0].headers.any({ h => h.0 == "retry-after" && h.1 == "7" })
+    }
+}
+
+test "rejects out-of-range probabilities and unknown choices" {
+    provide { pi.World } {
+        for (approved, choice, probabilities, why) in [
+            ("0.9", "invented", r#"{"positive":0.9,"negative":0.1}"#, "unknown choice \"invented\""),
+            ("1.5", "positive", r#"{"positive":0.9,"negative":0.1}"#, "out-of-range probability"),
+            ("0.9", "toString", r#"{"positive":0.9,"negative":0.1}"#, "unknown choice \"toString\""),
+            ("0.9", "positive", r#"{"positive":0.9,"bogus":0.1}"#, "unknown choice \"bogus\""),
+        ] {
+            let r = run(model(), context(), pi.parity.media_mock.Turn { body: answers(approved, choice, probabilities) })?
+            assert r.out.stop == pi.message.Stop.Error && r.out.error.contains(why)
+        }
+    }
+}
+
+test "forwards images when the model supports image input and rejects them on text-only models" {
+    provide { pi.World } {
+        let sees = model()
+        sees.flags = "i"
+        let with = "{\"state\":$STATE,\"images\":$IMAGE,\"questions\":$QUESTIONS}"
+        let ok = run(sees, with, good())?
+        assert ok.out.stop == pi.message.Stop.Stop && ok.seen.len() == 1
+        assert pi.parity.media_mock.body(ok) == "{\"model\":\"jev-latest\",\"context\":{\"state\":$STATE,\"images\":$IMAGE,\"questions\":$QUESTIONS}}"
+        let no = run(model(), with, good())?
+        assert no.out.stop == pi.message.Stop.Error && no.out.error.contains("does not support image input") && no.seen.len() == 0
+    }
+}

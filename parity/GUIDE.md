@@ -8,7 +8,8 @@ of your lane as `case<TAB>title<TAB>status<TAB>blood test<TAB>note`; a case id i
 
 1. Take an upstream test file. Read it and the source it tests.
 2. Write its cases as Blood tests in `src/parity/<short-file-name>_tests.blood`, `namespace pi.parity.<short_file_name>`.
-   Keep upstream's inputs and expected values. Name each test after the upstream title; add the file's subject
+   Keep upstream's inputs and expected values. Every file in `src/parity`, helpers too, ends in
+   `_tests.blood`, or it is compiled into the program. Name each test after the upstream title; add the file's subject
    when that alone is not unique, since the ledger finds tests by name.
 3. A failing test means pi-blood is wrong or lacks the feature: **fix or add the feature** in `src/`. That is the
    point of this work. Do not change an expected value to fit the port.
@@ -28,8 +29,12 @@ Tests may run short scripts of their own through codemode or an extension when t
 ## Provider priority (user decision)
 
 First: **OpenCode** (`opencode`, `opencode-go`), **GPT** (`openai` with an API key or ChatGPT sign-in, `openai-codex`),
-**Claude** (`anthropic` with an API key or Claude sign-in) and **Radius** (`radius`). Sign-in, model listing, streaming
+**Claude** (`anthropic` with an API key) and **Radius** (`radius`). Sign-in, model listing, streaming
 and errors of these four work end to end before anyone starts on another provider.
+
+**Claude works with an API key only** (user decision, 23 December): no sign-in with a Claude account, and nothing that
+presents pi-blood as Claude Code (client id, `claude-cli` user agent, "You are Claude Code", its tool names, its beta
+flags). Upstream cases about that are `na` with `user-dropped: Claude account sign-in`.
 
 Everything that belongs only to another provider waits: Bedrock, Mistral, Azure, Vertex, GitHub Copilot, Meta, xAI, Kimi,
 Google AI Ultra and OpenRouter sign-in. Leave their rows `pending` with the note `later: <provider>`. They are not `na`.
@@ -44,7 +49,8 @@ refresh for all of them, on the callback server and PKCE code that `src/oauth.bl
 - `ported`: a Blood test asserts the same behavior. Column 4 is its exact name. Several upstream cases may share one
   table-driven Blood test only if every case's own input and expectation is in it.
 - `na`: cannot apply. The note starts with one of `js-runtime`, `js-api`, `live`, `windows`, `repo`, `user-dropped`,
-  then `: ` and why. `ledger.mjs` defines them. "pi-blood does not have this" is never a reason.
+  then `: ` and why. `ledger.mjs` defines them. "pi-blood does not have this" is never a reason. Neither is an SDK-shaped test: ask what a user would see if
+  the behavior were missing (a lost sign-in, an empty list, a frozen screen). If there is anything, port that.
 - `pending`: everything else. Leave honest pending rows, with a note on what is missing. A pending row is fine;
   a false `ported` or `na` is not. Your rows will be spot-checked against the upstream source.
 
@@ -94,11 +100,14 @@ You are in your own git worktree. Before anything else:
   `~/.pi`, `~/.pi-blood` or upstream. Other lanes work at the same time: keep changes to shared files small and
   local, do not reformat or reorganize, and put new features in new files where that is natural.
 - No network calls to real providers, no real credentials, no global installs. Tests use local mock servers,
-  a fresh directory under `/tmp`, and clean up after themselves. Never launch a browser.
-- About 15 agents share 10 cores and 16 GB. `parity/bin/blood` lets four compiler runs go at a time and queues the
+  a fresh directory under `/tmp`, and clean up after themselves. Never launch a browser: export
+  `BROWSER=/usr/bin/true` in your shell, since sign-in code opens the system browser otherwise.
+- Up to 14 agents share 10 cores and 16 GB, and too many compilers at once froze this Mac. `parity/bin/blood` lets two
+  compiler runs go at a time, waits while memory is short, and queues the
   rest, so never call `~/.blood/bin/blood` directly. While you wait for a slot, nothing else is lost: batch your edits,
   use `blood check` and `blood test -k <your files>` while working, and the full test, build and e2e only before a commit.
 - When `.blood` passes 1 GB, `rm -rf .blood/store-main` in your worktree; it is only the build cache.
+- Commits are signed through the user's agent. If signing fails, stop and tell the orchestrator; never turn signing off.
 - Do not add dependencies.
 - The machine is shared: no `blood test` in a loop, one build at a time.
 

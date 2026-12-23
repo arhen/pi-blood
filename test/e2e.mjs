@@ -93,7 +93,7 @@ function setup(files = {}) {
 	return { home, cwd, dir: join(home, ".pi-blood") };
 }
 function start(at, args, env = {}) {
-	return spawn(pi, args, { cwd: at.cwd, env: { PATH: process.env.PATH, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+	return spawn(pi, args, { cwd: at.cwd, env: { PATH: process.env.PATH, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, BROWSER: "/usr/bin/true", ...env }, stdio: ["pipe", "pipe", "pipe"] });
 }
 async function run(at, args, { input = "", env } = {}) {
 	const child = start(at, args, env);
@@ -398,7 +398,7 @@ export default function (pi) {
 		assert.equal(said(seen[1].body.messages.at(-1)), "also this");
 		s = await tui(at, "/wa", "@0.1");
 		assert.match(s, /› \/wave {2}Waves/);
-		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.2", "/resume\\r", "@0.4", "\\r", "@0.4");
+		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.2", "/resume\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.4");
 		assert.match(s, /waved/);
 		assert.match(s, /out2/);
 		assert.match(s, /Thinking: high/);

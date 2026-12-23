@@ -1,0 +1,65 @@
+/// A JSON server on a local port for the classifier and image suites.
+namespace pi.parity.media_mock
+
+/// `cut` sends the head and hangs up before the body; `wait_ms` answers late.
+pub struct Turn { status: u16 = 200, headers: str = "", body: str = "", cut: bool = false, wait_ms: u64 = 0 }
+
+pub struct Run { out: pi.classify.Outcome, seen: Vec<pi.parity.ai_mock.Seen> }
+
+fn answer(fd: std.os.Fd, turn: Turn) -> pi.parity.ai_mock.Seen needs { pi.Crew, std.sys.Net } {
+    let seen = pi.parity.ai_mock.read_request(fd)
+    if turn.wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(turn.wait_ms.to_i64())) }
+    let length = if turn.cut { turn.body.len() + 100 } else { turn.body.len() }
+    let body = if turn.cut { "" } else { turn.body.clone() }
+    let _ = try std.sys.Net.send(fd, "HTTP/1.1 ${turn.status} X\r\ncontent-type: application/json\r\ncontent-length: $length\r\n${turn.headers}connection: close\r\n\r\n$body")
+    seen
+}
+
+fn serve(listener: std.os.Fd, turns: Vec<Turn>, done: std.sync.Atomic<bool>) -> Vec<pi.parity.ai_mock.Seen> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<pi.parity.ai_mock.Seen> = []
+    let deadline = std.sys.Clock.now() + 10000000000
+    while !done.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        // The last turn repeats, so that an unexpected request is counted.
+        let at = std.num.min<u64>(seen.len(), turns.len() - 1)
+        seen.push(answer(fd, turns[at]))
+    }
+    seen
+}
+
+/// Calls `m`, pointed at a server that answers with `turns`: a classifier, or an image model when `images`.
+pub fn run(m: pi.model.Model, context: str, o: pi.classify.Options, turns: Vec<Turn>, images: bool, cancelled: bool = false) -> Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener)?
+    let there = m.clone()
+    let path = m.base.find("://") ?? 0
+    let root = m.base.find_from("/", path + 3) ?? m.base.len()
+    there.base = "http://127.0.0.1:$port${m.base[root..]}"
+    let input = std.json.Value.parse(context)?
+    let stop = std.tasks.CancelSource.new()
+    if cancelled { stop.cancel() }
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let done = std.sync.Atomic.new(false)
+    let got = scope {
+        let server = fork { serve(listener, turns, done) }
+        let out = if images { pi.classify.generate_images(there, input, o, io) } else { pi.classify.classify(there, input, o, io) }
+        done.store(true, std.sync.Ordering.Release)
+        Run { out, seen: std.tasks.Task.join_ok(move server) }
+    }
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    got
+}
+
+pub fn keyed() -> pi.classify.Options { pi.classify.Options { api_key: "secret", max_retries: 0 } }
+
+pub fn body(r: Run) -> str { if r.seen.len() > 0 { r.seen[0].body.clone() } else { "" } }
+
+pub fn head(r: Run) -> str { if r.seen.len() > 0 { std.text.lower(r.seen[0].head) } else { "" } }
+
+pub fn cost(r: Run) -> u64 { if r.out.usage is .Some(u) { u.cost() } else { 0 } }

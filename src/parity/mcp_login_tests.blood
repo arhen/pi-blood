@@ -1,0 +1,226 @@
+namespace pi.parity.mcp_login
+
+// Sign-in through the browser and the loopback callback: `coding-agent/test/suite/agent-session-mcp-oauth.test.ts`,
+// the callback cases of `mcp/test/oauth.test.ts` and `loopback.test.ts`. A script stands in for the browser.
+
+fn script(d: str, body: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let file = "$d/browser.sh"
+    let _ = try std.sys.Fs.write(file, std.bytes.of_str("#!/bin/sh\n$body\n"))
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["+x", file.clone()]
+    let _ = try std.sys.run_bytes(cmd, 1000)
+    file
+}
+
+/// Follows the sign-in like a browser, in the background: the callback answers only once pi listens.
+fn browser(d: str) -> str needs { pi.World, std.tasks.Tasks } { script(d, "curl -sL \"$$1\" >/dev/null 2>&1 &") }
+
+fn config(a: pi.parity.mcp_auth.Auth) -> pi.mcp.Config { pi.mcp.Config { name: "test", url: "${a.origin}/mcp", timeout_ms: 5000 } }
+
+/// Signs in and returns what went wrong, "" for nothing.
+fn login(a: pi.parity.mcp_auth.Auth, c: pi.mcp.Config, program: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    pi.oauth.sign_in(a.dir, c, pi.oauth.Challenge {}, 10, stop, { _ => () }, program, { => Option.Some("") })
+}
+
+fn host(a: pi.parity.mcp_auth.Auth) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let _ = try std.sys.Fs.write("${a.dir}/mcp.json", std.bytes.of_str("{\"mcpServers\":{\"test\":{\"url\":\"${a.origin}/mcp\",\"exposure\":\"direct\"}}}"))
+    let h = pi.host.Host.new(a.dir, a.dir, a.dir)
+    h.reload(true, false)
+    h.connect(false)
+    h
+}
+
+test "signs in through the browser, refreshes expired tokens, and signs out" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let h = host(a)
+        defer h.close()
+        assert h.servers[0].state == pi.mcp.State.SignIn
+        assert login(a, config(a), browser(a.dir)) == ""
+        assert h.reconnect("test") && h.has("mcp__test__issues")
+        pi.parity.mcp_auth.control(a, "expire")
+        assert h.reconnect("test")
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code refresh_token"
+        assert h.sign_out("test") == ""
+        assert !h.reconnect("test") && h.servers[0].state == pi.mcp.State.SignIn
+    }
+}
+
+test "uses credentials from pi mcp login on the next turn" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let h = host(a)
+        defer h.close()
+        assert h.servers[0].state == pi.mcp.State.SignIn
+        // Another process signs in; the session finds the tokens before its next request.
+        assert login(a, config(a), browser(a.dir)) == ""
+        h.connect(false)
+        assert h.servers[0].state == pi.mcp.State.Ready && h.has("mcp__test__issues")
+    }
+}
+
+test "accepts a pasted redirect URL when the browser cannot reach the callback" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        // This browser only learns where it was sent.
+        let remote = script(a.dir, "curl -s -o /dev/null -w '%{redirect_url}' \"$$1\" > ${a.dir}/landed")
+        let file = "${a.dir}/landed"
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let why = pi.oauth.sign_in(a.dir, config(a), pi.oauth.Challenge {}, 10, stop, { _ => () }, remote, { => Option.Some(std.sys.Fs.read_text(file) ?? "") })
+        assert why == ""
+        assert pi.oauth.stored_token(a.dir, "test", "${a.origin}/mcp") == "access-1"
+    }
+}
+
+test "cancels a sign-in waiting on the browser when the session shuts down" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        // Shutting down cancels the host's source while the callback is awaited.
+        let why = pi.oauth.sign_in(a.dir, config(a), pi.oauth.Challenge {}, 10, stop, { _ => () }, "/usr/bin/true", { => { stop.cancel(); Option.Some("") } })
+        assert why == "cancelled"
+        assert pi.parity.mcp_auth.seen(a, "token").len() == 0
+    }
+}
+
+test "closes the session without refreshing an expiring token" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        assert login(a, config(a), browser(a.dir)) == ""
+        let h = host(a)
+        let s = pi.oauth.load(a.dir, "test", "${a.origin}/mcp")
+        s.expires = pi.now_ms()
+        let saved = pi.oauth.save(a.dir, "test", s)
+        h.close()
+        assert saved == ""
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code"
+    }
+}
+
+test "uses the configured callback URL and scope" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let port = 20000 + pi.now_ms() % 20000
+        let c = config(a)
+        c.callback_url = "http://localhost:$port/done"
+        c.scope = "files read"
+        assert login(a, c, browser(a.dir)) == ""
+        assert pi.parity.mcp_auth.each(a, "authorization", "redirect_uri") == "http://localhost:$port/done"
+        assert pi.parity.mcp_auth.each(a, "authorization", "scope") == "files read"
+    }
+}
+
+test "registers with the configured client name" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let c = config(a)
+        c.client_name = "Claude Code"
+        assert login(a, c, browser(a.dir)) == ""
+        assert pi.parity.mcp_auth.each(a, "registration", "client_name") == "Claude Code"
+    }
+}
+
+test "adds the listening port to a callback URL without one" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let c = config(a)
+        c.callback_url = "http://127.0.0.1/custom/back"
+        assert login(a, c, browser(a.dir)) == ""
+        let used = pi.parity.mcp_auth.each(a, "authorization", "redirect_uri")
+        assert used.starts_with("http://127.0.0.1:") && used.ends_with("/custom/back") && used.len() > "http://127.0.0.1:/custom/back".len()
+    }
+}
+
+test "gives up on pi mcp login after --timeout, also while the authorization server hangs" {
+    provide { pi.World } {
+        for stalled in ["/.well-known/oauth-authorization-server", "/token"] {
+            let (child, a) = pi.parity.mcp_auth.serve("\"stall\":[\"$stalled\"]")?
+            defer std.sys.IoChild.abort(move child)
+            std.sys.Fs.write("${a.dir}/mcp.json", std.bytes.of_str("{\"mcpServers\":{\"test\":{\"url\":\"${a.origin}/mcp\"}}}"))?
+            let c = config(a)
+            let why = if stalled == "/token" {
+                let stop = std.tasks.CancelSource.new()
+                defer std.tasks.CancelSource.close(move stop)
+                pi.oauth.sign_in(a.dir, c, pi.oauth.Challenge {}, 1, stop, { _ => () }, browser(a.dir), { => Option.Some("") })
+            } else {
+                let args: Vec<str> = ["login", "test", "--timeout", "1"]
+                std.text.join(pi.admin.mcp_with(args, a.dir, a.dir, a.dir, "/usr/bin/true").out, "\n")
+            }
+            assert why == if stalled == "/token" { "timed out" } else { "Sign-in to MCP server \"test\" was cancelled or not completed within 1 seconds." }
+        }
+    }
+}
+
+test "completes through the loopback callback server" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        assert login(a, config(a), browser(a.dir)) == ""
+        assert pi.oauth.stored_token(a.dir, "test", "${a.origin}/mcp") == "access-1"
+    }
+}
+
+/// A sign-in with pi's documents against a server that redirects to the shared path.
+fn mixed_up(a: pi.parity.mcp_auth.Auth) -> pi.mcp.Config {
+    let c = pi.mcp.Config { name: "test", url: "${a.origin}/mcp" }
+    c.registration = "cimd"
+    c
+}
+
+test "rejects a response on another redirect path" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"redirectPath\":\"/callback\"")?
+        defer std.sys.IoChild.abort(move child)
+        assert login(a, mixed_up(a), browser(a.dir)) == "The authorization response arrived on another redirect URI"
+        assert pi.parity.mcp_auth.seen(a, "token").len() == 0
+    }
+}
+
+test "accepts the authorization response only on the server-specific redirect URI" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"redirectPath\":\"/callback\"")?
+        defer std.sys.IoChild.abort(move child)
+        assert login(a, mixed_up(a), browser(a.dir)).contains("arrived on another redirect URI")
+        // The same for a redirect URL pasted from the browser.
+        let remote = script(a.dir, "curl -s -o /dev/null -w '%{redirect_url}' \"$$1\" > ${a.dir}/landed")
+        let file = "${a.dir}/landed"
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let why = pi.oauth.sign_in(a.dir, mixed_up(a), pi.oauth.Challenge {}, 10, stop, { _ => () }, remote, { => Option.Some(std.sys.Fs.read_text(file) ?? "") })
+        assert why.contains("does not match this sign-in's redirect URI")
+    }
+}
+
+test "answers 400 to a request target that is no URL" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        // First a request whose target is no path, then the real redirect.
+        let probe = script(a.dir, "back=$$(curl -s -o /dev/null -w '%{redirect_url}' \"$$1\"); (curl -s -o /dev/null -w '%{http_code}' --request-target 'http://[' \"$$back\" > ${a.dir}/status; curl -s \"$$back\" >/dev/null) >/dev/null 2>&1 &")
+        assert login(a, config(a), probe) == ""
+        assert std.sys.Fs.read_text("${a.dir}/status")? == "400"
+    }
+}
+
+test "closes while the browser keeps an unused connection open" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let idle = script(a.dir, "back=$$(curl -s -o /dev/null -w '%{redirect_url}' \"$$1\"); port=$${back#http://127.0.0.1:}; port=$${port%%/*}; (sleep 20 | nc 127.0.0.1 $$port >/dev/null 2>&1 &) ; (sleep 0.3; curl -s \"$$back\") >/dev/null 2>&1 &")
+        let began = std.sys.Clock.now()
+        assert login(a, config(a), idle) == ""
+        assert std.sys.Clock.now() - began < 8000000000
+    }
+}
