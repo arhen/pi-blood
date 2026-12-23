@@ -1,0 +1,671 @@
+namespace pi.tree_selector
+
+// The `/tree` view of a session: every entry as a tree, the current branch first, with filters, search, folding and
+// labels. It writes nothing: the caller copies, saves a label and moves.
+
+@derive(Copy, Eq)
+pub enum Filter { Default, NoTools, UserOnly, Labeled, All }
+
+struct Node {
+    id: str,
+    kind: str,
+    value: std.json.Value,
+    parent: Option<u64> = Option.None,
+    children: Vec<u64> = [],
+    label: str = "",
+    /// When the label was set, as RFC 3339.
+    labelled: str = "",
+}
+
+/// A shown entry and how its branch lines are drawn.
+struct Row {
+    node: u64,
+    indent: u64 = 0,
+    connector: bool = false,
+    last: bool = true,
+    /// Where an ancestor's branch line runs, and whether it still has siblings below.
+    gutters: Vec<(u64, bool)> = [],
+    virtual_root: bool = false,
+}
+
+struct Call { name: str, args: std.json.Value }
+
+pub struct Tree {
+    nodes: Vec<Node> = [],
+    roots: Vec<u64> = [],
+    /// Every entry, in the order it is drawn.
+    order: Vec<u64> = [],
+    rows: Vec<Row> = [],
+    at: u64 = 0,
+    leaf: Option<u64> = Option.None,
+    on_path: Set<u64>,
+    filter: Filter = Filter.Default,
+    query: str = "",
+    folded: Set<u64>,
+    /// For each node, its nearest shown ancestor.
+    above: Vec<Option<u64>> = [],
+    /// For each node, the shown nodes it is the nearest shown ancestor of.
+    below: Vec<Vec<u64>> = [],
+    /// The node to keep selected, also through a filter that shows nothing.
+    kept: Option<u64> = Option.None,
+    multiple_roots: bool = false,
+    timestamps: bool = false,
+    /// Rows of the tree shown at once.
+    height: u64 = 12,
+    calls: Map<str, Call>,
+    editing: Option<pi.input.Input> = .None,
+    focused: bool = true,
+    keys: pi.keybindings.Bindings = pi.keybindings.Bindings {},
+    home: str = "",
+    /// Keys are named as on a Mac.
+    mac: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    None,
+    Cancel,
+    Chosen { id: str },
+    /// The text to put on the clipboard, "" when the entry has none.
+    Copy { text: str },
+    /// The caller saves the label of this entry; "" removes it.
+    Label { id: str, label: str },
+}
+
+fn text_of(v: std.json.Value) -> str {
+    if v.as_str() is .Some(s) { return "$s" }
+    let out = ""
+    for i in 0..v.len() {
+        let b = v.at_view(i) ?? continue
+        if pi.tool.text_at(b, "type") == "text" { out.push(pi.tool.text_at(b, "text")) }
+    }
+    out
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value { v.get_view(key).map({ move x => x.to_owned() }) ?? std.json.Value.Null }
+
+fn role(n: Node) -> str { if n.kind == "message" { pi.tool.text_at(field(n.value, "message"), "role") } else { "" } }
+
+pub fn Tree.new(s: pi.session.Session, initial: str = "", filter: Filter = Filter.Default, terminal_rows: u64 = 24, keys: pi.keybindings.Bindings = pi.keybindings.Bindings {}) -> Tree {
+    let t = Tree { on_path: Set.new<u64>(), folded: Set.new<u64>(), calls: Map.new<str, Call>(), filter, keys: keys.clone() }
+    t.height = std.num.max<u64>(5, terminal_rows / 2)
+    let labels = s.labels()
+    let by_id: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..s.entries.len() {
+        let e = s.entries[i]
+        let (label, labelled) = labels.get(e.id) ?? ("", "")
+        t.nodes.push(Node { id: e.id.clone(), kind: e.kind.clone(), value: std.json.Value.parse(e.raw) ?? std.json.Value.Null, label, labelled })
+        by_id.insert(e.id.clone(), i)
+    }
+    for i in 0..s.entries.len() {
+        let parent = s.entries[i].parent.clone()
+        let up = if parent.is_empty() || parent == s.entries[i].id { Option<u64>.None } else { by_id.lookup_str(parent) }
+        if up is .Some(p) { t.nodes[i].parent = .Some(p); t.nodes[p].children.push(i) } else { t.roots.push(i) }
+    }
+    t.leaf = by_id.lookup_str(s.leaf)
+    let next = t.leaf
+    while next is .Some(n) {
+        if t.on_path.contains(n) { break }
+        let _ = t.on_path.insert(n)
+        next = t.nodes[n].parent
+    }
+    for _ in 0..t.nodes.len() { t.above.push(.None); t.below.push([]) }
+    t.flatten()
+    t.apply()
+    let target = if initial.is_empty() { t.leaf } else { by_id.lookup_str(initial) }
+    t.at = t.nearest(target)
+    t.kept = t.node_at(t.at)
+    t
+}
+
+/// The branch with the current leaf first, then the others as they were written.
+fn Tree.ordered(t: Tree, ids: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in ids { if t.on_path.contains(i) { out.push(i) } }
+    for i in ids { if !t.on_path.contains(i) { out.push(i) } }
+    out
+}
+
+fn Tree.flatten(mut t: Tree) {
+    let stack: Vec<u64> = []
+    let roots = t.ordered(t.roots)
+    for k in 0..roots.len() { stack.push(roots[roots.len() - 1 - k]) }
+    while stack.len() > 0 {
+        let n = stack.pop() ?? break
+        t.order.push(n)
+        if role(t.nodes[n]) == "assistant" {
+            let content = field(field(t.nodes[n].value, "message"), "content")
+            for i in 0..content.len() {
+                let b = content.at_view(i) ?? continue
+                if pi.tool.text_at(b, "type") != "toolCall" { continue }
+                t.calls.insert(pi.tool.text_at(b, "id"), Call { name: pi.tool.text_at(b, "name"), args: field(b.to_owned(), "arguments") })
+            }
+        }
+        let kids = t.ordered(t.nodes[n].children)
+        for k in 0..kids.len() { stack.push(kids[kids.len() - 1 - k]) }
+    }
+}
+
+fn Tree.node_at(t: Tree, row: u64) -> Option<u64> { if row < t.rows.len() { .Some(t.rows[row].node) } else { .None } }
+
+pub fn Tree.selected(t: Tree) -> str { if t.at < t.rows.len() { t.nodes[t.rows[t.at].node].id.clone() } else { "" } }
+
+/// The row of `node` or of its nearest shown ancestor; the last row when none is shown.
+fn Tree.nearest(t: Tree, node: Option<u64>) -> u64 {
+    let rows: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..t.rows.len() { rows.insert(t.rows[i].node, i) }
+    let next = node
+    while next is .Some(n) {
+        if rows.contains(n) { return rows.get(n) ?? 0 }
+        next = t.nodes[n].parent
+    }
+    if t.rows.len() == 0 { 0 } else { t.rows.len() - 1 }
+}
+
+fn Tree.searched(t: Tree, n: Node) -> str {
+    let parts: Vec<str> = []
+    if !n.label.is_empty() { parts.push(n.label.clone()) }
+    let v = n.value.clone()
+    if n.kind == "message" {
+        let m = field(v, "message")
+        parts.push(pi.tool.text_at(m, "role"))
+        parts.push(first_chars(text_of(field(m, "content")), 200))
+        if pi.tool.text_at(m, "role") == "bashExecution" { parts.push(pi.tool.text_at(m, "command")) }
+    } else if n.kind == "custom_message" { parts.push(pi.tool.text_at(v, "customType")); parts.push(first_chars(text_of(field(v, "content")), 200)) }
+    else if n.kind == "compaction" { parts.push("compaction") }
+    else if n.kind == "branch_summary" { parts.push("branch summary"); parts.push(pi.tool.text_at(v, "summary")) }
+    else if n.kind == "session_info" { parts.push("title"); parts.push(pi.tool.text_at(v, "name")) }
+    else if n.kind == "model_change" { parts.push("model"); parts.push(pi.tool.text_at(v, "modelId")) }
+    else if n.kind == "thinking_level_change" { parts.push("thinking"); parts.push(pi.tool.text_at(v, "thinkingLevel")) }
+    else if n.kind == "custom" { parts.push("custom"); parts.push(pi.tool.text_at(v, "customType")) }
+    else if n.kind == "context_edit" { parts.push("context edit"); parts.push(if field(v, "replacement").is_null() { "omit" } else { "replace" }); parts.push(pi.tool.text_at(v, "targetId")) }
+    else if n.kind == "label" { parts.push("label"); parts.push(pi.tool.text_at(v, "label")) }
+    std.text.join(parts, " ")
+}
+
+fn settings_entry(kind: str) -> bool { "label context_edit custom model_change thinking_level_change session_info".split(" ").contains(kind) }
+
+fn Tree.passes(t: Tree, i: u64, words: Vec<str>) -> bool {
+    let n = t.nodes[i].clone()
+    if n.kind == "usage" { return false }
+    let who = role(n)
+    // An assistant turn of tool calls only says nothing, unless it failed or is where the user is.
+    if who == "assistant" && t.leaf != .Some(i) {
+        let m = field(n.value, "message")
+        let stop = pi.tool.text_at(m, "stopReason")
+        if text_of(field(m, "content")).trim().is_empty() && (stop.is_empty() || stop == "stop" || stop == "toolUse") { return false }
+    }
+    let keep = match t.filter {
+        .UserOnly => who == "user",
+        .NoTools => !settings_entry(n.kind) && who != "toolResult",
+        .Labeled => !n.label.is_empty(),
+        .All => true,
+        .Default => !settings_entry(n.kind),
+    }
+    if !keep { return false }
+    if words.len() == 0 { return true }
+    let text = std.text.lower(t.searched(n))
+    for w in words { if !text.contains(w) { return false } }
+    true
+}
+
+fn Tree.apply(mut t: Tree) {
+    if t.rows.len() > 0 { t.kept = t.node_at(t.at) }
+    let words: Vec<str> = []
+    for w in std.text.lower(t.query).split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let hidden: Set<u64> = Set.new<u64>()
+    let rows: Vec<Row> = []
+    for i in t.order {
+        if t.nodes[i].parent is .Some(p) && (t.folded.contains(p) || hidden.contains(p)) { let _ = hidden.insert(i) }
+        if !hidden.contains(i) && t.passes(i, words) { rows.push(Row { node: i }) }
+    }
+    t.rows = rows
+    t.arrange()
+    if t.kept is .Some(n) { t.at = t.nearest(.Some(n)) }
+    else if t.at >= t.rows.len() { t.at = if t.rows.len() == 0 { 0 } else { t.rows.len() - 1 } }
+    if t.rows.len() > 0 { t.kept = t.node_at(t.at) }
+}
+
+/// Indents the shown tree: one step at a branch and one for the first entry after it, so single chains stay flat.
+fn Tree.arrange(mut t: Tree) {
+    let shown: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..t.rows.len() { shown.insert(t.rows[i].node, i) }
+    for i in 0..t.nodes.len() { t.above[i] = .None; t.below[i] = [] }
+    let roots: Vec<u64> = []
+    for r in 0..t.rows.len() {
+        let n = t.rows[r].node
+        let next = t.nodes[n].parent
+        while next is .Some(p) {
+            if shown.contains(p) { break }
+            next = t.nodes[p].parent
+        }
+        t.above[n] = next
+        if next is .Some(p) { t.below[p].push(n) } else { roots.push(n) }
+    }
+    if t.rows.len() == 0 { return }
+    let many = roots.len() > 1
+    t.multiple_roots = many
+    let stack: Vec<(u64, u64, bool, bool, bool, Vec<(u64, bool)>, bool)> = []
+    for k in 0..roots.len() {
+        let i = roots.len() - 1 - k
+        stack.push((roots[i], if many { 1 } else { 0 }, many, many, i + 1 == roots.len(), [], many))
+    }
+    while stack.len() > 0 {
+        let (n, indent, branched, connector, last, gutters, virtual_root) = stack.pop() ?? break
+        let r = shown.get(n) ?? continue
+        t.rows[r].indent = indent
+        t.rows[r].connector = connector
+        t.rows[r].last = last
+        t.rows[r].gutters = gutters.clone()
+        t.rows[r].virtual_root = virtual_root
+        let kids = t.below[n].clone()
+        let several = kids.len() > 1
+        let child = if several || (branched && indent > 0) { indent + 1 } else { indent }
+        let under = gutters.clone()
+        if connector && !virtual_root {
+            let display = if many { std.num.max<u64>(indent, 1) - 1 } else { indent }
+            under.push((std.num.max<u64>(display, 1) - 1, !last))
+        }
+        for k in 0..kids.len() {
+            let i = kids.len() - 1 - k
+            stack.push((kids[i], child, several, several, i + 1 == kids.len(), under.clone(), false))
+        }
+    }
+}
+
+/// Whether a node has shown entries under it and starts a branch.
+fn Tree.foldable(t: Tree, n: u64) -> bool {
+    if t.below[n].len() == 0 { return false }
+    let up = t.above[n] ?? return true
+    t.below[up].len() > 1
+}
+
+/// The row where the branch segment in one direction starts.
+fn Tree.segment(t: Tree, down: bool) -> u64 {
+    let n = t.node_at(t.at) ?? return t.at
+    let rows: Map<u64, u64> = Map.new<u64, u64>()
+    for i in 0..t.rows.len() { rows.insert(t.rows[i].node, i) }
+    loop {
+        if down {
+            let kids = t.below[n].clone()
+            if kids.len() == 0 { break }
+            if kids.len() > 1 { return rows.get(kids[0]) ?? t.at }
+            n = kids[0]
+        } else {
+            let up = t.above[n] ?? break
+            if t.below[up].len() > 1 {
+                let row = rows.get(n) ?? t.at
+                if row < t.at { return row }
+            }
+            n = up
+        }
+    }
+    rows.get(n) ?? t.at
+}
+
+fn Tree.refilter(mut t: Tree) {
+    t.folded = Set.new<u64>()
+    t.apply()
+}
+
+fn Tree.toggle(mut t: Tree, mode: Filter) {
+    t.filter = if t.filter == mode { Filter.Default } else { mode }
+    t.refilter()
+}
+
+fn Tree.cycle(mut t: Tree, back: bool) {
+    let modes: Vec<Filter> = [Filter.Default, Filter.NoTools, Filter.UserOnly, Filter.Labeled, Filter.All]
+    let i = modes.find_index({ m => m == t.filter }) ?? 0
+    t.filter = modes[(i + if back { 4 } else { 1 }) % 5]
+    t.refilter()
+}
+
+/// What `app.message.copy` takes from the selected entry, "" when it has no text.
+fn Tree.copy_text(t: Tree) -> str {
+    let n = t.node_at(t.at) ?? return ""
+    let node = t.nodes[n].clone()
+    let v = node.value.clone()
+    let out = ""
+    if node.kind == "message" {
+        let m = field(v, "message")
+        if pi.tool.text_at(m, "role") == "bashExecution" { out = pi.tool.text_at(m, "command") }
+        else {
+            out = text_of(field(m, "content"))
+            if out.is_empty() && pi.tool.text_at(m, "role") == "assistant" { out = pi.tool.text_at(m, "errorMessage") }
+        }
+    } else if node.kind == "custom_message" { out = text_of(field(v, "content")) }
+    else if node.kind == "compaction" || node.kind == "branch_summary" { out = pi.tool.text_at(v, "summary") }
+    if out.trim().is_empty() { "" } else { out }
+}
+
+/// Takes the label the caller saved, to show it without reading the session again. `at` is RFC 3339.
+pub fn Tree.set_label(mut t: Tree, id: str, label: str, at: str) {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].id != id { continue }
+        t.nodes[i].label = label.clone()
+        t.nodes[i].labelled = if label.is_empty() { "" } else { at.clone() }
+        return
+    }
+}
+
+fn drop_last(s: str) -> str {
+    let at: u64 = 0
+    let last: u64 = 0
+    while at < s.len() { last = at; at = std.text.next_grapheme(s, at) }
+    s[0..last].clone()
+}
+
+fn control(s: str) -> bool {
+    for c in std.text.chars(s) { let code: u32 = c; if code < 32 || (code >= 127 && code <= 159) { return true } }
+    false
+}
+
+pub fn Tree.input(mut t: Tree, data: str) -> Event {
+    let keys = t.keys.clone()
+    if t.editing.is_some() {
+        if keys.matches(data, "tui.select.confirm") {
+            let box_ = t.editing.take() ?? return Event.None
+            let label = box_.value.trim()
+            return Event.Label { id: t.selected(), label: label.clone() }
+        }
+        if keys.matches(data, "tui.select.cancel") { t.editing = .None; return Event.None }
+        let box_ = t.editing.take() ?? return Event.None
+        let _ = box_.input(data)
+        t.editing = .Some(move box_)
+        return Event.None
+    }
+    let n = t.rows.len()
+    let end = if n == 0 { 0 } else { n - 1 }
+    if keys.matches(data, "tui.select.up") { t.at = if t.at == 0 || n == 0 { end } else { t.at - 1 } }
+    else if keys.matches(data, "tui.select.down") { t.at = if t.at >= end { 0 } else { t.at + 1 } }
+    else if keys.matches(data, "app.tree.foldOrUp") {
+        if t.node_at(t.at) is .Some(node) && t.foldable(node) && !t.folded.contains(node) { let _ = t.folded.insert(node); t.apply() }
+        else { t.at = t.segment(false) }
+    } else if keys.matches(data, "app.tree.unfoldOrDown") {
+        if t.node_at(t.at) is .Some(node) && t.folded.contains(node) { let _ = t.folded.remove(node); t.apply() }
+        else { t.at = t.segment(true) }
+    } else if keys.matches(data, "tui.editor.cursorLeft") || keys.matches(data, "tui.select.pageUp") { t.at = if t.at > t.height { t.at - t.height } else { 0 } }
+    else if keys.matches(data, "tui.editor.cursorRight") || keys.matches(data, "tui.select.pageDown") { t.at = std.num.min<u64>(end, t.at + t.height) }
+    else if keys.matches(data, "tui.select.confirm") { if n > 0 { return Event.Chosen { id: t.selected() } } }
+    else if keys.matches(data, "app.message.copy") { return Event.Copy { text: t.copy_text() } }
+    else if keys.matches(data, "tui.select.cancel") {
+        if t.query.is_empty() { return Event.Cancel }
+        t.query = ""
+        t.refilter()
+    } else if keys.matches(data, "app.tree.filter.default") { t.filter = Filter.Default; t.refilter() }
+    else if keys.matches(data, "app.tree.filter.noTools") { t.toggle(Filter.NoTools) }
+    else if keys.matches(data, "app.tree.filter.userOnly") { t.toggle(Filter.UserOnly) }
+    else if keys.matches(data, "app.tree.filter.labeledOnly") { t.toggle(Filter.Labeled) }
+    else if keys.matches(data, "app.tree.filter.all") { t.toggle(Filter.All) }
+    else if keys.matches(data, "app.tree.filter.cycleBackward") { t.cycle(true) }
+    else if keys.matches(data, "app.tree.filter.cycleForward") { t.cycle(false) }
+    else if keys.matches(data, "tui.editor.deleteCharBackward") || pi.keys.matches(data, "shift+backspace", keys.mode) {
+        if !t.query.is_empty() { t.query = drop_last(t.query); t.refilter() }
+    } else if keys.matches(data, "app.tree.editLabel") {
+        if t.node_at(t.at) is .Some(node) {
+            let box_ = pi.input.Input { keys: keys.clone() }
+            box_.set_value(t.nodes[node].label)
+            t.editing = .Some(move box_)
+        }
+    } else if keys.matches(data, "app.tree.toggleLabelTimestamp") { t.timestamps = !t.timestamps }
+    else if pi.keys.printable(data) is .Some(c) { t.query.push(c); t.refilter() }
+    else if !data.is_empty() && !control(data) { t.query.push(data); t.refilter() }
+    Event.None
+}
+
+fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let count: u64 = 0
+    for c in std.text.chars(s) {
+        if count == n { break }
+        out.push_char(c)
+        count += 1
+    }
+    out
+}
+
+fn one_line(s: str) -> str { std.text.replace(std.text.replace(s, "\n", " "), "\t", " ").trim().clone() }
+
+fn call_path(a: std.json.Value, fallback: str, home: str) -> str {
+    let p = pi.tool.text_at(a, "path")
+    if p.is_empty() { p = pi.tool.text_at(a, "file_path") }
+    pi.paths.shorten_home(if p.is_empty() { fallback.clone() } else { p }, home)
+}
+
+fn shown_call(c: Call, home: str) -> str {
+    let a = c.args.clone()
+    if c.name == "read" {
+        let from = a.get_view("offset").map({ move x => x.encode() }) ?? ""
+        let limit = a.get_view("limit").map({ move x => x.as_u64() ?? 0 }) ?? 0
+        let start = from.parse_u64() ?? 1
+        let range = if from.is_empty() && limit == 0 { "" } else if limit == 0 { ":$start" } else { ":$start-${start + limit - 1}" }
+        "[read: ${call_path(a, "", home)}$range]"
+    } else if c.name == "write" || c.name == "edit" { "[${c.name}: ${call_path(a, "", home)}]" }
+    else if c.name == "bash" {
+        let command = pi.tool.text_at(a, "command")
+        let short = first_chars(one_line(command), 50)
+        "[bash: $short${if first_chars(command, 50).len() < command.len() { "..." } else { "" }}]"
+    } else if c.name == "grep" { "[grep: /${pi.tool.text_at(a, "pattern")}/ in ${call_path(a, ".", home)}]" }
+    else if c.name == "find" { "[find: ${pi.tool.text_at(a, "pattern")} in ${call_path(a, ".", home)}]" }
+    else if c.name == "ls" { "[ls: ${call_path(a, ".", home)}]" }
+    else {
+        let all = a.encode()
+        "[${c.name}: ${first_chars(all, 40)}${if first_chars(all, 40).len() < all.len() { "..." } else { "" }}]"
+    }
+}
+
+fn Tree.line(t: Tree, n: Node, theme: pi.theme.Theme) -> str {
+    let v = n.value.clone()
+    if n.kind == "message" {
+        let m = field(v, "message")
+        let who = pi.tool.text_at(m, "role")
+        let said = one_line(first_chars(text_of(field(m, "content")), 200))
+        if who == "user" { "${theme.fg("accent", "user: ")}$said" }
+        else if who == "assistant" {
+            let label = theme.fg("success", "assistant: ")
+            let why = pi.tool.text_at(m, "errorMessage")
+            if !said.is_empty() { "$label$said" }
+            else if pi.tool.text_at(m, "stopReason") == "aborted" { "$label${theme.fg("muted", "(aborted)")}" }
+            else if !why.is_empty() { "$label${theme.fg("error", first_chars(one_line(why), 80))}" }
+            else { "$label${theme.fg("muted", "(no content)")}" }
+        } else if who == "toolResult" {
+            let name = pi.tool.text_at(m, "toolName")
+            let id = pi.tool.text_at(m, "toolCallId")
+            theme.fg("muted", if t.calls.contains(id) { shown_call(t.calls.get(id) ?? Call { name: "", args: std.json.Value.Null }, t.home) } else { "[${if name.is_empty() { "tool" } else { name }}]" })
+        } else if who == "bashExecution" { theme.fg("dim", "[bash]: ${one_line(pi.tool.text_at(m, "command"))}") }
+        else { theme.fg("dim", "[$who]") }
+    } else if n.kind == "custom_message" { "${theme.fg("customMessageLabel", "[${pi.tool.text_at(v, "customType")}]: ")}${one_line(text_of(field(v, "content")))}" }
+    else if n.kind == "compaction" { theme.fg("borderAccent", "[compaction: ${(pi.tool.count_at(v, "tokensBefore", 0) + 500) / 1000}k tokens]") }
+    else if n.kind == "branch_summary" { "${theme.fg("warning", "[branch summary]: ")}${one_line(pi.tool.text_at(v, "summary"))}" }
+    else if n.kind == "model_change" { theme.fg("dim", "[model: ${pi.tool.text_at(v, "modelId")}]") }
+    else if n.kind == "thinking_level_change" { theme.fg("dim", "[thinking: ${pi.tool.text_at(v, "thinkingLevel")}]") }
+    else if n.kind == "custom" { theme.fg("dim", "[custom: ${pi.tool.text_at(v, "customType")}]") }
+    else if n.kind == "context_edit" { theme.fg("dim", "[context ${if field(v, "replacement").is_null() { "omit" } else { "replace" }}: ${pi.tool.text_at(v, "targetId")}]") }
+    else if n.kind == "label" {
+        let label = pi.tool.text_at(v, "label")
+        theme.fg("dim", "[label: ${if label.is_empty() { "(cleared)" } else { label }}]")
+    } else if n.kind == "session_info" {
+        let name = pi.tool.text_at(v, "name")
+        "${theme.fg("dim", "[title: ")}${if name.is_empty() { "\x1b[3m${theme.fg("dim", "empty")}\x1b[23m" } else { theme.fg("dim", name) }}${theme.fg("dim", "]")}"
+    } else { "" }
+}
+
+fn two(n: u8) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `14:32` today, `3/28 14:32` this year, `25/3/28 14:32` before, in local time.
+fn stamp(at: str) -> str needs { std.sys.Clock } {
+    let t = std.time.parse_rfc3339(at) ?? return ""
+    let when = try std.time.local(t)
+    let now = try std.time.local(std.sys.Clock.wall())
+    if when is .Ok(w) && now is .Ok(n) {
+        let time = "${two(w.time.hour)}:${two(w.time.minute)}"
+        if w.date.year == n.date.year && w.date.month == n.date.month && w.date.day == n.date.day { return time }
+        if w.date.year == n.date.year { return "${w.date.month.to_u64()}/${w.date.day.to_u64()} $time" }
+        let yy = w.date.year % 100
+        return "${if yy < 10 { "0" } else { "" }}$yy/${w.date.month.to_u64()}/${w.date.day.to_u64()} $time"
+    }
+    ""
+}
+
+fn key_name(t: Tree, key: str) -> str {
+    let out: Vec<str> = []
+    for part in key.split("+") {
+        out.push(if t.mac && part == "alt" { "option" } else if part == "pageUp" { "pgup" } else if part == "pageDown" { "pgdn" }
+            else if part == "up" { "↑" } else if part == "down" { "↓" } else if part == "left" { "←" } else if part == "right" { "→" } else { part.clone() })
+    }
+    std.text.join(out, "+")
+}
+
+fn keys_of(b: pi.keybindings.Bindings, id: str) -> Option<str> {
+    let all = b.keys(id)
+    if all.len() == 0 { .None } else { .Some(all[0].clone()) }
+}
+
+/// The first key of each action, with a shared modifier written once: `ctrl+d/t/u`.
+fn Tree.help_keys(t: Tree, ids: str) -> str {
+    let keys: Vec<str> = []
+    for id in ids.split(" ") { if keys_of(t.keys, id) is .Some(k) { keys.push(k.clone()) } }
+    if keys.len() == 0 { return "" }
+    let shared = if (keys[0].rfind("+") ?? 0) == 0 { "" } else { keys[0][0..(keys[0].rfind("+") ?? 0) + 1].clone() }
+    let all = !shared.is_empty() && keys.len() > 1
+    let rest: Vec<str> = []
+    for k in keys {
+        if (k.rfind("+") ?? 0) == 0 || k[0..(k.rfind("+") ?? 0) + 1] != shared { all = false; break }
+        rest.push(key_name(t, k[(k.rfind("+") ?? 0) + 1..].clone()))
+    }
+    if all {
+        let head: Vec<str> = []
+        for p in shared.split("+") { if !p.is_empty() { head.push(key_name(t, p)) } }
+        return "${std.text.join(head, "+")}+${std.text.join(rest, "/")}"
+    }
+    let out: Vec<str> = []
+    for k in keys { out.push(key_name(t, k)) }
+    std.text.join(out, "/")
+}
+
+fn Tree.help(t: Tree, width: u64) -> Vec<str> {
+    let items: Vec<(str, str, bool)> = [
+        ("tui.select.up tui.select.down", "move", false), ("tui.editor.cursorLeft tui.editor.cursorRight", "page", false),
+        ("app.tree.foldOrUp app.tree.unfoldOrDown", "branch", false), ("app.message.copy", "copy", false),
+        ("app.tree.editLabel", "label", false), ("app.tree.toggleLabelTimestamp", "label time", false),
+        ("app.tree.filter.default app.tree.filter.noTools app.tree.filter.userOnly app.tree.filter.labeledOnly app.tree.filter.all", "filters", true),
+        ("app.tree.filter.cycleForward app.tree.filter.cycleBackward", "cycle", true),
+    ]
+    let room = std.num.max<u64>(1, width)
+    let lines: Vec<str> = []
+    let line = ""
+    for (ids, label, first) in items {
+        let keys = t.help_keys(ids)
+        let item = if keys.is_empty() { label.clone() } else if first { "$label $keys" } else { "$keys $label" }
+        let alone = if pi.ansi.width("  $item") <= room { "  $item" } else { item.clone() }
+        if line.is_empty() { line = alone; continue }
+        let joined = "$line · $item"
+        if pi.ansi.width(joined) <= room { line = joined; continue }
+        for l in pi.ansi.wrap_text(line.trim_end().clone(), room) { lines.push(l.clone()) }
+        line = alone
+    }
+    if !line.is_empty() { for l in pi.ansi.wrap_text(line.trim_end().clone(), room) { lines.push(l.clone()) } }
+    lines
+}
+
+fn Tree.status(t: Tree) -> str {
+    let out = match t.filter { .NoTools => " [no-tools]", .UserOnly => " [user]", .Labeled => " [labeled]", .All => " [all]", .Default => "" }
+    "$out${if t.timestamps { " [+label time]" } else { "" }}"
+}
+
+/// The entries themselves, scrolled sideways when the selected one would start too far right.
+pub fn Tree.list(t: Tree, theme: pi.theme.Theme, width: u64) -> Vec<str> needs { std.sys.Clock } {
+    if t.rows.len() == 0 {
+        return [pi.ansi.truncate(theme.fg("muted", "  No entries found"), width, "…", false), pi.ansi.truncate(theme.fg("muted", "  (0/0)${t.status()}"), width, "…", false)]
+    }
+    let half = t.height / 2
+    let from = if t.at > half { t.at - half } else { 0 }
+    from = std.num.min<u64>(from, if t.rows.len() > t.height { t.rows.len() - t.height } else { 0 })
+    let to = std.num.min<u64>(from + t.height, t.rows.len())
+    let drawn: Vec<(str, str)> = []
+    let anchor: u64 = 0
+    let widest: u64 = 0
+    for i in from..to {
+        let row = t.rows[i].clone()
+        let node = t.nodes[row.node].clone()
+        let selected = i == t.at
+        let display = if t.multiple_roots { std.num.max<u64>(row.indent, 1) - 1 } else { row.indent }
+        let connector = row.connector && !row.virtual_root
+        let folded = t.folded.contains(row.node)
+        let prefix = ""
+        for level in 0..display {
+            let gutter: Option<bool> = .None
+            for (at, show) in row.gutters { if at == level { gutter = .Some(show); break } }
+            if gutter is .Some(show) { prefix.push(if show { "│  " } else { "   " }) }
+            else if connector && level + 1 == display {
+                prefix.push(if row.last { "└" } else { "├" })
+                prefix.push(if folded { "⊞ " } else if t.foldable(row.node) { "⊟ " } else { "─ " })
+            } else { prefix.push("   ") }
+        }
+        let head = theme.fg("dim", prefix)
+        if folded && !connector { head.push(theme.fg("accent", "⊞ ")) }
+        if t.on_path.contains(row.node) { head.push(theme.fg("accent", "• ")) }
+        let body = head.clone()
+        if !node.label.is_empty() {
+            body.push(theme.fg("warning", "[${node.label}] "))
+            if t.timestamps && !node.labelled.is_empty() { body.push(theme.fg("muted", "${stamp(node.labelled)} ")) }
+        }
+        let content = t.line(node, theme)
+        body.push(if selected { "${pi.ansi.BOLD}$content\x1b[22m" } else { content })
+        let cursor = if selected { theme.fg("accent", "› ") } else { "  " }
+        if selected { anchor = pi.ansi.width(head); cursor = theme.bg("selectedBg", cursor); body = theme.bg("selectedBg", body) }
+        widest = std.num.max<u64>(widest, pi.ansi.width(body))
+        drawn.push((cursor, body))
+    }
+    let view = if width > 2 { width - 2 } else { 0 }
+    let scroll: u64 = 0
+    if widest > view {
+        let least = std.num.min<u64>(20, std.num.max<u64>(4, view / 3))
+        if anchor + least > view {
+            let context = std.num.min<u64>(12, std.num.max<u64>(2, view / 4))
+            scroll = std.num.min<u64>(widest - view, if anchor > context { anchor - context } else { 0 })
+        }
+    }
+    let out: Vec<str> = []
+    for (cursor, body) in drawn {
+        let line = if scroll > 0 { "$cursor${pi.ansi.slice(body, scroll, view, true)}\x1b[0m" } else { "$cursor$body" }
+        out.push(pi.ansi.truncate(line, width, "", false))
+    }
+    out.push(pi.ansi.truncate(theme.fg("muted", "  (${t.at + 1}/${t.rows.len()})${t.status()}"), width, "…", false))
+    out
+}
+
+fn hint(theme: pi.theme.Theme, keys: pi.keybindings.Bindings, id: str, what: str) -> str {
+    "${theme.fg("dim", std.text.join(keys.keys(id), "/"))}${theme.fg("muted", " $what")}"
+}
+
+/// The rows to draw, and the row and column of the cursor in them.
+pub fn Tree.render(t: Tree, theme: pi.theme.Theme, width: u64) -> (Vec<str>, u64, u64) needs { std.sys.Clock } {
+    let border = theme.fg("border", "─".repeat(width))
+    let out: Vec<str> = ["", border.clone(), pi.ansi.truncate(" ${pi.ansi.BOLD}  Session Tree\x1b[22m", width, "", false)]
+    for l in t.help(width) { out.push(theme.fg("muted", l)) }
+    let search = "  ${theme.fg("muted", "Type to search:")} ${if t.query.is_empty() { "" } else { theme.fg("accent", t.query) }}"
+    let row = out.len()
+    let col: u64 = 0
+    if t.focused && t.editing.is_none() {
+        let content = pi.ansi.truncate(search, if width > 1 { width - 1 } else { 0 }, "…", false)
+        col = pi.ansi.width(content)
+        out.push("$content\x1b[7m \x1b[27m")
+    } else { out.push(pi.ansi.truncate(search, width, "…", false)) }
+    out.push(border.clone())
+    out.push("")
+    if t.editing is .Some(box_) {
+        out.push(pi.ansi.truncate("  ${theme.fg("muted", "Label (empty to remove):")}", width, "…", false))
+        row = out.len()
+        let shown = if t.focused { box_.render(if width > 2 { width - 2 } else { 0 }) } else { "${box_.prompt}${box_.value}" }
+        col = 2 + pi.ansi.width(box_.prompt) + pi.ansi.width(box_.value[0..box_.at].clone())
+        out.push(pi.ansi.truncate("  $shown", width, "…", false))
+        let keys = t.keys.clone()
+        out.push(pi.ansi.truncate("  ${hint(theme, keys, "tui.select.confirm", "save")}  ${hint(theme, keys, "tui.select.cancel", "cancel")}", width, "…", false))
+    } else {
+        for l in move t.list(theme, width) { out.push(l) }
+    }
+    out.push("")
+    out.push(border)
+    (out, row, std.num.min<u64>(col, if width > 0 { width - 1 } else { 0 }))
+}

@@ -1,0 +1,310 @@
+namespace pi.parity.tree_selector
+
+// `coding-agent/test/tree-selector.test.ts`.
+
+const UP: str = "\x1b[A";
+const DOWN: str = "\x1b[B";
+const CTRL_LEFT: str = "\x1b[1;5D";
+const CTRL_RIGHT: str = "\x1b[1;5C";
+const ALT_LEFT: str = "\x1b[1;3D";
+const ALT_RIGHT: str = "\x1b[1;3C";
+
+fn user(id: str, parent: str, text: str) -> str { pi.parity.session_kit.user(id, parent, text) }
+fn answer(id: str, parent: str, text: str) -> str { pi.parity.session_kit.answer(id, parent, text) }
+
+fn call_only(id: str, parent: str) -> str {
+    pi.parity.session_kit.line("message", id, parent, "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"tc-$id\",\"name\":\"read\",\"arguments\":{\"path\":\"test.ts\"}}],\"stopReason\":\"toolUse\",\"timestamp\":1}")
+}
+
+fn tree(lines: Vec<str>, leaf: str, filter: pi.tree_selector.Filter = pi.tree_selector.Filter.Default) -> pi.tree_selector.Tree needs { pi.Crew } {
+    let s = pi.parity.session_kit.of(lines)
+    let _ = s.move_to(leaf)
+    pi.tree_selector.Tree.new(s, "", filter)
+}
+
+fn theme() -> pi.theme.Theme { pi.theme.builtin("dark", true) ?? pi.theme.system(pi.theme.Terminal {}, 1.0, "", true) }
+
+fn drawn(t: pi.tree_selector.Tree, width: u64 = 80) -> Vec<str> needs { std.sys.Clock } {
+    let (lines, _, _) = t.render(theme(), width)
+    lines
+}
+
+fn plain(lines: Vec<str>) -> str { pi.ansi.clean(std.text.join(lines, "\n")) }
+
+fn listed(t: pi.tree_selector.Tree) -> str needs { std.sys.Clock } { plain(t.list(theme(), 200)) }
+
+fn press(mut t: pi.tree_selector.Tree, keys: Vec<str>) -> str {
+    for k in keys { let _ = t.input(k) }
+    t.selected()
+}
+
+/// Down until `id` is selected, at most 20 times.
+fn down_to(mut t: pi.tree_selector.Tree, id: str) -> str {
+    for _ in 0..20 {
+        let _ = t.input(DOWN)
+        if t.selected() == id { break }
+    }
+    t.selected()
+}
+
+fn sibling(leaf: str, meta: str) -> Vec<str> {
+    [user("user-1", "", "hello"), answer("asst-1", "user-1", "hi"), user("user-2", "asst-1", "active branch"), meta.clone(), user("user-3", "asst-1", "sibling branch")]
+}
+
+test "focuses nearest visible ancestor when currentLeafId is a model_change with sibling branch" {
+    provide { pi.World } {
+        let t = tree(sibling("model-1", pi.parity.session_kit.model("model-1", "user-2", "anthropic", "claude-sonnet-4")), "model-1")
+        assert t.selected() == "user-2"
+    }
+}
+
+test "hides context edits by default and labels them in all mode" {
+    provide { pi.World } {
+        let lines: Vec<str> = [user("user-1", "", "hello"), answer("asst-1", "user-1", "hi"), pi.parity.session_kit.line("context_edit", "edit-1", "asst-1", "\"targetId\":\"asst-1\",\"replacement\":null")]
+        assert tree(lines.clone(), "edit-1").selected() == "asst-1"
+        assert listed(tree(lines, "edit-1", pi.tree_selector.Filter.All)).contains("[context omit: asst-1]")
+    }
+}
+
+test "focuses nearest visible ancestor when currentLeafId is a thinking_level_change entry" {
+    provide { pi.World } {
+        let t = tree(sibling("thinking-1", pi.parity.session_kit.thinking("thinking-1", "user-2", "high")), "thinking-1")
+        assert t.selected() == "user-2"
+    }
+}
+
+fn answered() -> Vec<str> {
+    [user("user-1", "", "hello"), answer("asst-1", "user-1", "hi"), user("user-2", "asst-1", "active branch"), answer("asst-2", "user-2", "response"), user("user-3", "asst-1", "sibling branch")]
+}
+
+test "switches to nearest visible user message when changing to user-only filter" {
+    provide { pi.World } {
+        let t = tree(answered(), "asst-2")
+        assert t.selected() == "asst-2"
+        assert press(mut t, ["\x15"]) == "user-2"
+    }
+}
+
+test "returns to nearest visible ancestor when switching back to default filter" {
+    provide { pi.World } {
+        let t = tree(answered(), "asst-2")
+        assert t.selected() == "asst-2"
+        assert press(mut t, ["\x15"]) == "user-2"
+        assert press(mut t, ["\x04"]) == "user-2"
+    }
+}
+
+test "renders semantic help rows without truncating narrow terminal controls" {
+    provide { pi.World } {
+        let lines = drawn(tree([user("user-1", "", "hello"), answer("asst-1", "user-1", "hi")], "asst-1"), 30)
+        let text = plain(lines.clone())
+        for word in ["branch", "copy", "filters", "cycle", "label time"] { assert text.contains(word) }
+        assert !text.contains("...") && !text.contains("…")
+        for l in lines { assert pi.ansi.width(l) <= 30 }
+    }
+}
+
+test "renders the cursor only while the selector is focused" {
+    provide { pi.World } {
+        let t = tree([user("user-1", "", "hello")], "user-1")
+        t.focused = false
+        assert !std.text.join(drawn(t), "\n").contains("\x1b[7m")
+        t.focused = true
+        let cursor: Vec<str> = []
+        for l in drawn(t) { if l.contains("\x1b[7m \x1b[27m") { cursor.push(l.clone()) } }
+        assert cursor.len() == 1
+        assert pi.ansi.clean(cursor[0]) == "  Type to search:  "
+        t.focused = false
+        assert !std.text.join(drawn(t), "\n").contains("\x1b[7m")
+    }
+}
+
+/// The index of the only row with a cursor block, or 0.
+fn cursor_row(lines: Vec<str>) -> u64 {
+    let found: Vec<u64> = []
+    for i in 0..lines.len() { if lines[i].contains("\x1b[7m") { found.push(i) } }
+    if found.len() == 1 { found[0] } else { 0 }
+}
+
+test "moves focus to the label input and restores it after cancellation" {
+    provide { pi.World } {
+        let t = tree([user("user-1", "", "hello")], "user-1")
+        let _ = t.input("L")
+        let lines = drawn(t)
+        let at = cursor_row(lines.clone())
+        assert at > 0 && pi.ansi.clean(lines[at - 1]).contains("Label (empty to remove):")
+        let _ = t.input("\x1b")
+        let after = drawn(t)
+        let row = cursor_row(after.clone())
+        assert row > 0 && pi.ansi.clean(after[row]).contains("Type to search:")
+    }
+}
+
+test "keeps the cursor within narrow terminal widths" {
+    provide { pi.World } {
+        let t = tree([user("user-1", "", "hello")], "user-1")
+        let _ = t.input("a long search query")
+        let lines = drawn(t, 10)
+        let at = cursor_row(lines.clone())
+        assert at > 0 && pi.ansi.width(lines[at]) <= 10
+    }
+}
+
+test "copies the full selected message with ctrl+x" {
+    provide { pi.World } {
+        let message = "${"long message ".repeat(30)}\nsecond line"
+        let t = tree([user("user-1", "", "hello"), pi.parity.session_kit.line("message", "asst-1", "user-1", "\"message\":${pi.parity.session_kit.assistant_json(message)}")], "asst-1")
+        assert t.input("\x18") == pi.tree_selector.Event.Copy { text: message.clone() }
+    }
+}
+
+test "toggles label timestamps for labeled nodes" {
+    provide { pi.World } {
+        let s = pi.parity.session_kit.of([user("user-1", "", "hello"), answer("asst-1", "user-1", "hi")])
+        let t = pi.tree_selector.Tree.new(s)
+        // 14:32 on 28 March 2026 where the test runs.
+        let guess = std.time.parse_rfc3339("2026-03-28T14:32:00Z")?
+        let there = std.time.local(guess)?
+        let shift = (there.time.hour.to_i64() - 14) * 3600 + (there.time.minute.to_i64() - 32) * 60
+        let day = there.date.day.to_i64() - 28
+        let offset = shift + day * 86400
+        t.set_label("user-1", "checkpoint", std.time.format_rfc3339(std.time.Timestamp { ns: guess.ns - offset * 1000000000 }))
+        let before = listed(t)
+        assert before.contains("[checkpoint]") && !before.contains("3/28 14:32") && !before.contains("[+label time]")
+        let _ = t.input("T")
+        let after = listed(t)
+        assert after.contains("3/28 14:32") && after.contains("[+label time]")
+    }
+}
+
+test "preserves selection when switching to empty labeled filter and back" {
+    provide { pi.World } {
+        let t = tree([user("user-1", "", "hello"), answer("asst-1", "user-1", "hi"), user("user-2", "asst-1", "bye"), answer("asst-2", "user-2", "goodbye")], "asst-2")
+        assert t.selected() == "asst-2"
+        assert press(mut t, ["\x0c"]) == ""
+        assert press(mut t, ["\x04"]) == "asst-2"
+    }
+}
+
+test "preserves selection through multiple empty filter switches" {
+    provide { pi.World } {
+        let t = tree([user("user-1", "", "hello"), answer("asst-1", "user-1", "hi")], "asst-1")
+        assert t.selected() == "asst-1"
+        assert press(mut t, ["\x0c"]) == ""
+        assert press(mut t, ["\x0c"]) == "asst-1"
+        assert press(mut t, ["\x0c"]) == ""
+        assert press(mut t, ["\x04"]) == "asst-1"
+    }
+}
+
+/// `asst-2` branches into `user-3a` (with the leaf, `asst-4a`) and `user-3b`.
+fn branching() -> pi.tree_selector.Tree needs { pi.Crew } {
+    tree([
+        user("user-1", "", "first message"), answer("asst-1", "user-1", "response 1"), user("user-2", "asst-1", "second message"), answer("asst-2", "user-2", "response 2"),
+        user("user-3a", "asst-2", "branch A start"), answer("asst-3a", "user-3a", "branch A response"), user("user-4a", "asst-3a", "branch A deep"), answer("asst-4a", "user-4a", "branch A leaf"),
+        user("user-3b", "asst-2", "branch B start"), answer("asst-3b", "user-3b", "branch B response"), user("user-4b", "asst-3b", "branch B deep"),
+    ], "asst-4a")
+}
+
+test "ctrl+right unfolds a folded node, then does segment jump when unfolded" {
+    provide { pi.World } {
+        let t = branching()
+        assert press(mut t, [CTRL_LEFT]) == "user-3a"
+        assert press(mut t, [CTRL_LEFT]) == "user-3a"
+        assert press(mut t, [DOWN]) == "user-3b"
+        assert press(mut t, [UP]) == "user-3a"
+        assert press(mut t, [CTRL_RIGHT]) == "user-3a"
+        assert press(mut t, [DOWN]) == "asst-3a"
+        assert press(mut t, [CTRL_LEFT]) == "user-3a"
+        assert press(mut t, [CTRL_RIGHT]) == "asst-4a"
+    }
+}
+
+test "alt+left/right are aliases for fold and unfold navigation" {
+    provide { pi.World } {
+        let t = branching()
+        assert press(mut t, [ALT_LEFT]) == "user-3a"
+        assert press(mut t, [ALT_LEFT]) == "user-3a"
+        assert press(mut t, [ALT_RIGHT]) == "user-3a"
+        assert press(mut t, [ALT_RIGHT]) == "asst-4a"
+    }
+}
+
+test "folding root hides entire subtree, nested fold preserved on unfold" {
+    provide { pi.World } {
+        let t = branching()
+        assert press(mut t, [CTRL_LEFT]) == "user-3a"
+        assert press(mut t, [CTRL_LEFT]) == "user-3a"
+        assert press(mut t, [CTRL_LEFT]) == "user-1"
+        assert press(mut t, [CTRL_LEFT]) == "user-1"
+        assert press(mut t, [DOWN]) == "user-1"
+        assert press(mut t, [CTRL_RIGHT]) == "user-1"
+        assert press(mut t, [CTRL_RIGHT]) == "user-3a"
+        assert press(mut t, [DOWN]) == "user-3b"
+    }
+}
+
+test "fold and navigate on non-active branch" {
+    provide { pi.World } {
+        let t = branching()
+        assert down_to(mut t, "user-3b") == "user-3b"
+        assert press(mut t, [CTRL_RIGHT]) == "user-4b"
+        assert press(mut t, [CTRL_LEFT]) == "user-3b"
+        assert press(mut t, [CTRL_LEFT]) == "user-3b"
+        assert press(mut t, [CTRL_LEFT]) == "user-1"
+    }
+}
+
+test "fold and navigate with multiple roots" {
+    provide { pi.World } {
+        let t = tree([user("user-1", "", "first root"), answer("asst-1", "user-1", "response 1"), user("user-2", "", "second root"), answer("asst-2", "user-2", "response 2")], "asst-1")
+        assert t.selected() == "asst-1"
+        assert press(mut t, [CTRL_LEFT]) == "user-1"
+        assert press(mut t, [CTRL_LEFT]) == "user-1"
+        assert press(mut t, [DOWN]) == "user-2"
+        assert press(mut t, [CTRL_RIGHT]) == "asst-2"
+        assert press(mut t, [CTRL_LEFT]) == "user-2"
+        assert press(mut t, [CTRL_LEFT]) == "user-2"
+        assert press(mut t, [CTRL_LEFT]) == "user-2"
+    }
+}
+
+test "folding root hides descendants even when intermediate nodes are filtered out" {
+    provide { pi.World } {
+        let t = tree([user("user-1", "", "hello"), call_only("tool-asst-1", "user-1"), user("user-2", "tool-asst-1", "follow up"), answer("asst-2", "user-2", "response")], "asst-2")
+        assert press(mut t, [CTRL_LEFT]) == "user-1"
+        assert press(mut t, [CTRL_LEFT]) == "user-1"
+        assert press(mut t, [DOWN]) == "user-1"
+    }
+}
+
+test "search resets fold state" {
+    provide { pi.World } {
+        let t = branching()
+        let _ = press(mut t, [CTRL_LEFT, CTRL_LEFT])
+        assert press(mut t, [DOWN]) == "user-3b"
+        let _ = press(mut t, ["b", "\x1b"])
+        assert down_to(mut t, "user-3a") == "user-3a"
+        assert press(mut t, [DOWN]) == "asst-3a"
+    }
+}
+
+test "filter mode change resets fold state" {
+    provide { pi.World } {
+        let t = branching()
+        let _ = press(mut t, [CTRL_LEFT, CTRL_LEFT, "\x15", "\x04"])
+        assert down_to(mut t, "user-3a") == "user-3a"
+        assert press(mut t, [DOWN]) == "asst-3a"
+    }
+}
+
+test "search accepts Kitty CSI-u and xterm modifyOtherKeys printable keys" {
+    provide { pi.World } {
+        let t = tree([user("u1", "", "alpha"), user("u2", "u1", "Edge:Case")], "u2")
+        let _ = press(mut t, ["\x1b[27;2;69~", "\x1b[100u", "\x1b[103u", "\x1b[101u", "\x1b[27;2;58~", "\x1b[99:67;2u", "\x1b[27;2;127~", "\x1b[127;2u"])
+        assert t.selected() == "u2"
+        let text = plain(drawn(t))
+        assert text.contains("Type to search: Edge") && !text.contains("Type to search: Edge:")
+        assert text.contains("Edge:Case") && !text.contains("alpha")
+    }
+}
