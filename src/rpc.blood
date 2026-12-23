@@ -61,7 +61,7 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
         let command = pi.tool.text_at(v, "command")
         let shell = a.host.shell()
         shell.clean = true
-        let o = pi.tools.bash(command, a.host.cwd, 0, 0, io.stop, shell)
+        let o = a.user_bash(command, pi.tool.flag_at(v, "excludeFromContext", false)) ?? pi.tools.bash(command, a.host.cwd, 0, 0, io.stop, shell)
         a.record_bash(command, o, pi.tool.flag_at(v, "excludeFromContext", false))
         let r = std.json.Value.parse(o.structured) ?? std.json.Value.Null
         return yes(id, kind, "{\"output\":${pi.tool.quoted(o.text)},\"exitCode\":${pi.tool.raw_at(r, "exit_code")},\"cancelled\":false,\"truncated\":false}")
@@ -113,9 +113,16 @@ pub fn last_text(a: pi.agent.Agent) -> str {
 }
 
 /// Reads complete lines from stdin into `out` until end of file, then closes it.
-fn feed(out: std.sync.Channel<str>) needs { pi.Crew } {
+fn feed(out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew } {
     let held = std.bytes.Bytes.new()
+    let p = pi.tui.poller() ?? return
+    defer { let _ = try std.sys.Poll.close(mut p) }
     loop {
+        let found: Vec<std.sys.PollEvent> = []
+        if (std.sys.Poll.wait(mut p, mut found, .Some(100000000)) ?? 0) == 0 {
+            if over.load(std.sync.Ordering.Acquire) { break }
+            continue
+        }
         let n = std.sys.Stdio.read_in(mut held) ?? 0
         let at: u64 = 0
         loop {
@@ -132,7 +139,7 @@ fn feed(out: std.sync.Channel<str>) needs { pi.Crew } {
 
 /// Answers commands that arrive while a prompt runs. The agent itself is busy, so state reads give what
 /// was true when the run began, and anything that changes the session goes to `later`.
-fn attend(steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: str, past: str) needs { pi.Crew, std.tasks.Tasks } {
+fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: str, past: str, starting: bool = false) needs { pi.Crew, std.tasks.Tasks } {
     while busy.load(std.sync.Ordering.Acquire) {
         let next = input.try_recv()
         if !(next is .Ok(_)) { std.sys.Clock.sleep(std.time.millis(5)); continue }
@@ -141,7 +148,9 @@ fn attend(steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std
         let v = std.json.Value.parse(line) ?? { out(no("", "parse", "Malformed JSON")); continue }
         let kind = pi.tool.text_at(v, "type")
         let id = pi.tool.raw_at(v, "id")
-        if kind == "abort" { stop.cancel(); out(yes(id, kind, "")) }
+        if kind == "extension_ui_response" { let _ = answers.try_send(line.clone()) }
+        else if kind == "abort" { stop.cancel(); out(yes(id, kind, "")) }
+        else if starting { let _ = later.try_send(line.clone()) }
         else if kind == "steer" || kind == "follow_up" || kind == "prompt" { let _ = steer.try_send(pi.tool.text_at(v, "message")); out(yes(id, kind, "")) }
         else if kind == "get_state" { out(yes(id, kind, calm)) }
         else if kind == "get_messages" { out(yes(id, kind, past)) }
@@ -161,10 +170,26 @@ pub fn serve(mut a: pi.agent.Agent) -> u8 needs { pi.World, std.tasks.Tasks } fa
     defer std.sync.Channel.release(move input)
     let later = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move later)
+    let over = std.sync.Atomic.new(false)
     scope {
-        let feeder = fork { feed(input) }
+        let feeder = fork { feed(input, over) }
         let held: Vec<str> = []
+        a.host.screen.push_linear(move pi.agent.Io.new(pi.agent.Out.Stdout, idle))
+        // `session_start` may ask the client, so commands are read while it runs.
+        let starting = std.sync.Atomic.new(true)
+        let none = std.sync.Channel.new<str>(0)
+        let first = a.host.post.share()
+        scope {
+            let watch = fork { attend(first, none, idle, input, later, starting, "{}", "{}", true) }
+            a.started()
+            starting.store(false, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move watch)
+        }
+        std.sync.Sink.release(move first)
+        std.sync.Channel.release(move none)
+        while later.try_recv() is .Ok(s) { held.push(s) }
         loop {
+            if a.host.ext.quit { break }
             let line = if held.len() > 0 { held.remove(0) ?? "" } else { input.recv() ?? break }
             if line.is_empty() { continue }
             let v = std.json.Value.parse(line) ?? { io.emit(no("", "parse", "Malformed JSON")); continue }
@@ -183,19 +208,24 @@ pub fn serve(mut a: pi.agent.Agent) -> u8 needs { pi.World, std.tasks.Tasks } fa
             let stop = std.tasks.CancelSource.new()
             let steer = std.sync.Channel.new<str>(0)
             let run_io = pi.agent.Io.new(pi.agent.Out.Stdout, stop)
+            let mine = a.host.post.share()
             scope {
-                let watch = fork { attend(steer, stop, input, later, busy, calm, past) }
+                let watch = fork { attend(mine, steer, stop, input, later, busy, calm, past) }
                 if pi.commands.scripted(mut a, text, run_io) is .Some(o) {
                     io.emit("{\"type\":\"command_result\",\"text\":${pi.tool.quoted(o.text)},\"isError\":${flag(o.failed)}}")
                 } else { a.run(text, images, run_io, steer) }
                 busy.store(false, std.sync.Ordering.Release)
                 std.tasks.Task.join_ok(move watch)
             }
+            std.sync.Sink.release(move mine)
             run_io.close()
             std.sync.Channel.release(move steer)
             std.tasks.CancelSource.close(move stop)
             while later.try_recv() is .Ok(s) { held.push(s) }
         }
+        a.shutdown_event("quit")
+        while a.host.screen.len() > 0 { let s = a.host.screen.pop_linear() ?? break; s.close() }
+        over.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move feeder)
     }
     0
