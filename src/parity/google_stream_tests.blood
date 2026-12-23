@@ -1,0 +1,124 @@
+namespace pi.parity.google_stream
+
+fn model(api: str) -> pi.model.Model { pi.model.Model { provider: "test-provider", id: "test-model", name: "Test Model", api: api.clone(), base: "https://upstream.test/v1" } }
+
+fn streamed(api: str, chunks: Vec<str>) -> pi.message.Reply fails { std.json.Bad } {
+    let f = pi.aag.fold_of(model(api))
+    for c in chunks { pi.google.fold(mut f, c)? }
+    f.settle()
+    pi.google.finish(mut f)
+    f.r.clone()
+}
+
+const APIS: str = "google-generative-ai google-vertex";
+
+fn finished(reason: str, call: bool) -> str {
+    let content = if call { ",\"content\":{\"parts\":[{\"functionCall\":{\"id\":\"call-1\",\"name\":\"echo\",\"args\":{\"value\":\"truncated\"}}}]}" } else { "" }
+    "{\"responseId\":\"google-response-id\",\"candidates\":[{\"finishReason\":\"$reason\"$content}],\"usageMetadata\":{\"promptTokenCount\":1,\"candidatesTokenCount\":0,\"totalTokenCount\":1}}"
+}
+
+fn errored(r: pi.message.Reply, reason: str) -> bool { r.stop == pi.message.Stop.Error && r.raw_stop == reason && r.error == "Provider stopped with: $reason" }
+
+test "preserves raw Gemini finish reasons for Google Generative AI errors" {
+    let r = streamed("google-generative-ai", [finished("MALFORMED_FUNCTION_CALL", false)])?
+    assert errored(r, "MALFORMED_FUNCTION_CALL") && !pi.provider.retryable(r.error)
+}
+
+test "preserves raw Gemini finish reasons for Google Vertex errors" {
+    let r = streamed("google-vertex", [finished("SAFETY", false)])?
+    assert errored(r, "SAFETY") && !pi.provider.retryable(r.error)
+}
+
+test "marks MALFORMED_RESPONSE as a retryable error" {
+    for api in APIS.split(" ") {
+        let r = streamed(api, [finished("MALFORMED_RESPONSE", false)])?
+        assert errored(r, "MALFORMED_RESPONSE") && pi.provider.retryable(r.error)
+    }
+}
+
+test "preserves MAX_TOKENS with a tool call as length" {
+    for api in APIS.split(" ") {
+        let r = streamed(api, [finished("MAX_TOKENS", true)])?
+        assert r.stop == pi.message.Stop.Length && r.raw_stop == "MAX_TOKENS" && r.calls().len() == 1
+    }
+}
+
+test "maps STOP with a tool call to toolUse" {
+    for api in APIS.split(" ") {
+        let r = streamed(api, [finished("STOP", true)])?
+        assert r.stop == pi.message.Stop.ToolUse && r.raw_stop == "STOP" && r.calls().len() == 1
+    }
+}
+
+test "maps CONTINUATION to length, like MAX_TOKENS" {
+    assert streamed("google-generative-ai", [finished("CONTINUATION", false)])?.stop == pi.message.Stop.Length
+}
+
+test "ends the turn as length instead of letting the SDK send a continuation request" {
+    for api in APIS.split(" ") {
+        let r = streamed(api, ["{\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"partial\"}]},\"finishReason\":\"CONTINUATION\",\"continuationToken\":\"token-1\"}]}"])?
+        assert r.stop == pi.message.Stop.Length && r.text() == "partial"
+    }
+}
+
+test "distinguishes a blocked prompt from an empty Google stream" {
+    let ratings = "\"safetyRatings\":[{\"category\":\"HARM_CATEGORY_SEXUALLY_EXPLICIT\",\"probability\":\"HIGH\"}]"
+    for (api, name, extra, more) in [("google-generative-ai", "Google", "", ""), ("google-vertex", "Google Vertex", "\"blockReasonMessage\":\"Blocked by policy\",", ". Blocked by policy")] {
+        let blocked = streamed(api, ["{\"promptFeedback\":{\"blockReason\":\"PROHIBITED_CONTENT\",$extra$ratings}}"])?
+        let empty = streamed(api, [])?
+        assert blocked.stop == pi.message.Stop.Error && empty.stop == pi.message.Stop.Error
+        assert blocked.error == "$name prompt blocked: PROHIBITED_CONTENT$more. Safety rating: HARM_CATEGORY_SEXUALLY_EXPLICIT (HIGH)"
+        assert !pi.provider.retryable(blocked.error)
+        assert empty.error == "$name stream ended without a finish reason after receiving 0 chunks" && pi.provider.retryable(empty.error)
+    }
+}
+
+/// The blocks of a reply whose parts arrive one per chunk.
+fn parts(list: Vec<str>) -> pi.message.Reply fails { std.json.Bad } {
+    let chunks: Vec<str> = []
+    for p in list { chunks.push("{\"candidates\":[{\"content\":{\"parts\":[$p]}}]}") }
+    chunks.push(finished("STOP", false))
+    streamed("google-generative-ai", chunks)?
+}
+
+fn thinking(r: pi.message.Reply) -> bool { r.blocks.len() > 0 && r.blocks[0] is .Thinking { .. } }
+
+test "treats part.thought === true as thinking" {
+    assert thinking(parts(["{\"text\":\"t\",\"thought\":true}"])?)
+    assert thinking(parts(["{\"text\":\"t\",\"thought\":true,\"thoughtSignature\":\"opaque-signature\"}"])?)
+}
+
+test "does not treat thoughtSignature alone as thinking" {
+    assert !thinking(parts(["{\"text\":\"t\",\"thoughtSignature\":\"opaque-signature\"}"])?)
+    assert !thinking(parts(["{\"text\":\"t\",\"thought\":false,\"thoughtSignature\":\"opaque-signature\"}"])?)
+}
+
+test "does not treat empty/missing signatures as thinking if thought is not set" {
+    assert !thinking(parts(["{\"text\":\"t\"}"])?)
+    assert !thinking(parts(["{\"text\":\"t\",\"thought\":false,\"thoughtSignature\":\"\"}"])?)
+}
+
+fn signature(r: pi.message.Reply) -> str {
+    if r.blocks[0] is .Thinking { signature, .. } { return signature.clone() }
+    ""
+}
+
+test "preserves the existing signature when subsequent deltas omit thoughtSignature" {
+    let r = parts(["{\"text\":\"a\",\"thought\":true,\"thoughtSignature\":\"sig-1\"}", "{\"text\":\"b\",\"thought\":true}", "{\"text\":\"c\",\"thought\":true,\"thoughtSignature\":\"\"}"])?
+    assert signature(r) == "sig-1"
+}
+
+test "updates the signature when a new non-empty signature arrives" {
+    let r = parts(["{\"text\":\"a\",\"thought\":true,\"thoughtSignature\":\"sig-1\"}", "{\"text\":\"b\",\"thought\":true,\"thoughtSignature\":\"sig-2\"}"])?
+    assert signature(r) == "sig-2"
+}
+
+test "keeps text and call thought signatures through the session format" {
+    let r = parts(["{\"text\":\"a\",\"thoughtSignature\":\"sig-1\"}", "{\"functionCall\":{\"name\":\"ls\",\"args\":{}},\"thoughtSignature\":\"sig-2\"}"])?
+    let out = std.bytes.Bytes.new()
+    r.put(mut out)
+    let v = std.json.Value.parse(out.to_str() ?? "")?
+    let back = pi.message.Message.read(v)
+    assert back.is_some()
+    if back is .Some(.Assistant { reply }) { assert reply.signatures.len() == 2 && reply.signatures[1].1 == "sig-2" }
+}
