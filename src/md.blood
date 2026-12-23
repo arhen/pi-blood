@@ -1,0 +1,480 @@
+namespace pi.md
+
+// Markdown as pi-tui reads it: marked's GitHub flavor with its CJK emphasis, strict strikethrough and
+// math extensions. Parsing only; markdown.blood draws the result.
+
+pub struct Item { marker: str, task: Option<bool>, blocks: Vec<Block> }
+
+pub enum Kind {
+    Heading { depth: u64, text: str },
+    Paragraph { text: str },
+    /// A paragraph of a tight list item.
+    Text { text: str },
+    Math { raw: str, text: str, pending: bool },
+    Code { lang: str, text: str },
+    List { ordered: bool, start: u64, loose: bool, items: Vec<Item> },
+    Table { header: Vec<str>, rows: Vec<Vec<str>>, raw: str },
+    Quote { blocks: Vec<Block> },
+    Rule,
+    Html { raw: str },
+}
+
+/// `gap` is set when a blank line follows the block in the source.
+pub struct Block { kind: Kind, gap: bool = false }
+
+pub struct Doc { blocks: Vec<Block>, refs: Vec<(str, str)> }
+
+pub fn parse(source: str) -> Doc {
+    let text = if source.contains("\r") { std.text.replace(std.text.replace(source, "\r\n", "\n"), "\r", "\n") } else { source.clone() }
+    let lines = text.split("\n")
+    // The newline that ends the source is not a blank line.
+    if lines.len() > 1 && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    let refs: Vec<(str, str)> = []
+    let out = blocks(lines, mut refs, 0, true)
+    Doc { blocks: out, refs }
+}
+
+fn indent_of(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && line.byte(n) == ' ' { n += 1 }
+    n
+}
+
+fn blank(line: str) -> bool { line.trim().is_empty() }
+
+/// The line without up to three leading spaces, or "" when it is indented more.
+fn head(line: str) -> str {
+    let n = indent_of(line)
+    if n > 3 { "" } else { line[n..].clone() }
+}
+
+fn run_of(s: str, c: u8) -> u64 {
+    let n: u64 = 0
+    while n < s.len() && s.byte(n) == c { n += 1 }
+    n
+}
+
+/// The fence that `line` opens: its character, length, info and indent.
+fn fence_open(line: str) -> Option<(u8, u64, str, u64)> {
+    let t = head(line)
+    if t.len() < 3 { return .None }
+    let c = t.byte(0)
+    if c != '`' && c != '~' { return .None }
+    let n = run_of(t, c)
+    if n < 3 { return .None }
+    let info = t[n..].trim()
+    if c == '`' && info.contains("`") { return .None }
+    .Some((c, n, info, indent_of(line)))
+}
+
+fn closes_fence(line: str, c: u8, n: u64) -> bool {
+    let t = head(line)
+    let k = run_of(t, c)
+    k >= n && t[k..].trim().is_empty()
+}
+
+fn heading(line: str) -> Option<(u64, str)> {
+    let t = head(line)
+    let n = run_of(t, '#')
+    if n == 0 || n > 6 || (n < t.len() && t.byte(n) != ' ') { return .None }
+    let body = t[n..].trim()
+    let end = body.len()
+    while end > 0 && body.byte(end - 1) == '#' { end -= 1 }
+    if end == 0 { body = "" } else if end < body.len() && body.byte(end - 1) == ' ' { body = body[0..end].trim() }
+    .Some((n, body))
+}
+
+fn is_rule(line: str) -> bool {
+    let t = head(line).trim()
+    if t.len() < 3 { return false }
+    let c = t.byte(0)
+    if c != '-' && c != '*' && c != '_' { return false }
+    let n: u64 = 0
+    for i in 0..t.len() {
+        if t.byte(i) == c { n += 1 } else if t.byte(i) != ' ' { return false }
+    }
+    n >= 3
+}
+
+struct Marker { ordered: bool, sign: u8, number: u64, text: str, indent: u64, width: u64 }
+
+/// The list marker that `line` starts with.
+fn marker(line: str) -> Option<Marker> {
+    let lead = indent_of(line)
+    if lead > 3 || lead >= line.len() { return .None }
+    let t = line[lead..].clone()
+    let k: u64 = 0
+    let ordered = false
+    let number: u64 = 0
+    let first = t.byte(0)
+    if first == '-' || first == '+' || first == '*' { k = 1 } else {
+        while k < t.len() && k < 9 && std.text.is_ascii_digit(t.byte(k)) { number = number * 10 + (t.byte(k) - '0').to_u64(); k += 1 }
+        if k == 0 || k >= t.len() || (t.byte(k) != '.' && t.byte(k) != ')') { return .None }
+        ordered = true
+        k += 1
+    }
+    if k < t.len() && t.byte(k) != ' ' { return .None }
+    let spaces = indent_of(t[k..].clone())
+    let gap = if spaces == 0 || spaces > 4 || k + spaces >= t.len() { 1 } else { spaces }
+    .Some(Marker { ordered, sign: t.byte(k - 1), number, text: t[0..k].clone(), indent: lead, width: lead + k + gap })
+}
+
+const BLOCK_TAGS: str = " address article aside base basefont blockquote body caption center col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem meta nav noframes ol optgroup option p param search section summary table tbody td tfoot th thead title tr track ul ";
+
+/// What ends the HTML block that `line` starts: "" for a blank line.
+fn html_start(line: str) -> Option<str> {
+    let t = head(line)
+    if !t.starts_with("<") { return .None }
+    if t.starts_with("<!--") { return .Some("-->") }
+    let from: u64 = if t.starts_with("</") { 2 } else { 1 }
+    let k = from
+    while k < t.len() && (std.text.is_ascii_alpha(t.byte(k)) || std.text.is_ascii_digit(t.byte(k)) || t.byte(k) == '-') { k += 1 }
+    if k == from { return .None }
+    let name = std.text.lower(t[from..k].clone())
+    if k < t.len() && t.byte(k) != ' ' && t.byte(k) != '>' && t.byte(k) != '/' { return .None }
+    if from == 1 && (name == "script" || name == "pre" || name == "style" || name == "textarea") { return .Some("</$name>") }
+    if BLOCK_TAGS.contains(" $name ") { return .Some("") }
+    .None
+}
+
+fn delimiter_cells(line: str) -> Option<u64> {
+    let t = head(line).trim()
+    if t.is_empty() || !t.contains("-") { return .None }
+    let cells = split_row(t)
+    for c in cells {
+        let s = c.clone()
+        if s.starts_with(":") { s = s[1..].clone() }
+        if s.ends_with(":") { s = s[0..s.len() - 1].clone() }
+        if s.is_empty() || run_of(s, '-') != s.len() { return .None }
+    }
+    .Some(cells.len())
+}
+
+fn split_row(line: str) -> Vec<str> {
+    let t = line.trim()
+    if t.starts_with("|") { t = t[1..].clone() }
+    if t.ends_with("|") && !t.ends_with("\\|") { t = t[0..t.len() - 1].clone() }
+    let out: Vec<str> = []
+    let cur = ""
+    let at: u64 = 0
+    while at < t.len() {
+        if t.byte(at) == '\\' && at + 1 < t.len() && t.byte(at + 1) == '|' { cur.push("|"); at += 2; continue }
+        if t.byte(at) == '|' { out.push(cur.trim()); cur = ""; at += 1; continue }
+        let d = std.text.decode_char(t, at)
+        cur.push(t[at..at + d.len])
+        at += d.len
+    }
+    out.push(cur.trim())
+    out
+}
+
+fn table_at(lines: Vec<str>, i: u64) -> bool {
+    if i + 1 >= lines.len() || blank(lines[i]) { return false }
+    let delim = lines[i + 1].clone()
+    if !delim.contains("|") && !lines[i].contains("|") { return false }
+    let n = delimiter_cells(delim) ?? return false
+    split_row(lines[i]).len() == n
+}
+
+/// Display math never spans a table.
+fn holds_table(body: str) -> bool {
+    let lines = body.split("\n")
+    for i in 0..lines.len() {
+        if i + 1 < lines.len() && (lines[i + 1].contains("|") || lines[i].contains("|")) && delimiter_cells(lines[i + 1]) is .Some(_) { return true }
+    }
+    false
+}
+
+pub fn escaped_at(s: str, at: u64) -> bool {
+    let n: u64 = 0
+    while n < at && s.byte(at - 1 - n) == '\\' { n += 1 }
+    n % 2 == 1
+}
+
+pub fn pending_math(s: str) -> bool {
+    let at: u64 = 0
+    while at + 1 < s.len() {
+        if s.byte(at) == '\\' && std.text.is_ascii_alpha(s.byte(at + 1)) { return true }
+        at += 1
+    }
+    for m in ["_", "^", "=", "+", "*", "/", "<", ">", "(", ")", "[", "]", "|", "±", "≤", "≥", "≠", "≈", "∈", "→", "⇒", "∞", "∫", "∑", "√", "-"] {
+        if s.contains(m) { return true }
+    }
+    false
+}
+
+/// The display math that starts at line `i`, and the number of lines it takes.
+fn math_at(lines: Vec<str>, i: u64) -> Option<(Kind, u64)> {
+    let t = head(lines[i])
+    let dollar = t.starts_with("$$$$")
+    if !dollar && !t.starts_with("\\[") { return .None }
+    let rest = t[2..].clone()
+    for j in i + 1..lines.len() { rest.push("\n"); rest.push(lines[j]) }
+    let close = if dollar { "$$$$" } else { "\\]" }
+    // A newline right after the opener is not part of the formula.
+    let skip: u64 = 0
+    while skip < rest.len() && (rest.byte(skip) == ' ' || rest.byte(skip) == '\t') { skip += 1 }
+    if skip < rest.len() && rest.byte(skip) == '\n' { skip += 1 }
+    let from = skip
+    loop {
+        let end = rest.find_from(close, from) ?? break
+        let after = end + 2
+        let line_end = rest.find_from("\n", after) ?? rest.len()
+        if rest[after..line_end].trim().is_empty() {
+            let body = rest[skip..end].clone()
+            if body.is_empty() || holds_table(body) { break }
+            let raw = "${t[0..2]}${rest[0..line_end]}"
+            let used = raw.split("\n").len()
+            return .Some((Kind.Math { raw, text: body.trim(), pending: false }, used))
+        }
+        from = end + 1
+    }
+    let body = rest[skip..].clone()
+    if body.is_empty() || holds_table(body) || (dollar && !pending_math(body)) { return .None }
+    .Some((Kind.Math { raw: "${t[0..2]}$rest", text: body, pending: true }, lines.len() - i))
+}
+
+/// Whether line `i` ends the paragraph before it.
+fn interrupts(lines: Vec<str>, i: u64) -> bool {
+    let line = lines[i].clone()
+    if fence_open(line) is .Some(_) || heading(line) is .Some(_) || is_rule(line) || head(line).starts_with(">") { return true }
+    if marker(line) is .Some(m) && line.len() > m.width && (!m.ordered || m.number == 1) { return true }
+    if html_start(line) is .Some(_) { return true }
+    math_at(lines, i) is .Some(_) || table_at(lines, i)
+}
+
+fn reference(line: str, mut refs: Vec<(str, str)>) -> bool {
+    let t = head(line)
+    if !t.starts_with("[") { return false }
+    let end = t.find("]:") ?? return false
+    if end < 2 { return false }
+    let label = std.text.lower(t[1..end].trim())
+    let rest = t[end + 2..].trim()
+    if rest.is_empty() { return false }
+    let stop = rest.find(" ") ?? rest.len()
+    let url = rest[0..stop].clone()
+    let title = rest[stop..].trim()
+    if !title.is_empty() && !title.starts_with("\"") && !title.starts_with("'") && !title.starts_with("(") { return false }
+    if url.starts_with("<") && url.ends_with(">") { url = url[1..url.len() - 1].clone() }
+    refs.push((label, url))
+    true
+}
+
+fn comment_only(raw: str) -> bool { strip_comments(raw).trim().is_empty() }
+
+/// An unclosed comment runs to the end of its block, so streamed comments stay hidden.
+pub fn strip_comments(s: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let open = s.find_from("<!--", at) ?? break
+        out.push(s[at..open])
+        let close = s.find_from("-->", open + 4) ?? return out
+        at = close + 3
+    }
+    out.push(s[at..])
+    out
+}
+
+fn list(lines: Vec<str>, first: Marker, mut at: u64, mut refs: Vec<(str, str)>, depth: u64) -> (Kind, u64, bool) {
+    let items: Vec<Item> = []
+    let parts: Vec<Vec<str>> = []
+    let loose = false
+    let i = at
+    let trailing = false
+    while i < lines.len() {
+        let m = marker(lines[i]) ?? break
+        if m.ordered != first.ordered || m.sign != first.sign || (is_rule(lines[i]) && !m.ordered) { break }
+        if trailing && items.len() > 0 { loose = true }
+        trailing = false
+        let body: Vec<str> = [if lines[i].len() > m.width { lines[i][m.width..].clone() } else { "" }]
+        i += 1
+        let empty_start = body[0].is_empty()
+        while i < lines.len() {
+            let line = lines[i].clone()
+            if blank(line) {
+                if empty_start && body.len() == 1 { break }
+                body.push("")
+                i += 1
+                continue
+            }
+            if indent_of(line) >= m.width { body.push(line[m.width..].clone()); i += 1; continue }
+            // A lazy line continues the paragraph above it.
+            if !blank(body[body.len() - 1]) && !interrupts(lines, i) && marker(line) is .None && fence_open(body[0]) is .None {
+                body.push(line.trim())
+                i += 1
+                continue
+            }
+            break
+        }
+        while body.len() > 1 && blank(body[body.len() - 1]) { body.truncate(body.len() - 1); trailing = true }
+        let task: Option<bool> = .None
+        if body[0].len() >= 3 && body[0].byte(0) == '[' && body[0].byte(2) == ']' && (body[0].len() == 3 || body[0].byte(3) == ' ') {
+            let c = body[0].byte(1)
+            if c == ' ' || c == 'x' || c == 'X' {
+                task = .Some(c != ' ')
+                body[0] = if body[0].len() > 4 { body[0][4..].clone() } else { "" }
+            }
+        }
+        parts.push(body)
+        items.push(Item { marker: m.text.clone(), task, blocks: [] })
+    }
+    let inner: Vec<Vec<Block>> = []
+    for p in parts {
+        let found = blocks(p.clone(), mut refs, depth + 1, false)
+        for k in 0..found.len() { if k + 1 < found.len() && found[k].gap { loose = true } }
+        inner.push(found)
+    }
+    let k = items.len()
+    while k > 0 {
+        k -= 1
+        let found = inner.pop() ?? break
+        if !loose {
+            for j in 0..found.len() {
+                if found[j].kind is .Paragraph { text } { found[j].kind = Kind.Text { text: text.clone() } }
+            }
+        }
+        items[k].blocks = found
+    }
+    at = i
+    (Kind.List { ordered: first.ordered, start: first.number, loose, items }, i, trailing)
+}
+
+fn blocks(lines: Vec<str>, mut refs: Vec<(str, str)>, depth: u64, top: bool) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].clone()
+        if blank(line) {
+            if out.len() > 0 { out[out.len() - 1].gap = true }
+            i += 1
+            continue
+        }
+        if indent_of(line) >= 4 {
+            let body: Vec<str> = []
+            while i < lines.len() && (blank(lines[i]) || indent_of(lines[i]) >= 4) {
+                body.push(if lines[i].len() > 4 { lines[i][4..].clone() } else { "" })
+                i += 1
+            }
+            let gap = false
+            while body.len() > 0 && blank(body[body.len() - 1]) { body.truncate(body.len() - 1); gap = true }
+            out.push(Block { kind: Kind.Code { lang: "", text: std.text.join(body, "\n") }, gap })
+            continue
+        }
+        if fence_open(line) is .Some((c, n, info, lead)) {
+            i += 1
+            let body: Vec<str> = []
+            let closed = false
+            while i < lines.len() {
+                if closes_fence(lines[i], c, n) { closed = true; i += 1; break }
+                let cut = std.num.min<u64>(indent_of(lines[i]), lead)
+                body.push(lines[i][cut..].clone())
+                i += 1
+            }
+            // A closing fence that is still streaming must not show as code.
+            if !closed && body.len() > 0 {
+                let last = body[body.len() - 1].clone()
+                if !last.is_empty() && last.len() < n && run_of(last, c) == last.len() { body.truncate(body.len() - 1) }
+            }
+            out.push(Block { kind: Kind.Code { lang: info, text: std.text.join(body, "\n") } })
+            continue
+        }
+        if math_at(lines, i) is .Some((kind, used)) {
+            out.push(Block { kind })
+            i += used
+            continue
+        }
+        if heading(line) is .Some((level, text)) {
+            out.push(Block { kind: Kind.Heading { depth: level, text } })
+            i += 1
+            continue
+        }
+        if is_rule(line) { out.push(Block { kind: Kind.Rule }); i += 1; continue }
+        if head(line).starts_with(">") && depth < 100 {
+            let body: Vec<str> = []
+            while i < lines.len() {
+                let t = head(lines[i])
+                if t.starts_with(">") {
+                    let cut: u64 = if t.len() > 1 && t.byte(1) == ' ' { 2 } else { 1 }
+                    body.push(t[cut..].clone())
+                } else if body.len() > 0 && !blank(lines[i]) && !blank(body[body.len() - 1]) && !interrupts(lines, i) {
+                    body.push(lines[i].clone())
+                } else { break }
+                i += 1
+            }
+            out.push(Block { kind: Kind.Quote { blocks: blocks(body, mut refs, depth + 1, false) } })
+            continue
+        }
+        if marker(line) is .Some(m) && depth < 100 {
+            let (kind, next, gap) = list(lines, m, mut i, mut refs, depth)
+            i = next
+            out.push(Block { kind, gap })
+            continue
+        }
+        if html_start(line) is .Some(end) {
+            let body: Vec<str> = []
+            while i < lines.len() {
+                if end.is_empty() && blank(lines[i]) { break }
+                body.push(lines[i].clone())
+                i += 1
+                if !end.is_empty() && std.text.lower(body[body.len() - 1]).contains(end) { break }
+            }
+            out.push(Block { kind: Kind.Html { raw: std.text.join(body, "\n") } })
+            continue
+        }
+        if reference(line, mut refs) { i += 1; continue }
+        if table_at(lines, i) {
+            let header = split_row(line)
+            let raw: Vec<str> = [line, lines[i + 1].clone()]
+            let rows: Vec<Vec<str>> = []
+            i += 2
+            while i < lines.len() && !blank(lines[i]) {
+                if !lines[i].contains("|") && interrupts(lines, i) { break }
+                let cells = split_row(lines[i])
+                cells.truncate(header.len())
+                while cells.len() < header.len() { cells.push("") }
+                raw.push(lines[i].clone())
+                rows.push(cells)
+                i += 1
+            }
+            out.push(Block { kind: Kind.Table { header, rows, raw: std.text.join(raw, "\n") } })
+            continue
+        }
+        let body: Vec<str> = [std.text.trim_start(line)]
+        i += 1
+        let level: u64 = 0
+        while i < lines.len() && !blank(lines[i]) {
+            let t = head(lines[i]).trim()
+            if !t.is_empty() && (run_of(t, '=') == t.len() || run_of(t, '-') == t.len()) {
+                level = if t.byte(0) == '=' { 1 } else { 2 }
+                i += 1
+                break
+            }
+            if interrupts(lines, i) { break }
+            body.push(std.text.trim_start(lines[i]))
+            i += 1
+        }
+        let text = std.text.trim_end(std.text.join(body, "\n"))
+        // marked looks for math from the second character on, so `\\[` breaks the line after its first.
+        if text.starts_with("\\\\[") { text = "\\\n${text[1..]}" }
+        out.push(Block { kind: if level > 0 { Kind.Heading { depth: level, text } } else { Kind.Paragraph { text } } })
+    }
+    drop_comments(move out)
+}
+
+/// Takes out HTML blocks that hold only comments, so that they leave no gap.
+fn drop_comments(move found: Vec<Block>) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let tail_gone = false
+    for b in move found {
+        if b.kind is .Html { raw } && comment_only(raw) {
+            if b.gap && out.len() > 0 { out[out.len() - 1].gap = true }
+            tail_gone = true
+            continue
+        }
+        tail_gone = false
+        out.push(b)
+    }
+    if tail_gone && out.len() > 0 { out[out.len() - 1].gap = false }
+    out
+}
