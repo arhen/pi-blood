@@ -1,0 +1,100 @@
+namespace pi.parity.config_schemas
+
+fn put(path: str, text: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let wrote = try std.sys.Fs.write(path, std.bytes.of_str(text))
+    assert wrote is .Ok(_)
+}
+
+fn json(path: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "null") ?? std.json.Value.Null
+    v.encode()
+}
+
+test "accepts $$schema in mcp.json and keeps it when /mcp saves a change" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = "${tmp.path()}/mcp.json"
+        put(path, r#"{"$schema":"https://pi.dev/schemas/mcp.schema.json","mcpServers":{"docs":{"command":"server"}}}"#)
+        let loaded = pi.mcp.Loaded { servers: [], problems: [] }
+        pi.mcp.load(std.sys.Fs.read_text(path)?, path, false, mut loaded)
+        assert loaded.problems.len() == 0 && loaded.servers.len() == 1 && loaded.servers[0].name == "docs"
+        assert pi.settings.put(path, ["mcpServers", "docs", "enabled"], "false") == ""
+        assert json(path) == r#"{"$schema":"https://pi.dev/schemas/mcp.schema.json","mcpServers":{"docs":{"command":"server","enabled":false}}}"#
+    }
+}
+
+test "accepts $$schema in settings.json and preserves unknown settings" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        put("$dir/settings.json", r#"{"$schema":"https://pi.dev/schemas/settings.schema.json","theme":"light","extensionSetting":{"enabled":true}}"#)
+        let s = pi.settings.Settings.load(dir)
+        assert s.theme() == .Some("light")
+        assert s.scoped("global", ["$$schema"]).as_str() == .Some("https://pi.dev/schemas/settings.schema.json")
+        assert s.scoped("global", ["extensionSetting"]).encode() == r#"{"enabled":true}"#
+    }
+}
+
+test "accepts $$schema in keybindings.json without treating it as an action" {
+    let b = pi.keybindings.Bindings.parse(r#"{"$schema":"https://pi.dev/schemas/keybindings.schema.json","app.session.new":"ctrl+n","extension.invalid":"ctrl+not-a-key"}"#)
+    assert b.keys("app.session.new") == ["ctrl+n"]
+    assert b.keys("$$schema").len() == 0
+}
+
+// config-value-migration.test.ts: pi-blood never rewrites these files.
+
+test "leaves uppercase auth.json API key values unchanged" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let text = r#"{"anthropic":{"type":"api_key","key":"ANTHROPIC_API_KEY"},"openai":{"type":"api_key","key":"$OPENAI_API_KEY"},"opencode":{"type":"api_key","key":"public"},"github":{"type":"oauth","access":"ACCESS_TOKEN","refresh":"REFRESH_TOKEN","expires":1}}"#
+        put("$dir/auth.json", text)
+        provide { std.sys.Stdio.Capture } {
+            assert pi.start(["--agent-dir", dir.clone(), "--list-models", "nothing-matches"])? == 0
+        }
+        assert std.sys.Fs.read_text("$dir/auth.json")? == text
+    }
+}
+
+fn broken(content: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let tmp = std.r#test.TempDir.new() ?? return
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    put("$dir/models.json", content)
+    let r = pi.model.Registry.load(dir)
+    assert (std.sys.Fs.read_text("$dir/models.json") ?? "?") == content
+    assert r.problems.len() == 1 && r.problems[0].contains("models.json")
+}
+
+test "does not throw on %s models.json during migrations" {
+    provide { pi.World } {
+        broken("{\n  \"providers\": {\n")
+        broken("")
+    }
+}
+
+test "leaves uppercase models.json API key and header values unchanged" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CUSTOM_API_KEY", "env-CUSTOM_API_KEY")
+            std.sys.Env.Test.set("HEADER_API_KEY", "env-HEADER_API_KEY")
+            let tmp = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir = tmp.path()
+            let text = r#"{"providers":{"custom-provider":{"baseUrl":"https://example.com/v1","apiKey":"CUSTOM_API_KEY","api":"openai-completions","headers":{"x-api-key":"HEADER_API_KEY","x-literal":"literal"},"models":[{"id":"model-a","headers":{"x-model-key":"MODEL_API_KEY"}}],"modelOverrides":{"model-b":{"headers":{"x-override-key":"OVERRIDE_API_KEY"}}}}}}"#
+            put("$dir/models.json", text)
+            let r = pi.model.Registry.load(dir)
+            assert std.sys.Fs.read_text("$dir/models.json")? == text
+            let got = r.find("model-a", "custom-provider")
+            let .Some(m) = got else { assert false; return }
+            assert r.key(m) == "CUSTOM_API_KEY"
+            let headers: Vec<str> = []
+            for (name, raw) in m.headers { headers.push("$name=${pi.resolve_value(raw)}") }
+            headers.sort()
+            assert headers == ["x-api-key=HEADER_API_KEY", "x-literal=literal", "x-model-key=MODEL_API_KEY"]
+        }
+    }
+}
