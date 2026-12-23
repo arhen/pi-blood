@@ -1,0 +1,296 @@
+namespace pi.parity.auth_resolution
+
+fn model(provider: str) -> pi.model.Model { pi.model.Model { provider: provider.clone(), id: "model-a", name: "Model A", api: "openai-completions", base: "http://127.0.0.1:9" } }
+
+fn oauth(access: str, expires: str) -> str { "{\"type\":\"oauth\",\"access\":\"$access\",\"refresh\":\"r\",\"expires\":$expires}" }
+
+const FAR: str = "99999999999999";
+
+/// The key a request for `provider` would use.
+fn key(dir: str, provider: str, given: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let r = pi.model.Registry.load(dir)
+    r.override_key = given.clone()
+    r.key(model(provider))
+}
+
+/// Runs `token` against a token endpoint that answers `replies`.
+fn renewed(dir: str, replies: Vec<(u16, str)>) -> (Result<str, str>, u64) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    pi.parity.login.point(base)
+    let count = replies.len()
+    scope {
+        let server = fork { pi.parity.login.serve(listener, replies) }
+        let got = pi.login.token(dir, "anthropic", "")
+        (got, std.tasks.Task.join_ok(move server).len())
+    }
+}
+
+/// Seconds from now as the milliseconds `auth.json` stores.
+fn soon(seconds: u64) -> str needs { pi.World, std.tasks.Tasks } { "${pi.now_ms() + seconds * 1000}" }
+
+test "anthropic toAuth derives the api key from the access token" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert pi.login.save(tmp.path(), "anthropic", oauth("token", FAR)) == ""
+        assert key(tmp.path(), "anthropic", "") == "token"
+    }
+}
+
+test "openai-codex toAuth derives the api key from the access token" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert pi.login.save(tmp.path(), "openai-codex", oauth("token", FAR)) == ""
+        assert key(tmp.path(), "openai-codex", "") == "token"
+    }
+}
+
+test "resolves stored anthropic oauth credentials via the lazy flow import" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert pi.login.save(tmp.path(), "anthropic", oauth("oauth-access-token", soon(600))) == ""
+        assert key(tmp.path(), "anthropic", "") == "oauth-access-token"
+    }
+}
+
+test "anthropic refresh exchanges the refresh token and returns a typed credential" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            assert pi.login.save(dir, "anthropic", oauth("old", "0")) == ""
+            let (got, _) = renewed(dir, [(200u16, pi.parity.login.tokens("new-access", "new-refresh"))])?
+            assert got == .Ok("new-access")
+            let c = pi.login.stored(dir, "anthropic") ?? std.json.Value.Null
+            assert pi.tool.text_at(c, "type") == "oauth" && pi.tool.text_at(c, "refresh") == "new-refresh"
+            assert pi.tool.count_at(c, "expires", 0) > pi.now_ms()
+        }
+    }
+}
+
+test "enumerates credential metadata without exposing secrets" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert pi.login.save_key(tmp.path(), "api-provider", "secret") == ""
+        assert pi.login.save(tmp.path(), "oauth-provider", oauth("access", FAR)) == ""
+        let listed = pi.login.list(tmp.path())
+        assert listed.len() == 2 && listed[0] == ("api-provider", "api_key") && listed[1] == ("oauth-provider", "oauth")
+    }
+}
+
+test "lists and finds models per provider" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let entry = "\"baseUrl\":\"http://127.0.0.1:9\",\"api\":\"openai-completions\",\"models\""
+        std.sys.Fs.write("${tmp.path()}/models.json", std.bytes.of_str("{\"providers\":{\"p1\":{$entry:[{\"id\":\"m1\"},{\"id\":\"m2\"}]},\"p2\":{$entry:[{\"id\":\"m3\"}]}}}"))?
+        let r = pi.model.Registry.load(tmp.path())
+        let of: Vec<str> = []
+        for m in r.all() { if m.provider == "p1" || m.provider == "p2" || m.provider == "nope" { of.push("${m.provider}/${m.id}") } }
+        assert std.text.join(of, " ") == "p1/m1 p1/m2 p2/m3"
+        assert r.find("p2/m3", "p2").map({ move m => m.id.clone() }) == .Some("m3")
+        assert r.find("p2/missing", "p2").is_none()
+    }
+}
+
+test "resolves auth: stored credential owns the provider, ambient only when nothing stored" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "env-key")
+            assert key(dir, "anthropic", "") == "env-key"
+            assert key(dir, "anthropic", "explicit-key") == "explicit-key"
+            assert pi.login.save_key(dir, "anthropic", "stored-key") == ""
+            assert key(dir, "anthropic", "") == "stored-key"
+            assert pi.login.save(dir, "anthropic", oauth("oauth-access", FAR)) == ""
+            assert key(dir, "anthropic", "") == "oauth-access"
+        }
+    }
+}
+
+test "a stored credential without a matching handler blocks ambient fallback" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("GROQ_API_KEY", "env-key")
+            assert pi.login.save(tmp.path(), "groq", oauth("a", "0")) == ""
+            assert key(tmp.path(), "groq", "") == ""
+        }
+    }
+}
+
+test "refreshes expired oauth credentials and persists the rotated credential" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            assert pi.login.save(dir, "anthropic", oauth("old-token", "0")) == ""
+            let (got, _) = renewed(dir, [(200u16, pi.parity.login.tokens("new-token", "r2"))])?
+            assert got == .Ok("new-token") && pi.parity.login.credential(dir, "anthropic", "access") == "new-token"
+        }
+    }
+}
+
+test "refreshes oauth credentials with less than five minutes remaining" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            assert pi.login.save(dir, "anthropic", oauth("old-token", soon(240))) == ""
+            let (got, sent) = renewed(dir, [(200u16, pi.parity.login.tokens("new-token", "r2"))])?
+            assert got == .Ok("new-token") && sent == 1
+        }
+    }
+}
+
+test "valid oauth tokens resolve without touching modify" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point("http://127.0.0.1:9")
+            assert pi.login.save(dir, "anthropic", oauth("good", soon(600))) == ""
+            assert pi.login.token(dir, "anthropic", "") == .Ok("good")
+            // No lock file beyond the one the save made, and no request: nothing listens.
+            assert pi.parity.login.credential(dir, "anthropic", "access") == "good"
+        }
+    }
+}
+
+test "rejects with code oauth when refresh fails, preserving the stored credential" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            assert pi.login.save(dir, "anthropic", oauth("old", "0")) == ""
+            let (got, _) = renewed(dir, [(400u16, "{\"error\":\"invalid_grant\"}")])?
+            assert got is .Err(_)
+            assert pi.parity.login.credential(dir, "anthropic", "access") == "old"
+        }
+    }
+}
+
+test "keeps the underlying reason in wrapped oauth refresh errors" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            assert pi.login.save(dir, "anthropic", oauth("old", "0")) == ""
+            let (got, _) = renewed(dir, [(400u16, "{\"error\":\"invalid_grant\"}")])?
+            assert got == .Err("Could not refresh the Anthropic (Claude Pro/Max) sign-in: invalid_grant")
+        }
+    }
+}
+
+test "wraps credential store failures in ModelsError" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        std.sys.Fs.write("${tmp.path()}/auth.json", std.bytes.of_str("{"))?
+        assert pi.login.token(tmp.path(), "anthropic", "") is .Err(_)
+        assert pi.login.save_key(tmp.path(), "p1", "k").contains("not valid JSON")
+    }
+}
+
+test "uses explicit request api key and env during provider auth resolution" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert pi.login.save_key(tmp.path(), "p1", "stored") == ""
+        assert key(tmp.path(), "p1", "explicit") == "explicit"
+    }
+}
+
+test "merges resolved auth into stream options; explicit options win per field" {
+    let m = model("p1")
+    let q = pi.aag.hello("off")
+    q.headers = [("x-b", "explicit")]
+    let sent: Vec<str> = []
+    for (name, value) in pi.provider.headers(m, q, "resolved-key", [("x-a", "model"), ("x-b", "model")]) { sent.push("${std.text.lower(name)}=$value") }
+    assert sent.contains("authorization=Bearer resolved-key") && sent.contains("x-a=model") && sent.contains("x-b=explicit")
+}
+
+test "runs provider login and logout through the credential store" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert pi.login.save_key(tmp.path(), "p1", "logged-in") == ""
+        assert pi.parity.login.credential(tmp.path(), "p1", "key") == "logged-in"
+        assert pi.login.remove(tmp.path(), "p1") == ""
+        assert pi.login.stored(tmp.path(), "p1").is_none()
+    }
+}
+
+test "checks provider auth without refreshing OAuth and filters available models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point("http://127.0.0.1:9")
+            assert pi.login.save(dir, "anthropic", oauth("expired", "0")) == ""
+            provide { std.sys.Stdio.Capture } {
+                assert pi.login.command(["auth", "check", "anthropic"], dir) == 0
+                assert pi.login.command(["auth", "check", "groq"], dir) == 1
+            }
+            assert pi.parity.login.credential(dir, "anthropic", "access") == "expired"
+        }
+    }
+}
+
+test "passes effective API-key credentials and refresh options while skipping unconfigured providers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            // Nothing listens: a request would report a problem.
+            pi.parity.login.point("http://127.0.0.1:9")
+            assert pi.radius.refresh(dir) == ""
+            let (listener, base) = pi.parity.login.open()?
+            defer std.sys.Net.close_quiet(move listener)
+            pi.parity.login.point(base)
+            std.sys.Env.Test.set("RADIUS_API_KEY", "ambient-key")
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, "{\"baseUrl\":\"https://radius.example/v1\",\"models\":[]}")]) }
+                let problem = pi.radius.refresh(dir)
+                let seen = std.tasks.Task.join_ok(move server)
+                assert problem == "" && seen[0].head.contains("Bearer ambient-key")
+            }
+        }
+    }
+}
+
+test "refreshes expired OAuth before refreshing models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            let (listener, base) = pi.parity.login.open()?
+            defer std.sys.Net.close_quiet(move listener)
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "radius", oauth("expired", "0")) == ""
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("fresh", "r2")), (200u16, "{\"baseUrl\":\"https://radius.example/v1\",\"models\":[]}")]) }
+                let problem = pi.radius.refresh(dir)
+                let seen = std.tasks.Task.join_ok(move server)
+                assert problem == "" && seen.len() == 2
+                assert seen[0].head.starts_with("POST /v1/oauth/token ") && seen[1].head.contains("Bearer fresh")
+            }
+        }
+    }
+}

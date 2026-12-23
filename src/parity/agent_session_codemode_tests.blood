@@ -1,0 +1,424 @@
+namespace pi.parity.agent_session_codemode
+
+// upstream packages/coding-agent/test/suite/agent-session-codemode.test.ts, through the host that runs the session's
+// tools and builds its prompt. Upstream's test tools are an extension here.
+
+const TINY: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+const TOOLS: str = r#"export default (pi) => {
+  const echo = { description: "Echo text back.\n\nSecond paragraph.", parameters: { type: "object", properties: { text: { type: "string", description: "Text to echo" } }, required: ["text"] }, execute: (args) => "echo: " + args.text };
+  pi.registerTool({ name: "echo", ...echo });
+  pi.registerTool({ name: "stats", description: "Return structured stats", parameters: { type: "object", properties: {} },
+    outputSchema: { type: "object", properties: { files: { type: "number" }, names: { type: "array", items: { type: "string" } } }, required: ["files", "names"] },
+    execute: () => ({ text: "2 files", structuredContent: { files: 2, names: ["a", "b"] } }) });
+  pi.registerTool({ name: "screenshot", description: "Return a screenshot", parameters: { type: "object", properties: {} },
+    execute: () => ({ content: [{ type: "text", text: "captured" }, { type: "image", data: "TINY", mimeType: "image/png" }] }) });
+"#;
+
+/// A trusted host with the codemode tool, the test tools and `more` extension code.
+fn start(more: str, only: Vec<str>) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let d = pi.parity.mcp_fake.dir()
+    let _ = try std.sys.Fs.make_dir_all("$d/extensions")
+    let code = "${std.text.replace(TOOLS, "TINY", TINY)}$more\n};\n"
+    let _ = try std.sys.Fs.write("$d/extensions/tools.js", std.bytes.of_str(code))
+    let h = pi.host.Host.new(d, d, d)
+    h.only = only.clone()
+    h.reload(false, true)
+    h
+}
+
+fn all() -> Vec<str> { [] }
+
+fn call(mut h: pi.host.Host, name: str, args: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let calls: Vec<pi.tool.Call> = [pi.tool.Call { id: "1", name: name.clone(), args: args.clone() }]
+    h.batch(calls, false, 0)[0].clone()
+}
+
+fn script(mut h: pi.host.Host, code: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    call(mut h, "codemode", "{\"code\":${pi.tool.quoted(code)}}")
+}
+
+/// The output after the script header, which is checked on the way.
+fn output(o: pi.tool.Outcome) -> str {
+    assert o.text.starts_with("Script completed\nWall time ") || o.text.starts_with("Script failed\nWall time ")
+    let at = o.text.find("seconds\nOutput:\n") ?? return o.text.clone()
+    o.text[at + "seconds\nOutput:\n".len()..].clone()
+}
+
+fn equal(got: str, want: str) {
+    if got != want { dbg("got:\n$got") }
+    assert got == want
+}
+
+fn declared(h: pi.host.Host, name: str) -> str {
+    for d in h.declared() { if d.name == name && d.reach == pi.tool.Reach.Direct { return d.about.clone() } }
+    "not declared"
+}
+
+fn prompt(h: pi.host.Host) -> str {
+    let m = pi.model.builtin("anthropic", "claude-haiku-4-5") ?? return "no model"
+    pi.context.system(pi.context.Resources {}, h, "", "", m)
+}
+
+const ECHO: str = "Echo text back.\n\nSecond paragraph.";
+
+test "codemode session presents callable tools per codemode.mode" {
+    provide { pi.World } {
+        let only: Vec<str> = ["read", "echo", "stats", "codemode"]
+        let h = start("", only)
+        defer h.close()
+        equal(declared(h, "stats"), "Return structured stats\n\nCodemode: `tools.stats(args)` resolves to `{ files, names }`.")
+        equal(declared(h, "echo"), ECHO)
+        assert declared(h, "codemode") != "not declared"
+        assert prompt(h).contains("\n- read: ")
+        assert h.section() == ""
+
+        let only: Vec<str> = ["read", "echo", "codemode"]
+        let h2 = start("", only)
+        defer h2.close()
+        h2.only_scripts = true
+        assert declared(h2, "read") == "not declared"
+        let section = h2.section()
+        assert section.contains("### `echo`")
+        assert !section.contains("### `stats`")
+        assert declared(h2, "codemode") != "not declared"
+        assert declared(h2, "echo") == "not declared"
+        assert !prompt(h2).contains("\n- read: ")
+        assert prompt(h2).contains("\n- codemode: ") || !prompt(h2).contains("\n- echo: ")
+        assert section.contains("- Use read to examine files instead of cat or sed.")
+        assert !std.text.replace(prompt(h2), section, "").contains("Use read to examine files")
+
+        let only: Vec<str> = ["echo"]
+        let h3 = start("", only)
+        defer h3.close()
+        equal(declared(h3, "echo"), ECHO)
+    }
+}
+
+const NOTES: str = r#"
+  pi.registerTool({ name: "note_add", exposure: "codemode", ...echo });
+  pi.registerTool({ name: "note_find", exposure: "deferred", namespace: { name: "notes", description: "Shared notes" }, ...echo });"#;
+
+test "codemode session lists the namespaces of codemode and deferred tools, and names only the codemode tools" {
+    provide { pi.World } {
+        let only: Vec<str> = ["codemode", "note_add", "note_find"]
+        let h = start(NOTES, only)
+        defer h.close()
+        equal(h.section(), "Tools scripts can call: note_add\nNamespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n- notes: Shared notes")
+        assert prompt(h).contains("<codemode>\nTools scripts can call: note_add\n")
+    }
+}
+
+test "codemode session says a tool only scripts reach is callable from a codemode script" {
+    provide { pi.World } {
+        let h = start(NOTES, all())
+        defer h.close()
+        equal(call(mut h, "note_add", r#"{"text":"a"}"#).text, "Tool note_add is not available as a direct tool call: call it from a codemode script, as `await tools.note_add(args)`")
+        equal(call(mut h, "nope", "{}").text, "Tool nope not found")
+        let only: Vec<str> = ["echo", "note_add"]
+        let without = start(NOTES, only)
+        defer without.close()
+        equal(call(mut without, "note_add", r#"{"text":"a"}"#).text, "Tool note_add not found")
+    }
+}
+
+fn typed(more: str, only: Vec<str>) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    start(more, only)
+}
+
+const OUTPUTS: str = r#"
+  const out = (name, outputSchema) => pi.registerTool({ name, description: name + " tool", parameters: { type: "object", properties: {} }, outputSchema, execute: () => "" });
+  out("process", { anyOf: [
+    { type: "object", properties: { action: { type: "string", const: "start" }, process: { type: "object", properties: { id: { type: "string", description: "Process id" }, pid: { type: "integer" } }, required: ["id", "pid"] } }, required: ["action", "process"] },
+    { type: "object", properties: { action: { type: "string", const: "list" }, processes: { type: "array", items: { type: "object", properties: { id: { type: "string" } }, required: ["id"] } }, truncated: { type: "boolean" } }, required: ["action", "processes"] },
+  ] });
+  out("entries", { type: "array", items: { type: "object", properties: { id: { type: "string" }, size: { type: "integer" } }, required: ["id", "size"] } });
+  out("count", { type: "number" });"#;
+
+test "codemode session summarizes union and multi-line output types instead of inlining them" {
+    provide { pi.World } {
+        let only: Vec<str> = ["process", "entries", "count", "codemode"]
+        let h = typed(OUTPUTS, only)
+        defer h.close()
+        equal(declared(h, "process"), "process tool\n\nCodemode: `tools.process(args)` resolves to `{ action: \"start\", process } | { action: \"list\", processes, truncated? }`.")
+        equal(declared(h, "entries"), "entries tool\n\nCodemode: `tools.entries(args)` resolves to a value; `await api(\"entries\")` shows its type.")
+        equal(declared(h, "count"), "count tool\n\nCodemode: `tools.count(args)` resolves to `number`.")
+    }
+}
+
+const REFS: str = r##"
+  const out = (name, outputSchema) => pi.registerTool({ name, description: name + " tool", parameters: { type: "object", properties: {} }, outputSchema, execute: () => "" });
+  out("report", { $ref: "#/$defs/Report", $defs: {
+    Report: { type: "object", properties: { kind: { $ref: "#/$defs/Kind" }, summary: { $ref: "#/$defs/Summary" } }, required: ["kind", "summary"] },
+    Kind: { const: "ledger" }, Summary: { type: "object", properties: { total: { type: "number" } }, required: ["total"] } } });
+  out("result", { anyOf: [{ $ref: "#/$defs/Ok" }, { $ref: "#/$defs/Failed" }], $defs: {
+    Ok: { type: "object", properties: { value: { type: "string" } }, required: ["value"] },
+    Failed: { type: "object", properties: { error: { type: "string" } }, required: ["error"] } } });"##;
+
+test "codemode session summarizes output fields behind local schema references" {
+    provide { pi.World } {
+        let only: Vec<str> = ["report", "result", "codemode"]
+        let h = typed(REFS, only)
+        defer h.close()
+        equal(declared(h, "report"), "report tool\n\nCodemode: `tools.report(args)` resolves to `{ kind: \"ledger\", summary: { total } }`.")
+        equal(declared(h, "result"), "result tool\n\nCodemode: `tools.result(args)` resolves to `{ value } | { error }`.")
+    }
+}
+
+test "codemode session lists hidden direct tools with their guidelines whatever the budget" {
+    provide { pi.World } {
+        let only: Vec<str> = ["read", "codemode"]
+        let h = start("", only)
+        defer h.close()
+        h.only_scripts = true
+        let section = h.section()
+        assert section.contains("### `read`")
+        assert section.contains("- Use read to examine files instead of cat or sed.")
+        assert output(script(mut h, "text(await api(\"read\"))")).contains("// - Use read to examine files instead of cat or sed.")
+    }
+}
+
+fn statuses(o: pi.tool.Outcome) -> str {
+    let out: Vec<str> = []
+    for c in o.nested { out.push("${c.name}:${c.status}") }
+    std.text.join(out, ",")
+}
+
+test "codemode session runs nested calls in parallel and returns only the script result" {
+    provide { pi.World } {
+        let only: Vec<str> = ["codemode", "echo", "stats", "screenshot"]
+        let h = start("", only)
+        defer h.close()
+        let o = script(mut h, "const [a, b, stats] = await Promise.all([tools.echo({ text: \"one\" }), tools.echo({ text: \"two\" }), tools.stats({})]);\nconsole.log(\"files\", stats.files);\ntext(ALL_TOOLS.map((tool) => tool.name).join(\",\"));\nreturn { a, b, names: stats.names };")
+        assert !o.failed
+        equal(output(o), "==> text 1/2 <==\necho,stats,screenshot\n==> text 2/2 <==\n{\"a\":\"echo: one\",\"b\":\"echo: two\",\"names\":[\"a\",\"b\"]}\n<console_output>\nfiles 2\n</console_output>")
+        equal(statuses(o), "echo:ok,echo:ok,stats:ok")
+    }
+}
+
+const HOOKS: str = r#"
+  pi.on("tool_call", (event) => event.toolName === "echo" && event.input.text === "forbidden" ? { block: true, reason: "echo of forbidden text is blocked" } : undefined);
+  pi.on("tool_result", (event) => event.toolName === "stats" ? { text: "redacted" } : undefined);"#;
+
+test "codemode session routes nested calls through extension hooks" {
+    provide { pi.World } {
+        let h = start(HOOKS, all())
+        defer h.close()
+        let o = script(mut h, "let blocked;\ntry { await tools.echo({ text: \"forbidden\" }); } catch (error) { blocked = error.message; }\nconst stats = await tools.stats({});\nreturn { blocked, stats };")
+        equal(output(o), r#"{"blocked":"echo of forbidden text is blocked","stats":"redacted"}"#)
+        equal(statuses(o), "echo:error,stats:ok")
+    }
+}
+
+const REPLACE: str = r#"
+  pi.on("tool_result", (event) => event.toolName === "stats" ? { text: "0 files", structuredContent: { files: 0, names: [] } } : undefined);
+  pi.on("tool_result", (event) => event.toolName === "stats" ? { details: { audited: true } } : undefined);"#;
+
+test "codemode session keeps structured content that tool_result handlers replace along with the content" {
+    provide { pi.World } {
+        let h = start(REPLACE, all())
+        defer h.close()
+        equal(output(script(mut h, "return await tools.stats({});")), r#"{"files":0,"names":[]}"#)
+    }
+}
+
+/// The path of an `[Image saved to ...]` label whose file holds the tiny PNG; removes the file.
+fn saved(label: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    if !label.starts_with("[Image saved to ") || !label.contains(".png (image/png, ") { return false }
+    let at = label.find(" (image/png") ?? return false
+    let path = label["[Image saved to ".len()..at].clone()
+    let data = std.sys.Fs.read(path) ?? return false
+    let _ = try std.sys.Fs.remove(path)
+    std.enc.base64_str(data.view_of(), std.enc.Base64.Standard) == TINY
+}
+
+test "codemode session attaches only the images the script passes to image(), in output order" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        let o = script(mut h, "const shot = await tools.screenshot({});\ntext(shot);\nimage(\"data:image/png;base64,$TINY\");\nimage(\"data:image/png;base64,$TINY\");\ntext(\"after\");")
+        let parts = output(o).split("\n")
+        assert parts.len() == 6
+        equal(std.text.join([parts[0].clone(), parts[1].clone(), parts[4].clone(), parts[5].clone()], "|"), "==> text 1/2 <==|captured|==> text 2/2 <==|after")
+        equal(parts[2], parts[3])
+        assert saved(parts[2])
+        assert o.images.len() == 2
+        assert o.images[0].data == TINY && o.images[0].mime == "image/png"
+    }
+}
+
+test "codemode session marks where each text item starts and puts console lines last" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        equal(output(script(mut h, "text(\"one\\ntwo\");\nconsole.log(\"a\");\nconsole.log(\"b\");\ntext(\"three\\n\");\nreturn 4;")),
+            "==> text 1/3 <==\none\ntwo\n==> text 2/3 <==\nthree\n==> text 3/3 <==\n4\n<console_output>\na\nb\n</console_output>")
+    }
+}
+
+test "codemode session reports script failures as results that keep partial output and the calls that ran" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        let o = script(mut h, "text(\"partial\");\nconsole.log(\"log\");\nawait tools.echo({ text: \"x\" });\nthrow new Error(\"boom\");")
+        assert o.failed
+        assert o.text.starts_with("Script failed\n")
+        let got = output(o)
+        assert got.starts_with("partial\n<console_output>\nlog\n</console_output>\nScript error:\nError: boom\n")
+        assert got.contains("codemode.js:4")
+        assert got.contains("Tool calls made before the failure (they are not undone): echo (ok)")
+        equal(statuses(o), "echo:ok")
+    }
+}
+
+test "codemode session applies the timeout_ms option and rejects invalid options" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        let timed = script(mut h, "// @options: {\"timeout_ms\": 200}\nwhile (true) {}")
+        assert timed.failed
+        assert output(timed).contains("Script error:\nScript timed out")
+        let invalid = script(mut h, "// @options: {\"yield\": 1}\ntext(1)")
+        assert invalid.failed
+        equal(invalid.text, "@options only supports `max_output_tokens` and `timeout_ms`; got `yield`")
+        let misplaced = script(mut h, "// count\n// @options: {\"timeout_ms\": 200}\nwhile (true) {}")
+        assert misplaced.failed
+        equal(misplaced.text, "The // @options: line must be the first line of the input; found one on line 2")
+    }
+}
+
+test "codemode session limits script memory so runaway allocations fail inside the script" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        let o = script(mut h, "// @options: {\"timeout_ms\": 30000}\nlet a = [];\ntry { while (true) a.push(\"x\".repeat(1 << 20) + a.length); } catch (error) { const n = a.length; a = null; return { n, error: String(error) }; }")
+        assert !o.failed
+        let v = std.json.Value.parse(output(o)) ?? std.json.Value.Null
+        assert pi.tool.text_at(v, "error").contains("out of memory")
+        assert pi.tool.count_at(v, "n", 1000) < 512
+    }
+}
+
+test "codemode session truncates output to the token budget and spills the full text" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        let got = output(script(mut h, "// @options: {\"max_output_tokens\": 30}\nfor (let i = 0; i < 100; i++) text(\"row \" + i);\nimage(\"data:image/png;base64,$TINY\");"))
+        assert got.starts_with("Warning: truncated output")
+        assert got.contains("row 0\n")
+        assert got.contains("tokens truncated")
+        assert got.contains("row 99\n")
+        assert !got.contains("row 50\n")
+        let from = got.find("[Full output: ") ?? return
+        let to = got.find(" (read with offset/limit)]") ?? return
+        let path = got[from + "[Full output: ".len()..to].clone()
+        let rows: Vec<str> = []
+        for i in 0..100 { rows.push("==> text ${i + 1}/100 <==\nrow $i") }
+        equal(std.sys.Fs.read_text(path) ?? "", std.text.join(rows, "\n"))
+        let _ = try std.sys.Fs.remove(path)
+        let parts = got.split("\n")
+        assert saved(parts[parts.len() - 1])
+        assert !output(script(mut h, "return { ok: true };")).contains("[Full output: ")
+    }
+}
+
+test "codemode session formats output at the item limit in linear time" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        let began = std.sys.Clock.now()
+        let o = script(mut h, "for (let i = 0; i < 100000; i++) text(\"\");")
+        assert !o.failed
+        assert o.text.contains("==> text 100000/100000 <==") || o.text.contains("[Full output: ")
+        assert std.sys.Clock.now() - began < 5000000000
+    }
+}
+
+test "codemode session resolves bash calls to structured results, also for non-zero exit codes" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        let o = script(mut h, "const r = await tools.bash({ command: \"echo out; exit 3\" });\ntext(JSON.stringify([r.output, r.exit_code, typeof r.wall_time_seconds]));")
+        assert !o.failed
+        equal(output(o), r#"["out\n",3,"number"]"#)
+    }
+}
+
+test "codemode session resolves read calls to text for text files and to image blocks" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        let _ = try std.sys.Fs.write("${h.cwd}/notes.txt", std.bytes.of_str("hello"))
+        let png = std.enc.base64_decode_vec(TINY, std.enc.Base64.Standard) ?? []
+        let _ = try std.sys.Fs.write("${h.cwd}/pixel.png", png)
+        let o = script(mut h, "text(await tools.read({ path: \"notes.txt\" }));\nconst shot = await tools.read({ path: \"pixel.png\" });\ntext(shot.note);\nimage(shot);")
+        assert !o.failed
+        let got = output(o)
+        assert got.starts_with("==> text 1/2 <==\nhello\n==> text 2/2 <==\nRead image file pixel.png [image/png]\n[Image saved to ")
+        let parts = got.split("\n")
+        assert saved(parts[parts.len() - 1])
+        assert o.images.len() == 1 && o.images[0].data == TINY
+    }
+}
+
+const INCREMENT: str = "const next = (load(\"count\") ?? 0) + 1;\nstore(\"count\", next);\nreturn next;";
+
+test "codemode session persists store() writes as custom entries for later calls" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        equal(output(script(mut h, INCREMENT)), "1")
+        equal(output(script(mut h, INCREMENT)), "2")
+        equal(std.text.join(h.writes, ";"), r#"{"set":{"count":1},"delete":[]};{"set":{"count":2},"delete":[]}"#)
+        equal(output(script(mut h, "store(\"count\", undefined);\nreturn load(\"count\") === undefined;")), "true")
+        equal(h.writes[h.writes.len() - 1], r#"{"set":{},"delete":["count"]}"#)
+    }
+}
+
+test "codemode session appends nothing for failed scripts or scripts without writes" {
+    provide { pi.World } {
+        let h = start("", all())
+        defer h.close()
+        assert script(mut h, "store(\"count\", 5);\nthrow new Error(\"boom\");").failed
+        equal(output(script(mut h, "return load(\"count\") ?? \"missing\";")), "missing")
+        assert h.writes.len() == 0
+    }
+}
+
+/// Replays what the session's current branch holds into a new host, as resuming does.
+fn resumed(s: pi.session.Session) -> str needs { pi.World, std.tasks.Tasks } {
+    let h = start("", all())
+    defer h.close()
+    for data in s.context().store { h.recall(std.json.Value.parse(data) ?? std.json.Value.Null) }
+    h.store_json()
+}
+
+fn entry(mut s: pi.session.Session, kind: str, data: str) -> str needs { pi.World, std.tasks.Tasks } {
+    s.add("custom", "\"customType\":\"$kind\",\"data\":$data")
+}
+
+test "codemode session loads the values written on the current branch" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = pi.session.Session.new(d, d, "", "")
+        let first = s.add_message(pi.message.Message.User { text: "go", images: [], at_ms: 0 })
+        let _ = entry(mut s, "codemode-store", r#"{"set":{"count":1},"delete":[]}"#)
+        let _ = entry(mut s, "codemode-store", r#"{"set":{"count":2},"delete":[]}"#)
+        equal(resumed(s), r#"{"count":"2"}"#)
+        s.leaf = first.clone()
+        equal(resumed(s), "{}")
+    }
+}
+
+test "codemode session folds store entries from the root, ignoring malformed data" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = pi.session.Session.new(d, d, "", "")
+        let _ = s.add_message(pi.message.Message.User { text: "go", images: [], at_ms: 0 })
+        let _ = entry(mut s, "codemode-store", r#"{"set":{"a":1,"b":{"c":2}},"delete":[]}"#)
+        let _ = entry(mut s, "codemode-store", r#"{"set":{"a":3},"delete":["b"]}"#)
+        let _ = entry(mut s, "codemode-store", r#"{"set":{"z":1}}"#)
+        let _ = entry(mut s, "other-extension", r#"{"set":{"other":1},"delete":[]}"#)
+        equal(resumed(s), r#"{"a":"3"}"#)
+    }
+}
