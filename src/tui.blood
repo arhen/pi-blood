@@ -4,13 +4,17 @@ const FRAME_MS: i64 = 16;
 /// Two presses of a key within this are a double press, in nanoseconds.
 const TWICE: u64 = 500000000;
 
-struct Tool { id: str, name: str, args: str, shown: str = "", partial: str = "" }
+struct Tool { id: str, name: str, args: str, shown: str = "", partial: str = "", at_ms: u64 = 0 }
+
+/// A call whose arguments are still arriving.
+struct Coming { at: u64, name: str, args: pi.stream_json.Arguments }
 
 /// One finished piece of the screen, kept so that it can be drawn again.
 enum Item {
     User { text: str },
     Reply { reply: pi.message.Reply },
     Tool { name: str, args: str, shown: str, text: str, failed: bool, ms: u64 },
+    Script { args: str, details: str, text: str, failed: bool, ms: u64 },
     Shell { text: str },
     Summary { kind: str, text: str },
     Note { text: str, token: str },
@@ -41,6 +45,7 @@ struct Ui {
     text: str = "",
     thought: str = "",
     tools: Vec<Tool> = [],
+    coming: Vec<Coming> = [],
     status: str = "",
     began: u64 = 0,
     busy: bool = false,
@@ -106,6 +111,7 @@ fn Ui.draws(u: Ui, item: Item) -> Vec<str> {
         .User { text } => pi.view.user(text, u.style),
         .Reply { reply } => pi.view.assistant(reply, u.style),
         .Tool { name, args, shown, text, failed, ms } => pi.view.tool(name, args, shown, text, failed, ms, u.style),
+        .Script { args, details, text, failed, ms } => pi.codemode_view.block(args, details, text, failed, ms, u.style),
         .Shell { text } => pi.view.shell(text, u.style),
         .Summary { kind, text } => pi.view.summary(kind, text, u.style),
         .Note { text, token } => pi.view.note(text, token, u.style),
@@ -148,7 +154,12 @@ fn Ui.settle(mut u: Ui, all: bool) {
 
 fn first_line(s: str) -> str { let l = s.trim().lines(); if l.len() == 0 { "" } else if l.len() == 1 { l[0].clone() } else { "${l[0]} …" } }
 
-fn Ui.finished(mut u: Ui, t: Tool, text: str, failed: bool, ms: u64) {
+fn Ui.finished(mut u: Ui, t: Tool, text: str, failed: bool, ms: u64, details: str) {
+    // A script's result lists its calls.
+    if t.name == "codemode" && t.shown.is_empty() {
+        u.add(Item.Script { args: t.args.clone(), details: details.clone(), text: text.clone(), failed, ms })
+        return
+    }
     u.add(Item.Tool { name: t.name.clone(), args: t.args.clone(), shown: t.shown.clone(), text: text.clone(), failed, ms })
 }
 
@@ -171,6 +182,11 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         let what = pi.tool.text_at(e, "type")
         if what == "text_delta" { u.text.push(pi.tool.text_at(e, "delta")); u.settle(false) }
         else if what == "text_end" { u.settle(true) }
+        else if what == "toolcall_start" { u.coming.push(Coming { at: pi.tool.count_at(e, "contentIndex", 0), name: pi.tool.text_at(e, "toolName"), args: pi.stream_json.Arguments {} }) }
+        else if what == "toolcall_delta" {
+            let at = pi.tool.count_at(e, "contentIndex", 0)
+            for i in 0..u.coming.len() { if u.coming[i].at == at { let _ = u.coming[i].args.append(pi.tool.text_at(e, "delta")) } }
+        }
         else if what == "thinking_delta" { u.thought.push(pi.tool.text_at(e, "delta")) }
         else if what == "thinking_end" {
             if !u.thought.trim().is_empty() {
@@ -194,6 +210,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if kind == "message_end" {
         let .Some(m) = v.get_view("message") else { return }
         if pi.tool.text_at(m, "role") != "assistant" { return }
+        u.coming.clear()
         u.settle(true)
         u.thought = ""
         let .Some(x) = pi.message.Message.read(m) else { return }
@@ -205,7 +222,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         }
         return
     }
-    if kind == "tool_execution_start" { u.tools.push(Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args"), shown: pi.tool.text_at(v, "shown") }); return }
+    if kind == "tool_execution_start" { u.tools.push(Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args"), shown: pi.tool.text_at(v, "shown"), at_ms: pi.tool.count_at(v, "startedAt", 0) }); return }
     if kind == "tool_execution_update" {
         let id = pi.tool.text_at(v, "toolCallId")
         let k = u.tools.find_index({ t => t.id == id }) ?? return
@@ -222,7 +239,8 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
             if r.get_view("content") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(b) { text.push(if pi.tool.text_at(b, "type") == "image" { "\n[image]" } else { pi.tool.text_at(b, "text") }) } } }
         }
         let drawn = pi.tool.text_at(v, "shown")
-        u.finished(t, if drawn.is_empty() { text } else { drawn }, pi.tool.flag_at(v, "isError", false), pi.tool.count_at(v, "durationMs", 0))
+        let details = if v.get_view("result") is .Some(r) { pi.tool.raw_at(r, "details") } else { "" }
+        u.finished(t, if drawn.is_empty() { text } else { drawn }, pi.tool.flag_at(v, "isError", false), pi.tool.count_at(v, "durationMs", 0), details)
         return
     }
     if kind == "auto_retry_start" { u.status = "Retrying in ${pi.tool.count_at(v, "delayMs", 0) / 1000}s (${pi.tool.count_at(v, "attempt", 0)}/${pi.tool.count_at(v, "maxAttempts", 0)})"; return }
@@ -289,9 +307,18 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         tail(lines, std.num.min<u64>(room, 6), mut out)
     }
     if !u.text.is_empty() { tail(pi.markdown.render(u.text, u.cols - u.style.pad * 2), room, mut out) }
+    for c in u.coming {
+        if out.len() < room + 4 { out.push(pi.ansi.fit("${u.paint("dim", "○")} ${pi.view.title(c.name, c.args.shown, "", u.style)}", u.cols - 1)) }
+    }
     for t in u.tools {
         if out.len() >= room + 4 { continue }
-        out.push(pi.ansi.fit("${u.paint("warning", "●")} ${pi.view.title(t.name, t.args, t.shown, u.style)}", u.cols - 1))
+        let line = "${u.paint("warning", "●")} ${pi.view.title(t.name, t.args, t.shown, u.style)}"
+        // A script can run long, so its row counts the time.
+        if t.name == "codemode" && t.at_ms > 0 {
+            let spent = pi.now_ms() - t.at_ms
+            line = "$line ${u.paint("dim", "Elapsed ${spent / 1000}.${spent % 1000 / 100}s")}"
+        }
+        out.push(pi.ansi.fit(line, u.cols - 1))
         // The last lines of a running command, as many as upstream's collapsed view shows.
         if t.partial.is_empty() { continue }
         let lines: Vec<str> = []
@@ -768,9 +795,9 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) {
                 u.add(Item.Reply { reply: reply.clone() })
                 u.say("")
             }
-            .Result { call, text, failed, .. } => {
+            .Result { call, text, failed, details, .. } => {
                 let k = calls.find_index({ c => c.id == call }) ?? continue
-                u.finished(Tool { id: call.clone(), name: calls[k].name.clone(), args: calls[k].args.clone() }, text, failed, 0)
+                u.finished(Tool { id: call.clone(), name: calls[k].name.clone(), args: calls[k].args.clone() }, text, failed, 0, details)
             }
         }
     }

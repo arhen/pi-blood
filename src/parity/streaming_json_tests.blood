@@ -1,0 +1,668 @@
+namespace pi.parity.streaming_json
+
+// upstream packages/ai/test/streaming-json.test.ts, on `pi.stream_json`.
+
+// ---- random documents, as upstream seeds them ----
+
+struct Random { state: u64 }
+
+fn Random.next(mut r: Random) -> f64 {
+    r.state = (r.state * 1103515245 + 12345) % 2147483648
+    r.state.to_f64() / 2147483647.0
+}
+
+fn Random.below(mut r: Random, n: u64) -> u64 {
+    let x = (r.next() * n.to_f64()).to_u64()
+    if x >= n { n - 1 } else { x }
+}
+
+fn pick(mut r: Random, items: Vec<str>) -> str { items[r.below(items.len())].clone() }
+
+fn text(mut r: Random) -> str {
+    let pieces: Vec<str> = ["a", "b", "x y", " ", "\n", "\t", "\\", "\"", "/", "é", "😀", "\x01", "\x1f", "\u{2028}", "{", "]", ","]
+    let out = ""
+    let n = r.below(6)
+    for i in 0..n { out.push(pick(mut r, pieces)) }
+    out
+}
+
+fn spaced(mut r: Random, on: bool) -> str {
+    if !on { return "" }
+    let spaces: Vec<str> = ["", "", " ", "\n  ", "\t", "\r\n"]
+    pick(mut r, spaces)
+}
+
+fn scalar(mut r: Random) -> str {
+    let k = r.below(10)
+    if k == 0 { return pi.tool.quoted(text(mut r)) }
+    if k == 1 { return "${r.below(2000).to_i64() - 1000}" }
+    if k == 2 { return std.json.Value.from_f64(r.next() * 100.0).encode() }
+    let rest: Vec<str> = ["1e+21", "-5e-8", "-0", "0", "true", "false", "null"]
+    rest[k - 3].clone()
+}
+
+/// JSON text of a random value.
+fn value(mut r: Random, depth: u64, on: bool) -> str {
+    let roll = r.next()
+    if depth > 3 || roll < 0.3 { return scalar(mut r) }
+    let parts: Vec<str> = []
+    let n = r.below(4)
+    let object = roll < 0.65
+    for i in 0..n {
+        let inner = value(mut r, depth + 1, on)
+        if object {
+            let key = pi.tool.quoted(text(mut r))
+            parts.push("$key${spaced(mut r, on)}:${spaced(mut r, on)}$inner")
+        } else {
+            parts.push(inner)
+        }
+    }
+    let body = std.text.join(parts, "${spaced(mut r, on)},${spaced(mut r, on)}")
+    let open = if object { "{" } else { "[" }
+    let close = if object { "}" } else { "]" }
+    "$open${spaced(mut r, on)}$body${spaced(mut r, on)}$close"
+}
+
+fn documents(seed: u64, count: u64, on: bool) -> Vec<str> {
+    let r = Random { state: seed }
+    let out: Vec<str> = []
+    for i in 0..count {
+        if r.next() < 0.8 {
+            let path = pi.tool.quoted(text(mut r))
+            let args = value(mut r, 0, on)
+            out.push("{\"path\":$path,\"args\":$args}")
+        } else {
+            out.push(value(mut r, 0, on))
+        }
+    }
+    out
+}
+
+// ---- the reference: a plain recursive reading of a whole prefix ----
+
+/// `value` is JSON text, "" when nothing shows yet.
+struct Read { value: str, complete: bool, end: u64 }
+
+fn skip(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() && (s.byte(i) == ' ' || s.byte(i) == '\t' || s.byte(i) == '\n' || s.byte(i) == '\r') { i += 1 }
+    i
+}
+
+struct Chars { value: str, complete: bool, end: u64 }
+
+fn read_string(s: str, start: u64) -> Chars {
+    let out = ""
+    let i = start + 1
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '"' { return Chars { value: out, complete: true, end: i + 1 } }
+        if c != '\\' {
+            let n = std.text.scalar_len(c)
+            out.push(s[i..i + n])
+            i += n
+            continue
+        }
+        if i + 1 >= s.len() { return Chars { value: out, complete: false, end: s.len() } }
+        let next = s.byte(i + 1)
+        let simple = if next == '"' { "\"" } else if next == '\\' { "\\" } else if next == '/' { "/" } else if next == 'b' { "\x08" }
+            else if next == 'f' { "\x0c" } else if next == 'n' { "\n" } else if next == 'r' { "\r" } else if next == 't' { "\t" } else { "" }
+        if !simple.is_empty() { out.push(simple); i += 2; continue }
+        if next == 'u' {
+            let end = i + 2
+            while end < i + 6 && end < s.len() && pi.schema.hex(s.byte(end)) < 16 { end += 1 }
+            if end == i + 6 {
+                let code: u32 = 0
+                for k in i + 2..end { code = code * 16 + pi.schema.hex(s.byte(k)).to_u32() }
+                out.push(std.text.from_scalar(code))
+                i = end
+                continue
+            }
+            if end == s.len() { return Chars { value: out, complete: false, end } }
+            out.push(s[i..end])
+            i = end
+            continue
+        }
+        out.push("\\")
+        i += 1
+    }
+    Chars { value: out, complete: false, end: s.len() }
+}
+
+fn read_value(s: str, start: u64) -> Read {
+    if start >= s.len() { return Read { value: "", complete: false, end: start } }
+    let c = s.byte(start)
+    if c == '"' {
+        let got = read_string(s, start)
+        return Read { value: pi.tool.quoted(got.value), complete: got.complete, end: got.end }
+    }
+    if c == '{' { return read_members(s, start) }
+    if c == '[' { return read_items(s, start) }
+    read_word(s, start)
+}
+
+fn object_of(parts: Vec<str>) -> str { "{${std.text.join(parts, ",")}}" }
+
+fn read_members(s: str, start: u64) -> Read {
+    let parts: Vec<str> = []
+    let i = skip(s, start + 1)
+    if i >= s.len() { return Read { value: "{}", complete: false, end: s.len() } }
+    if s.byte(i) == '}' { return Read { value: "{}", complete: true, end: i + 1 } }
+    loop {
+        let key = read_string(s, i)
+        if !key.complete { break }
+        i = skip(s, key.end)
+        if i >= s.len() { break }
+        i = skip(s, i + 1)
+        let member = read_value(s, i)
+        if member.value.is_empty() { break }
+        parts.push("${pi.tool.quoted(key.value)}:${member.value}")
+        if !member.complete { break }
+        i = skip(s, member.end)
+        if i >= s.len() { break }
+        if s.byte(i) == '}' { return Read { value: object_of(parts), complete: true, end: i + 1 } }
+        i = skip(s, i + 1)
+        if i >= s.len() { break }
+    }
+    Read { value: object_of(parts), complete: false, end: s.len() }
+}
+
+fn read_items(s: str, start: u64) -> Read {
+    let parts: Vec<str> = []
+    let i = skip(s, start + 1)
+    if i >= s.len() { return Read { value: "[]", complete: false, end: s.len() } }
+    if s.byte(i) == ']' { return Read { value: "[]", complete: true, end: i + 1 } }
+    loop {
+        let element = read_value(s, i)
+        if element.value.is_empty() { break }
+        parts.push(element.value.clone())
+        if !element.complete { break }
+        i = skip(s, element.end)
+        if i >= s.len() { break }
+        if s.byte(i) == ']' { return Read { value: "[${std.text.join(parts, ",")}]", complete: true, end: i + 1 } }
+        i = skip(s, i + 1)
+        if i >= s.len() { break }
+    }
+    Read { value: "[${std.text.join(parts, ",")}]", complete: false, end: s.len() }
+}
+
+fn parses(s: str) -> bool { (try std.json.Value.parse(s)) is .Ok(_) }
+
+fn read_word(s: str, start: u64) -> Read {
+    let end = start
+    while end < s.len() && !" \t\n\r,:{}[]\"".contains(s[end..end + std.text.scalar_len(s.byte(end))]) { end += std.text.scalar_len(s.byte(end)) }
+    let token = s[start..end].clone()
+    if end < s.len() { return Read { value: token, complete: true, end } }
+    let words: Vec<str> = ["true", "false", "null"]
+    for w in words { if w.starts_with(token) { return Read { value: w.clone(), complete: false, end } } }
+    // A number, or one whose exponent has no digits yet.
+    let body = token.clone()
+    if body.ends_with("+") || body.ends_with("-") { body = body[0..body.len() - 1].clone() }
+    if body.ends_with("e") || body.ends_with("E") { body = body[0..body.len() - 1].clone() } else { body = token.clone() }
+    let number = !body.is_empty() && (body.byte(body.len() - 1) >= '0' && body.byte(body.len() - 1) <= '9') && parses(body)
+    Read { value: if number { body } else { "" }, complete: false, end }
+}
+
+fn reference(s: str) -> str { read_value(s, skip(s, 0)).value }
+
+// ---- the parser ----
+
+fn shown(mut p: pi.stream_json.Parser) -> str {
+    let _ = p.refresh()
+    if p.last is .Some(v) { return v.encode() }
+    ""
+}
+
+/// JSON equality; "" is no value.
+fn same(a: str, b: str) -> bool {
+    if a.is_empty() || b.is_empty() { return a == b }
+    let x = std.json.Value.parse(a) ?? return false
+    let y = std.json.Value.parse(b) ?? return false
+    pi.schema.same(x, y)
+}
+
+fn equal(got: str, want: str, read: str) {
+    if !same(got, want) { dbg("$read\n got $got\n want $want") }
+    assert same(got, want)
+}
+
+/// The end of the next piece: `size` bytes on, or a random 1 to 12, at a character boundary.
+fn next_end(s: str, from: u64, size: u64, mut r: Random) -> u64 {
+    let end = from + if size == 0 { 1 + r.below(12) } else { size }
+    while end < s.len() && s.byte(end) >= 0x80 && s.byte(end) < 0xC0 { end += 1 }
+    if end > s.len() { s.len() } else { end }
+}
+
+/// Feeds `s` in pieces; the text read and the snapshot after each.
+fn steps(s: str, size: u64) -> Vec<(str, str)> {
+    let p = pi.stream_json.Parser {}
+    let r = Random { state: s.len() * 31 + 7 }
+    let out: Vec<(str, str)> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let end = next_end(s, i, size, mut r)
+        p.append(s[i..end])
+        out.push((s[0..end].clone(), shown(mut p)))
+        i = end
+    }
+    out
+}
+
+fn last(s: str, size: u64) -> str {
+    let all = steps(s, size)
+    if all.len() == 0 { "" } else { all[all.len() - 1].1.clone() }
+}
+
+/// 0 is random.
+const SIZES: [u64; 5] = [1, 2, 3, 7, 0];
+
+test "streaming JSON matches the reference after every piece, at every chunk size" {
+    for s in documents(1, 250, true) {
+        for size in SIZES {
+            for (read, snapshot) in steps(s, size) { equal(snapshot, reference(read), read) }
+        }
+    }
+}
+
+test "streaming JSON reads complete documents exactly like JSON.parse" {
+    let all = documents(3, 300, true)
+    for d in move documents(4, 300, false) { all.push(d) }
+    for s in all {
+        for size in SIZES { equal(last(s, if size == 0 { 5 } else { size }), s, s) }
+    }
+}
+
+test "streaming JSON never changes a snapshot once it is returned" {
+    for s in documents(5, 150, true) {
+        let p = pi.stream_json.Parser {}
+        let r = Random { state: s.len() + 3 }
+        let kept: Vec<(str, std.json.Value)> = []
+        let i: u64 = 0
+        while i < s.len() {
+            let end = next_end(s, i, 0, mut r)
+            p.append(s[i..end])
+            if p.snapshot() is .Some(v) { kept.push((v.encode(), v.clone())) }
+            i = end
+        }
+        for (then, v) in kept { assert v.encode() == then }
+    }
+}
+
+test "streaming JSON repairs raw control characters and invalid escapes, and shows them while streaming" {
+    let r = Random { state: 6 }
+    let malformed: Vec<str> = ["\n", "\t", "\x00", "\\d", "\\x41", "\\u12", "\\uZZZZ", "\\u00e9", "\\\\", "\\q", "a", " ", "é"]
+    for round in 0..300 {
+        let content = ""
+        for k in 0..6 { content.push(pick(mut r, malformed)) }
+        let s = "{\"path\":\"p\",\"content\":\"$content\",\"n\":$round}"
+        // The complete text reads as the one parse of a finished call does.
+        let repaired = pi.json_repair.parse(s) ?? std.json.Value.Null
+        equal(last(s, 1), repaired.encode(), s)
+        for (read, snapshot) in steps(s, 1) { equal(snapshot, reference(read), read) }
+    }
+}
+
+test "streaming JSON holds an escape back until it is complete, at every split position" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"a":"x\u00e9y"}"#, "xéy"), (r#"{"a":"x\ny"}"#, "x\ny"), (r#"{"a":"x\\y"}"#, "x\\y"),
+        (r#"{"a":"x\"y"}"#, "x\"y"), (r#"{"a":"x\/y"}"#, "x/y"),
+    ]
+    for (s, want) in cases {
+        for split in 0..s.len() + 1 {
+            let p = pi.stream_json.Parser {}
+            p.append(s[0..split])
+            equal(shown(mut p), reference(s[0..split].clone()), s[0..split].clone())
+            p.append(s[split..])
+            equal(shown(mut p), "{\"a\":${pi.tool.quoted(want)}}", s)
+        }
+    }
+}
+
+test "streaming JSON joins surrogate pairs split across pieces, escaped or raw" {
+    let escaped = r#"{"a":"\ud83d\ude00!"}"#
+    let raw = "{\"a\":\"😀!\"}"
+    let both: Vec<str> = [escaped, raw]
+    for s in both {
+        for split in 0..s.len() + 1 {
+            if split < s.len() && s.byte(split) >= 0x80 && s.byte(split) < 0xC0 { continue }
+            let p = pi.stream_json.Parser {}
+            p.append(s[0..split])
+            let _ = p.snapshot()
+            p.append(s[split..])
+            equal(shown(mut p), "{\"a\":\"😀!\"}", s)
+        }
+    }
+}
+
+fn after(pieces: str) -> str {
+    let p = pi.stream_json.Parser {}
+    p.append(pieces)
+    shown(mut p)
+}
+
+test "streaming JSON keeps trailing whitespace of an unterminated string" {
+    equal(after("{\"code\":\"x\t\t  "), "{\"code\":\"x\\t\\t  \"}", "trailing")
+}
+
+test "streaming JSON keeps raw control characters and invalid escapes visible while streaming" {
+    equal(after("{\"a\":\"x\ny \\d \\u12\""), "{\"a\":\"x\\ny \\\\d \\\\u12\"}", "controls")
+}
+
+test "streaming JSON keeps invalid \\u escapes literal without dropping fields" {
+    equal(last(r#"{"path":"a.tex","content":"\usepackage{x}","mode":"w"}"#, 1), r#"{"path":"a.tex","content":"\\usepackage{x}","mode":"w"}"#, "usepackage")
+    equal(last(r#"{"text":"caf\u00e9 \url"}"#, 3), r#"{"text":"café \\url"}"#, "url")
+    equal(after(r#"{"text":"ab\u00"#), r#"{"text":"ab"}"#, "cut")
+}
+
+test "streaming JSON makes __proto__ an own member" {
+    let s = r#"{"__proto__":{"polluted":true},"b":{"__proto__":"x"}}"#
+    for split in 0..s.len() + 1 {
+        let p = pi.stream_json.Parser {}
+        p.append(s[0..split])
+        let _ = p.snapshot()
+        p.append(s[split..])
+        equal(shown(mut p), s, s)
+    }
+}
+
+test "streaming JSON keeps the last value of a duplicate key in the first key's position" {
+    assert last(r#"{"a":1,"b":2,"a":"three"}"#, 1) == r#"{"a":"three","b":2}"#
+}
+
+/// Vectors of partial-json and of Vercel's fixJson, as upstream lists them; "" is no value.
+const VECTORS: str = r#"
+"	""
+["	[""]
+{"": "	{"":""}
+n	null
+t	true
+f	false
+0	0
+-1.25e+4	-12500
+-1.25e+	-1.25
+-1.25e	-1.25
+" \x12	" \\x12"
+I	
+-I	
+N	
+	
+nul	null
+t	true
+fals	false
+12.2	12.2
+-12	-12
+-	
+2.5e	2.5
+2.5e-	2.5
+2.5e3	2500
+-2.5e3	-2500
+2.5E	2.5
+2.5E-	2.5
+2.5E3	2500
+-2.5E3	-2500
+12.34e	12.34
+5e	5
+"abc	"abc"
+"value with \"quoted\" text and \\ escape	"value with \"quoted\" text and \\ escape"
+"value with \	"value with "
+"\u	""
+"\u12	""
+"text \u00	"text "
+{"a":"\u12	{"a":""}
+"value with unicode <"	"value with unicode <"
+[	[]
+[[1], [2	[[1],[2]]
+[["1"], ["2	[["1"],["2"]]
+[[false], [nu	[[false],[null]]
+[[[]], [[]	[[[]],[[]]]
+[[{}], [{	[[{}],[{}]]
+[1, 	[1]
+[[], 123	[[],123]
+{"key":	{}
+{"a": {"b": 1}, "c": {"d": 2	{"a":{"b":1},"c":{"d":2}}
+{"a": {"b": "1"}, "c": {"d": 2	{"a":{"b":"1"},"c":{"d":2}}
+{"a": {"b": false}, "c": {"d": 2	{"a":{"b":false},"c":{"d":2}}
+{"a": {"b": []}, "c": {"d": 2	{"a":{"b":[]},"c":{"d":2}}
+{"a": {"b": {}}, "c": {"d": 2	{"a":{"b":{}},"c":{"d":2}}
+{"ke	{}
+{"k1": 1, "k2	{"k1":1}
+{"k1": 1, "k2":	{"k1":1}
+{"key": "value"  	{"key":"value"}
+{"a": {"b": {}	{"a":{"b":{}}}
+[1, [2, 3, [	[1,[2,3,[]]]
+[false, [true, [	[false,[true,[]]]
+{"key": {"subKey":	{"key":{}}
+{"key": 123, "key2": {"subKey":	{"key":123,"key2":{}}
+{"key": null, "key2": {"subKey":	{"key":null,"key2":{}}
+{"key": [1, 2, {	{"key":[1,2,{}]}
+[1, 2, {"key": "value",	[1,2,{"key":"value"}]
+{"a": {"b": ["c", {"d": "e",	{"a":{"b":["c",{"d":"e"}]}}
+{"a": {"b": {"c": {"d":	{"a":{"b":{"c":{}}}}
+{"a": 1, "b": [	{"a":1,"b":[]}
+{"a": 1, "b": {	{"a":1,"b":{}}
+{"a": 1, "b": "	{"a":1,"b":""}
+{"type":"div","children":[{"type":"Card","props":{}	{"type":"div","children":[{"type":"Card","props":{}}]}
+12.	
+12.e	
+"#;
+
+test "streaming JSON reads the ported test vectors" {
+    let rows = VECTORS.split("\n")
+    let inputs: Vec<(str, str)> = [("{\n  \"a\": [\n    {\n      \"a1\": \"v1\",\n      \"a2\": \"v2\",\n      \"a3\": \"v3\"\n    }\n  ],\n  \"b\": [\n    {\n      \"b1\": \"n", r#"{"a":[{"a1":"v1","a2":"v2","a3":"v3"}],"b":[{"b1":"n"}]}"#)]
+    for i in 1..rows.len() - 1 {
+        let parts = rows[i].split("\t")
+        inputs.push((parts[0].clone(), parts[1].clone()))
+    }
+    assert inputs.len() == 74
+    for (input, want) in inputs {
+        let sizes: Vec<u64> = [if input.is_empty() { 1 } else { input.len() }, 1, 2]
+        for size in sizes { equal(last(input, size), want, input) }
+    }
+}
+
+test "streaming JSON reads every JSONTestSuite document JSON.parse accepts, and takes the rest" {
+    provide { pi.World } {
+        let text = std.sys.Fs.read_text("test/data/json-test-suite.json") ?? "{}"
+        let suite = std.json.Value.parse(text) ?? std.json.Value.Null
+        let files = pi.schema.entries(suite, "files")
+        assert files.keys.len() > 100
+        for i in 0..files.keys.len() {
+            let raw = std.enc.base64_decode_vec(files.values[i].as_str() ?? "", std.enc.Base64.Standard) ?? []
+            let s = std.text.from_utf8_lossy(raw.view_of())
+            // JSON.parse reads these numbers as Infinity, which has no JSON form.
+            if files.keys[i].contains("huge_exp") || files.keys[i].contains("overflow") { continue }
+            let expected = try std.json.Value.parse(s)
+            let sizes: Vec<u64> = [if s.is_empty() { 1 } else { s.len() }, 1, 3]
+            for size in sizes {
+                let got = last(s, size)
+                if !got.is_empty() { assert parses(got) }
+                // A document deeper than the parser reads is left alone.
+                if expected is .Ok(v) && s.len() < 10000 {
+                    if !same(got, pi.schema.normal(v.clone()).encode()) { dbg("${files.keys[i]}: $got") }
+                    assert same(got, pi.schema.normal(v.clone()).encode())
+                }
+            }
+        }
+    }
+}
+
+const MALFORMED: str = r#"{"a":1 "b":2}
+{"a" 1, "b": 2}
+{a:1, 'b': 2}
+{"a":1,,"b":2,}
+[1 2, , 3,]
+{"a":[1,2}, "b":3]
+]]]}}}{
+{"a":NaN,"b":Infinity,"c":-Infinity,"d":undefined,"e":1}
+{"a":01,"b":1.,"c":.5,"d":+1,"e":0x10,"f":1e}
+{"a":"x"} trailing garbage {"b":2}
+{"a": tru, "b": nulll, "c": falsey}
+{"a":{"b":{"c":
+{"a\": 1}
+"unterminated \"#;
+
+test "streaming JSON never throws and keeps snapshots plain JSON at every chunk size" {
+    let all = MALFORMED.split("\n")
+    all.push("// comment\n{\"a\":1}")
+    all.push("\x00{\x01\"a\"\x02:\x031}")
+    all.push("{\"a\":\"x\"}}}]]]")
+    for s in all {
+        for size in SIZES {
+            for (_, snapshot) in steps(s, size) { assert snapshot.is_empty() || parses(snapshot) }
+            // Every chunk size reads malformed text the same way.
+            equal(last(s, size), last(s, s.len()), s.clone())
+        }
+    }
+}
+
+test "streaming JSON tolerates missing commas and colons and drops values in invalid positions" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"a":1 "b":2}"#, r#"{"a":1,"b":2}"#), (r#"{"a" 1, "b": 2}"#, r#"{"a":1,"b":2}"#), ("[1 2, , 3,]", "[1,2,3]"),
+        (r#"{"a":NaN,"b":Infinity,"e":1}"#, r#"{"e":1}"#), (r#"{"a":"x"} trailing garbage {"b":2}"#, r#"{"a":"x"}"#),
+    ]
+    for (s, want) in cases { equal(last(s, s.len()), want, s.clone()) }
+}
+
+test "streaming JSON survives random corruption of valid documents" {
+    let r = Random { state: 7 }
+    let noise: Vec<str> = ["\"", "\\", "{", "}", "[", "]", ",", ":", "x", "1", "-", "\n", "t"]
+    for s in documents(8, 300, true) {
+        let chars: Vec<str> = []
+        let i: u64 = 0
+        while i < s.len() {
+            let n = std.text.scalar_len(s.byte(i))
+            chars.push(s[i..i + n].clone())
+            i += n
+        }
+        for edit in 0..3 {
+            let at = r.below(chars.len() + 1)
+            if r.next() < 0.5 {
+                if at < chars.len() { let _ = try chars.remove(at) }
+            } else {
+                let _ = try chars.insert(at, pick(mut r, noise))
+            }
+        }
+        let broken = std.text.join(chars, "")
+        for (_, snapshot) in steps(broken, 0) { assert snapshot.is_empty() || parses(snapshot) }
+    }
+}
+
+// ---- cost ----
+
+fn written(size: u64) -> str {
+    let content = ""
+    let line: u64 = 0
+    while content.len() < size {
+        content.push("const line$line = \"value $line\"; // \\ done\n")
+        line += 1
+    }
+    "{\"path\":\"/src/file.ts\",\"content\":${pi.tool.quoted(content[0..size].clone())}}"
+}
+
+fn streamed(s: str, delta: u64) -> u64 needs { pi.World } {
+    let began = std.sys.Clock.now()
+    let a = pi.stream_json.Arguments {}
+    let i: u64 = 0
+    while i < s.len() {
+        let end = if i + delta < s.len() { i + delta } else { s.len() }
+        let _ = a.append(s[i..end].clone())
+        i = end
+    }
+    let _ = pi.json_repair.tool_arguments(a.text)
+    (std.sys.Clock.now() - began) / 1000000
+}
+
+test "streaming JSON costs time linear in the streamed text" {
+    provide { pi.World } {
+        // Re-reading the accumulated text for every piece would take minutes here.
+        assert streamed(written(500000), 32) < 10000
+    }
+}
+
+test "streaming JSON keeps very large open arrays linear by letting their preview lag" {
+    provide { pi.World } {
+        let numbers: Vec<str> = []
+        for i in 0..100000 { numbers.push("$i") }
+        let large = "{\"items\":[${std.text.join(numbers, ",")}]}"
+        assert streamed(large, 16) < 20000
+        let p = pi.stream_json.Parser {}
+        let most: u64 = 0
+        let i: u64 = 0
+        while i < large.len() {
+            let end = if i + 16 < large.len() { i + 16 } else { large.len() }
+            p.append(large[i..end])
+            if p.refresh() && p.last is .Some(v) && v.get_view("items") is .Some(items) {
+                let n = items.len()
+                // The preview only moves forward.
+                assert n >= most
+                most = n
+            }
+            i = end
+        }
+        let done = p.snapshot() ?? std.json.Value.Null
+        assert done.encode() == large
+    }
+}
+
+test "streaming JSON reads one huge piece in linear time" {
+    provide { pi.World } {
+        let s = written(500000)
+        let began = std.sys.Clock.now()
+        let p = pi.stream_json.Parser {}
+        p.append(s)
+        assert p.snapshot().is_some()
+        assert std.sys.Clock.now() - began < 2000000000
+    }
+}
+
+// ---- the arguments of a streaming tool call ----
+
+test "tool arguments stream as an object and finish with one full parse" {
+    let a = pi.stream_json.Arguments {}
+    assert a.append("  ") == "{}"
+    assert a.append("{\"path\":\"a.ts\",\"content\":\"x") == r#"{"path":"a.ts","content":"x"}"#
+    let before = a.append("y")
+    assert a.append("") == before
+    assert a.text == "  {\"path\":\"a.ts\",\"content\":\"xy"
+    let (_, problem) = pi.json_repair.tool_arguments(a.text)
+    assert !problem.is_empty()
+    let _ = a.append("\"}")
+    let (args, fine) = pi.json_repair.tool_arguments(a.text)
+    assert args.trim() == r#"{"path":"a.ts","content":"xy"}"#
+    assert fine.is_empty()
+}
+
+test "tool arguments show non-object roots as none yet" {
+    let a = pi.stream_json.Arguments {}
+    assert a.append("[1,2") == "{}"
+    let _ = a.append("]")
+    let (_, problem) = pi.json_repair.tool_arguments(a.text)
+    assert problem.starts_with("Tool arguments must be a JSON object")
+}
+
+test "tool arguments take the provider's complete text, returning the missing piece" {
+    let a = pi.stream_json.Arguments {}
+    let _ = a.append("{\"a\":\"x")
+    let first = a.replace(r#"{"a":"xyz"}"#)
+    assert first == Option.Some("yz\"}")
+    assert a.partial() == r#"{"a":"xyz"}"#
+    let second = a.replace(r#"{"b":2}"#)
+    assert second.is_none()
+    assert a.partial() == r#"{"b":2}"#
+    assert a.text == r#"{"b":2}"#
+}
+
+fn delta(piece: str) -> str { "{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":${pi.tool.quoted(piece)}}}" }
+
+test "tool arguments reach the screen while they stream" {
+    provide { pi.World } {
+        let u = pi.tui.blank()
+        u.event(r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"id":"c","toolName":"write"}}"#)
+        u.event(delta("{\"path\":\"src/a."))
+        assert u.coming[0].args.shown == r#"{"path":"src/a."}"#
+        u.event(delta("ts\",\"content\":\"x"))
+        assert u.coming[0].args.shown == r#"{"path":"src/a.ts","content":"x"}"#
+        u.event(r#"{"type":"message_end","message":{"role":"assistant","content":[]}}"#)
+        assert u.coming.len() == 0
+    }
+}
