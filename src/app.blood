@@ -1,0 +1,137 @@
+namespace pi.app
+
+// What the interactive program does that is not drawing: resume commands, import, the external editor.
+
+/// `value` as one word of a shell command.
+pub fn quoted_word(value: str) -> str {
+    let safe = !value.is_empty()
+    for i in 0..value.len() {
+        let c = value.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.' || c == '/' || c == '~' || c == ':' || c == '@') { safe = false; break }
+    }
+    if safe { value.clone() } else { "'${std.text.replace(value, "'", "'\\''")}'" }
+}
+
+/// What it takes to open a session in a new process.
+pub struct Resume {
+    /// The session file; "" for a session that is not saved.
+    file: str = "",
+    id: str = "",
+    /// Where the program looks for this directory's sessions.
+    session_dir: str = "",
+    /// The directory the user chose for sessions; "" for the usual one.
+    custom_dir: str = "",
+    cwd: str = "",
+    /// The configuration directory, and the one a new process would use by itself.
+    dir: str = "",
+    default_dir: str = "",
+}
+
+fn trimmed(path: str) -> str { if path.len() > 1 && path.ends_with("/") { path[0..path.len() - 1].clone() } else { path.clone() } }
+
+/// The arguments that open the session again, or `.None` while it has no file.
+pub fn resume_args(r: Resume) -> Option<Vec<str>> needs { pi.World, std.tasks.Tasks } {
+    if r.file.is_empty() || !(std.sys.Fs.exists(r.file) ?? false) { return .None }
+    let args: Vec<str> = ["pi"]
+    if !r.dir.is_empty() && trimmed(r.dir) != trimmed(r.default_dir) { args.push("--agent-dir"); args.push(r.dir.clone()) }
+    if !r.custom_dir.is_empty() { args.push("--session-dir"); args.push(r.custom_dir.clone()) }
+    // An id only finds files of the session directory; a file from elsewhere is resumed by its path.
+    let inside = (std.path.parent(r.file) ?? "") == trimmed(r.session_dir)
+    args.push("--session")
+    args.push(if inside { r.id.clone() } else { r.file.clone() })
+    .Some(args)
+}
+
+/// The resume command as shell text for the user to copy.
+pub fn resume_command(r: Resume, tty: bool) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    if !tty { return .None }
+    let args = resume_args(r) ?? return .None
+    let words: Vec<str> = []
+    for a in args { words.push(quoted_word(a)) }
+    .Some(std.text.join(words, " "))
+}
+
+/// The command a terminal runs to bring the session back. None when flags were typed in another
+/// directory than the session's: their paths would point elsewhere.
+pub fn program_resume(r: Resume, flags: Vec<str>, here: str) -> Option<pi.program.Command> needs { pi.World, std.tasks.Tasks } {
+    let args = resume_args(r) ?? return .None
+    if flags.len() > 0 && trimmed(r.cwd) != trimmed(here) { return .None }
+    for f in flags { args.push(f.clone()) }
+    .Some(pi.program.Command { argv: args, cwd: r.cwd.clone() })
+}
+
+/// The path argument of `/import` and `/export`: one word, or a quoted text.
+pub fn path_argument(text: str, command: str) -> Option<str> {
+    if !text.starts_with("$command ") { return .None }
+    let args = text[command.len() + 1..].trim()
+    if args.is_empty() { return .None }
+    let first = args.byte(0)
+    if first == '"' || first == '\'' {
+        let close = args.find_from(args[0..1], 1) ?? return .None
+        return .Some(args[1..close].clone())
+    }
+    for i in 0..args.len() {
+        let c = args.byte(i)
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { return .Some(args[0..i].clone()) }
+    }
+    .Some(args)
+}
+
+/// Copies the session file at `path` into `dir` and opens the copy.
+pub fn import_session(path: str, dir: str) -> Result<pi.session.Session, str> needs { pi.World, std.tasks.Tasks } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .Err("File not found: $path") }
+    if pi.session.Session.open(path) is .None { return .Err(pi.session.refusal(path)) }
+    let dest = "$dir/${pi.context.leaf(path)}"
+    if !dir.is_empty() && dest != path {
+        let text = std.sys.Fs.read_text(path) ?? return .Err("Cannot read $path")
+        let _ = try std.sys.Fs.make_dir_all(dir)
+        if (try std.sys.Fs.write(dest, std.bytes.of_str(text))) is .Err(e) { return .Err("Cannot write $dest: ${e.kind.message()}") }
+    }
+    let .Some(s) = pi.session.Session.open(if dir.is_empty() { path.clone() } else { dest }) else { return .Err(pi.session.refusal(path)) }
+    .Ok(s.clone())
+}
+
+/// Resumes a session whose directory is gone: `choice` is "fork", "continue" or "" to cancel.
+/// Returns the session to switch to, if any, and what to tell the user.
+pub fn resume_elsewhere(s: pi.session.Session, choice: str, cwd: str, dir: str) -> (Option<pi.session.Session>, str) needs { pi.World, std.tasks.Tasks } {
+    if choice == "fork" {
+        let n = s.copy_to(dir, cwd, "")
+        return (.Some(n.clone()), "Forked into new session ${n.id} in $cwd")
+    }
+    if choice == "continue" { return (.Some(s.clone()), "Resumed session in $cwd") }
+    (.None, "Resume cancelled")
+}
+
+/// Runs `command` on a copy of `content` in a private directory and returns the edited text.
+pub fn external_edit(command: str, content: str, temp: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let dir = "${trimmed(temp)}/pi-editor-${pi.random_hex(6)}"
+    if (try std.os.mkdir(dir, 448u32)) is .Err(e) {
+        return .Err("External editor failed: ${if e.code == std.os.ENOENT { "ENOENT: no such file or directory" } else { "error ${e.code}" }}: $dir; prompt unchanged")
+    }
+    let out = edit_in(dir, command, content)
+    let _ = try std.sys.Fs.remove("$dir/prompt.md")
+    let _ = try std.sys.Fs.remove(dir)
+    out
+}
+
+fn edit_in(dir: str, command: str, content: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let file = "$dir/prompt.md"
+    if (try std.sys.Fs.write(file, std.bytes.of_str(content))) is .Err(e) { return .Err("External editor failed: ${e.kind.message()}; prompt unchanged") }
+    let words = command.split(" ")
+    let cmd = std.sys.command(words[0].clone())
+    for i in 1..words.len() { cmd.args.push(words[i].clone()) }
+    cmd.args.push(file.clone())
+    cmd.stdout = std.sys.Stream.Inherit
+    cmd.stderr = std.sys.Stream.Inherit
+    let _ = try std.sys.Stdio.write_out("Launching external editor: $command\r\nPi will resume when the editor exits.\r\n")
+    let ran = try std.sys.Process.run_status(cmd)
+    let .Ok(done) = ran else { return .Err("Failed to launch external editor: $command") }
+    match done.status {
+        .Code { code } => if code != 0u8 { return .Err("External editor exited with code $code; prompt unchanged") },
+        .Signal { number } => return .Err("External editor exited with signal $number; prompt unchanged"),
+        .Unknown => return .Err("External editor exited with an unknown status; prompt unchanged"),
+    }
+    let text = std.sys.Fs.read_text(file) ?? return .Err("External editor failed: cannot read the file; prompt unchanged")
+    if text.starts_with("\u{feff}") { text = text[3..].clone() }
+    .Ok(if text.ends_with("\n") { text[0..text.len() - 1].clone() } else { text })
+}
