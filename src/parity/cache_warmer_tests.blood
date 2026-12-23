@@ -1,0 +1,197 @@
+/// `coding-agent/test/cache-warmer.test.ts`. The clock is a number here; the refresh that is really sent goes to
+/// the mock server, from a model whose cache lives eleven seconds.
+namespace pi.parity.cache_warmer
+
+/// Claude Opus 4.6 prices, in billionths of a dollar per token.
+fn priced(flags: str, api: str, cache: str) -> pi.model.Model {
+    pi.model.Model { provider: "anthropic", id: "claude-opus-4-6", name: "Opus", api: api.clone(), base: "", flags: flags.clone(), input: 5000, output: 25000, cache_read: 500, cache_write: 6250, prompt_cache: cache.clone() }
+}
+
+const TIERS: str = "{\"short\":300,\"long\":3600}";
+
+fn adaptive() -> pi.model.Model { priced("ra", "anthropic-messages", TIERS) }
+
+fn budget() -> pi.model.Model { priced("r", "anthropic-messages", TIERS) }
+
+fn openai() -> pi.model.Model { priced("r", "openai-responses", "{\"short\":300,\"long\":86400}") }
+
+fn request(thinking: str) -> pi.provider.Ask { pi.provider.Ask { system: "", tools: [], messages: [], max_tokens: 100, thinking: thinking.clone(), session: "s" } }
+
+fn started(m: pi.model.Model, thinking: str, mode: str) -> pi.cache_warmer.Warmer {
+    let w = pi.cache_warmer.Warmer {}
+    w.start(mode, m, request(thinking), "here", false, 0)
+    w
+}
+
+/// Considers the refresh at `now` and acts on `action`, "" for pi's own. True when a request is to be sent.
+fn refresh(mut w: pi.cache_warmer.Warmer, mode: str, prompt: u64, action: str, now: u64) -> bool {
+    let .Some(d) = w.consider(mode, "here", prompt, now) else { return false }
+    w.proceed(mode, "here", d, if action.is_empty() { d.warm } else { action == "warm" }, now).is_some()
+}
+
+fn status(w: pi.cache_warmer.Warmer, prompt: u64) -> pi.cache_warmer.Status { w.status("idle", "here", prompt) }
+
+fn close(a: f64, b: f64) -> bool { a - b < 0.000001 && b - a < 0.000001 }
+
+test "derives eligibility and timing from retention and provider behavior" {
+    let unknown = priced("ra", "anthropic-messages", "")
+    assert (pi.cache_warmer.ttl_ms(adaptive(), "", false) ?? 0) == 300000
+    assert (pi.cache_warmer.ttl_ms(adaptive(), "long", false) ?? 0) == 3600000
+    assert pi.cache_warmer.ttl_ms(adaptive(), "none", false).is_none()
+    assert (pi.cache_warmer.ttl_ms(adaptive(), "", true) ?? 0) == 3600000
+    assert (pi.cache_warmer.ttl_ms(openai(), "long", false) ?? 0) == 86400000
+    assert pi.cache_warmer.ttl_ms(unknown, "", false).is_none()
+    assert (pi.cache_warmer.delay_ms(300000) ?? 0) == 270000 && (pi.cache_warmer.delay_ms(60000) ?? 0) == 50000 && pi.cache_warmer.delay_ms(10000).is_none()
+    assert !pi.cache_warmer.replayable(budget(), "medium") && pi.cache_warmer.replayable(budget(), "off")
+    assert pi.cache_warmer.replayable(adaptive(), "medium") && pi.cache_warmer.replayable(openai(), "medium")
+}
+
+fn usage_entries(a: pi.session.Session) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..a.entries.len() { if a.entries[i].kind == "usage" { out.push(a.value(i)) } }
+    out
+}
+
+struct Ran { requests: Vec<str>, lines: Vec<str>, entries: Vec<str>, usage: Vec<std.json.Value>, status: str }
+
+/// One prompt of 200k tokens, then `ticks` refreshes a second apart. `turns` answer the requests.
+fn warm(extension: str, turns: Vec<pi.parity.ai_mock.Turn>, ticks: u64) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener)?
+    let dir = "/tmp/pi-warm-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.write_atomic("$dir/settings.json", "{\"notices\":{\"cacheWarming\":true}}")?
+    if !extension.is_empty() { std.sys.Fs.write_atomic("$dir/extensions/test.js", extension)? }
+    let m = priced("ra", "anthropic-messages", "{\"short\":11}")
+    m.base = "http://127.0.0.1:$port"
+    m.context = 1000000
+    m.max_output = 100
+    let models = pi.model.Registry.load(dir)
+    models.override_key = "test-key"
+    let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), models, m, "off", pi.session.Session.new("", dir, "", ""))
+    defer agent.close()
+    agent.host.reload(false, !extension.is_empty())
+    agent.replay()
+    let stop = std.tasks.CancelSource.new()
+    let quiet = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let steer = std.sync.Channel.new<str>(0)
+    let done = std.sync.Atomic.new(false)
+    let lines: Vec<str> = []
+    let status = ""
+    let seen = scope {
+        let server = fork { pi.parity.loop_kit.served(listener, turns, [], steer, done) }
+        agent.run("hi", [], quiet, steer)
+        for _ in 0..ticks {
+            std.sys.Clock.sleep(std.time.millis(1100))
+            let line = pi.cache_warmer.tick(mut agent)
+            if !line.is_empty() { lines.push(line) }
+        }
+        status = pi.cache_warmer.status_line(agent.warmer.status("idle", pi.cache_warmer.mark(agent), pi.cache_warmer.prompt_tokens(agent)), pi.cache_warmer.now_ms())
+        done.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move server)
+    }
+    quiet.close()
+    std.sync.Channel.release(move steer)
+    std.tasks.CancelSource.close(move stop)
+    let entries: Vec<str> = []
+    for e in agent.session.entries { entries.push(e.raw.clone()) }
+    Ran { requests: seen, lines, entries, usage: usage_entries(agent.session), status }
+}
+
+fn long_prompt() -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "ok", input: 0, cache_read: 200000 }) }
+
+fn warmed() -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "", input: 0, output: 1, cache_read: 100, stop: "max_tokens" }) }
+
+const WATCH: str = "export default (pi) => { pi.on(\"cache_warming_decision\", (e) => { pi.appendEntry(\"seen\", [e.type, e.continuationProbability, e.action, e.missCost, e.warmCost].join(\" \")) }) }";
+
+test "replays profitable requests and preserves options across repeated refreshes" {
+    provide { pi.World } {
+        let r = warm(WATCH, [long_prompt(), warmed(), warmed()], 2)?
+        assert r.requests.len() == 3
+        let first = std.json.Value.parse(r.requests[0]) ?? std.json.Value.Null
+        let again = std.json.Value.parse(r.requests[1]) ?? std.json.Value.Null
+        assert pi.tool.count_at(again, "max_tokens", 0) == 1
+        assert pi.tool.raw_at(again, "messages") == pi.tool.raw_at(first, "messages")
+        assert pi.tool.raw_at(again, "system") == pi.tool.raw_at(first, "system") && pi.tool.raw_at(again, "tools") == pi.tool.raw_at(first, "tools")
+        assert r.usage.len() == 2 && pi.tool.text_at(r.usage[0], "kind") == "cache_warm" && pi.tool.text_at(r.usage[0], "note") == ""
+        assert pi.tool.text_at(r.usage[0], "provider") == "anthropic" && pi.tool.text_at(r.usage[0], "model") == "claude-opus-4-6"
+        assert r.entries.any({ e => e.contains("cache_warming_decision 0.15 warm") })
+        assert r.lines.len() == 2 && r.lines[0].starts_with("Cache warmed: $$0.000")
+    }
+}
+
+test "does not issue refreshes after their safe deadline" {
+    let w = started(adaptive(), "off", "idle")
+    assert !refresh(mut w, "idle", 100000, "", 285001)
+    assert status(w, 100000).state == "inactive" && status(w, 100000).reason == "cache refresh deadline missed"
+}
+
+test "rechecks the deadline after an extension decision" {
+    let w = started(adaptive(), "off", "idle")
+    let found = w.consider("idle", "here", 100000, 270000)
+    assert found.is_some()
+    let d = found ?? pi.cache_warmer.Decision { idle: true }
+    assert w.proceed("idle", "here", d, true, 285001).is_none()
+    assert status(w, 100000).reason == "cache refresh deadline missed"
+}
+
+test "applies economic decisions and extension overrides" {
+    let decision = pi.cache_warmer.evaluate(adaptive(), 100000, false)
+    assert close(decision.miss_cost, 0.575) && close(decision.warm_cost, 0.050025)
+    let cheap = started(adaptive(), "off", "idle")
+    assert !refresh(mut cheap, "idle", 5000, "", 270000)
+    let stopped = status(cheap, 5000)
+    let why = stopped.decision ?? pi.cache_warmer.Decision { idle: false }
+    assert stopped.state == "inactive" && !why.warm && why.available && !stopped.overridden
+    let forced = started(adaptive(), "off", "idle")
+    assert refresh(mut forced, "idle", 5000, "warm", 270000)
+    assert forced.note() == "extension override"
+    let vetoed = started(adaptive(), "off", "idle")
+    assert !refresh(mut vetoed, "idle", 100000, "stop", 270000)
+    assert status(vetoed, 100000).state == "inactive" && status(vetoed, 100000).overridden
+    let unknown = started(adaptive(), "off", "idle")
+    assert status(unknown, 0).state == "inactive" && status(unknown, 0).reason == "cache economics unavailable"
+    assert !refresh(mut unknown, "idle", 0, "", 270000)
+}
+
+test "stops for unsupported requests, context changes, and mode changes" {
+    let off = started(adaptive(), "off", "off")
+    assert status(off, 100000).reason == "cache warming disabled"
+    assert status(started(priced("ra", "anthropic-messages", ""), "off", "idle"), 100000).reason == "cache lifetime unavailable"
+    assert status(started(budget(), "high", "idle"), 100000).reason == "request cannot be replayed safely"
+    let moved = started(adaptive(), "off", "idle")
+    assert moved.status("idle", "elsewhere", 100000).reason == "conversation context changed"
+    assert moved.consider("idle", "elsewhere", 100000, 270000).is_none()
+    assert !refresh(mut moved, "idle", 100000, "", 270000)
+    let switched = started(adaptive(), "off", "idle")
+    assert !refresh(mut switched, "off", 100000, "", 270000)
+    let streaming = started(adaptive(), "off", "streaming")
+    streaming.settled("streaming", 1000)
+    assert status(streaming, 400000).reason == "agent run settled"
+}
+
+test "does not record failed refreshes" {
+    provide { pi.World } {
+        let r = warm("", [long_prompt(), pi.parity.ai_mock.failure(400, "no")], 1)?
+        assert r.requests.len() == 2 && r.usage.len() == 0 && r.lines.len() == 0
+    }
+}
+
+test "formats status and usage entries" {
+    let decision = pi.cache_warmer.Decision { idle: true, warm_cost: 0.013, miss_cost: 0.621, probability: 0.6, savings: 0.36, available: true, warm: true }
+    let s = pi.cache_warmer.Status { state: "scheduled", next: 222000, decision: .Some(decision) }
+    assert pi.cache_warmer.status_line(s, 0) == "Decision in 3m 42s (60% continuation probability, expected savings $$0.360 >= $$0.050 -> warm)"
+    assert pi.cache_warmer.usage_line(29497250, "extension override") == "Cache warmed (extension override): $$0.029497"
+}
+
+test "uses the last extension override" {
+    provide { pi.World } {
+        let two = "export default (pi) => { pi.on(\"cache_warming_decision\", () => ({ action: \"warm\" })); pi.on(\"cache_warming_decision\", () => ({ action: \"stop\" })) }"
+        let r = warm(two, [long_prompt(), warmed()], 1)?
+        assert r.requests.len() == 1
+        assert r.status.starts_with("Stopped (extension override")
+    }
+}
