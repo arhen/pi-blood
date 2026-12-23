@@ -37,6 +37,8 @@ pub linear struct Host {
     writes: Vec<str>,
     /// The tools `tool_search` loaded on this branch, each with the reach it had before.
     loaded: Vec<(str, pi.tool.Reach)>,
+    /// The `codemode` and `mcp_servers` sections of a prompt that waited for servers.
+    held: Vec<(str, str)>,
     /// Loads not yet in the session file.
     loads: Vec<str>,
     /// How long the first prompt, and a script that looks tools up, waits for a server that is still
@@ -95,7 +97,7 @@ pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
     Host {
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [], listener: Vec.new_linear<std.sync.Sink<pi.mcp.Order>>(),
         servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), live: Vec.new_linear<pi.agent.Io>(), answers, post, store: Map.new<str, str>(),
-        writes: [], loaded: [], caller: "", made: 0, record: pi.nested.Record {}, loads: [], startup_ms: 10000, waited: false, ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
+        writes: [], loaded: [], held: [], caller: "", made: 0, record: pi.nested.Record {}, loads: [], startup_ms: 10000, waited: false, ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
         default_tools: .None, tool_changes: [], no_builtin: false, stop: std.tasks.CancelSource.new(),
     }
 }
@@ -354,12 +356,24 @@ pub fn Host.connect(mut h: Host, direct_only: bool) needs { pi.World, std.tasks.
     let until: Vec<u64> = []
     for i in 0..h.servers.len_linear() {
         let s = h.servers[i]
-        let shown = direct(s.config) || h.wanted_by_search(s.config.name)
+        let shown = direct(s.config)
         until.push(if !direct_only { std.u32.MAX_U64 } else if shown && !h.waited { s.started + h.startup_ms * 1000000 } else { 0 })
+    }
+    // As upstream, a prompt's sections are written before it waits for servers: what connects meanwhile is listed by
+    // the next prompt.
+    if direct_only {
+        h.held = []
+        if !h.waited && until.any({ at => at > 0 }) { h.held = [("codemode", h.section()), ("mcp_servers", h.mcp_section())] }
     }
     h.settle(until)
     // A turn starts with what the servers pushed since the last one.
     if direct_only { h.refresh_tools() }
+    // Restored tools that did not register by now are not activated by a later registration.
+    if direct_only {
+        let kept: Vec<(str, pi.tool.Reach)> = []
+        for (name, reach) in h.loaded { if h.has(name) { kept.push((name.clone(), reach)) } }
+        h.loaded = kept
+    }
     if !direct_only || h.waited { return }
     h.waited = true
     for i in 0..h.servers.len_linear() {
@@ -600,6 +614,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
     let out: Vec<pi.tool.Outcome> = []
     let jobs: Vec<pi.builtin.Job> = []
     let waits: Vec<(u64, u64, u64)> = []
+    let remote: Vec<(u64, u64, str)> = []
     let late: Vec<(u64, pi.tool.Def, str)> = []
     for i in 0..calls.len() {
         out.push(pi.tool.bad("Tool did not run"))
@@ -645,6 +660,8 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
                 let .Some(k) = h.server(d.server) else { continue }
                 // A connection that dropped is opened again on the next call.
                 if h.servers[k].state == pi.mcp.State.Idle { h.connect(false) }
+                // Calls over HTTP each block on their response, so those of one server are sent together below.
+                if !h.servers[k].config.url.is_empty() { remote.push((i, k, pi.mcp.call_params(d.remote, args))); continue }
                 let sent = try h.servers[k].send_until("tools/call", pi.mcp.call_params(d.remote, args), h.stop.token())
                 match sent {
                     .Ok(id) => waits.push((i, k, id)),
@@ -652,6 +669,26 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
                 }
             }
             .Meta | .Extension => late.push((i, d.clone(), args)),
+        }
+    }
+    for k in 0..h.servers.len_linear() {
+        let ids: Vec<u64> = []
+        let batch: Vec<pi.mcp.Outgoing> = []
+        for (i, server, params) in remote {
+            if server != k { continue }
+            ids.push(i)
+            batch.push(pi.mcp.Outgoing { params: params.clone(), limit_ms: h.servers[k].config.timeout_ms })
+        }
+        if batch.len() == 0 { continue }
+        let stops = Vec.new_linear<std.tasks.CancelSource>()
+        stops.push_linear(h.stop.share())
+        let sent = h.servers[k].send_all(batch, stops)
+        stops.drain_with { move c => std.tasks.CancelSource.close(move c) }
+        for n in 0..ids.len() {
+            match sent[n].clone() {
+                .Ok(id) => waits.push((ids[n], k, id)),
+                .Err(e) => { out[ids[n]] = pi.tool.bad("MCP server ${h.servers[k].config.name}: ${e.text}"); h.dropped(k, e) },
+            }
         }
     }
     if h.stop.is_cancelled() && !nested {
@@ -773,13 +810,6 @@ pub fn Host.restore(mut h: Host, names: Vec<str>) {
     }
 }
 
-/// True when `tool_search` loaded a tool of this server.
-fn Host.wanted_by_search(h: Host, server: str) -> bool {
-    let prefix = plain("mcp__${server}__")
-    for (name, _) in h.loaded { if plain(name).starts_with(prefix) { return true } }
-    false
-}
-
 // ---- codemode store ----
 
 pub fn Host.store_json(h: Host) -> str {
@@ -859,7 +889,9 @@ pub fn Host.declared(h: Host) -> Vec<pi.tool.Def> {
         if h.ext.inactive.contains(d.name) { continue }
         let copy = d.clone()
         if h.codemode && d.name != "codemode" && d.reach == pi.tool.Reach.Direct {
-            if h.only_scripts {
+            // Declared until a codemode section lists it.
+            let unlisted = d.runner == pi.tool.Runner.Mcp && h.held.any({ s => s.1.contains("\n- ${pi.mcp.namespace_of(d.server)} (connecting") })
+            if h.only_scripts && !unlisted {
                 copy.reach = pi.tool.Reach.Codemode
             } else if pi.declare.describe_output(d.name, if d.output.is_empty() { "{\"type\":\"string\"}" } else { d.output }) is .Some(shape) {
                 copy.about = "${d.about.trim()}\n\nCodemode: `tools.${pi.declare.ident(d.name)}(args)` resolves to $shape."
