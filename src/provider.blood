@@ -66,7 +66,7 @@ pub fn prepare(q: Ask) -> Ask needs { std.sys.Env } {
     a
 }
 
-fn put_header(mut list: Vec<(str, str)>, name: str, value: str) {
+pub fn put_header(mut list: Vec<(str, str)>, name: str, value: str) {
     let want = std.text.lower(name)
     list.retain({ h => std.text.lower(h.0) != want })
     if !value.is_empty() { list.push((name.clone(), value.clone())) }
@@ -74,6 +74,7 @@ fn put_header(mut list: Vec<(str, str)>, name: str, value: str) {
 
 /// The headers of a request, later ones winning: auth, the model's own (`own`, resolved), session affinity, the caller's.
 pub fn headers(m: pi.model.Model, q: Ask, key: str, own: Vec<(str, str)>) -> Vec<(str, str)> {
+    if m.api == "openai-codex-responses" { return pi.codex.headers(m, q, key, own) }
     let out: Vec<(str, str)> = []
     if m.provider == "opencode" || m.provider == "opencode-go" || m.base.contains("opencode.ai") {
         put_header(mut out, "x-opencode-client", "pi")
@@ -113,12 +114,17 @@ fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> ne
     for (name, raw) in m.headers { own.push((name.clone(), pi.resolve_value(raw))) }
     let (url, body) = if m.api == "anthropic-messages" { ("$base/v1/messages", pi.anthropic.body_with(m, a, pi.anthropic.options(m, key))) }
         else if m.api == "openai-responses" { ("$base/responses", pi.responses.body(m, a)) }
+        else if m.api == "openai-codex-responses" { (pi.codex.url(base), pi.codex.body(m, a)) }
         else if m.api == "google-generative-ai" { ("$base/models/${m.id}:streamGenerateContent?alt=sse", pi.google.body(m, a)) }
         else if m.api == "google-vertex" { (vertex_url(m, key), pi.google.body(m, a)) }
         else { ("$base/chat/completions", pi.openai.body(m, a)) }
     try {
         let r = http.ClientRequest.post(url).with_json_body(body).with_header("accept", "text/event-stream")?
-        for (name, value) in headers(m, a, key, own) { r = r.with_header(name, value)? }
+        for (name, value) in headers(m, a, key, own) {
+            // ponytail: Blood's http package always writes its own User-Agent, and two of them are malformed. Send
+            // ours once the package lets a caller replace it.
+            if std.text.lower(name) != "user-agent" { r = r.with_header(name, value)? }
+        }
         .Some(r.with_timeout(http.ClientTimeout { headers_ms: 600000, total_ms: 0, idle_ms: 300000 }))
     } catch { _ => Option.None }
 }
@@ -167,6 +173,11 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         sent.signed_in = pi.responses.signed_in(m, key)
         f.r.level = pi.responses.recorded_effort(m, sent)
     }
+    let codex = m.api == "openai-codex-responses"
+    if codex {
+        if pi.codex.account_id(key).is_empty() { f.refuse("Failed to extract accountId from token"); return (f.r.clone(), false) }
+        f.r.level = pi.codex.recorded_effort(m, q)
+    }
     if m.api == "anthropic-messages" {
         let why = pi.anthropic.refusal(m, q)
         if !why.is_empty() { f.refuse(why); return (f.r.clone(), false) }
@@ -197,20 +208,32 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         let s = http.HttpStream.open_with_cancel(req, local, token)?
         defer http.HttpStream.close(move s)
         if !s.is_ok() {
-            f.refuse(http_failure(s.status(), s.read_all_text()?))
+            let raw = s.read_all_text()?
+            f.refuse(if codex { pi.codex.http_failure(s.status(), raw, pi.now_ms()) } else { http_failure(s.status(), raw) })
         } else {
             let parser = http.SseParser.new()
             loop {
                 let .Some(ev) = s.next_sse_with_cancel(mut parser, token)? else { break }
                 if m.api == "anthropic-messages" { pi.anthropic.feed(mut f, ev.event, ev.data)? }
                 else if m.api == "openai-responses" { pi.responses.fold(mut f, ev.data)? }
+                else if codex { pi.codex.fold(mut f, ev.data)? }
                 else if m.api.starts_with("google-") { pi.google.fold(mut f, ev.data)? }
                 else { pi.openai.fold(mut f, ev.data)? }
                 for e in f.events { io.update(f.r.usage, e) }
                 f.events.clear()
                 if io.stop.is_cancelled() { stopped = true; break }
+                // The backend can keep the connection open after the reply.
+                if codex && f.terminal { break }
+            }
+            // The last event may end with the connection instead of a blank line.
+            if codex && !stopped && !f.terminal {
+                let tail = std.bytes.Bytes.new()
+                tail.push_str("\n\n")
+                let at: u64 = 0
+                while (try http.SseParser.step(mut parser, tail, mut at)) is .Ok(.Some(ev)) { pi.codex.fold(mut f, ev.data)? }
             }
             if m.api == "anthropic-messages" { pi.anthropic.finish(mut f) }
+            if codex && !stopped { pi.codex.finish(mut f, q.service_tier) }
             if m.api.starts_with("google-") && !stopped { pi.google.finish(mut f) }
             if chat && !stopped { pi.openai.finish(mut f, m) } else if responses && !stopped { pi.responses.finish(mut f) } else { f.settle() }
             for e in f.events { io.update(f.r.usage, e) }
@@ -228,6 +251,6 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         f.r.error = "Request was aborted"
     }
     if m.api == "anthropic-messages" { pi.anthropic.price(m, mut f.r) } else { m.price(mut f.r.usage) }
-    if responses { pi.responses.tiered(m, mut f.r.usage, f.tier) }
+    if responses || codex { pi.responses.tiered(m, mut f.r.usage, f.tier) }
     (f.r.clone(), f.r.stop == pi.message.Stop.Error && pi.retry.retryable(f.r.error))
 }
