@@ -1,0 +1,188 @@
+namespace pi.parity.remote_catalog
+
+fn scratch() -> str needs { pi.World, std.tasks.Tasks } {
+    let dir = "/tmp/pi-catalog-${pi.random_hex(8)}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+fn drop(dir: str) needs { pi.World, std.tasks.Tasks } { let _ = pi.resolve_value("!rm -rf '$dir'") }
+
+struct Answer { status: str, headers: str = "", body: str = "" }
+
+fn answer(listener: std.os.Fd, a: Answer) -> str needs { pi.Crew, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let seen = pi.parity.ai_mock.read_request(fd)
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 ${a.status}\r\n${a.headers}content-length: ${a.body.len()}\r\nconnection: close\r\n\r\n${a.body}")
+        return seen.head.clone()
+    }
+    ""
+}
+
+fn model(id: str) -> str {
+    "{\"id\":\"$id\",\"name\":\"$id\",\"api\":\"openai-completions\",\"provider\":\"test-provider\",\"baseUrl\":\"https://example.test/v1\",\"reasoning\":false,\"input\":[\"text\"],\"contextWindow\":1000,\"maxTokens\":100}"
+}
+
+fn keyed(id: str, headers: str) -> Answer { Answer { status: "200 OK", headers: headers.clone(), body: "{\"$id\":${model(id)}}" } }
+
+fn builtin() -> Vec<pi.model.Model> {
+    [pi.model.Model { provider: "test-provider", id: "static", name: "static", api: "openai-completions", base: "https://example.test/v1" }]
+}
+
+fn shown(dir: str, generated: u64) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for m in pi.remote_catalog.overlaid(dir, "test-provider", builtin(), generated) { out.push(m.id.clone()) }
+    std.text.join(out, " ")
+}
+
+fn kept(dir: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } { pi.remote_catalog.stored(dir, "test-provider") ?? std.json.Value.Null }
+
+fn kept_ids(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let entry = kept(dir)
+    let out: Vec<str> = []
+    if entry.get_view("models") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(pi.tool.text_at(x.to_owned(), "id")) } } }
+    std.text.join(out, " ")
+}
+
+/// What one refresh answered and left behind.
+struct After { problem: str, shown: str, ids: str, etag: str, checked: u64, modified: u64, head: str }
+
+/// Refreshes once for each of `forces` while a local server gives one of `answers` to each request.
+fn run(dir: str, answers: Vec<Answer>, forces: Vec<bool>, generated: u64 = 0) -> (Vec<After>, Vec<str>) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    std.sys.Env.Test.set("PI_CATALOG_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+    let after: Vec<After> = []
+    let heads = scope {
+        let server = fork {
+            let heads: Vec<str> = []
+            for a in answers { heads.push(answer(listener, a)) }
+            heads
+        }
+        for force in forces {
+            let problem = pi.remote_catalog.refresh(dir, "test-provider", force)
+            let entry = kept(dir)
+            after.push(After {
+                problem, shown: shown(dir, generated), ids: kept_ids(dir), etag: pi.tool.text_at(entry, "etag"),
+                checked: pi.tool.count_at(entry, "checkedAt", 0), modified: pi.tool.count_at(entry, "lastModified", 0), head: "",
+            })
+        }
+        std.tasks.Task.join_ok(move server)
+    }
+    (after, heads)
+}
+
+const MODIFIED: str = "last-modified: Fri, 01 Jan 2100 00:00:00 GMT\r\n";
+const UNIMPLEMENTED: str = "501 Not Implemented";
+
+test "parses keyed catalogs, sends version headers, observes the refresh TTL, and supports forced refreshes" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let (after, heads) = run(dir, [keyed("dynamic", MODIFIED), keyed("dynamic", MODIFIED)], [false, false, true])?
+            assert after[2].shown == "static dynamic" && after[2].ids == "dynamic"
+            assert heads.len() == 2 && heads[0].starts_with("GET /api/models/providers/test-provider?types=chat,image,classifier ")
+            assert std.text.lower(heads[0]).contains("user-agent: ")
+            drop(dir)
+        }
+    }
+}
+
+test "prefers the newer of the generated and remote catalogs" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let generated = pi.remote_catalog.http_date("Thu, 23 Jul 2026 10:00:00 GMT")
+            let older = keyed("old", "last-modified: Thu, 23 Jul 2026 09:59:00 GMT\r\n")
+            let newer = keyed("newer", "last-modified: Thu, 23 Jul 2026 10:01:00 GMT\r\n")
+            let (after, _) = run(dir, [older, newer], [false, true], generated)?
+            assert after[0].shown == "static" && after[1].shown == "static newer" && after[1].modified == generated + 60000
+            drop(dir)
+        }
+    }
+}
+
+fn tagged() -> Answer { keyed("dynamic", "etag: \"catalog-1\"\r\n$MODIFIED") }
+
+test "revalidates a stored catalog with its etag and keeps the overlay on 304" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let (after, heads) = run(dir, [tagged(), Answer { status: "304 Not Modified", headers: "etag: \"catalog-1\"\r\n" }], [false, true])?
+            assert after[0].etag == "\"catalog-1\"" && !std.text.lower(heads[0]).contains("if-none-match")
+            assert std.text.lower(heads[1]).contains("if-none-match: \"catalog-1\"")
+            assert after[1].shown == "static dynamic" && after[1].ids == "dynamic"
+            assert after[1].etag == "\"catalog-1\"" && after[1].checked >= after[0].checked
+            drop(dir)
+        }
+    }
+}
+
+test "drops a stale etag when the overlay becomes unavailable" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let (after, _) = run(dir, [tagged(), Answer { status: UNIMPLEMENTED }], [false, true])?
+            assert after[1].etag == ""
+            drop(dir)
+        }
+    }
+}
+
+test "keeps the etag and overlay after a transient failure" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let limited = Answer { status: "429 Too Many Requests", body: "rate limited" }
+            let (after, heads) = run(dir, [tagged(), limited.clone(), limited.clone(), limited, Answer { status: "304 Not Modified" }], [false, true, true])?
+            assert after[1].problem.contains("429") && after[1].etag == "\"catalog-1\"" && after[1].ids == "dynamic"
+            assert after[2].problem == "" && after[2].shown == "static dynamic"
+            assert std.text.lower(heads[4]).contains("if-none-match: \"catalog-1\"")
+            drop(dir)
+        }
+    }
+}
+
+test "fetches the pi.dev catalog without refreshing a stale OAuth login" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let auth = r#"{"test-provider":{"type":"oauth","access":"expired","refresh":"revoked","expires":0}}"#
+            let _ = try std.sys.Fs.write("$dir/auth.json", std.bytes.of_str(auth))
+            let (after, heads) = run(dir, [keyed("dynamic", MODIFIED)], [true])?
+            assert after[0].problem == "" && heads.len() == 1 && !std.text.lower(heads[0]).contains("authorization")
+            assert (std.sys.Fs.read_text("$dir/auth.json") ?? "") == auth && after[0].shown == "static dynamic"
+            drop(dir)
+        }
+    }
+}
+
+test "treats unimplemented pi.dev catalog routes as an unavailable overlay" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let (after, _) = run(dir, [Answer { status: UNIMPLEMENTED, body: "not implemented" }], [false])?
+            assert after[0].problem == "" && after[0].shown == "static" && after[0].ids == "" && after[0].checked > 0
+            drop(dir)
+        }
+    }
+}
+
+test "a saved list adds to the built-in models of the registry" {
+    provide { pi.World } {
+        let dir = scratch()
+        let _ = try std.sys.Fs.write("$dir/models-store.json", std.bytes.of_str("{\"openai\":{\"models\":[{\"id\":\"gpt-from-pi-dev\"}],\"checkedAt\":1,\"lastModified\":${pi.remote_catalog.GENERATED_MS + 1}}}"))
+        let r = pi.model.Registry.load(dir)
+        let got = r.find("gpt-from-pi-dev", "openai")
+        assert got is .Some(_)
+        if got is .Some(m) { assert m.api == "openai-responses" && m.base == "https://api.openai.com/v1" }
+        assert r.find("gpt-5.5", "openai") is .Some(_)
+        drop(dir)
+    }
+}
