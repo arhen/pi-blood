@@ -302,7 +302,7 @@ export default function (pi) {
 	},
 	async "pi can write an extension for itself and reload it"() {
 		const at = setup();
-		plays({ calls: [["bash", { command: `cat ${at.dir}/docs/EXTENSIONS.md | head -1; mkdir -p ${at.dir}/extensions; printf '%s' 'export default (pi) => pi.registerTool({ name: "fresh", description: "New", execute: () => "it works" })' > ${at.dir}/extensions/fresh.js` }]] }, { text: "run /reload" }, { calls: [["fresh", {}]] }, { text: "ok" });
+		plays({ calls: [["bash", { command: `cat ${at.dir}/docs/EXTENSIONS.md | head -1; mkdir -p ${at.dir}/extensions; printf '%s' 'export default (pi) => pi.registerTool({ name: "fresh", description: "New", parameters: { type: "object" }, execute: () => "it works" })' > ${at.dir}/extensions/fresh.js` }]] }, { text: "run /reload" }, { calls: [["fresh", {}]] }, { text: "ok" });
 		await run(at, ["-p", ...M, "make a tool", "/reload", "use it"]);
 		assert.ok(seen[0].body.system[0].text.includes("/docs/EXTENSIONS.md"));
 		assert.match(lastResult(1)[0], /^# pi-blood extensions/);
@@ -311,7 +311,7 @@ export default function (pi) {
 		assert.deepEqual(lastResult(3), ["it works"]);
 	},
 	async "project resources wait for trust"() {
-		const at = setup({ "work/.pi-blood/extensions/p.js": "export default (pi) => pi.registerTool({ name: 'proj', description: 'x', execute: () => 'y' })", "work/AGENTS.md": "PROJECT RULES", ".agents/skills/s/SKILL.md": "---\nname: sk\ndescription: Does things\n---\nSKILL BODY", ".pi-blood/prompts/greet.md": "Say hi to $1" });
+		const at = setup({ "work/.pi-blood/extensions/p.js": "export default (pi) => pi.registerTool({ name: 'proj', description: 'x', parameters: { type: 'object' }, execute: () => 'y' })", "work/AGENTS.md": "PROJECT RULES", ".agents/skills/s/SKILL.md": "---\nname: sk\ndescription: Does things\n---\nSKILL BODY", ".pi-blood/prompts/greet.md": "Say hi to $1" });
 		plays({ text: "a" }, { text: "b" }, { text: "c" }, { text: "d" });
 		await run(at, ["-p", ...M, "x"]);
 		await run(at, ["-p", "--trust", ...M, "x"]);

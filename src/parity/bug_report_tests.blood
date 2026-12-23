@@ -1,0 +1,65 @@
+namespace pi.parity.bug_report
+
+test "keeps the kind so the next start can tell a lost terminal from a crash (#12317)" {
+    provide { pi.World } {
+        let dir = "/tmp/pi-crash-log-${pi.random_hex(8)}"
+        pi.crash.record(dir, "terminal_lost", "write EPIPE", "", dir)
+        let c = pi.crash.take(dir) ?? { assert false; pi.crash.Crash { kind: "", message: "" } }
+        assert c.kind == "terminal_lost" && c.message == "write EPIPE"
+        assert pi.crash.take(dir).is_none()
+        for i in 0..7 { pi.crash.record(dir, "fatal_error", "e$i", "", dir) }
+        let kept = pi.crash.read(dir)
+        assert kept.len() == 5 && kept[4].contains("\"e6\"")
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "preserves line breaks in pasted descriptions" {
+    let keys = std.bytes.Bytes.new()
+    keys.push_str("\x1b[200~Request failed\r\n  \u{21b3} pi exiting...\r\nstack trace\x1b[201~")
+    let field = pi.keys.Field {}
+    while pi.keys.next(mut keys, false) is .Some(k) { let _ = field.edit(k) }
+    let lines = pi.bug.preview(field.text.trim(), false).lines()
+    assert lines[0] == "Description: Request failed" && lines[1].contains("\u{21b3} pi exiting...") && lines[2] == "stack trace"
+}
+
+test "removes URL credentials and secret query parameters" {
+    assert pi.bug.redact_url("https://user:pass@proxy.example.com:8080/") == "https://proxy.example.com:8080/"
+    assert pi.bug.redact_url("git:https://pat@github.com/org/repo") == "git:https://github.com/org/repo"
+    assert pi.bug.redact_url("https://api.example/v1?api-key=abc&model=x") == "https://api.example/v1?api-key=%3Credacted%3E&model=x"
+    assert pi.bug.redact_url("plain text: here") == "plain text: here"
+}
+
+test "redacts nested secret values without hiding token counts" {
+    let got = pi.bug.redact_json(r#"{"apiKey":"sk-123","headers":{"Authorization":"Bearer x","X-Trace":"1"},"compaction":{"reserveTokens":16384,"keepRecentTokens":20000},"baseUrl":"https://me:secret@example.com/"}"#)
+    assert got == r#"{"apiKey":"<redacted>","headers":{"Authorization":"<redacted>","X-Trace":"1"},"compaction":{"reserveTokens":16384,"keepRecentTokens":20000},"baseUrl":"https://example.com/"}"#
+}
+
+fn failed(error: str) -> bool { pi.bug.suggests(pi.message.Stop.Error, error) }
+
+test "does not suggest reports for retryable provider failures" {
+    for failure in ["500 Internal Server Error", "502 Bad Gateway", "503 Service Unavailable", "504 Gateway Timeout", "429 Too Many Requests", "Provider overloaded", "Network connection lost", "Request timed out"] {
+        assert !failed(failure)
+    }
+}
+
+test "does not suggest reports for cancellations" {
+    assert !failed("This operation was aborted") && !failed("Request cancelled")
+    assert !pi.bug.suggests(pi.message.Stop.Aborted, "")
+}
+
+test "suggests reports for unexpected errors" { assert failed("Unexpected internal state") }
+
+test "a bug report is a zip archive that unzip reads" {
+    provide { pi.World } {
+        let path = "/tmp/pi-zip-${pi.random_hex(8)}.zip"
+        let files: Vec<pi.bug.File> = [pi.bug.File { name: "report.json", kind: "application/json", data: "{\"a\":1}\n" }, pi.bug.File { name: "big.txt", kind: "text/plain", data: "line\n".repeat(1000) }]
+        std.sys.Fs.write_atomic(path, pi.bug.zip(files).view_of())?
+        let cmd = std.sys.command("/usr/bin/unzip")
+        cmd.args = ["-p", path.clone(), "report.json", "big.txt"]
+        let out = std.sys.run_bytes(cmd, 100000)?
+        assert out.status is .Code { code: 0 }
+        assert std.text.from_utf8_lossy(out.stdout) == "{\"a\":1}\n${"line\n".repeat(1000)}"
+        std.sys.Fs.remove_tree(path)?
+    }
+}
