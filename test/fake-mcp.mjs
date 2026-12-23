@@ -4,12 +4,17 @@
 // Steps answer in order and the last one repeats. A step may have: result, error, silent, exit, delay, before and
 // after (messages to push, "$id" stands for the request id), echo (answer with that request parameter as text),
 // and over HTTP: status, headers, body, sse (events as text or messages).
-import { appendFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 
 const script = JSON.parse(process.argv[2]);
 const used = new Map();
 const http = script.port !== undefined;
+// With `once`, the file marks that a first process ran: the next one skips the first step of server/discover and tools/call.
+if (script.once) {
+	if (existsSync(script.once)) for (const key of ["server/discover", "tools/call"]) if (script.on?.[key]) used.set(key, 1);
+	writeFileSync(script.once, "");
+}
 const defaults = {
 	initialize: script.modern
 		? [{ error: { code: -32022, message: "Unsupported protocol version: 2025-11-25" } }]

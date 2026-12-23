@@ -51,7 +51,13 @@ function cases() {
 				const line = src.slice(0, m.index + m[0].search(/\S/)).split("\n").length;
 				const rest = src.slice(m.index, m.index + 3000);
 				const title = (/(?:\(|,|\)\()\s*(["'`])((?:\\.|(?!\1).)+)\1\s*,/s.exec(rest)?.[2] ?? "(computed title)").replace(/\s+/g, " ").slice(0, 200);
-				out.set(`${id}:${line}`, { lane, title });
+				// The model is named in the case itself, or else once at the top of its describe block.
+				const after = src.slice(m.index + m[0].length);
+				const next = after.search(/^[ \t]*(?:it|test|describe)\b/m);
+				const own = src.slice(m.index, next < 0 ? undefined : m.index + m[0].length + next);
+				const block = src.slice(Math.max(0, src.slice(0, m.index).search(/^[ \t]*describe\b(?![\s\S]*^[ \t]*describe\b)/m)), m.index);
+				const provider = (/getModel\(\s*"([^"]+)"/.exec(own) ?? /getModel\(\s*"([^"]+)"/.exec(block))?.[1];
+				out.set(`${id}:${line}`, { lane, title, provider });
 			}
 		}
 	return out;
@@ -74,6 +80,9 @@ walk(join(root, "src"));
 let bad = 0;
 const say = (text) => { if (++bad <= 40) console.log("false  " + text); };
 const only = process.argv[3];
+// A case for one of these providers proves nothing until its wire API is written.
+const OWN_API = { "amazon-bedrock": "bedrock-converse-stream", mistral: "mistral-conversations", azure: "azure-openai-responses", "openai-codex": "openai-codex-responses", "google-vertex": "google-vertex" };
+const dispatch = readFileSync(join(root, "src/provider.blood"), "utf8");
 // A rewrite does not run upstream's JavaScript: only model scripts and user extensions get a VM.
 const VM_USERS = new Set(["js.blood", "js_tests.blood", "codemode.blood", "ext.blood", "prelude.blood"]);
 const foreign = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) foreign(p); else if (p.endsWith(".blood") && !VM_USERS.has(relative(join(root, "src"), p)) && /__defProp|js\.Vm\.new|\bvm\.eval\(/.test(readFileSync(p, "utf8"))) say(`${relative(root, p)} runs embedded JavaScript; write it in Blood`); } };
@@ -89,7 +98,7 @@ for (const lane of lanes) {
 		t[r.status] = (t[r.status] ?? 0) + 1;
 		if (only && only !== lane) continue;
 		if (!all.has(r.id)) say(`${r.id} is not an upstream case`);
-		else if (r.status === "ported") { if (!names.has(r.test)) say(`${r.id}: no Blood test is named "${r.test}"`); }
+		else if (r.status === "ported") { if (!names.has(r.test)) say(`${r.id}: no Blood test is named "${r.test}"`); const api = OWN_API[all.get(r.id).provider]; if (api && !dispatch.includes(api)) say(`${r.id} is for ${all.get(r.id).provider}, but src/provider.blood has no ${api}`); }
 		else if (r.status === "na") { if (!REASONS[r.note.split(":")[0]]) say(`${r.id}: "${r.note}" is not one of ${Object.keys(REASONS).join(", ")}`); }
 		else if (r.status !== "pending") say(`${r.id}: status "${r.status}"`);
 	}

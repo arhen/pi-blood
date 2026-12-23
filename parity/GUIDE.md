@@ -25,6 +25,20 @@ QuickJS exists for code that users and models write. The only places that may st
 Tests may run short scripts of their own through codemode or an extension when that is the feature under test.
 `ledger.mjs check` enforces this.
 
+## Provider priority (user decision)
+
+First: **OpenCode** (`opencode`, `opencode-go`), **GPT** (`openai` with an API key or ChatGPT sign-in, `openai-codex`),
+**Claude** (`anthropic` with an API key or Claude sign-in) and **Radius** (`radius`). Sign-in, model listing, streaming
+and errors of these four work end to end before anyone starts on another provider.
+
+Everything that belongs only to another provider waits: Bedrock, Mistral, Azure, Vertex, GitHub Copilot, Meta, xAI, Kimi,
+Google AI Ultra and OpenRouter sign-in. Leave their rows `pending` with the note `later: <provider>`. They are not `na`.
+What already works for them stays.
+
+Sign-in stays compact: `pi auth login` and `/login` without an argument list these four first; every other provider with
+an API key sits behind one "Other provider (API key)" entry. One module, `src/login.blood`, holds sign-in, storage and
+refresh for all of them, on the callback server and PKCE code that `src/oauth.blood` already has for MCP.
+
 ## Statuses
 
 - `ported`: a Blood test asserts the same behavior. Column 4 is its exact name. Several upstream cases may share one
