@@ -458,6 +458,11 @@ export default function (pi) {
 		s = await tui(at, "go\\r", "@0.5", "\\x1b", "@0.4");
 		assert.match(s, /partial[\s\S]*Operation aborted/);
 		assert.match(s, /--- alive/);
+		plays({ text: "first" }, { hang: true });
+		s = await tui(at, "ask\\r", "@0.5", "/tree\\r", "@0.3", "\\r", "@0.3", "\\x1b[B", "@0.1", "\\r", "@0.5", "\\x1b", "@0.5");
+		assert.match(said(seen.at(-1).body.messages[0]), /<conversation>/);
+		assert.match(s, /Cancelled/);
+		assert.doesNotMatch(s, /Went back/);
 		s = await tui(at, "\\x03", "\\x03", "@0.3");
 		assert.match(s, /--- exited 0/);
 	},

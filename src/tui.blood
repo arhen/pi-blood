@@ -51,6 +51,8 @@ struct Ui {
     began: u64 = 0,
     busy: bool = false,
     queued: Vec<str> = [],
+    /// A move in the session tree that is to run: the entry, whether to summarize, the editor text.
+    tree: Option<(str, bool, str)> = .None,
     /// Prompts to send once the run ends.
     follow: Vec<str> = [],
     facts: pi.footer.Facts,
@@ -796,7 +798,7 @@ fn Ui.hold_early(mut u: Ui) {
 }
 
 /// Work the agent does while the screen stays live.
-enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Start, Stop }
+enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Tree { target: str, summary: bool }, Start, Stop }
 
 fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Channel<str>) -> str needs { pi.World, std.tasks.Tasks } {
     match job {
@@ -804,6 +806,11 @@ fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Cha
         .Compact { focus } => pi.compact.run(mut a, "manual", focus, io),
         .Start => { a.started(); a.flush(io); "" }
         .Stop => { a.shutdown_event("quit"); a.flush(io); "" }
+        .Tree { target, summary } => {
+            let moved = pi.branch.navigate(mut a, target.clone(), summary, "", false, "", io)
+            a.flush(io)
+            if !moved.error.is_empty() { moved.error.clone() } else if moved.cancelled { "Cancelled" } else { "" }
+        }
         .Shortcut { key } => { a.shortcut(key, io); "" }
         .Shell { command, keep } => {
             let o = a.user_bash(command, !keep) ?? a.host.run_shell(command, 0, io.stop)
@@ -1414,12 +1421,9 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
         if line == "/tree" {
             let summary = !pi.settings.Settings.load(a.host.dir).value(["branchSummary", "skipPrompt"]).as_bool().unwrap_or(false)
                 && u.choose(mut p, "Summarize the branch you leave?", [row("No summary"), row("Summarize")]) == .Some(1)
-            let stop = std.tasks.CancelSource.new()
-            let quiet = pi.agent.Io.new(pi.agent.Out.None, stop)
-            let moved = pi.branch.navigate(mut a, a.session.entries[i].id.clone(), summary, "", false, "", quiet)
-            quiet.close()
-            std.tasks.CancelSource.close(move stop)
-            if moved.cancelled || !moved.error.is_empty() { u.note(if moved.error.is_empty() { "Cancelled" } else { moved.error.clone() }, "muted"); return true }
+            // The summary runs as a job, so that Esc stops it.
+            u.tree = .Some((a.session.entries[i].id.clone(), summary, text.clone()))
+            return true
         }
         else {
             if !a.allowed("session_before_fork", ",\"entryId\":${pi.tool.quoted(a.session.entries[i].id)},\"position\":\"before\"") { u.note("Cancelled by an extension", "muted"); return true }
@@ -1429,7 +1433,7 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
             a.switched("fork")
         }
         u.went_back(a, text)
-        u.note(if line == "/tree" { "Went back" } else { "Forked to new session" }, "muted")
+        u.note("Forked to new session", "muted")
         return true
     }
     false
@@ -1613,10 +1617,12 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
             let k = u.choose(mut p, "Sign out of", plain_rows(names)) ?? continue
             line = "/logout ${names[k]}"
         }
-        if line.is_empty() || u.menu_command(mut a, mut p, line) { continue }
+        if line.is_empty() || (u.menu_command(mut a, mut p, line) && u.tree.is_none()) { continue }
         let job = Job.Command { line: line.clone() }
         let status = "Working"
-        if line.starts_with("!") {
+        let back = std.mem.replace(mut u.tree, .None)
+        if back is .Some((target, summary, _)) { job = Job.Tree { target: target.clone(), summary }; status = "Summarizing the branch" }
+        else if line.starts_with("!") {
             let quiet = line.starts_with("!!")
             let command = line[if quiet { 2 } else { 1 }..].trim()
             u.add(Item.Line { text: "${u.paint("bashMode", "$$")} ${pi.ansi.clean(command)}" })
@@ -1631,6 +1637,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         let (after, answer, left) = during(mut a, move u, job, status)
         u = move after
         if !answer.is_empty() { if job is .Shell { .. } { u.add(Item.Shell { text: answer.clone() }) } else { u.note(answer, "muted") } }
+        else if back is .Some((_, _, text)) { u.went_back(a, text); u.note("Went back", "muted") }
         if job is .Command { .. } { u.account(a) }
         if line.starts_with("/login radius ") && answer.starts_with("Signed in") && u.offer_radius_mcp(mut p, a.models.dir) {
             let (reloaded, said, _) = during(mut a, move u, Job.Command { line: "/reload" }, "Reloading")
