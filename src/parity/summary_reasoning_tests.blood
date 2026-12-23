@@ -1,0 +1,133 @@
+/// `coding-agent/test/compaction-summary-reasoning.test.ts`: the requests a compaction by hand makes.
+namespace pi.parity.summary_reasoning
+
+const SMALL: str = "{\"compaction\":{\"keepRecentTokens\":1},\"retry\":{\"enabled\":false}}";
+
+fn say(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: t.clone(), input: 10, output: 10 }) }
+
+fn tool_call() -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("tool-call-1", "read", "{\"path\":\"README.md\"}")] }) }
+
+fn cut_off() -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "partial", stop: "max_tokens" }) }
+
+fn u(id: str, parent: str, t: str) -> str { pi.parity.session_kit.user(id, parent, t) }
+
+fn a(id: str, parent: str, t: str) -> str { pi.parity.session_kit.answer(id, parent, t) }
+
+/// One turn that the cut splits, with nothing before it.
+fn one_turn() -> str { pi.parity.session_kit.file([u("u1", "", "Summarize this."), a("a1", "u1", "first part"), a("a2", "a1", "last part")]) }
+
+/// A turn of history before the split one.
+fn two_turns() -> str {
+    pi.parity.session_kit.file([u("u0", "", "Earlier request."), a("a0", "u0", "done"), u("u1", "a0", "Summarize this."), a("a1", "u1", "first part"), a("a2", "a1", "last part")])
+}
+
+/// A compaction kept the start of a turn that has since grown.
+fn compacted_before() -> str {
+    pi.parity.session_kit.file([
+        u("u1", "", "old"), a("a1", "u1", "old"), u("u2", "a1", "Summarize this."),
+        pi.parity.session_kit.compaction("c1", "u2", "previous checkpoint", "u2"), a("a2", "c1", "first part"), a("a3", "a2", "last part"),
+    ])
+}
+
+fn history_only() -> str { pi.parity.session_kit.file([u("u1", "", "Summarize this."), a("a1", "u1", "done"), u("u2", "a1", "next")]) }
+
+fn run(session: str, turns: Vec<pi.parity.ai_mock.Turn>, flags: str, thinking: str, focus: str) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play { session: session.clone(), turns: turns.clone(), prompts: [], compact: true, settings: SMALL, model_flags: flags.clone(), thinking: thinking.clone(), focus: focus.clone(), max_output: 8192 })?
+}
+
+fn entry(r: pi.parity.loop_kit.Ran) -> std.json.Value { std.json.Value.parse(r.entries[r.entries.len() - 1]) ?? std.json.Value.Null }
+
+test "uses the provided thinking level for reasoning-capable models" {
+    provide { pi.World } {
+        let r = run(history_only(), [say("## Goal\nTest summary")], "ri", "medium", "")?
+        assert r.requests.len() == 1 && r.requests[0].contains("\"thinking\":{\"type\":\"")
+        assert !r.requests[0].contains("\"type\":\"disabled\"")
+        assert pi.tool.text_at(entry(r), "summary") == "## Goal\nTest summary"
+        let used = pi.message.Usage.read(entry(r).get_view("usage") ?? std.json.Value.Null)
+        assert used.input == 10 && used.output == 10
+    }
+}
+
+test "preserves the string result from generateSummary" {
+    provide { pi.World } {
+        let r = run(history_only(), [say("## Goal\nTest summary")], "i", "medium", "")?
+        assert r.problem == "" && pi.tool.text_at(entry(r), "summary") == "## Goal\nTest summary"
+    }
+}
+
+test "preserves the previous summary without an empty history request for a split turn" {
+    provide { pi.World } {
+        let r = run(compacted_before(), [say("turn so far")], "i", "off", "")?
+        assert r.requests.len() == 1
+        assert pi.tool.text_at(entry(r), "summary").contains("previous checkpoint")
+        assert r.requests[0].contains("# Conversation\\n[User]: Summarize this.")
+        assert r.requests[0].contains("# Instructions\\nThe messages above are earlier context from an ongoing conversation.")
+    }
+}
+
+test "applies custom instructions to the turn prefix summary of a split turn" {
+    provide { pi.World } {
+        let r = run(compacted_before(), [say("turn so far")], "i", "off", "keep migration decisions")?
+        assert r.requests.len() == 1 && r.requests[0].contains("Additional focus: keep migration decisions")
+    }
+}
+
+test "rejects tool calls from conversation summaries" {
+    provide { pi.World } {
+        let r = run(history_only(), [tool_call()], "i", "off", "")?
+        assert r.problem == "Summarization attempted to call a tool"
+    }
+}
+
+test "rejects tool calls from split-turn summaries" {
+    provide { pi.World } {
+        let r = run(one_turn(), [tool_call()], "i", "off", "")?
+        assert r.problem == "Turn prefix summarization attempted to call a tool"
+    }
+}
+
+test "rejects a length-limited history summary" {
+    provide { pi.World } {
+        let r = run(history_only(), [cut_off()], "i", "off", "")?
+        assert r.problem.contains("generation hit the token cap")
+        assert pi.tool.text_at(entry(r), "type") == "message"
+    }
+}
+
+test "rejects a length-limited split-turn summary" {
+    provide { pi.World } {
+        let r = run(one_turn(), [cut_off()], "i", "off", "")?
+        assert r.problem.contains("generation hit the token cap")
+    }
+}
+
+test "does not set reasoning when thinking is off" {
+    provide { pi.World } {
+        let r = run(history_only(), [say("summary")], "ri", "off", "")?
+        assert r.requests.len() == 1 && !r.requests[0].contains("budget_tokens") && !r.requests[0].contains("\"effort\"")
+    }
+}
+
+test "does not set reasoning for non-reasoning models" {
+    provide { pi.World } {
+        let r = run(history_only(), [say("summary")], "i", "medium", "")?
+        assert r.requests.len() == 1 && !r.requests[0].contains("\"thinking\"")
+    }
+}
+
+test "does not set Anthropic refusal fallback for models without allowed fallback targets" {
+    provide { pi.World } {
+        let r = run(history_only(), [say("summary")], "ri", "off", "")?
+        assert r.requests.len() == 1 && !r.requests[0].contains("fallback")
+    }
+}
+
+test "combines usage from split-turn summaries" {
+    provide { pi.World } {
+        let r = run(two_turns(), [say("history"), say("turn")], "i", "off", "")?
+        assert r.requests.len() == 2
+        assert pi.tool.text_at(entry(r), "summary") == "history\n\n---\n\n**Turn Context (split turn):**\n\nturn"
+        let used = entry(r).get_view("usage") ?? std.json.Value.Null
+        assert pi.tool.count_at(used, "input", 0) == 20 && pi.tool.count_at(used, "output", 0) == 20 && pi.tool.count_at(used, "totalTokens", 0) == 40
+    }
+}
