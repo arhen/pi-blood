@@ -5,6 +5,12 @@ namespace pi.screen
 pub struct Inline {
     on: bool = false,
     previous: Vec<str> = [],
+    /// What `previous` was made from, and how many of its rows were above the screen. Those rows
+    /// depend only on their line, so an unchanged one is not made ready again.
+    raw: Vec<str> = [],
+    pure: u64 = 0,
+    /// Rows made ready so far.
+    prepared: u64 = 0,
     cols: i64 = 0,
     rows: i64 = 0,
     /// The last row of the content and the row the terminal's cursor is on.
@@ -40,6 +46,8 @@ pub fn Screen.stop_inline(mut s: Screen, keep: bool = false) {
 /// Forgets what is on the terminal: the next frame clears it and writes everything.
 pub fn Screen.reset_inline(mut s: Screen) {
     s.inline.previous.clear()
+    s.inline.raw.clear()
+    s.inline.pure = 0
     s.inline.cols = -1
     s.inline.rows = -1
     s.inline.cursor_row = 0
@@ -52,26 +60,48 @@ fn Screen.move_rows(mut s: Screen, diff: i64) {
     if diff > 0 { s.write("\x1b[${diff}B") } else if diff < 0 { s.write("\x1b[${0 - diff}A") }
 }
 
-struct Drawn { lines: Vec<str>, cursor: Option<(i64, u64)> }
+struct Drawn { lines: Vec<str>, raw: Vec<str>, pure: u64, cursor: Option<(i64, u64)> }
+
+/// The cursor mark gone, tabs and marks as a terminal takes them, no wider than the screen.
+fn Screen.ready(mut s: Screen, line: str, width: u64) -> str {
+    s.inline.prepared += 1
+    if pi.term_image.is_image_line(line) { return line.clone() }
+    let bare = if line.contains(CURSOR) { line.replace(CURSOR, "") } else { line.clone() }
+    let out = pi.ansi.normalize_output(bare)
+    // A line wider than the terminal would wrap and put every row below it out of place.
+    if pi.ansi.width(out) <= width { out } else { pi.ansi.slice(out, 0, width, true) }
+}
 
 fn Screen.prepare(mut s: Screen, width: u64, height: u64) -> Drawn {
     let raw = s.render(s.document, width)
+    let pure = if raw.len() > height { raw.len() - height } else { 0 }
+    let reuse = std.num.min<u64>(s.inline.pure, pure)
     let lines: Vec<str> = []
-    for l in raw { lines.push(without_marks(resolve_cursor(l, s.inline.hardware_cursor))) }
-    s.composite(mut lines)
+    for i in 0..raw.len() {
+        if i < reuse && raw[i] == s.inline.raw[i] { lines.push(s.inline.previous[i].clone()); continue }
+        let line = without_marks(resolve_cursor(raw[i], s.inline.hardware_cursor))
+        lines.push(if i < pure { s.ready(line, width) } else { line })
+    }
+    if s.overlays.len() > 0 {
+        let before: Vec<(u64, str)> = []
+        for i in pure - std.num.min<u64>(pure, s.tallest + 1)..pure { if pi.term_image.is_image_line(lines[i]) { before.push((i, lines[i].clone())) } }
+        s.composite(mut lines)
+        // An image an overlay hid must be made ready again once the overlay goes.
+        for (i, line) in before { if lines[i] != line { pure = i; break } }
+    }
     let cursor: Option<(i64, u64)> = Option.None
     for k in 0..std.num.min<u64>(lines.len(), height) {
         let row = lines.len() - 1 - k
         if at_of(lines[row], CURSOR) is .Some(at) { cursor = .Some((count(row), pi.ansi.width(lines[row][0..at].clone()))); break }
     }
-    for i in 0..lines.len() {
-        if pi.term_image.is_image_line(lines[i]) { continue }
-        let bare = if lines[i].contains(CURSOR) { lines[i].replace(CURSOR, "") } else { lines[i].clone() }
-        let ready = pi.ansi.normalize_output(bare)
-        // A line wider than the terminal would wrap and put every row below it out of place.
-        lines[i] = if pi.ansi.width(ready) <= width { ready } else { pi.ansi.slice(ready, 0, width, true) }
-    }
-    Drawn { lines: move lines, cursor }
+    for i in pure..lines.len() { lines[i] = s.ready(lines[i], width) }
+    Drawn { lines: move lines, raw: move raw, pure, cursor }
+}
+
+fn Screen.commit(mut s: Screen, mut d: Drawn) {
+    s.inline.previous = std.mem.take(mut d.lines)
+    s.inline.raw = std.mem.take(mut d.raw)
+    s.inline.pure = d.pure
 }
 
 fn closed(line: str) -> str { if pi.term_image.is_image_line(line) { line.clone() } else { "$line${pi.ansi.SEGMENT_RESET}" } }
@@ -138,7 +168,7 @@ fn Screen.full_render(mut s: Screen, mut d: Drawn, width: i64, height: i64, clea
     s.inline.most = if clear { n } else { std.num.max<i64>(s.inline.most, n) }
     s.inline.top = std.num.max<i64>(0, std.num.max<i64>(height, n) - height)
     s.place_cursor(d.cursor, n)
-    s.inline.previous = std.mem.take(mut d.lines)
+    s.commit(mut d)
     s.inline.cols = width
     s.inline.rows = height
 }
@@ -192,7 +222,7 @@ fn Screen.render_inline(mut s: Screen) {
 
     if first == -1 {
         s.place_cursor(d.cursor, n)
-        s.inline.previous = std.mem.take(mut d.lines)
+        s.commit(mut d)
         s.inline.top = prev_top
         s.inline.rows = height
         return
@@ -216,7 +246,7 @@ fn Screen.render_inline(mut s: Screen) {
             s.inline.hardware_row = target
         }
         s.place_cursor(d.cursor, n)
-        s.inline.previous = std.mem.take(mut d.lines)
+        s.commit(mut d)
         s.inline.cols = width
         s.inline.rows = height
         s.inline.top = prev_top
@@ -272,7 +302,7 @@ fn Screen.render_inline(mut s: Screen) {
     s.inline.most = std.num.max<i64>(s.inline.most, n)
     s.inline.top = std.num.max<i64>(prev_top, at - height + 1)
     s.place_cursor(d.cursor, n)
-    s.inline.previous = std.mem.take(mut d.lines)
+    s.commit(mut d)
     s.inline.cols = width
     s.inline.rows = height
 }
