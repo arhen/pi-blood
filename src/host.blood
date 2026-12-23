@@ -135,8 +135,17 @@ pub fn Host.connect(mut h: Host, direct_only: bool) needs { pi.World, std.tasks.
     }
 }
 
+/// Forgets a connection that is gone, so the next use opens it again.
+fn Host.dropped(mut h: Host, i: u64, e: pi.mcp.Failure) needs { pi.World, std.tasks.Tasks } {
+    if !e.lost { return }
+    h.servers[i].stop()
+    h.servers[i].state = pi.mcp.State.Idle
+    h.servers[i].error = e.text.clone()
+}
+
 pub fn Host.connect_all(mut h: Host) needs { pi.World, std.tasks.Tasks } {
     h.connect(false)
+    for i in 0..h.servers.len_linear() { h.servers[i].poll() }
     for i in 0..h.servers.len_linear() { if h.servers[i].stale { h.list_tools(i) } }
 }
 
@@ -151,7 +160,10 @@ fn Host.list_tools(mut h: Host, i: u64) needs { pi.World, std.tasks.Tasks } {
     h.defs.retain({ d => d.server != name })
     let listed = try h.servers[i].tools(h.defs)
     match listed {
-        .Ok(found) => for d in move found { h.offer(move d) },
+        .Ok(found) => {
+            for note in h.servers[i].excluded { h.notes.push(note.clone()) }
+            for d in move found { h.offer(move d) }
+        }
         .Err(e) => h.fault(i, e),
     }
 }
@@ -246,10 +258,12 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
             .Builtin => jobs.push(pi.builtin.Job { at: i, name: d.name.clone(), args, cwd: h.cwd.clone(), home: h.home.clone(), limit_ns }),
             .Mcp => {
                 let .Some(k) = h.server(d.server) else { continue }
-                let sent = try h.servers[k].send("tools/call", "{\"name\":${pi.tool.quoted(d.remote)},\"arguments\":$args}")
+                // A connection that dropped is opened again on the next call.
+                if h.servers[k].state == pi.mcp.State.Idle { h.connect(false) }
+                let sent = try h.servers[k].send("tools/call", pi.mcp.call_params(d.remote, args))
                 match sent {
                     .Ok(id) => waits.push((i, k, id)),
-                    .Err(e) => out[i] = pi.tool.bad("MCP server ${d.server}: ${e.text}"),
+                    .Err(e) => { out[i] = pi.tool.bad("MCP server ${d.server}: ${e.text}"); h.dropped(k, e) },
                 }
             }
             .Meta | .Extension => late.push((i, d.clone(), args)),
@@ -259,10 +273,10 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
     for i in 0..jobs.len() { out[jobs[i].at] = done[i].clone() }
     for (i, k, id) in waits {
         let server = h.servers[k].config.name.clone()
-        let reply = try h.servers[k].wait(id)
-        out[i] = match reply {
-            .Ok(r) => pi.mcp.outcome(server, calls[i].name, r),
-            .Err(e) => pi.tool.bad("MCP server $server: ${e.text}"),
+        let reply = try { pi.mcp.call_result(h.servers[k].wait_unless(id, h.stop)?)? }
+        match reply {
+            .Ok(r) => out[i] = pi.mcp.outcome(server, calls[i].name, r),
+            .Err(e) => { out[i] = pi.tool.bad("MCP server $server: ${e.text}"); h.dropped(k, e) },
         }
     }
     for (i, _, _) in waits { out[i].ms = (std.sys.Clock.now() - began) / 1000000 }
@@ -291,14 +305,8 @@ fn Host.meta(mut h: Host, name: str, args: str) -> pi.tool.Outcome needs { pi.Wo
     let server = pi.tool.text_at(v, "server")
     if name == "read_mcp_resource" {
         let .Some(k) = h.server(server) else { return pi.tool.bad("No MCP server is named $server") }
-        let r = try { h.servers[k].ask("resources/read", "{\"uri\":${pi.tool.raw_at(v, "uri")}}")? } catch { e => return pi.tool.bad("MCP server $server: ${e.text}") }
-        let parts: Vec<str> = []
-        let o = pi.tool.Outcome { text: "" }
-        if r.get_view("contents") is .Some(list) {
-            for i in 0..list.len() { if list.at_view(i) is .Some(x) { pi.mcp.resource(x, mut parts, mut o) } }
-        }
-        o.text = pi.truncate.middle(std.text.join(parts, "\n"), 20000)
-        return o
+        let r = try { h.servers[k].read(pi.tool.text_at(v, "uri"))? } catch { e => return pi.tool.bad("MCP server $server: ${e.text}") }
+        return pi.mcp.contents_outcome(server, r)
     }
     let (method, key) = if name == "list_mcp_resources" { ("resources/list", "resources") } else { ("resources/templates/list", "resourceTemplates") }
     let text = ""
