@@ -1,0 +1,147 @@
+namespace pi.parity.git_update
+
+// `coding-agent/test/git-update.test.ts`: updating real checkouts of a repository on disk.
+
+const SOURCE: str = "git:github.com/test/extension";
+
+/// `(remote, installed)` directories. The remote has `files` committed, and is cloned where the source installs.
+fn setup(t: str, files: Vec<(str, str)>) -> (str, str) needs { pi.World, std.tasks.Tasks } {
+    let remote = "$t/remote"
+    pi.parity.pkg.mkdir(remote)
+    let _ = pi.parity.pkg.git(remote, ["init", "-q"])
+    for (name, text) in files { let _ = pi.parity.pkg.commit(remote, name, text) }
+    let installed = "$t/agent/git/github.com/test/extension"
+    pi.parity.pkg.mkdir("$t/agent/git/github.com/test")
+    let _ = pi.parity.pkg.git(t, ["clone", "-q", remote.clone(), installed.clone()])
+    (remote, installed)
+}
+
+/// A manager listing `source`, whose `git` and `npm` record their calls; `clean` fails while `$t/no-clean` exists.
+fn manager(t: str, source: str) -> pi.pkg.Manager needs { pi.World, std.tasks.Tasks } {
+    pi.parity.pkg.fake(t, "git", "if [ \"$$1\" = clean ] && [ -e '$t/no-clean' ]; then echo 'git clean -fdx failed with code 1' >&2; exit 1; fi\nexec /usr/bin/git \"$$@\"")
+    pi.parity.pkg.fake(t, "npm", "")
+    let m = pi.parity.pkg.at(t)
+    pi.parity.pkg.fakes(t, mut m)
+    pi.parity.pkg.settings(mut m, "user", "{\"packages\":[\"$source\"]}")
+    m
+}
+
+fn text(path: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.read_text(path) ?? "" }
+
+fn head(dir: str) -> str needs { pi.World, std.tasks.Tasks } { pi.parity.pkg.git(dir, ["rev-parse", "HEAD"]) }
+
+fn ran(t: str, command: str) -> bool needs { pi.World, std.tasks.Tasks } { pi.parity.pkg.calls(t).contains(command) }
+
+fn results(m: pi.pkg.Manager) -> str {
+    let out: Vec<str> = []
+    for e in m.events { if e.kind == "result" { out.push(e.message.clone()) } }
+    std.text.join(out, "\n")
+}
+
+test "should skip reset, clean, and install when already up to date" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let _ = setup(t, [("package.json", r#"{"name":"test-extension","version":"1.0.0"}"#), ("extension.ts", "// v1")])
+        let m = manager(t, SOURCE)
+        assert m.update("") == "" && results(m) == ""
+        assert ran(t, "git fetch --prune --no-tags origin +refs/heads/main:refs/remotes/origin/main")
+        for command in ["git fetch --prune origin\n", "git reset --hard", "git clean -fdx", "npm install"] { assert !ran(t, command) }
+    }
+}
+
+test "should update to latest commit when remote has new commits" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (remote, installed) = setup(t, [("extension.ts", "// v1")])
+        assert text("$installed/extension.ts") == "// v1"
+        let before = head(installed)
+        let next = pi.parity.pkg.commit(remote, "extension.ts", "// v2")
+        let m = manager(t, SOURCE)
+        assert m.update("") == ""
+        assert results(m) == "$SOURCE ${before[0..7]} -> ${next[0..7]}"
+        assert head(installed) == next && text("$installed/extension.ts") == "// v2"
+    }
+}
+
+test "should install dependencies and retry the clean later when git clean fails" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (remote, installed) = setup(t, [("extension.ts", "// v1")])
+        let next = pi.parity.pkg.commit(remote, "package.json", r#"{"name":"test-extension","version":"1.0.0"}"#)
+        pi.parity.pkg.write("$t/no-clean", "")
+        let m = manager(t, SOURCE)
+        let marker = "$t/agent/git/github.com/test/.extension.pi-update-incomplete"
+        assert m.update("") == ""
+        assert head(installed) == next && ran(t, "git clean -fdx") && ran(t, "npm install")
+        let warned = false
+        for e in m.events { if e.kind == "progress" && e.message.contains("Could not remove all untracked files") { warned = true } }
+        assert warned && (std.sys.Fs.exists(marker) ?? false)
+
+        let _ = try std.sys.Fs.remove_tree("$t/no-clean")
+        let _ = try std.sys.Fs.remove_tree("$t/log")
+        assert m.update("") == ""
+        assert ran(t, "git clean -fdx") && !(std.sys.Fs.exists(marker) ?? true)
+    }
+}
+
+test "should handle complete history rewrite" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (remote, installed) = setup(t, [("extension.ts", "// v1")])
+        let _ = pi.parity.pkg.commit(remote, "extension.ts", "// v2")
+        let _ = pi.parity.pkg.commit(remote, "extension.ts", "// v3")
+        let m = manager(t, SOURCE)
+        assert m.update("") == "" && text("$installed/extension.ts") == "// v3"
+        let _ = pi.parity.pkg.git(remote, ["reset", "-q", "--hard", "HEAD~2"])
+        let _ = pi.parity.pkg.commit(remote, "extension.ts", "// rewrite-a")
+        let last = pi.parity.pkg.commit(remote, "extension.ts", "// rewrite-b")
+        assert m.update("") == ""
+        assert head(installed) == last && text("$installed/extension.ts") == "// rewrite-b"
+    }
+}
+
+test "should checkout the configured pinned git ref during full and targeted updates" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let remote = "$t/remote"
+        pi.parity.pkg.mkdir(remote)
+        let _ = pi.parity.pkg.git(remote, ["init", "-q"])
+        let v1 = pi.parity.pkg.commit(remote, "extension.ts", "// v1")
+        let _ = pi.parity.pkg.git(remote, ["tag", "v1"])
+        let v2 = pi.parity.pkg.commit(remote, "extension.ts", "// v2")
+        let _ = pi.parity.pkg.git(remote, ["tag", "v2"])
+        let installed = "$t/agent/git/github.com/test/extension"
+        pi.parity.pkg.mkdir("$t/agent/git/github.com/test")
+        let _ = pi.parity.pkg.git(t, ["clone", "-q", remote.clone(), installed.clone()])
+        let _ = pi.parity.pkg.git(installed, ["checkout", "-q", "v1"])
+        assert head(installed) == v1
+        let pinned = "$SOURCE@v2"
+        let m = manager(t, pinned)
+        assert m.update("") == ""
+        assert head(installed) == v2 && text("$installed/extension.ts") == "// v2"
+        let _ = pi.parity.pkg.git(installed, ["checkout", "-q", "v1"])
+        assert m.update(pinned) == ""
+        assert head(installed) == v2 && text("$installed/extension.ts") == "// v2"
+    }
+}
+
+test "should refresh cached temporary git sources when resolving" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        pi.parity.pkg.fake(t, "git", "case \"$$*\" in\n  'rev-parse HEAD') echo local-head ;;\n  'rev-parse --abbrev-ref @{upstream}') echo origin/main ;;\n  rev-parse*) echo remote-head ;;\n  reset*) printf '// fresh' > pi-extensions/session-breakdown.ts ;;\nesac")
+        let m = pi.parity.pkg.at(t)
+        pi.parity.pkg.fakes(t, mut m)
+        let cached = m.install_path(pi.pkg.parse_source(SOURCE), "temporary")
+        pi.parity.pkg.write("$cached/package.json", r#"{"pi":{"extensions":["./pi-extensions"]}}"#)
+        pi.parity.pkg.write("$cached/pi-extensions/session-breakdown.ts", "// stale")
+        let _ = m.resolve_sources([SOURCE], "temporary")
+        assert ran(t, "git fetch --prune --no-tags origin +refs/heads/main:refs/remotes/origin/main")
+        assert text("$cached/pi-extensions/session-breakdown.ts") == "// fresh"
+    }
+}

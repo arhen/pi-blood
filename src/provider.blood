@@ -218,6 +218,15 @@ fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> ne
     } catch { _ => Option.None }
 }
 
+/// Whether configured headers sign the request without a key.
+fn has_auth(list: Vec<(str, str)>) -> bool {
+    list.any({ h =>
+        let name = std.text.lower(h.0)
+        let value = h.1.trim()
+        (name == "authorization" || name == "x-api-key" || name == "cf-aig-authorization" || name == "x-goog-api-key") && !value.is_empty() && value != "Bearer"
+    })
+}
+
 fn vertex_url(m: pi.model.Model, key: str) -> str needs { std.sys.Env } {
     match pi.vertex.url(m, if key.starts_with("Bearer ") { "" } else { key }, pi.vertex.env_setup()) {
         .Ok(url) => url.clone()
@@ -273,6 +282,12 @@ fn after(earlier: pi.message.Reply, later: pi.message.Reply) -> pi.message.Reply
 /// Streams one reply. `on_event` gets each `assistantMessageEvent` with the usage so far. Returns the
 /// reply and whether trying again may help.
 pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    let (reply, retryable) = answer(m, q, key, io)
+    reply.duration_ms = .Some(pi.now_ms() - reply.at_ms)
+    (reply, retryable)
+}
+
+fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
     let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() } }
     if "pi-image pi-decision typesafe-system-one openai-decisions".split(" ").contains(m.api) { f.refuse("${m.provider}/${m.id} is not a chat model"); return (f.r.clone(), false) }
     let chat = m.api == "openai-completions"
@@ -282,6 +297,16 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     f.inputs = pi.grammar.properties(m, q.tools)
     let unfit = pi.grammar.problem(m, q.tools, q.messages)
     if !unfit.is_empty() { f.refuse(unfit); return (f.r.clone(), false) }
+    // A plain-http server is a local one, which needs no key.
+    if key.is_empty() && m.api != "pi-messages" && m.api != "google-vertex" && !m.base.starts_with("http://") && !has_auth(headers(m, q, key, pi.model.headers_of(m, key))) {
+        f.refuse("No API key for provider: ${m.provider}")
+        return (f.r.clone(), false)
+    }
+    // Azure's Responses API goes out as Chat Completions until that provider is ported.
+    if !"anthropic-messages openai-completions openai-responses openai-codex-responses google-generative-ai google-vertex pi-messages azure-openai-responses".split(" ").contains(m.api) {
+        f.refuse("Provider ${m.provider} has no API implementation for \"${m.api}\"")
+        return (f.r.clone(), false)
+    }
     if responses {
         let sent = q.clone()
         sent.signed_in = pi.responses.signed_in(m, key)
@@ -305,6 +330,15 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     }
     if m.api == "pi-messages" && key.is_empty() { f.refuse("No API key provided for provider \"${m.provider}\""); return (f.r.clone(), false) }
     let auth = key.clone()
+    if key == pi.federation.MARKER {
+        auth = ""
+        if !has_auth(headers(m, q, "", pi.model.headers_of(m, ""))) {
+            match pi.federation.token(base_of(m)) {
+                .Ok(token) => auth = "${pi.federation.TOKEN}$token"
+                .Err(why) => { f.refuse(why.clone()); return (f.r.clone(), false) }
+            }
+        }
+    }
     if m.api == "google-vertex" {
         if pi.vertex.url(m, key, pi.vertex.env_setup()) is .Err(why) { f.refuse(why.clone()); return (f.r.clone(), false) }
         if pi.vertex.api_key(key).is_empty() {
@@ -393,6 +427,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     if m.api == "anthropic-messages" && f.r.error.contains("(schema_enforcement_failed)") && pi.anthropic.preferred_strict(m, q) {
         f.r.diagnostics.push(pi.anthropic.fallback("schema_enforcement_failed", ""))
     }
+    if key == pi.federation.MARKER { if refused is .Some(why) { if why.status == 401 { pi.federation.forget() } } }
     if refused is .Some(why) && !io.stop.is_cancelled() {
         let policy = pi.provider_retry.Policy { max_retries: q.max_retries, max_delay_ms: q.max_retry_delay_ms, base_ms: if codex { 1000 } else { 500 } }
         match pi.provider_retry.next(policy, why, q.retried, token) {

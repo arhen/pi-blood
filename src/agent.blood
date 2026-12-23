@@ -90,6 +90,10 @@ pub linear struct Agent {
     thinking: str,
     res: pi.context.Resources,
     wanted: pi.context.Wanted,
+    /// `wanted` with what packages and settings resolve to.
+    composed: pi.context.Wanted = pi.context.Wanted {},
+    /// Theme files, first one of a name wins.
+    themes: Vec<str> = [],
     session: pi.session.Session,
     messages: Vec<pi.message.Message>,
     /// The directory of this project's sessions, and the one that holds all projects'.
@@ -178,8 +182,24 @@ pub fn Agent.replay(mut a: Agent) {
     a.ids = c.ids.clone()
     a.usage = c.usage
     a.name = c.name.clone()
+    a.host.restore(c.loaded)
     a.host.store.clear()
     for s in c.store { a.host.recall(std.json.Value.parse(s) ?? continue) }
+}
+
+/// Resolves packages, settings and directories, then (re)loads the tools, servers and extensions. What
+/// the context should read is kept in `composed`.
+fn Agent.load_resources(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let packages = pi.pkg.Manager.new(a.host.cwd, a.host.dir, a.host.home, a.host.trusted)
+    packages.offline = packages.offline || a.wanted.offline
+    packages.builtins = ["mcp"]
+    let found = packages.load(a.wanted.flags)
+    a.host.extension_files = .Some(found.extensions.clone())
+    a.host.reload(a.mcp && found.extensions.contains("builtin:mcp"), a.extensions || a.wanted.flags.extensions.len() > 0)
+    for w in found.warnings { a.host.notes.push("${w.path}: ${w.text}") }
+    if !found.broken.is_empty() { a.host.notes.push(found.broken.clone()) }
+    a.composed = found.wanted(a.wanted)
+    a.themes = found.themes.clone()
 }
 
 /// Reads everything a user can change on disk again: extensions, MCP servers, skills, templates, project
@@ -188,9 +208,9 @@ pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     pi.docs.install(a.host.dir)
     a.shutdown_event("reload")
     pi.configure(mut a)
-    a.host.reload(a.mcp, a.extensions)
+    a.load_resources()
     a.trust()
-    a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, a.wanted)
+    a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, a.composed)
     for d in a.res.diagnostics { a.host.notes.push("Warning: ${d.path}: ${d.message}") }
     let key = a.models.override_key.clone()
     a.models = pi.model.Registry.load(a.host.dir)
@@ -243,6 +263,8 @@ pub fn Agent.record_bash(mut a: Agent, command: str, o: pi.tool.Outcome, exclude
 pub fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
     for w in a.host.writes { let _ = a.session.add_custom("codemode-store", w) }
     a.host.writes.clear()
+    for name in a.host.loads { let _ = a.session.add_custom("tool-load", pi.tool.quoted(name)) }
+    a.host.loads.clear()
     for (provider, model, usage, numbers) in a.host.spent {
         let _ = a.session.add_usage("codemode", provider, model, usage, "")
         a.usage.add(numbers)
@@ -318,7 +340,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
     if !a.session.path.is_empty() { a.host.session_env.push(("PI_SESSION_FILE", a.session.path.clone())) }
     for c in calls {
         let head = std.bytes.Bytes.new()
-        head.push_str("{\"type\":\"tool_execution_start\"")
+        head.push_str("{\"type\":\"tool_execution_start\",\"startedAt\":${pi.now_ms()}")
         pi.message.put_field(mut head, "toolCallId", c.id)
         pi.message.put_field(mut head, "toolName", c.name)
         head.push_str(",\"args\":")
@@ -359,6 +381,12 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         if i > 0 { turn.push_byte(',') }
         m.put(mut turn)
         a.push(move m)
+        // What a tool spent on other models counts for the session.
+        if o.usage.total() > 0 || o.usage.cost() > 0 {
+            let spent = std.bytes.Bytes.new()
+            o.usage.put(mut spent)
+            let _ = a.session.add_usage("tool", "", "", spent.to_str() ?? "{}", c.name)
+        }
     }
     stop
 }
@@ -366,6 +394,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
 /// Runs one prompt until the model is done, and any prompts that arrive in `steer` meanwhile. A failed
 /// request is sent again, and a context that no longer fits is compacted.
 pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    a.host.session = a.session.id.clone()
     std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, move io.stop.share()))
     let from = a.messages.len()
     let text = a.res.expand(prompt)

@@ -1,0 +1,427 @@
+namespace pi.parity.package_commands
+
+// `coding-agent/test/package-command-paths.test.ts`: the `pi install`, `remove`, `update`, `list` and `config`
+// commands.
+
+struct Env { t: str, version_url: str = "", self_update: str = "", offline: bool = false }
+
+fn setup() -> Env needs { pi.World, std.tasks.Tasks } {
+    let t = pi.parity.pkg.temp()
+    for d in ["project", "local-package", "bin"] { pi.parity.pkg.mkdir("$t/$d") }
+    Env { t }
+}
+
+fn project(e: Env) -> str { "${e.t}/project" }
+
+fn run(e: Env, argv: Vec<str>) -> pi.pkg_cli.Ran needs { pi.World, std.tasks.Tasks } {
+    let path = "PATH=${e.t}/bin:${std.sys.Env.var("PATH") ?? "/usr/bin:/bin"}"
+    pi.pkg_cli.run(argv, pi.pkg_cli.Where { cwd: project(e), dir: "${e.t}/agent", home: "${e.t}/home", version_url: e.version_url.clone(), self_update: e.self_update.clone(), offline: e.offline, env: [path] })
+}
+
+fn out(r: pi.pkg_cli.Ran) -> str { std.text.join(r.out, "\n") }
+
+fn err(r: pi.pkg_cli.Ran) -> str { std.text.join(r.err, "\n") }
+
+fn packages(path: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "{}") ?? std.json.Value.Null
+    pi.tool.strings_at(v, "packages")
+}
+
+fn resolved(path: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.resolve(path) ?? "missing" }
+
+test "should persist global relative local package paths relative to settings.json" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        pi.parity.pkg.mkdir("${project(e)}/packages/local-package")
+        assert run(e, ["install", "./packages/local-package"]).code == 0
+        let stored = packages("${e.t}/agent/settings.json")
+        assert stored.len() == 1 && resolved("${e.t}/agent/${stored[0]}") == resolved("${project(e)}/packages/local-package")
+    }
+}
+
+test "should remove local packages using a path with a trailing slash" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        assert run(e, ["install", "${e.t}/local-package/"]).code == 0
+        assert packages("${e.t}/agent/settings.json").len() == 1
+        assert run(e, ["remove", "${e.t}/local-package/"]).code == 0
+        assert packages("${e.t}/agent/settings.json").len() == 0
+    }
+}
+
+/// A project that lists a package, and whether `pi list` shows it: 1 when it does.
+fn listed(e: Env, argv: Vec<str>) -> str needs { pi.World, std.tasks.Tasks } {
+    pi.parity.pkg.write("${project(e)}/.pi-blood/settings.json", r#"{"packages":["npm:@project/pkg"]}"#)
+    let r = run(e, argv)
+    let text = out(r)
+    let shown = text.contains("Project packages:") && text.contains("npm:@project/pkg") && !text.contains("No packages installed.")
+    let hidden = text.contains("No packages installed.") && !text.contains("Project packages:")
+    if r.code != 0 { "failed" } else if shown { "shown" } else if hidden { "hidden" } else { text }
+}
+
+fn trust(e: Env, decision: bool) needs { pi.World, std.tasks.Tasks } {
+    let _ = pi.trust.set("${e.t}/agent", project(e), .Some(decision))
+}
+
+test "skips untrusted project package settings" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        assert listed(e, ["list"]) == "hidden"
+    }
+}
+
+test "uses remembered project trust for list" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        trust(e, true)
+        assert listed(e, ["list"]) == "shown"
+    }
+}
+
+test "overrides remembered trust for list with --no-approve" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        trust(e, true)
+        assert listed(e, ["list", "--no-approve"]) == "hidden"
+    }
+}
+
+test "approves project trust for list with --approve" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        assert listed(e, ["list", "--approve"]) == "shown"
+    }
+}
+
+test "uses default project trust for list" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        pi.parity.pkg.write("${e.t}/agent/settings.json", r#"{"defaultProjectTrust":"always"}"#)
+        assert listed(e, ["list"]) == "shown"
+    }
+}
+
+test "lets trust.json override default project trust" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        pi.parity.pkg.write("${e.t}/agent/settings.json", r#"{"defaultProjectTrust":"always"}"#)
+        trust(e, false)
+        assert listed(e, ["list"]) == "hidden"
+    }
+}
+
+/// A project package and an `npmCommand` that records that it ran.
+fn project_npm(e: Env) needs { pi.World, std.tasks.Tasks } {
+    pi.parity.pkg.fake(e.t, "fake-npm", "")
+    pi.parity.pkg.write("${project(e)}/.pi-blood/settings.json", "{\"packages\":[\"npm:fake-package\"],\"npmCommand\":[\"${e.t}/bin/fake-npm\"]}")
+}
+
+test "does not prompt or ask extensions for project trust during update" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        pi.parity.pkg.write("${e.t}/agent/settings.json", r#"{"defaultProjectTrust":"always"}"#)
+        project_npm(e)
+        assert run(e, ["update", "--extensions"]).code == 0
+        assert pi.parity.pkg.calls(e.t) == ""
+    }
+}
+
+test "uses saved project trust during update" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        project_npm(e)
+        trust(e, true)
+        assert run(e, ["update", "--extensions"]).code == 0
+        assert pi.parity.pkg.calls(e.t) != ""
+    }
+}
+
+/// `npm:fake-package` installed at 1.2.0 with an npm whose registry says 1.3.0 and whose install changes nothing.
+fn stale(e: Env) needs { pi.World, std.tasks.Tasks } {
+    pi.parity.pkg.write("${e.t}/agent/npm/node_modules/fake-package/package.json", r#"{"name":"fake-package","version":"1.2.0"}"#)
+    pi.parity.pkg.fake(e.t, "fake-npm", "if [ \"$$1\" = view ]; then echo '\"1.3.0\"'; fi")
+    pi.parity.pkg.write("${e.t}/agent/settings.json", "{\"packages\":[\"npm:fake-package\"],\"npmCommand\":[\"${e.t}/bin/fake-npm\"]}")
+}
+
+test "does not report packages as up to date when npm left an older version installed" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        stale(e)
+        let r = run(e, ["update", "--extensions"])
+        assert r.code == 0 && std.text.join(r.progress, "\n").contains("npm:fake-package is still 1.2.0 (registry reports 1.3.0)")
+        assert out(r).contains("No packages were updated, see the warnings above") && !out(r).contains("up to date")
+    }
+}
+
+test "does not report packages as up to date in offline mode" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        stale(e)
+        e.offline = true
+        let r = run(e, ["update", "--extensions"])
+        assert out(r).contains("Skipped package updates (offline mode)") && !out(r).contains("up to date")
+    }
+}
+
+test "blocks local package changes when project is untrusted" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        pi.parity.pkg.write("${project(e)}/.pi-blood/settings.json", "{}")
+        let r = run(e, ["install", "-l", "./local-package"])
+        assert r.code == 1 && err(r).contains("Project is not trusted. Use --approve to modify local package config.")
+    }
+}
+
+test "allows local package install to initialize fresh project settings" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        assert run(e, ["install", "-l", "${e.t}/local-package"]).code == 0
+        let stored = packages("${project(e)}/.pi-blood/settings.json")
+        assert stored.len() == 1 && resolved("${project(e)}/.pi-blood/${stored[0]}") == resolved("${e.t}/local-package")
+    }
+}
+
+test "shows install subcommand help" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let r = run(e, ["install", "--help"])
+        assert r.code == 0 && out(r).contains("Usage:") && out(r).contains("pi install <source> [-l]") && r.err.len() == 0
+    }
+}
+
+test "rejects update --models combined with another update target" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let r = run(e, ["update", "--models", "--self"])
+        assert r.code == 1 && err(r).contains("--models cannot be combined with --self") && out(r) == ""
+    }
+}
+
+test "shows a friendly error for unknown install options" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let r = run(e, ["install", "--unknown"])
+        assert r.code == 1 && err(r).contains("Unknown option --unknown for \"install\".")
+        assert err(r).contains("Use \"pi --help\" or \"pi install <source> [-l] [--approve|--no-approve]\".")
+    }
+}
+
+test "shows a friendly error for missing install source" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let r = run(e, ["install"])
+        assert r.code == 1 && err(r).contains("Missing install source.") && err(r).contains("Usage: pi install <source> [-l]")
+        assert !err(r).contains("at ")
+    }
+}
+
+test "suggests the configured source when update input omits the npm prefix" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        pi.parity.pkg.write("${e.t}/agent/settings.json", r#"{"packages":["npm:pi-formatter"]}"#)
+        let r = run(e, ["update", "pi-formatter"])
+        assert r.code == 1 && err(r).contains("Did you mean npm:pi-formatter?")
+        assert !out(r).contains("Updated pi-formatter") && !out(r).contains("already up to date")
+    }
+}
+
+fn newer_version() -> str {
+    let v = pi.semver.parse(pi.VERSION) ?? pi.semver.Version {}
+    "${v.major}.${v.minor}.${v.patch + 1}"
+}
+
+fn release(version: str) -> str { pi.parity.version_check.answer("{\"version\":\"$version\"}") }
+
+/// A `pi-wrapper` that records its arguments, and a `pi` on PATH that reports `reports`.
+fn wrapper(e: Env, reports: str, status: u64) needs { pi.World, std.tasks.Tasks } {
+    pi.parity.pkg.fake(e.t, "pi-wrapper", "exit $status")
+    pi.parity.pkg.fake(e.t, "pi", "echo $reports")
+}
+
+test "allows explicit self-update checks when automatic version checks are disabled" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let (child, url) = pi.parity.version_check.serve(e.t, [release(pi.VERSION)])?
+        defer std.sys.IoChild.abort(move child)
+        e.version_url = url
+        // `update --self` asks whatever `PI_SKIP_VERSION_CHECK` says; only the check at start obeys it.
+        let r = run(e, ["update", "--self"])
+        assert r.code == 0 && out(r).contains("pi is already up to date (v${pi.VERSION})") && r.err.len() == 0
+        assert pi.parity.version_check.requests(e.t).len() == 1
+    }
+}
+
+test "retries a transient self-update version check" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let (child, url) = pi.parity.version_check.serve(e.t, [r#"{"drop":true}"#, r#"{"drop":true}"#, release(pi.VERSION)])?
+        defer std.sys.IoChild.abort(move child)
+        e.version_url = url
+        let r = run(e, ["update", "--self"])
+        assert r.code == 0 && r.err.len() == 0 && pi.parity.version_check.requests(e.t).len() == 3
+    }
+}
+
+test "runs PI_SELF_UPDATE_COMMAND instead of the managed update and the selfUpdateCommand setting" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let target = newer_version()
+        wrapper(e, target, 0)
+        pi.parity.pkg.write("${e.t}/agent/settings.json", r#"{"selfUpdateCommand":["false"]}"#)
+        let (child, url) = pi.parity.version_check.serve(e.t, [pi.parity.version_check.answer("{\"packageName\":\"@new-scope/pi\",\"version\":\"$target\",\"note\":\"Read me\"}")])?
+        defer std.sys.IoChild.abort(move child)
+        e.version_url = url
+        e.self_update = "pi-wrapper upgrade {installSpec} {version}"
+        let r = run(e, ["update", "--self"])
+        assert pi.parity.pkg.calls(e.t).starts_with("pi-wrapper upgrade @new-scope/pi@$target $target")
+        assert r.code == 0 && out(r).contains("Read me") && out(r).contains("Updated pi from ${pi.VERSION} to $target") && r.err.len() == 0
+    }
+}
+
+test "runs the global selfUpdateCommand setting only when a newer release exists" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let target = newer_version()
+        wrapper(e, target, 0)
+        pi.parity.pkg.write("${e.t}/agent/settings.json", "{\"selfUpdateCommand\":[\"${e.t}/bin/pi-wrapper\",\"{packageName}\"]}")
+        pi.parity.pkg.write("${project(e)}/.pi-blood/settings.json", r#"{"selfUpdateCommand":["false"]}"#)
+        let (child, url) = pi.parity.version_check.serve(e.t, [release(pi.VERSION), release(target)])?
+        defer std.sys.IoChild.abort(move child)
+        e.version_url = url
+        let first = run(e, ["update", "--self"])
+        assert pi.parity.pkg.calls(e.t) == "" && out(first).contains("pi is already up to date (v${pi.VERSION})")
+        let second = run(e, ["update", "--self"])
+        assert pi.parity.pkg.calls(e.t).starts_with("pi-wrapper pi-blood") && second.code == 0
+    }
+}
+
+/// `update --self` through `pi-wrapper upgrade` when the registry has a newer release.
+fn wrapped(mut e: Env, reports: str, status: u64) -> pi.pkg_cli.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    wrapper(e, reports, status)
+    let (child, url) = pi.parity.version_check.serve(e.t, [release(newer_version())])?
+    defer std.sys.IoChild.abort(move child)
+    e.version_url = url
+    e.self_update = "pi-wrapper upgrade"
+    run(e, ["update", "--self"])
+}
+
+test "warns when the pi on PATH does not report the new version" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let r = wrapped(mut e, pi.VERSION, 0)?
+        assert r.code == 0 && out(r).contains("Ran pi-wrapper upgrade, but `pi --version` reports ${pi.VERSION}, not ${newer_version()}.")
+        assert !out(r).contains("Updated pi from")
+    }
+}
+
+test "fails when the configured self-update command fails" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let r = wrapped(mut e, pi.VERSION, 23)?
+        assert r.code == 1 && err(r).contains("pi-wrapper upgrade exited with code 23") && !out(r).contains("Ran pi-wrapper")
+    }
+}
+
+/// The settings of `scope` after switching the first resource of one type of the listed package.
+fn packages_json(path: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "{}") ?? std.json.Value.Null
+    pi.tool.raw_at(v, "packages")
+}
+
+fn configuring(e: Env) -> pi.pkg.Manager needs { pi.World, std.tasks.Tasks } {
+    pi.pkg.Manager.new(project(e), "${e.t}/agent", "${e.t}/home", true)
+}
+
+test "cycles project package overrides in config local mode" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        pi.parity.pkg.write("${e.t}/agent/settings.json", r#"{"packages":["npm:pi-tools"]}"#)
+        let m = configuring(e)
+        let x = pi.pkg.Resource { path: "${e.t}/pkg/extensions/bar.ts", enabled: true, meta: pi.pkg.Meta { source: "npm:pi-tools", scope: "user", origin: "package", base_dir: "${e.t}/pkg" } }
+        let file = "${project(e)}/.pi-blood/settings.json"
+        assert m.toggle(pi.pkg.EXTENSIONS, x, true) == ""
+        assert packages_json(file) == r#"[{"source":"npm:pi-tools","autoload":false,"extensions":["-extensions/bar.ts"]}]"#
+        assert m.toggle(pi.pkg.EXTENSIONS, x, true) == ""
+        assert packages_json(file) == r#"[{"source":"npm:pi-tools","autoload":false,"extensions":["+extensions/bar.ts"]}]"#
+        assert m.toggle(pi.pkg.EXTENSIONS, x, true) == ""
+        assert packages_json(file) == "[]"
+    }
+}
+
+fn extensions_json(path: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(std.sys.Fs.read_text(path) ?? "{}") ?? std.json.Value.Null
+    pi.tool.raw_at(v, "extensions")
+}
+
+/// The built-in extension `name` as `pi config` lists it.
+fn builtin(mut m: pi.pkg.Manager, name: str) -> pi.pkg.Resource needs { pi.World, std.tasks.Tasks } {
+    for x in m.resolve("skip").kinds[pi.pkg.EXTENSIONS] { if x.path == "builtin:$name" { return x.clone() } }
+    pi.pkg.Resource { path: "", enabled: false, meta: pi.pkg.Meta {} }
+}
+
+test "toggles built-in extensions in config global mode" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        let m = configuring(e)
+        m.builtins = ["llama.cpp", "mcp"]
+        let file = "${e.t}/agent/settings.json"
+        let x = builtin(mut m, "llama.cpp")
+        assert m.toggle(pi.pkg.EXTENSIONS, x, false) == ""
+        assert extensions_json(file) == r#"["-builtin:llama.cpp"]"#
+        let y = builtin(mut m, "llama.cpp")
+        assert m.toggle(pi.pkg.EXTENSIONS, y, false) == ""
+        assert extensions_json(file) == r#"["+builtin:llama.cpp"]"#
+    }
+}
+
+test "cycles project built-in extension overrides in config local mode" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        pi.parity.pkg.write("${e.t}/agent/settings.json", r#"{"extensions":["-builtin:mcp"]}"#)
+        let m = configuring(e)
+        m.builtins = ["mcp"]
+        let file = "${project(e)}/.pi-blood/settings.json"
+        for want in [r#"["+builtin:mcp"]"#, r#"["-builtin:mcp"]"#, "[]"] {
+            let x = builtin(mut m, "mcp")
+            assert m.toggle(pi.pkg.EXTENSIONS, x, true) == ""
+            assert extensions_json(file) == want
+        }
+    }
+}
+
+test "uses project_trust extensions for package commands" {
+    provide { pi.World } {
+        let e = setup()
+        defer pi.parity.pkg.clean(e.t)
+        pi.parity.pkg.write("${e.t}/agent/extensions/trust.js", "export default function (pi) { pi.on(\"project_trust\", () => ({ trusted: \"yes\" })); }")
+        assert listed(e, ["list"]) == "shown"
+    }
+}
