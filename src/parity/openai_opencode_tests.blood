@@ -1,0 +1,81 @@
+namespace pi.parity.openai_opencode
+
+fn header(list: Vec<(str, str)>, name: str) -> str { pi.parity.openai_support.header(list, name) }
+
+fn model() -> pi.model.Model {
+    pi.model.Model { provider: "opencode", id: "test-model", name: "Test model", api: "openai-completions", base: "https://opencode.ai/zen/v1", context: 1000, max_output: 100 }
+}
+
+fn asked(session: str, extra: Vec<(str, str)>) -> pi.provider.Ask {
+    let q = pi.parity.openai_support.hi()
+    q.session = session.clone()
+    q.cache = "none"
+    q.headers = extra.clone()
+    q
+}
+
+fn sent(m: pi.model.Model, q: pi.provider.Ask) -> Vec<(str, str)> { pi.provider.headers(m, q, "key", []) }
+
+test "maps sessionId for %s requests even without cache retention" {
+    let h = sent(model(), asked("conversation-1", []))
+    assert header(h, "x-opencode-session") == "conversation-1"
+    assert header(h, "x-session-affinity") == ""
+    assert header(h, "session_id") == ""
+}
+
+test "preserves a case-insensitive caller override" {
+    let kept = sent(model(), asked("generated-value", [("X-OpenCode-Session", "caller-value")]))
+    let named: Vec<(str, str)> = []
+    for h in kept { if std.text.lower(h.0) == "x-opencode-session" { named.push((h.0.clone(), h.1.clone())) } }
+    assert named.len() == 1 && named[0].0 == "X-OpenCode-Session" && named[0].1 == "caller-value"
+    // Upstream's null header, here an empty one, sends none.
+    assert header(sent(model(), asked("generated-value", [("X-OpenCode-Session", "")])), "x-opencode-session") == ""
+}
+
+test "does not fabricate a session header when sessionId is absent" {
+    let h = sent(model(), asked("", [("x-custom", "value")]))
+    assert header(h, "x-opencode-session") == ""
+    assert header(h, "x-custom") == "value"
+}
+
+test "OpenCode: a configured session header wins over the generated one" {
+    let h = pi.provider.headers(model(), asked("generated", []), "key", [("X-OpenCode-Session", "configured")])
+    assert header(h, "x-opencode-session") == "configured"
+}
+
+/// One reply from each catalog model that stands for a wire API of `provider`, against a local server.
+fn round(provider: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let wrong: Vec<str> = []
+    let seen_apis: Vec<str> = []
+    for id in pi.parity.openai_support.ids(provider) {
+        let m = pi.parity.openai_support.builtin(provider, id)
+        if seen_apis.contains(m.api) { continue }
+        seen_apis.push(m.api.clone())
+        let q = pi.parity.ai_mock.question([pi.parity.ai_mock.user("Say hello")])
+        q.session = "conversation-7"
+        let (r, seen) = pi.parity.ai_mock.ask(m, q, pi.parity.ai_mock.say(m.api, pi.parity.ai_mock.Say { text: "hello there" }))?
+        let head = std.text.lower(seen.head)
+        let auth = if m.api == "anthropic-messages" { "x-api-key: " } else if m.api == "google-generative-ai" { "x-goog-api-key: " } else { "authorization: bearer " }
+        let fine = r.stop == pi.message.Stop.Stop && r.text() == "hello there"
+            && head.contains("x-opencode-session: conversation-7") && head.contains("x-opencode-client: pi") && head.contains(auth)
+        if !fine { wrong.push("$provider/$id ${m.api}: ${r.error} $head") }
+    }
+    if seen_apis.len() != 4 { wrong.push("$provider has ${seen_apis.len()} wire APIs") }
+    std.text.join(wrong, "\n")
+}
+
+test "OpenCode: all four wire APIs answer and carry the session" {
+    provide { pi.World } {
+        assert round("opencode")? == ""
+        assert round("opencode-go")? == ""
+    }
+}
+
+test "OpenCode: an exhausted subscription is not retried" {
+    for kind in ["GoUsageLimitError", "FreeUsageLimitError"] {
+        let said = pi.provider.http_failure(429, "{\"type\":\"error\",\"error\":{\"type\":\"$kind\",\"message\":\"Limit reached\"}}")
+        assert said == "$kind: HTTP 429: Limit reached"
+        assert !pi.retry.retryable(said)
+    }
+    assert pi.retry.retryable(pi.provider.http_failure(429, r#"{"error":{"message":"Too many requests"}}"#))
+}
