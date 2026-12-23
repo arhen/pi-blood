@@ -274,6 +274,21 @@ fn finish(held: std.bytes.Bytes, out: std.sync.Channel<str>) {
 /// Reads complete lines from stdin into `out` until end of file, then closes it.
 fn feed(out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew } {
     let held = std.bytes.Bytes.new()
+    // A file or a device such as /dev/null never becomes "readable" to the poller, and never blocks: read it to the end.
+    if polled_stdin() { return polled(mut held, out, over) }
+    while (std.sys.Stdio.read_in(mut held) ?? 0) > 0 { if !lines(mut held, out) { return } }
+    finish(held, out)
+}
+
+/// Whether standard input is what a poller can watch: a pipe, a socket or a terminal.
+fn polled_stdin() -> bool needs { pi.Crew } {
+    if std.sys.Stdio.is_tty(0) { return true }
+    let .Some(s) = std.sys.Stdio.stdin_stat() else { return true }
+    let kind = s.mode.to_u64() & 0o170000
+    kind == 0o010000 || kind == 0o140000
+}
+
+fn polled(mut held: std.bytes.Bytes, out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew } {
     let p = pi.tui.poller() ?? return
     defer { let _ = try std.sys.Poll.close(mut p) }
     loop {
@@ -299,11 +314,24 @@ fn during(a: pi.agent.Agent, compacting: bool) -> Calm {
 }
 
 /// Answers commands that arrive while the agent works. Anything that changes the session goes to `later`.
-fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, out: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: Calm, move queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, starting: bool = false) needs { pi.Crew, std.tasks.Tasks } {
+/// How long work goes on after the input ended.
+const EOF_GRACE_NS: u64 = 2000000000;
+
+fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, out: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: Calm, move queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, ending: std.sync.Shared<std.sync.Atomic<u64>>, starting: bool = false) needs { pi.Crew, std.tasks.Tasks } {
     defer std.sync.Shared.release_mutex(move queues)
+    let ended: u64 = 0
     while busy.load(std.sync.Ordering.Acquire) {
+        if pi.shutdown.signalled(ending) != 0 { stop.cancel() }
         let next = input.try_recv()
-        if !(next is .Ok(_)) { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        if !(next is .Ok(_)) {
+            // Nothing more can arrive: open questions are over, and what runs has a moment left.
+            if next is .Err(.Closed) {
+                if ended == 0 { ended = std.sys.Clock.now(); let _ = answers.try_send(pi.ext.GONE.clone()) }
+                else if std.sys.Clock.now() - ended >= EOF_GRACE_NS { stop.cancel() }
+            }
+            std.sys.Clock.sleep(std.time.millis(5))
+            continue
+        }
         let .Ok(line) = next else { continue }
         if line.is_empty() { continue }
         let v = std.json.Value.parse(line) ?? { let _ = out.try_send(no("", "parse", "Failed to parse command")); continue }
@@ -435,19 +463,23 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
     let none = std.sync.Channel.new<str>(0)
     let first = a.host.post.share()
     let waiting = a.queues()
+    let heard = a.ending.share()
     scope {
-        let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null", commands: [], hears_input: false }, waiting.share(), true) }
+        let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null", commands: [], hears_input: false }, waiting.share(), heard, true) }
         a.started()
         starting.store(false, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move watch)
     }
     std.sync.Shared.release_mutex(move waiting)
+    std.sync.Shared.release_atomic(move heard)
     std.sync.Sink.release(move first)
     std.sync.Channel.release(move none)
     while later.try_recv() is .Ok(s) { held.push(s) }
     loop {
-        if a.host.ext.quit { break }
-        let line = if held.len() > 0 { held.remove(0) ?? "" } else { input.recv() ?? break }
+        if a.host.ext.quit || a.signalled() != 0 { break }
+        let line = if held.len() > 0 { held.remove(0) ?? "" } else {
+            match input.recv_timeout(20000000) { .Ok(got) => got.clone(), .Err(.Timeout) => continue, .Err(_) => { a.host.ext.closed = true; break } }
+        }
         if line.is_empty() { continue }
         let v = std.json.Value.parse(line) ?? { io.emit(no("", "parse", "Failed to parse command")); continue }
         let kind = pi.tool.text_at(v, "type")
@@ -463,14 +495,16 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         let run_io = pi.agent.Io.queued(out, stop)
         let queues = a.queues()
         let mine = a.host.post.share()
+        let heard = a.ending.share()
         scope {
-            let watch = fork { attend(mine, steer, stop, input, later, out, busy, calm, queues.share()) }
+            let watch = fork { attend(mine, steer, stop, input, later, out, busy, calm, queues.share(), heard) }
             perform(mut a, id, kind, work, run_io, steer)
             busy.store(false, std.sync.Ordering.Release)
             std.tasks.Task.join_ok(move watch)
         }
         std.sync.Sink.release(move mine)
         std.sync.Shared.release_mutex(move queues)
+        std.sync.Shared.release_atomic(move heard)
         // What arrived too late for this run waits for the next.
         let later_queues = a.queues()
         while steer.try_recv() is .Ok(s) { keep(later_queues, s) }
@@ -494,14 +528,19 @@ pub fn serve(mut a: pi.agent.Agent) -> u8 needs { pi.World, std.tasks.Tasks } fa
     let out = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move out)
     let over = std.sync.Atomic.new(false)
+    let ready = std.sync.Atomic.new(false)
+    let heard = a.ending.share()
     scope {
+        let watcher = fork { pi.shutdown.watch(heard, over, true, ready) }
         let feeder = fork { feed(input, over) }
         let writer = fork { print(out) }
         run(mut a, input, out)
         over.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move watcher)
         std.sync.Channel.close(out)
         std.tasks.Task.join_ok(move writer)
         std.tasks.Task.join_ok(move feeder)
     }
-    0
+    std.sync.Shared.release_atomic(move heard)
+    a.signalled().to_u8()
 }
