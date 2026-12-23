@@ -1,0 +1,178 @@
+namespace pi.parity.test_harness
+
+fn run(turns: Vec<pi.parity.ai_mock.Turn>, prompts: Vec<str>, sources: Vec<str> = [], settings: str = "") -> pi.parity.ext_kit.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.ext_kit.play(sources, turns, prompts, "print", [], settings)?
+}
+
+/// The stored messages of one role.
+fn messages(r: pi.parity.ext_kit.Run, role: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for e in r.entries {
+        let v = std.json.Value.parse(e) ?? continue
+        let .Some(m) = v.get_view("message") else { continue }
+        if pi.parity.ext_kit.role(m) == role { out.push(m.to_owned()) }
+    }
+    out
+}
+
+fn texts(r: pi.parity.ext_kit.Run) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages(r, "assistant") { out.push(pi.parity.ext_kit.text(m)) }
+    out
+}
+
+const ECHO: str = r#"export default function (pi) { pi.registerTool({ name: "echo", description: "Echo back", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, execute: async () => { pi.notify("executed"); return "echoed"; } }); }"#;
+
+fn say(s: pi.parity.ai_mock.Say) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.say("anthropic-messages", s) }
+
+/// The kinds of the streaming events, in order.
+fn streamed(r: pi.parity.ext_kit.Run, kind: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for e in pi.parity.ext_kit.of(r, "message_update") {
+        let v = std.json.Value.parse(e) ?? continue
+        let .Some(x) = v.get_view("assistantMessageEvent") else { continue }
+        if kind.is_empty() || pi.tool.text_at(x, "type") == kind { out.push(x.to_owned()) }
+    }
+    out
+}
+
+fn joined(events: Vec<std.json.Value>) -> str {
+    let out = ""
+    for e in events { out.push(pi.tool.text_at(e, "delta")) }
+    out
+}
+
+test "simple text response" {
+    provide { pi.World } {
+        let r = run([pi.parity.ext_kit.reply("hello world")], ["hi"])?
+        assert r.seen.len() == 1
+        let got = messages(r, "assistant")
+        assert got.len() == 1
+        assert (got[0].get_view("content") ?? std.json.Value.Null).encode() == r#"[{"type":"text","text":"hello world"}]"#
+        assert pi.tool.text_at(got[0], "stopReason") == "stop"
+    }
+}
+
+test "response sequence" {
+    provide { pi.World } {
+        let r = run([pi.parity.ext_kit.reply("first"), pi.parity.ext_kit.reply("second"), pi.parity.ext_kit.reply("third")], ["a", "b", "c"])?
+        assert r.seen.len() == 3
+        assert texts(r) == ["first", "second", "third"]
+    }
+}
+
+test "tool call response triggers tool execution" {
+    provide { pi.World } {
+        let r = run([pi.parity.ext_kit.calls([("echo", r#"{"text":"hi"}"#)]), pi.parity.ext_kit.reply("done after tool")], ["use the tool"], [ECHO])?
+        assert pi.parity.ext_kit.notices(r) == "executed"
+        assert r.seen.len() == 2
+        assert messages(r, "toolResult").len() == 1
+    }
+}
+
+test "error response" {
+    provide { pi.World } {
+        let r = run([pi.parity.ai_mock.failure(400, "something broke")], ["hi"])?
+        let got = messages(r, "assistant")
+        assert got.len() == 1
+        assert pi.tool.text_at(got[0], "stopReason") == "error"
+        assert pi.tool.text_at(got[0], "errorMessage").ends_with("something broke")
+    }
+}
+
+test "retry on transient error" {
+    provide { pi.World } {
+        let r = run([pi.parity.ai_mock.failure(400, "overloaded_error"), pi.parity.ext_kit.reply("recovered")], ["hi"], [], r#"{"retry":{"enabled":true,"maxRetries":3,"baseDelayMs":1,"provider":{"maxRetries":0}}}"#)?
+        assert r.seen.len() == 2
+        assert pi.parity.ext_kit.of(r, "auto_retry_start").len() == 1
+        let ends = pi.parity.ext_kit.of(r, "auto_retry_end")
+        assert ends.len() == 1 && ends[0].contains("\"success\":true")
+    }
+}
+
+test "custom usage numbers" {
+    provide { pi.World } {
+        let r = run([say(pi.parity.ai_mock.Say { text: "big response", input: 100000, output: 5000 })], ["hi"])?
+        let usage = messages(r, "assistant")[0].get_view("usage") ?? std.json.Value.Null
+        assert pi.tool.count_at(usage, "input", 0) == 100000
+        assert pi.tool.count_at(usage, "output", 0) == 5000
+    }
+}
+
+test "event capture" {
+    provide { pi.World } {
+        let r = run([pi.parity.ext_kit.reply("hello")], ["hi"])?
+        assert pi.parity.ext_kit.of(r, "agent_start").len() == 1
+        assert pi.parity.ext_kit.of(r, "agent_end").len() == 1
+        assert pi.parity.ext_kit.of(r, "message_end").len() >= 2
+    }
+}
+
+test "context capture" {
+    provide { pi.World } {
+        let r = run([pi.parity.ext_kit.reply("reply")], ["my question"])?
+        assert r.seen.len() == 1
+        assert r.seen[0].body.contains("\"role\":\"user\"") && r.seen[0].body.contains("my question")
+    }
+}
+
+test "streams text deltas" {
+    provide { pi.World } {
+        let r = run([pi.parity.ext_kit.reply("hello world")], ["hi"])?
+        let deltas = streamed(r, "text_delta")
+        assert deltas.len() > 0 && joined(deltas) == "hello world"
+    }
+}
+
+test "streams thinking deltas" {
+    provide { pi.World } {
+        let r = run([say(pi.parity.ai_mock.Say { thinking: "let me think about this", text: "answer" })], ["hi"])?
+        assert streamed(r, "thinking_start").len() == 1 && streamed(r, "thinking_end").len() == 1
+        assert joined(streamed(r, "thinking_delta")) == "let me think about this"
+    }
+}
+
+test "streams tool call deltas" {
+    provide { pi.World } {
+        let r = run([pi.parity.ext_kit.calls([("echo", r#"{"text":"hi"}"#)]), pi.parity.ext_kit.reply("done")], ["use tool"], [ECHO])?
+        assert streamed(r, "toolcall_start").len() == 1 && streamed(r, "toolcall_end").len() == 1
+        assert streamed(r, "toolcall_delta").len() > 0
+    }
+}
+
+test "streams thinking then text then tool call in order" {
+    provide { pi.World } {
+        let r = run([say(pi.parity.ai_mock.Say { thinking: "hmm", text: "I will call a tool", calls: [("c1", "echo", r#"{"text":"x"}"#)] }), pi.parity.ext_kit.reply("final")], ["do it"], [ECHO])?
+        let kinds: Vec<str> = []
+        for e in streamed(r, "") { kinds.push(pi.tool.text_at(e, "type")) }
+        let thinking = kinds.find_index({ k => k == "thinking_start" }) ?? 99
+        let text = kinds.find_index({ k => k == "text_start" }) ?? 98
+        let call = kinds.find_index({ k => k == "toolcall_start" }) ?? 0
+        assert thinking < text && text < call
+    }
+}
+
+fn shared(name: str, about: str) -> str { "export default function (pi) { pi.registerCommand(\"shared-cmd\", { description: \"$about\", handler: async (args) => { pi.notify(\"$name:\" + args); } }); }" }
+
+test "loads inline extension factories and disambiguates duplicate commands" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        defer h.close()
+        pi.parity.extensions_input_event.load(mut h, tmp.path(), [shared("alpha", "Alpha command"), shared("beta", "Beta command")])
+        assert h.ext.commands.len() == 2
+        assert h.ext.commands[0].0 == "shared-cmd:1" && h.ext.commands[0].1 == "Alpha command"
+        assert h.ext.commands[1].0 == "shared-cmd:2" && h.ext.commands[1].1 == "Beta command"
+        let _ = h.command("shared-cmd:1", "first")
+        let _ = h.command("shared-cmd:2", "second")
+        assert h.ext.notices == ["alpha:first", "beta:second"]
+    }
+}
+
+test "session persistence works" {
+    provide { pi.World } {
+        let r = run([pi.parity.ext_kit.reply("persisted")], ["hi"])?
+        assert messages(r, "user").len() + messages(r, "assistant").len() >= 2
+    }
+}
