@@ -363,6 +363,18 @@ fn Agent.declare(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
     a.add(pi.message.Message.System { change: pi.transcript.Change { sections: patch, added, removed }, at_ms: pi.now_ms() }, io)
 }
 
+/// The retry and time limits the settings give a model request.
+pub struct Timing { max_retries: u64, max_retry_delay_ms: u64, connect_ms: u64, idle_ms: u64, header_ms: u64 }
+
+pub fn timing(set: pi.settings.Settings) -> Timing {
+    let (retries, longest) = set.provider_retry()
+    // 0 disables a limit.
+    let connect_ms = match set.websocket_connect_ms() { .Ok(.Some(ms)) => if ms == 0 { 3600000 } else { ms }, _ => 15000 }
+    let idle_ms = match set.http_idle_ms() { .Ok(ms) => ms, .Err(_) => 300000 }
+    let header_ms = set.count(["retry", "provider", "timeoutMs"], if idle_ms == 0 { 600000 } else { idle_ms })
+    Timing { max_retries: retries, max_retry_delay_ms: longest, connect_ms, idle_ms, header_ms }
+}
+
 fn Agent.ask(mut a: Agent, forced: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
     let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone(), at_ms: pi.now_ms() }
     let tools = a.host.declared()
@@ -375,17 +387,13 @@ fn Agent.ask(mut a: Agent, forced: str, io: Io) -> pi.message.Reply needs { pi.W
         for m in rest { sent.push(m.clone()) }
     }
     let set = pi.settings.Settings.load(a.host.dir)
-    let (retries, longest) = set.provider_retry()
-    // 0 disables a limit.
-    let connect_ms = match set.websocket_connect_ms() { .Ok(.Some(ms)) => if ms == 0 { 3600000 } else { ms }, _ => 15000 }
-    let idle_ms = match set.http_idle_ms() { .Ok(ms) => ms, .Err(_) => 300000 }
-    let header_ms = set.count(["retry", "provider", "timeoutMs"], if idle_ms == 0 { 600000 } else { idle_ms })
+    let t = timing(set)
     let q = pi.provider.Ask {
         system: "", transcript: true, tools: tools.clone(), messages: if a.block_images { pi.images.block(sent) } else { sent.clone() },
         max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context("", [], a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
-        max_retries: retries, max_retry_delay_ms: longest,
+        max_retries: t.max_retries, max_retry_delay_ms: t.max_retry_delay_ms,
         loose_strict: !a.loose_session.is_empty() && a.loose_session == a.session.id,
-        transport: set.transport(), connect_ms, idle_ms, header_ms,
+        transport: set.transport(), connect_ms: t.connect_ms, idle_ms: t.idle_ms, header_ms: t.header_ms,
         observe: a.host.ext.hears("provider_stream_event"),
     }
     a.provider_hooks(mut q)
@@ -445,10 +453,19 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         a.host.unwatch()
     }
     let stop = calls.len() > 0 && got.all({ o => o.terminate })
+    for i in 0..calls.len() { pi.images.fit(mut got[i], a.host.shrink, a.host.limits) }
+    // Ends are told in the order the tools finished; the results below keep the order of the calls.
+    let order: Vec<(u64, u64)> = []
+    let last: u64 = 0
+    // A call that never ran keeps its place after the call before it.
     for i in 0..calls.len() {
+        if got[i].ended > 0 { last = got[i].ended }
+        order.push((last, i))
+    }
+    order.sort_by({ (x: (u64, u64), y: (u64, u64)) -> Ordering => x.0.cmp(y.0) })
+    for (_, i) in order {
         let c = calls[i]
         let o = got[i].clone()
-        pi.images.fit(mut o, a.host.shrink, a.host.limits)
         let tail = std.bytes.Bytes.new()
         tail.push_str("{\"type\":\"tool_execution_end\"")
         pi.message.put_field(mut tail, "toolCallId", c.id)
@@ -459,7 +476,11 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         if !shown.is_empty() { pi.message.put_field(mut tail, "shown", shown) }
         tail.push_str(",\"isError\":${if o.failed { "true" } else { "false" }},\"durationMs\":${o.ms}}")
         a.tell(io, tail.to_str() ?? "{}")
-        let m = pi.message.Message.Result { call: c.id.clone(), tool: c.name.clone(), text: o.text.clone(), images: o.images.clone(), failed: o.failed, at_ms: pi.now_ms(), details: o.details.clone(), calls: o.calls.clone(), usage: spent(o.usage) }
+    }
+    for i in 0..calls.len() {
+        let c = calls[i]
+        let o = got[i].clone()
+        let m = pi.message.Message.Result { call: c.id.clone(), tool: c.name.clone(), text: o.text.clone(), images: o.images.clone(), failed: o.failed, at_ms: pi.now_ms(), details: o.details.clone(), calls: o.calls.clone(), usage: spent(o.usage), ms: if o.ended > 0 { .Some(o.ms) } else { .None } }
         // What a tool spent on other models counts for the session.
         a.usage.add(o.usage)
         a.message_event(io, "message_start", m)
