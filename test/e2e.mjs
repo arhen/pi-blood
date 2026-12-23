@@ -398,14 +398,15 @@ export default function (pi) {
 		assert.equal(said(seen[1].body.messages.at(-1)), "also this");
 		s = await tui(at, "/wa", "@0.1");
 		assert.match(s, /→ wave +Waves/);
-		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.2", "/resume\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.4");
+		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.3");
 		assert.match(s, /waved/);
 		assert.match(s, /out2/);
 		assert.match(s, /Thinking: high/);
-		assert.match(s, /steered\n/);
+		s = await tui(at, "/resume\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.4");
+		assert.match(s, /steered\n[\s\S]*Resumed session/);
 		plays({ hang: true });
 		s = await tui(at, "go\\r", "@0.5", "\\x1b", "@0.4");
-		assert.match(s, /partial[\s\S]*Stopped/);
+		assert.match(s, /partial[\s\S]*Operation aborted/);
 		assert.match(s, /--- alive/);
 		s = await tui(at, "\\x03", "\\x03", "@0.3");
 		assert.match(s, /--- exited 0/);
