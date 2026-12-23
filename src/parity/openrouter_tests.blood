@@ -242,3 +242,74 @@ test "a saved OpenRouter list narrows the models a registry offers" {
         assert mine.len() == 1 && mine[0].id == "openrouter/auto"
     }
 }
+
+fn of_kind(kind: str, id: str) -> pi.model.Model {
+    pi.classify.find(kind, "openrouter", id) ?? pi.model.Model { provider: "", id: "", name: "", api: "", base: "" }
+}
+
+test "routes OpenRouter classifier models through the System One API" {
+    let all = pi.classify.models("classifier", "openrouter")
+    assert all.len() > 0
+    for m in all {
+        assert m.api == "typesafe-system-one" && m.base == "https://openrouter.ai/api/v1"
+        // Explicit, so that images keep OpenRouter's form when the base URL is overridden.
+        assert m.compat.contains("\"imageInput\":\"state-image-urls\"") && m.compat.contains("\"sendImageOptInHeader\":false")
+        assert pi.model.builtin("openrouter", m.id).is_none() && of_kind("classifier", m.id).id == m.id
+    }
+}
+
+test "builtinModels exposes OpenRouter image models under the openrouter provider" {
+    let images = pi.classify.models("image", "openrouter")
+    assert images.len() > 0 && images.all({ m => m.api == "openrouter-chat-images" || m.api == "openrouter-images" })
+    assert pi.classify.models("image", "").all({ m => !m.api.starts_with("openrouter-") || m.provider == "openrouter" })
+    let chat = pi.model.builtin("openrouter", "google/gemini-3-pro-image") ?? pi.model.Model { provider: "", id: "", name: "", api: "", base: "" }
+    assert chat.api == "openai-completions" && of_kind("image", "google/gemini-3-pro-image").api.starts_with("openrouter-")
+}
+
+test "lists built-in OpenRouter image models separately from chat models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = pi.model.Registry.offline(tmp.path())
+        let images = pi.classify.listed(r, "image", "openrouter")
+        assert images.len() > 0 && r.all().all({ m => !m.api.starts_with("openrouter-") && m.api != "typesafe-system-one" })
+        let chat = r.find("google/gemini-3-pro-image", "openrouter") ?? { assert false; return }
+        assert chat.api == "openai-completions"
+        assert pi.classify.find("image", "openrouter", "google/gemini-3-pro-image").is_some()
+    }
+}
+
+test "keeps image generation on a built-in provider composed with models.json overrides" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/models.json", std.bytes.of_str("{\"providers\":{\"openrouter\":{\"headers\":{\"X-Title\":\"pi\"},\"modelOverrides\":{\"openrouter/auto\":{\"name\":\"Auto (renamed)\"},\"google/gemini-3-pro-image\":{\"headers\":{\"X-Chat-Only\":\"yes\"}}}}}}"))?
+        let r = pi.model.Registry.offline(dir)
+        r.override_key = "sk-or"
+        assert r.all().filter({ m => m.provider == "openrouter" && m.id == "openrouter/auto" })[0].name == "Auto (renamed)"
+        let chat = r.find("google/gemini-3-pro-image", "openrouter") ?? { assert false; return }
+        let sent = pi.model.headers_of(chat, "sk-or")
+        assert sent.contains(("X-Title", "pi")) && sent.contains(("X-Chat-Only", "yes"))
+        let image = pi.classify.listed(r, "image", "openrouter").filter({ m => m.id == "google/gemini-3-pro-image" })[0].clone()
+        assert pi.classify.authorized(r, image, pi.classify.Options {}).api_key == "sk-or"
+        assert image.headers.contains(("X-Title", "pi")) && !image.headers.any({ h => h.0 == "X-Chat-Only" })
+    }
+}
+
+test "keeps OpenRouter's image form when models.json routes OpenRouter through a proxy" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/models.json", std.bytes.of_str("{\"providers\":{\"openrouter\":{\"baseUrl\":\"https://proxy.example.com/v1\"}}}"))?
+        let m = pi.classify.listed(pi.model.Registry.offline(dir), "classifier", "openrouter").filter({ m => m.id == "typesafe/jev-1.14" })[0].clone()
+        assert m.base == "https://proxy.example.com/v1"
+        let ctx = "{\"state\":\"s\",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"cG5n\"}],\"questions\":{\"approved\":{\"type\":\"bool\",\"prompt\":\"ok?\"}}}"
+        let r = pi.parity.media_mock.run(m, ctx, pi.classify.Options { api_key: "sk", max_retries: 0 }, [pi.parity.media_mock.Turn { body: "{\"answers\":{\"approved\":{\"type\":\"noul\",\"noul\":0.8}}}" }], false, false)?
+        assert r.seen[0].head.starts_with("POST /v1/systemone ")
+        let body = pi.parity.media_mock.body(r)
+        assert body.contains("\"state\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,cG5n\"}},\"s\"]") && !body.contains("assets")
+        assert !pi.parity.media_mock.head(r).contains("typesafe-danger-zone-images")
+    }
+}
