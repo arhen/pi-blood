@@ -261,9 +261,33 @@ fn joined(text: str, status: str) -> str { if text.is_empty() { status.clone() }
 
 fn seconds(ms: u64) -> str { if ms % 1000 == 0 { "${ms / 1000}" } else { "${ms.to_f64() / 1000.0}" } }
 
+/// How often, at most, the screen hears about new output.
+const UPDATE_NS: u64 = 100000000;
+
+/// `bash_live` for a caller that only wants the end.
+pub fn bash(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tasks.CancelSource, with: Shell = Shell {}) -> pi.tool.Outcome needs { pi.Crew } {
+    bash_live(command, cwd, timeout_s, limit_ns, stop, with, { (_: str, _: str) -> () => () })
+}
+
+/// The tail as it stands, with the `details` that go with it.
+fn Output.partial(mut o: Output) -> (str, str) needs { pi.Crew } {
+    let kept = o.retained()
+    let cut = pi.truncate.tail(kept)
+    let text = kept[cut.start..cut.end].clone()
+    if !o.cut_off() { return (text, "") }
+    if o.file.is_empty() { o.spill() }
+    let c = cut
+    c.by = if cut.by != pi.truncate.Limit.None { cut.by } else if o.decoded > pi.truncate.MAX_BYTES { pi.truncate.Limit.Bytes } else { pi.truncate.Limit.Lines }
+    c.total_lines = o.lines()
+    c.total_bytes = o.decoded
+    let where = if o.error.is_empty() { "\"fullOutputPath\":${pi.tool.quoted(o.file)}" } else { "\"fullOutputError\":${pi.tool.quoted(o.error)}" }
+    (text, "{\"truncation\":${c.json(text)},$where}")
+}
+
 /// `timeout_s` of 0 means no timeout, as does `limit_ns`, a script's own deadline. The child leads its own
 /// process group, so a timeout or cancel also kills what it started.
-pub fn bash(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tasks.CancelSource, with: Shell = Shell {}) -> pi.tool.Outcome needs { pi.Crew } {
+/// `update` gets the output so far while the command runs, at once with nothing and then as it grows.
+pub fn bash_live(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tasks.CancelSource, with: Shell, update: |str, str| -> ()) -> pi.tool.Outcome needs { pi.Crew } {
     let shell = shell_of(with.path, var(with.env, "PATH"))
     if !(std.sys.Fs.exists(shell) ?? false) { return refused("Custom shell path not found: $shell") }
     if !(std.sys.Fs.exists(cwd) ?? false) { return refused("Working directory does not exist: $cwd\nCannot execute bash commands.") }
@@ -295,10 +319,19 @@ pub fn bash(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tas
     let eof = false
     let expired = false
     let stopped = false
+    let told: u64 = 0
+    let fresh = false
+    update("", "")
     loop {
         if stop.is_cancelled() { stopped = true; break }
         let now = std.sys.Clock.now()
         if window > 0 && now - began >= window { expired = true; break }
+        if fresh && now - told >= UPDATE_NS {
+            let (text, details) = out.partial()
+            update(text, details)
+            told = now
+            fresh = false
+        }
         if eof {
             if exit.is_none() { exit = child.wait_within(20000000) ?? .None }
             if exit.is_some() { break }
@@ -312,6 +345,7 @@ pub fn bash(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tas
             out.add(chunk.view_of())
             chunk.truncate(0)
             heard = std.sys.Clock.now()
+            fresh = true
         }
         if exit.is_none() {
             exit = child.try_wait() ?? .None
@@ -322,6 +356,10 @@ pub fn bash(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tas
     }
     if stopped || expired { end_group(move child) } else { release(move child) }
     out.finish()
+    if fresh {
+        let (text, details) = out.partial()
+        update(text, details)
+    }
     if stopped || expired {
         let status = "Command aborted"
         if expired {

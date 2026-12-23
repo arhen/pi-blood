@@ -12,6 +12,8 @@ pub linear struct Host {
     ext: pi.ext.Extensions,
     /// Where extensions draw dialogs and status, while somebody is there to answer.
     screen: Vec<pi.agent.Io>,
+    /// Where a running command's output goes while the model's calls are being run.
+    live: Vec<pi.agent.Io>,
     answers: std.sync.Channel<str>,
     /// Kept for the host's life: a channel closes with its last sink.
     post: std.sync.Sink<str>,
@@ -62,14 +64,15 @@ pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
     let post = answers.sink()
     Host {
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [],
-        servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), answers, post, store: Map.new<str, str>(),
+        servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), live: Vec.new_linear<pi.agent.Io>(), answers, post, store: Map.new<str, str>(),
         writes: [], loaded: [], ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
         default_tools: .None, tool_changes: [], no_builtin: false, stop: std.tasks.CancelSource.new(),
     }
 }
 
 pub fn Host.close(move h: Host) needs { pi.World, std.tasks.Tasks } {
-    let Host { servers, ext, stop, screen, answers, post, .. } = move h
+    let Host { servers, ext, stop, screen, live, answers, post, .. } = move h
+    live.drain_with { move s => s.close() }
     std.sync.Sink.release(move post)
     screen.drain_with { move s => s.close() }
     std.sync.Channel.release(move answers)
@@ -194,6 +197,13 @@ pub fn Host.has(h: Host, name: str) -> bool {
 pub fn Host.find(h: Host, name: str) -> Option<pi.tool.Def> {
     for d in h.defs { if d.name == name { return .Some(d.clone()) } }
     .None
+}
+
+pub fn Host.watch(mut h: Host, move io: pi.agent.Io) { h.live.push_linear(move io) }
+
+pub fn Host.unwatch(mut h: Host) {
+    let ends = std.mem.replace(mut h.live, Vec.new_linear<pi.agent.Io>())
+    ends.drain_with { move s => s.close() }
 }
 
 /// How a command runs here: the program's environment and the user's shell settings.
@@ -420,7 +430,16 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
             .Meta | .Extension => late.push((i, d.clone(), args)),
         }
     }
-    let done = pi.builtin.run_all(jobs, h.stop)
+    // ponytail: commands running side by side show nothing until they end; give each its own channel if that matters.
+    let done: Vec<pi.tool.Outcome> = []
+    if jobs.len() == 1 && jobs[0].name == "bash" && h.live.len_linear() > 0 {
+        let head = "{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(calls[jobs[0].at].id)},\"toolName\":\"bash\",\"args\":${jobs[0].args}"
+        done.push(pi.builtin.run_live(jobs[0], h.stop, { (text: str, details: str) -> () =>
+            let content = if text.is_empty() { "" } else { "{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}" }
+            let more = if details.is_empty() { "" } else { ",\"details\":$details" }
+            h.live[0].emit("$head,\"partialResult\":{\"content\":[$content]$more}}")
+        }))
+    } else { done = pi.builtin.run_all(jobs, h.stop) }
     for i in 0..jobs.len() { out[jobs[i].at] = done[i].clone() }
     for (i, k, id) in waits {
         let server = h.servers[k].config.name.clone()
