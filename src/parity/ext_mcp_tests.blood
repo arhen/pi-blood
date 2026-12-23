@@ -1,0 +1,89 @@
+/// `coding-agent/test/suite/agent-session-mcp.test.ts`, the servers extensions register.
+namespace pi.parity.ext_mcp
+
+/// A fake server as `mcp.json` or `registerMcpServer` take it; it records what it got in `log`.
+fn server(log: str, more: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let script = "{\"log\":${pi.tool.quoted(log)},\"on\":{\"tools/list\":[{\"result\":{\"tools\":[{\"name\":\"search\",\"inputSchema\":{\"type\":\"object\"}}]}}]}}"
+    "{\"command\":\"node\",\"args\":[${pi.tool.quoted("${pi.here()}/test/fake-mcp.mjs")},${pi.tool.quoted(script)}]$more}"
+}
+
+fn log() -> str needs { pi.World, std.tasks.Tasks } { "${pi.parity.mcp_fake.dir()}/log" }
+
+/// What the model was sent, request by request.
+fn sent(run: pi.parity.ext_kit.Run) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in run.seen { out.push(s.body.clone()) }
+    out
+}
+
+const LISTING: str = r#"{"code":"return ALL_TOOLS.map((t) => t.name).filter((n) => n.startsWith('mcp__'))"}"#;
+
+test "connects servers registered while extensions load" {
+    provide { pi.World } {
+        let plugin = "export default function (pi) { pi.registerMcpServer(\"plugin\", ${server(log(), ",\"exposure\":\"direct\"")}); }"
+        let run = pi.parity.ext_kit.play([plugin], [pi.parity.ext_kit.reply("ready")], ["start"], "print", [], true)?
+        assert sent(run)[0].contains("\"name\":\"mcp__plugin__search\"")
+    }
+}
+
+test "connects and disconnects servers registered during the session" {
+    provide { pi.World } {
+        let plugin = "export default function (pi) {\n  pi.registerCommand(\"add\", { handler: async () => pi.registerMcpServer(\"late\", ${server(log(), "")}) });\n  pi.registerCommand(\"drop\", { handler: async () => pi.unregisterMcpServer(\"late\") });\n}"
+        let ask = pi.parity.ext_kit.calls([("codemode", LISTING)])
+        let done = pi.parity.ext_kit.reply("done")
+        let run = pi.parity.ext_kit.play([plugin], [ask.clone(), done.clone(), ask.clone(), done.clone()], ["/add", "go", "/drop", "again"], "print", [], true)?
+        let bodies = sent(run)
+        assert bodies.len() == 4
+        assert bodies[0].contains("\"name\":\"codemode\"") && bodies[1].contains("mcp__late__search")
+        // The first listing stays in the conversation; the second is empty.
+        assert std.text.count(bodies[3], "mcp__late__search") == std.text.count(bodies[1], "mcp__late__search")
+    }
+}
+
+test "prefers the mcp.json server over a registered one" {
+    provide { pi.World } {
+        for name in ["my-docs", "my_docs"] {
+            let configured = log()
+            let registered = log()
+            let plugin = "export default function (pi) { pi.registerMcpServer(\"$name\", ${server(registered, ",\"exposure\":\"direct\"")}); }"
+            let run = pi.parity.ext_kit.play([plugin], [pi.parity.ext_kit.reply("ready")], ["start"], "print", [], true, "\"my-docs\":${server(configured, ",\"exposure\":\"direct\"")}")?
+            assert sent(run)[0].contains("\"name\":\"mcp__my_docs__search\"")
+            assert pi.parity.mcp_fake.received(configured[0..configured.len() - 4].clone()).len() > 0
+            assert !(std.sys.Fs.exists(registered) ?? true)
+        }
+    }
+}
+
+test "rejects names another extension registered" {
+    provide { pi.World } {
+        let url = r#"{ url: "http://x.invalid", enabled: false }"#
+        // Registering again replaces the extension's own registration.
+        let first = "export default function (pi) { for (const n of [\"taken\", \"taken\", \"my-server\"]) pi.registerMcpServer(n, $url); }"
+        let second = "export default function (pi) { for (const n of [\"taken\", \"my_server\"]) { try { pi.registerMcpServer(n, $url); } catch (e) { pi.notify(String(e)); } } }"
+        let run = pi.parity.ext_kit.play([first, second], [pi.parity.ext_kit.reply("ready")], ["start"], "print", [], true)?
+        let said = std.text.join(run.events, "\n")
+        assert said.contains("MCP server \\\"taken\\\" is already registered by extension")
+        assert said.contains("Error: MCP server \\\"my_server\\\" conflicts with registered server \\\"my-server\\\"")
+    }
+}
+
+test "reports registered servers when no extension connects them" {
+    provide { pi.World } {
+        let plugin = r#"export default function (pi) { pi.registerMcpServer("orphan", { url: "http://orphan.invalid" }); }"#
+        let run = pi.parity.ext_kit.play([plugin], [pi.parity.ext_kit.reply("ready")], ["start"])?
+        assert std.text.join(run.events, "\n").contains("MCP server \\\"orphan\\\" is registered, but no loaded extension")
+    }
+}
+
+test "does not let codemode call itself or inactive direct tools" {
+    provide { pi.World } {
+        let tool = r#"{"name":"search","inputSchema":{"type":"object"}}"#
+        let script = "{\"log\":${pi.tool.quoted(log())},\"on\":{\"tools/list\":[{\"result\":{\"tools\":[$tool,${std.text.replace(tool, "search", "fail")}]}}]}}"
+        let direct = "{\"command\":\"node\",\"args\":[${pi.tool.quoted("${pi.here()}/test/fake-mcp.mjs")},${pi.tool.quoted(script)}],\"exposure\":\"direct\"}"
+        let plugin = r#"export default function (pi) { pi.registerCommand("only", { handler: async () => pi.setActiveTools(["codemode", "mcp__docs__search"]) }); }"#
+        let ask = pi.parity.ext_kit.calls([("codemode", r#"{"code":"return ALL_TOOLS.map((t) => t.name).join(',') + ';'"}"#)])
+        let done = pi.parity.ext_kit.reply("done")
+        let run = pi.parity.ext_kit.play([plugin], [done.clone(), ask, done.clone()], ["start", "/only", "go"], "print", [], true, "\"docs\":$direct")?
+        assert sent(run)[2].contains("mcp__docs__search;")
+    }
+}
