@@ -653,3 +653,126 @@ test "waits for direct servers again with the first prompt after /reload" {
         assert remote(h, true) == "mcp__slow__search mcp__slow__fail mcp__slow__shot"
     }
 }
+
+test "declares directly exposed MCP tools to the model" {
+    provide { pi.World } {
+        let fail = r#"{"name":"fail","description":"Always fails.","inputSchema":{"type":"object","properties":{}},"annotations":{"title":"Fail","destructiveHint":true,"readOnlyHint":false,"idempotentHint":"yes"}}"#
+        let (h, _) = start(Setup { exposure: "direct", top: "\"autoEnableCodemode\":false,", tools: "$SEARCH,$fail,$SHOT", on: "\"tools/call\":[{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"direct guide\\ndirect faq\"}]}}]" }, all(), all())
+        defer h.close()
+        h.connect(true)
+        assert remote(h, true) == "mcp__docs__search mcp__docs__fail mcp__docs__shot" && !names(h, true).contains("codemode")
+        assert (h.find("mcp__docs__fail") ?? pi.builtin.codemode()).annotations == r#"{"destructiveHint":true,"readOnlyHint":false}"#
+        assert (h.find("mcp__docs__search") ?? pi.builtin.codemode()).annotations == ""
+        assert call(mut h, "mcp__docs__search", r#"{"query":"direct"}"#).text == "direct guide\ndirect faq"
+    }
+}
+
+/// A session over one codemode server, with these extension files.
+fn extended(source: str, d: str) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let _ = try std.sys.Fs.make_dir_all("$d/extensions")
+    let _ = try std.sys.Fs.write("$d/extensions/other.js", std.bytes.of_str(source))
+    let h = pi.host.Host.new(d, d, d)
+    h.reload(true, true)
+    h
+}
+
+fn declared(h: pi.host.Host) -> str {
+    let out: Vec<str> = []
+    for d in h.declared() { if d.reach == pi.tool.Reach.Direct { out.push(d.name.clone()) } }
+    std.text.join(out, " ")
+}
+
+fn other_codemode(reaches: str) -> str {
+    "export default function (pi) { pi.registerTool({ name: \"codemode\", description: \"Another extension's codemode tool.\", parameters: { type: \"object\", properties: {} }, defaultActive: false,$reaches execute: () => \"\" }); }"
+}
+
+fn bare(exposure: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let (h, d) = start(Setup { exposure: exposure.clone() }, all(), all())
+    h.close()
+    let _ = try std.sys.Fs.write("$d/settings.json", std.bytes.of_str("{}"))
+    d
+}
+
+test "activates another extension's codemode tool when it reaches other tools" {
+    provide { pi.World } {
+        let h = extended(other_codemode(" reachesTools: () => \"all\","), bare("codemode"))
+        defer h.close()
+        h.connect(true)
+        assert declared(h).split(" ").contains("codemode")
+        assert (h.find("codemode") ?? pi.builtin.codemode()).about == "Another extension's codemode tool."
+    }
+}
+
+test "does not activate another extension's tool named codemode" {
+    provide { pi.World } {
+        let h = extended(other_codemode(""), bare("codemode"))
+        defer h.close()
+        h.connect(true)
+        assert !declared(h).split(" ").contains("codemode")
+    }
+}
+
+/// A second run of the session that `first` recorded, with these extensions.
+fn second_run(source: str, loads: Vec<str>, entries: Vec<str>, d: str) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let h = extended(source, d)
+    h.restore_loadout(entries)
+    h.restore(loads)
+    let _ = h.emit("session_start", r#"{"type":"session_start","reason":"resume"}"#)
+    h.connect(true)
+    h
+}
+
+/// A first run that loads `mcp__docs__search` with tool_search, and what it recorded.
+fn first_run(source: str) -> (Vec<str>, Vec<str>, str) needs { pi.World, std.tasks.Tasks } {
+    let d = bare("deferred")
+    let h = extended(source, d)
+    defer h.close()
+    let _ = h.emit("session_start", r#"{"type":"session_start","reason":"startup"}"#)
+    h.connect(true)
+    let _ = call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#)
+    (resumed(h), [h.loadout_change([])], d)
+}
+
+fn setting(loadout: str) -> str { "export default function (pi) { pi.on(\"session_start\", () => pi.setActiveTools($loadout)); }" }
+
+test "%s restored tools when an extension sets the loadout before they register" {
+    provide { pi.World } {
+        for (loadout, kept) in [(r#"["read"]"#, false), (r#"[...pi.getActiveTools(), "read"]"#, true)] {
+            let (loads, entries, d) = first_run("export default function () {}")
+            assert loads == ["mcp__docs__search"]
+            let h = second_run(setting(loadout), loads, entries, d)
+            defer h.close()
+            h.connect_all()
+            assert remote(h, false).contains("mcp__docs__search")
+            assert remote(h, true).contains("mcp__docs__search") == kept
+        }
+    }
+}
+
+const DROP_LOADER: str = r#"export default function (pi) {
+    pi.registerTool({ name: "loader", description: "Loads the extension's tools.", parameters: { type: "object", properties: {} }, execute: () => "" });
+    pi.on("session_start", () => pi.setActiveTools(pi.getActiveTools().filter((name) => name !== "loader")));
+}"#
+
+test "keeps restored tools when an extension deactivates only its own tool before they register" {
+    provide { pi.World } {
+        let (loads, entries, d) = first_run(DROP_LOADER)
+        let h = second_run(DROP_LOADER, loads, entries, d)
+        defer h.close()
+        assert remote(h, true) == "mcp__docs__search" && !declared(h).split(" ").contains("loader")
+    }
+}
+
+test "keeps tools tool_search loaded after /reload when an extension deactivates only its own tool" {
+    provide { pi.World } {
+        let h = extended(DROP_LOADER, bare("deferred"))
+        defer h.close()
+        let _ = h.emit("session_start", r#"{"type":"session_start","reason":"startup"}"#)
+        h.connect(true)
+        let _ = call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#)
+        h.reload(true, true)
+        let _ = h.emit("session_start", r#"{"type":"session_start","reason":"reload"}"#)
+        h.connect(true)
+        assert remote(h, true) == "mcp__docs__search" && !declared(h).split(" ").contains("loader")
+    }
+}
