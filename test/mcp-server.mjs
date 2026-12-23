@@ -36,6 +36,7 @@ if (args.includes("http")) {
 		req.on("data", (d) => (body += d)).on("end", async () => {
 			if (process.env.AUTH && req.headers.authorization !== process.env.AUTH) return res.writeHead(401).end("no");
 			if (req.method === "DELETE") return res.writeHead(200).end();
+			if (req.method !== "POST") return res.writeHead(405).end();
 			const m = JSON.parse(body);
 			if (m.method !== "initialize" && req.headers["mcp-session-id"] !== "s1") return res.writeHead(400).end("no session");
 			if (m.id === undefined) return res.writeHead(202).end();
