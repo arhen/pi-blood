@@ -1,0 +1,428 @@
+namespace pi.parity.transcript_tool_changes
+
+fn tool(name: str) -> pi.tool.Def { pi.tool.Def { name: name.clone(), about: "$name tool", schema: "{\"type\":\"object\",\"properties\":{}}" } }
+
+fn redefined(name: str) -> pi.tool.Def { pi.tool.Def { name: name.clone(), about: "changed", schema: "{\"type\":\"object\",\"properties\":{}}" } }
+
+fn system(text: str, added: Vec<pi.tool.Def>, removed: Vec<str>, at: u64) -> pi.message.Message {
+    pi.message.Message.System { change: pi.transcript.Change { text: text.clone(), added: added.clone(), removed: removed.clone() }, at_ms: at }
+}
+
+fn user(text: str) -> pi.message.Message { pi.message.Message.User { text: text.clone(), images: [], at_ms: 1 } }
+
+fn model(api: str, provider: str, id: str, compat: str) -> pi.model.Model {
+    pi.model.Model { provider: provider.clone(), id: id.clone(), name: id.clone(), api: api.clone(), base: "http://127.0.0.1:9", flags: "r", context: 100000, max_output: 1000, compat: compat.clone() }
+}
+
+fn context(messages: Vec<pi.message.Message>) -> pi.provider.Ask { pi.provider.Ask { system: "", tools: [], messages: messages.clone(), max_tokens: 1000 } }
+
+fn payload(m: pi.model.Model, q: pi.provider.Ask) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    std.json.Value.parse(pi.provider.payload(m, q, "test-key").1) ?? std.json.Value.Null
+}
+
+fn items(v: std.json.Value, path: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let cur = v.clone()
+    for step in path.split(".") {
+        let next = if cur.get_view(step) is .Some(x) { x.to_owned() } else { return out }
+        cur = next
+    }
+    for i in 0..cur.len() { if cur.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+fn str_of(v: std.json.Value, key: str) -> str { pi.tool.text_at(v, key) }
+
+/// The text or compact JSON at a dotted path, "-" when there is nothing.
+fn raw(v: std.json.Value, path: str) -> str {
+    let cur = v.clone()
+    for step in path.split(".") {
+        let next = if cur.get_view(step) is .Some(x) { x.to_owned() } else { return "-" }
+        cur = next
+    }
+    if cur.is_str() { cur.as_str() ?? "" } else { cur.encode() }
+}
+
+/// One member of every item.
+fn each(v: std.json.Value, path: str, key: str) -> str {
+    let out: Vec<str> = []
+    for x in items(v, path) { out.push(raw(x, key)) }
+    std.text.join(out, " ")
+}
+
+fn last(v: std.json.Value, path: str) -> std.json.Value {
+    let all = items(v, path)
+    all[all.len() - 1].clone()
+}
+
+fn base_context() -> pi.provider.Ask {
+    let first = pi.transcript.Change {
+        text: "base prompt",
+        sections: pi.transcript.Sections.of([("rules", "<rules>\nold rules\n</rules>"), ("docs", "<docs>\nread docs\n</docs>")]),
+        added: [tool("base_tool")],
+    }
+    let sections = pi.transcript.Sections {}
+    sections.set("rules", .Some("<rules>\nnew rules\n</rules>"))
+    sections.set("docs", .None)
+    let update = pi.transcript.Change { text: "updated guidance", sections, added: [tool("late_tool")], removed: ["base_tool"] }
+    context([pi.message.Message.System { change: first, at_ms: 0 }, user("before"), pi.message.Message.System { change: update, at_ms: 2 }])
+}
+
+fn addition_context() -> pi.provider.Ask {
+    context([system("base prompt", [tool("base_tool")], [], 0), user("before"), system("updated guidance", [tool("late_tool")], [], 2)])
+}
+
+const NATIVE: str = "{\"supportsMidConvoSystemMessages\":true,\"supportsMidConvoToolChanges\":true}";
+
+fn claude() -> pi.model.Model { model("anthropic-messages", "anthropic", "claude-opus-5", NATIVE) }
+
+fn betas(m: pi.model.Model, q: pi.provider.Ask) -> Vec<str> { pi.anthropic.betas(m, q, pi.anthropic.Options {}) }
+
+test "sends Anthropic updates and tool changes in native system messages" {
+    provide { pi.World } {
+        let p = payload(claude(), base_context())
+        assert betas(claude(), base_context()).contains("inline-tools-2026-09-15")
+        assert !betas(claude(), base_context()).contains("mid-conversation-tool-changes-2026-07-01")
+        assert each(p, "system", "text") == "base prompt\n\n<rules>\nold rules\n</rules>\n\n<docs>\nread docs\n</docs>"
+        assert each(p, "tools", "name") == "base_tool __pi_deferred_placeholder__"
+        assert each(p, "tools", "cache_control.type") == "ephemeral -"
+        assert each(p, "tools", "defer_loading") == "- true"
+        let update = last(p, "messages")
+        assert str_of(update, "role") == "system"
+        assert each(update, "content", "type") == "text tool_removal tool_addition"
+        let blocks = items(update, "content")
+        assert raw(blocks[1], "tool.type") == "tool_reference" && raw(blocks[1], "tool.name") == "base_tool"
+        assert raw(blocks[2], "tool.type") == "tool_definition"
+        assert raw(blocks[2], "tool.definition.name") == "late_tool"
+        assert raw(blocks[2], "tool.definition.description") == "late_tool tool"
+        assert raw(blocks[2], "cache_control.type") == "ephemeral"
+        assert raw(blocks[2], "tool.definition.cache_control") == "-" && raw(blocks[2], "tool.definition.defer_loading") == "-"
+        let text = str_of(blocks[0], "text")
+        assert text.contains("updated guidance") && text.contains("<rules>\nnew rules\n</rules>")
+        assert text.contains("Removed system prompt section \"docs\"")
+        let q = base_context()
+        q.messages = q.messages[0..2].to_vec()
+        assert each(payload(claude(), q), "tools", "name") == "base_tool __pi_deferred_placeholder__"
+    }
+}
+
+test "redefines an Anthropic tool by value under the same name" {
+    provide { pi.World } {
+        let q = context([system("base prompt", [tool("base_tool")], [], 0), user("before"), system("", [redefined("base_tool")], ["base_tool"], 2)])
+        let p = payload(claude(), q)
+        assert betas(claude(), q).contains("inline-tools-2026-09-15")
+        assert each(p, "tools", "name") == "base_tool __pi_deferred_placeholder__"
+        assert raw(items(p, "tools")[0], "description") == "base_tool tool"
+        let update = last(p, "messages")
+        assert str_of(update, "role") == "system"
+        assert each(update, "content", "type") == "tool_addition"
+        let block = items(update, "content")[0].clone()
+        assert raw(block, "tool.type") == "tool_definition"
+        assert raw(block, "tool.definition.name") == "base_tool"
+        assert raw(block, "tool.definition.description") == "changed"
+    }
+}
+
+test "sends the current Anthropic tool list without an initial tool" {
+    provide { pi.World } {
+        let q = context([system("base prompt", [], [], 0), user("before"), system("updated guidance", [tool("late_tool")], [], 2)])
+        let p = payload(claude(), q)
+        assert !betas(claude(), q).contains("inline-tools-2026-09-15")
+        assert each(p, "tools", "name") == "late_tool"
+        assert each(p, "tools", "cache_control.type") == "ephemeral" && each(p, "tools", "defer_loading") == "-"
+        assert each(last(p, "messages"), "content", "type") == "text"
+    }
+}
+
+fn reply(text: str, provider: str, api: str, id: str) -> pi.message.Message {
+    pi.message.Message.Assistant { reply: pi.message.Reply { api: api.clone(), provider: provider.clone(), model: id.clone(), blocks: [pi.message.Block.Text { text: text.clone() }], stop: pi.message.Stop.Stop, at_ms: 3 } }
+}
+
+test "holds an Anthropic update past an assistant message that converts to no blocks" {
+    provide { pi.World } {
+        let list: Vec<pi.message.Message> = [system("base prompt", [], [], 0), user("hi"), system("updated guidance", [], [], 2), reply("", "openai-codex", "openai-codex-responses", "gpt-x"), user("again")]
+        assert each(payload(claude(), context(list)), "messages", "role") == "user user system"
+        list.push(reply("answer", "anthropic", "anthropic-messages", "claude-opus-5"))
+        list.push(user("third"))
+        assert each(payload(claude(), context(list)), "messages", "role") == "user user system assistant user"
+    }
+}
+
+test "folds Anthropic updates into the system prompt without native support" {
+    provide { pi.World } {
+        let m = model("anthropic-messages", "anthropic", "claude-sonnet-4-5", "")
+        let p = payload(m, base_context())
+        assert !betas(m, base_context()).contains("inline-tools-2026-09-15")
+        assert each(p, "system", "text") == "base prompt\n\nupdated guidance\n\n<rules>\nnew rules\n</rules>"
+        assert each(p, "tools", "name") == "late_tool"
+        assert each(p, "messages", "role") == "user"
+    }
+}
+
+test "requires both Anthropic capabilities for native tool changes" {
+    provide { pi.World } {
+        let m = model("anthropic-messages", "anthropic", "claude-opus-5", "{\"supportsMidConvoToolChanges\":true}")
+        let p = payload(m, base_context())
+        assert !betas(m, base_context()).contains("inline-tools-2026-09-15")
+        assert each(p, "tools", "name") == "late_tool"
+        assert each(p, "messages", "role") == "user"
+    }
+}
+
+fn gpt(id: str, compat: str) -> pi.model.Model { model("openai-responses", "openai", id, compat) }
+
+fn additional() -> pi.model.Model { gpt("gpt-5.4", "{\"supportsMidConvoSystemMessages\":true,\"supportsAdditionalTools\":true}") }
+
+fn search() -> pi.model.Model { gpt("gpt-5.4", "{\"supportsMidConvoSystemMessages\":true,\"supportsToolSearch\":true}") }
+
+/// The tool names of every input item of one type.
+fn tools_of(p: std.json.Value, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in items(p, "input") { if str_of(x, "type") == kind { out.push(each(x, "tools", "name")) } }
+    out
+}
+
+fn contents(p: std.json.Value, part: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in items(p, "input") {
+        let c = str_of(x, "content")
+        if c.contains(part) { out.push(c.clone()) }
+    }
+    out
+}
+
+test "declares every OpenAI tool in additional_tools at its developer message" {
+    provide { pi.World } {
+        let p = payload(additional(), addition_context())
+        assert raw(p, "tools") == "-"
+        assert tools_of(p, "additional_tools") == ["base_tool", "late_tool"]
+        let all = items(p, "input")
+        assert all.len() == 6
+        assert str_of(all[0], "type") == "additional_tools" && str_of(all[1], "content") == "base prompt"
+        assert items(all[2], "content").len() == 1
+        assert str_of(all[3], "content").contains("incremental tools update")
+        assert str_of(all[4], "type") == "additional_tools" && str_of(all[5], "content") == "updated guidance"
+    }
+}
+
+test "maps system-message additions into synthetic tool search" {
+    provide { pi.World } {
+        let p = payload(search(), addition_context())
+        assert each(p, "tools", "name") == "base_tool"
+        assert each(p, "input", "type").contains("tool_search_call")
+        assert tools_of(p, "tool_search_output") == ["late_tool"]
+    }
+}
+
+test "folds OpenAI updates into the leading developer message without native support" {
+    provide { pi.World } {
+        let p = payload(gpt("gpt-4.1", "{\"supportsAdditionalTools\":true}"), base_context())
+        assert each(p, "tools", "name") == "late_tool"
+        assert each(p, "input", "role") == "developer user"
+        assert str_of(items(p, "input")[0], "content") == "base prompt\n\nupdated guidance\n\n<rules>\nnew rules\n</rules>"
+    }
+}
+
+test "announces OpenAI removals as text" {
+    provide { pi.World } {
+        let p = payload(additional(), base_context())
+        assert raw(p, "tools") == "-"
+        assert tools_of(p, "additional_tools") == ["base_tool", "late_tool"]
+        let update = str_of(last(p, "input"), "content")
+        assert update.contains("updated guidance")
+        assert update.contains("The following tools are no longer available. Do not call them:\n- base_tool")
+    }
+}
+
+test "redefines an OpenAI tool with additional_tools instead of announcing a removal" {
+    provide { pi.World } {
+        let q = context([system("base prompt", [tool("base_tool")], [], 0), user("before"), system("", [redefined("base_tool")], ["base_tool"], 2)])
+        let p = payload(additional(), q)
+        assert raw(p, "tools") == "-"
+        let all = items(p, "input")
+        assert all.len() == 5
+        assert str_of(all[0], "type") == "additional_tools" && each(all[0], "tools", "description") == "base_tool tool"
+        assert str_of(all[1], "role") == "developer" && str_of(all[1], "content") == "base prompt"
+        assert str_of(all[2], "role") == "user"
+        assert str_of(all[3], "role") == "developer" && str_of(all[3], "content").contains("latest definition replaces the earlier one")
+        assert str_of(all[4], "type") == "additional_tools" && each(all[4], "tools", "description") == "changed"
+    }
+}
+
+/// The requests after each step: the start, the removal of drop_tool, then two loads.
+fn history(m: pi.model.Model) -> Vec<std.json.Value> needs { pi.World, std.tasks.Tasks } {
+    let messages: Vec<pi.message.Message> = [system("base prompt", [tool("base_tool"), tool("drop_tool")], [], 0), user("first")]
+    let out: Vec<std.json.Value> = [payload(m, context(messages))]
+    messages.push(system("", [], ["drop_tool"], 2))
+    messages.push(user("after removal"))
+    out.push(payload(m, context(messages)))
+    messages.push(system("", [tool("late_tool")], [], 4))
+    messages.push(user("after first load"))
+    out.push(payload(m, context(messages)))
+    messages.push(system("", [tool("later_tool")], [], 6))
+    messages.push(user("after second load"))
+    out.push(payload(m, context(messages)))
+    out
+}
+
+/// Whether every request's list starts with the previous request's list.
+fn grows(payloads: Vec<std.json.Value>, path: str) -> bool {
+    for i in 1..payloads.len() {
+        let before = items(payloads[i - 1], path)
+        let after = items(payloads[i], path)
+        if after.len() < before.len() { return false }
+        for k in 0..before.len() { if before[k].encode() != after[k].encode() { return false } }
+    }
+    true
+}
+
+test "keeps the OpenAI request prefix across a removal and later loads" {
+    provide { pi.World } {
+        let all = history(additional())
+        for p in all { assert raw(p, "tools") == "-" }
+        assert grows(all, "input")
+        let end = all[all.len() - 1].clone()
+        assert tools_of(end, "additional_tools") == ["base_tool drop_tool", "late_tool", "later_tool"]
+        assert contents(end, "no longer available. Do not call them:\n- drop_tool").len() == 1
+        let notices = contents(end, "incremental tools update")
+        assert notices.len() == 2
+        for n in notices { assert n.contains("\nStill unavailable: drop_tool.") }
+    }
+}
+
+test "stops listing a tool as unavailable once it is declared again" {
+    provide { pi.World } {
+        let q = context([system("base prompt", [tool("base_tool"), tool("drop_tool")], [], 0), system("", [], ["drop_tool"], 1), system("", [tool("drop_tool")], [], 2), user("go")])
+        let p = payload(additional(), q)
+        let notices = contents(p, "incremental tools update")
+        assert notices.len() == 1 && !notices[0].contains("Still unavailable")
+        let all = items(p, "input")
+        assert str_of(all[all.len() - 2], "type") == "additional_tools" && each(all[all.len() - 2], "tools", "name") == "drop_tool"
+    }
+}
+
+test "does not list a tool as still unavailable before its removal is announced" {
+    provide { pi.World } {
+        let q = context([system("base prompt", [tool("base_tool"), tool("drop_tool")], [], 0), system("", [tool("late_tool")], ["drop_tool"], 1), user("go")])
+        let all = items(payload(additional(), q), "input")
+        let n = all.len()
+        assert str_of(all[n - 4], "content").contains("incremental tools update")
+        assert !str_of(all[n - 4], "content").contains("Still unavailable")
+        assert str_of(all[n - 3], "type") == "additional_tools" && each(all[n - 3], "tools", "name") == "late_tool"
+        assert str_of(all[n - 2], "content").contains("no longer available. Do not call them:\n- drop_tool")
+        assert str_of(all[n - 1], "role") == "user"
+    }
+}
+
+test "keeps the OpenAI tool search prefix across loads after a removal" {
+    provide { pi.World } {
+        let all = history(search())
+        assert each(all[0], "tools", "name") == "base_tool drop_tool"
+        let after = all[1..all.len()].to_vec()
+        for p in after { assert each(p, "tools", "name") == "base_tool" }
+        assert grows(after, "input")
+        assert tools_of(after[after.len() - 1], "tool_search_output") == ["late_tool", "later_tool"]
+    }
+}
+
+fn names(s: pi.transcript.Split) -> str {
+    let out: Vec<str> = []
+    for d in s.tools { out.push(if d.name == "late_tool" { "${d.name}:${d.about}" } else { d.name.clone() }) }
+    "${std.text.join(out, ",")} ${s.folded}"
+}
+
+test "resolves the top-level tool boundary per transport" {
+    let x = pi.tool.Def { name: "late_tool", about: "x" }
+    let y = pi.tool.Def { name: "late_tool", about: "y" }
+    let list: Vec<pi.message.Message> = [system("base prompt", [tool("base_tool"), tool("drop_tool")], [], 0), system("", [], ["drop_tool"], 1), system("", [tool("drop_tool")], [], 2), system("", [x], [], 3), system("", [y], [], 4)]
+    let additions = pi.transcript.Support.Additions
+    assert names(pi.transcript.split(list[0..2].to_vec(), additions)) == "base_tool 2"
+    assert names(pi.transcript.split(list[0..4].to_vec(), additions)) == "base_tool,drop_tool 3"
+    assert names(pi.transcript.split(list, additions)) == "base_tool,drop_tool,late_tool:y 5"
+    assert names(pi.transcript.split(list, pi.transcript.Support.Changes)) == " 0"
+    assert names(pi.transcript.split(list, pi.transcript.Support.None)) == "base_tool,drop_tool,late_tool:y 5"
+}
+
+fn kimi(id: str, compat: str) -> pi.model.Model { model("openai-completions", "moonshotai", id, compat) }
+
+fn coding(id: str) -> pi.model.Model needs { pi.World, std.tasks.Tasks } {
+    let registry = pi.model.Registry.load("/nonexistent")
+    for m in registry.all() { if m.provider == "kimi-coding" && m.id == id { return m.clone() } }
+    assert false
+    claude()
+}
+
+const ADDITIONS: str = "{\"supportsMidConvoSystemMessages\":true,\"supportsMidConvoToolAdditions\":true}";
+
+fn function_names(p: std.json.Value) -> str { each(p, "tools", "function.name") }
+
+/// The names each tool-bearing message declares.
+fn anchored(p: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in items(p, "messages") { if x.get_view("tools").is_some() { out.push(each(x, "tools", "function.name")) } }
+    out
+}
+
+fn system_texts(p: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in items(p, "messages") { if str_of(x, "role") == "system" { out.push(raw(x, "content")) } }
+    out
+}
+
+test "anchors Kimi additions in tool-bearing system messages" {
+    provide { pi.World } {
+        let p = payload(kimi("kimi-k3", ADDITIONS), addition_context())
+        assert function_names(p) == "base_tool"
+        assert anchored(p) == ["late_tool"]
+        assert system_texts(p) == ["base prompt", "-", "updated guidance"]
+    }
+}
+
+test "keeps the Kimi prefix across loads after a removal" {
+    provide { pi.World } {
+        let all = history(coding("k3"))
+        assert function_names(all[0]) == "base_tool drop_tool"
+        let after = all[1..all.len()].to_vec()
+        for p in after { assert function_names(p) == "base_tool" }
+        assert grows(after, "messages")
+        assert anchored(after[after.len() - 1]) == ["late_tool", "later_tool"]
+    }
+}
+
+test "anchors additions for Kimi Coding" {
+    provide { pi.World } {
+        for id in ["k3", "k3-256k", "kimi-for-coding"] {
+            let p = payload(coding(id), addition_context())
+            assert function_names(p) == "base_tool"
+            assert anchored(p) == ["late_tool"]
+        }
+    }
+}
+
+test "keeps Kimi Coding Highspeed additions in top-level tools" {
+    provide { pi.World } {
+        let p = payload(coding("kimi-for-coding-highspeed"), addition_context())
+        assert function_names(p) == "base_tool late_tool"
+        assert anchored(p).is_empty()
+    }
+}
+
+test "keeps Kimi K2 system text inline without dynamic tool messages" {
+    provide { pi.World } {
+        let p = payload(kimi("kimi-k2.7-code", "{\"supportsMidConvoSystemMessages\":true}"), addition_context())
+        assert function_names(p) == "base_tool late_tool"
+        assert anchored(p).is_empty()
+        assert system_texts(p) == ["base prompt", "updated guidance"]
+    }
+}
+
+test "folds OpenAI-compatible updates into the system prompt without native support" {
+    provide { pi.World } {
+        let m = model("openai-completions", "custom-provider", "custom-model", "")
+        m.flags = ""
+        let p = payload(m, base_context())
+        assert function_names(p) == "late_tool"
+        assert each(p, "messages", "role") == "system user"
+        assert str_of(items(p, "messages")[0], "content") == "base prompt\n\nupdated guidance\n\n<rules>\nnew rules\n</rules>"
+    }
+}
