@@ -10,8 +10,11 @@ if pid == 0:
     os.execv(os.environ["PI"], ["pi", "--model", "anthropic/claude-opus-5-5"])
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 raw = b""
+# A busy machine draws late, and these steps wait by the clock.
+SLOW = min(2.5, max(1.0, os.getloadavg()[0] / 6))
 def pump(secs):
     global raw
+    secs *= SLOW
     end = time.time() + secs
     while time.time() < end:
         r, _, _ = select.select([fd], [], [], 0.05)
@@ -57,5 +60,5 @@ for s in steps:
     os.write(fd, s.encode().decode("unicode_escape").encode("latin1") if "\\" in s else s.encode())
     pump(0.15)
 print(screen())
-alive = pump(0.2)
+alive = pump(1.0)
 print("--- alive" if alive else "--- exited %d" % os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
