@@ -57,9 +57,12 @@ pub fn parse(input: str) -> Source fails { Bad } {
 
 pub struct Global { name: str, spread: bool = true }
 
+/// A tool as `ALL_TOOLS` lists it.
+pub struct Declared { name: str, about: str = "" }
+
 /// What a script can reach. `store` is an object of key to JSON text; `pending` names namespaces still connecting.
 pub struct Setup {
-    tools: Vec<pi.discovery.Tool> = [],
+    tools: Vec<Declared> = [],
     globals: Vec<Global> = [],
     store: str = "{}",
     pending: Vec<str> = [],
@@ -96,8 +99,7 @@ fn jsons(parts: Vec<str>) -> str { "[${std.text.join(parts, ",")}]" }
 fn setup_call(setup: Setup) -> str {
     let tools: Vec<str> = []
     for t in setup.tools {
-        let about = pi.declare.sample(pi.declare.Tool { name: t.name.clone(), about: t.about.clone(), input: t.input.clone(), output: t.output.clone() })
-        tools.push("{\"name\":${pi.tool.quoted(t.name)},\"jsName\":${pi.tool.quoted(pi.declare.ident(t.name))},\"description\":${pi.tool.quoted(about)}}")
+        tools.push("{\"name\":${pi.tool.quoted(t.name)},\"jsName\":${pi.tool.quoted(pi.declare.ident(t.name))},\"description\":${pi.tool.quoted(t.about)}}")
     }
     let globals: Vec<str> = []
     for g in setup.globals { globals.push("{\"name\":${pi.tool.quoted(g.name)},\"spread\":${g.spread}}") }
@@ -107,14 +109,23 @@ fn setup_call(setup: Setup) -> str {
 }
 
 pub fn Script.start(setup: Setup, code: str, limit_ms: u64) -> Script needs { pi.World, std.tasks.Tasks } {
-    let s = Script { vm: pi.js.Vm.new(MEMORY, QUEUE), began: std.sys.Clock.now(), limit_ms }
-    let .Some(vm) = s.vm else { s.fail(Failure { kind: "sandbox", message: "Not enough memory for a script sandbox" }); return s }
-    if limit_ms > 0 { vm.deadline(limit_ms) }
+    let s = Script.new(limit_ms)
+    s.begin(setup, code)
+    s
+}
+
+fn Script.new(limit_ms: u64) -> Script needs { pi.World, std.tasks.Tasks } {
+    Script { vm: pi.js.Vm.new(MEMORY, QUEUE), began: std.sys.Clock.now(), limit_ms }
+}
+
+/// Runs the script up to its first wait.
+fn Script.begin(mut s: Script, setup: Setup, code: str) needs { pi.World, std.tasks.Tasks } {
+    let .Some(vm) = s.vm else { s.fail(Failure { kind: "sandbox", message: "Not enough memory for a script sandbox" }); return }
+    if s.limit_ms > 0 { vm.deadline(s.limit_ms) }
     try {
         vm.eval("${pi.prelude.GLUE}${setup_call(setup)}", "codemode-prelude.js")?
         vm.eval("__run(async () => {${code}\n})", "codemode.js")?
     } catch { pi.js.Threw { text, stack } => s.threw(text, stack) }
-    s
 }
 
 fn Script.fail(mut s: Script, move failure: Failure) {
@@ -124,6 +135,8 @@ fn Script.fail(mut s: Script, move failure: Failure) {
 }
 
 fn Script.threw(mut s: Script, text: str, stack: str) needs { pi.World, std.tasks.Tasks } {
+    // A script that reported before it was interrupted keeps its report.
+    let _ = s.collect()
     // The VM's clock is in whole milliseconds, so it can stop a script just before `timed_out` says so.
     if s.timed_out() || text.contains("interrupted") {
         if s.limit_ms > 0 { s.timeout() } else { s.abort() }
@@ -287,24 +300,29 @@ fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_n
 fn watch(vm: Option<pi.js.Vm>, stop: std.tasks.CancelSource, done: std.sync.WaitFlag) needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
     let .Some(vm) = vm else { return }
     while !done.is_set() {
-        if stop.token().wait_timeout(20000000) { vm.abort(); return }
+        let _ = stop.token().wait_timeout(20000000)
+        if stop.is_cancelled() { vm.abort(); return }
     }
 }
 
 fn execute(mut h: pi.host.Host, src: Source) -> Report needs { pi.World, std.tasks.Tasks } {
     let setup = Setup { store: h.store_json() }
     let cat = catalog(h)
-    for t in cat.tools { setup.tools.push(pi.discovery.Tool { name: t.name.clone(), about: t.about.clone(), input: t.input.clone(), output: t.output.clone() }) }
+    for t in cat.tools {
+        let declared = pi.declare.Tool { name: t.name.clone(), about: t.about.clone(), input: t.input.clone(), output: t.output.clone() }
+        setup.tools.push(Declared { name: t.name.clone(), about: pi.declare.sample(declared) })
+    }
     let lookups = LOOKUPS.split(" ")
     for name in lookups { setup.globals.push(Global { name: name.clone() }) }
     let stop = h.stop.share()
     defer std.tasks.CancelSource.close(move stop)
     let done = std.sync.WaitFlag.new()
-    let s = Script.start(setup, src.code, src.timeout_ms)
+    let s = Script.new(src.timeout_ms)
     defer s.close()
     scope {
         let vm = s.vm
         let watcher = fork { watch(vm, stop, done) }
+        s.begin(setup, src.code)
         loop {
             let asks = s.next()
             if asks.len() == 0 { break }
