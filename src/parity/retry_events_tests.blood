@@ -1,0 +1,172 @@
+/// `coding-agent/test/suite/agent-session-retry-events.test.ts`
+namespace pi.parity.retry_events
+
+fn over() -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.broken("overloaded_error") }
+
+fn bounded(most: u64) -> str { "{\"retry\":{\"enabled\":true,\"maxRetries\":$most,\"baseDelayMs\":1}}" }
+
+fn retries(r: pi.parity.loop_kit.Ran) -> str {
+    let out: Vec<str> = []
+    for line in r.events {
+        let v = std.json.Value.parse(line) ?? continue
+        let t = pi.tool.text_at(v, "type")
+        if t == "auto_retry_start" { out.push("start:${pi.tool.raw_at(v, "attempt")}") }
+        if t == "auto_retry_end" { out.push("end:${pi.tool.raw_at(v, "success")}") }
+    }
+    std.text.join(out, " ")
+}
+
+fn run(p: pi.parity.loop_kit.Play) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(p)?
+}
+
+test "retries after a transient error and succeeds" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), pi.parity.loop_kit.text("recovered")], settings: bounded(3) })?
+        assert retries(r) == "start:1 end:true"
+        assert pi.parity.loop_kit.field(r, "agent_end", "willRetry") == "true false"
+        assert r.requests.len() == 2
+        // The failed reply stays in the session and leaves the context.
+        assert std.text.join(pi.parity.loop_kit.said(r), "|") == "user:test|assistant:recovered"
+        assert !r.requests[1].contains("overloaded_error")
+    }
+}
+
+test "retries multiple transient failures and succeeds on the final attempt" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), over(), pi.parity.loop_kit.text("success")], settings: bounded(3) })?
+        assert retries(r) == "start:1 start:2 end:true"
+        assert r.requests.len() == 3
+    }
+}
+
+test "exhausts max retries and emits a failure event" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), over(), over()], settings: bounded(2) })?
+        assert retries(r) == "start:1 start:2 end:false"
+        assert pi.parity.loop_kit.field(r, "agent_end", "willRetry") == "true true false"
+        assert r.requests.len() == 3
+    }
+}
+
+test "does not retry when retry is disabled" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over()], settings: "{\"retry\":{\"enabled\":false}}" })?
+        assert r.requests.len() == 1
+        assert pi.parity.loop_kit.of(r, "auto_retry_start").len() == 0
+    }
+}
+
+test "does not retry non-retryable errors" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.broken("invalid_api_key")], settings: bounded(3) })?
+        assert r.requests.len() == 1
+        assert pi.parity.loop_kit.of(r, "auto_retry_start").len() == 0
+    }
+}
+
+test "cancels retry sleep when abortRetry is called" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over()], settings: "{\"retry\":{\"maxRetries\":3,\"baseDelayMs\":2000}}", when: "auto_retry_start", do: pi.agent.abort_retry() })?
+        assert pi.parity.loop_kit.field(r, "auto_retry_end", "finalError") == "\"Retry cancelled\""
+        assert r.requests.len() == 1
+    }
+}
+
+test "waits for the full loop when retry recovery produces tool calls" {
+    provide { pi.World } {
+        let call = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("t1", "bash", "{\"command\":\"echo echo:hello\"}")] })
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), call, pi.parity.loop_kit.text("final answer"), pi.parity.loop_kit.text("again")], prompts: ["test", "follow-up"], settings: bounded(3) })?
+        assert r.requests.len() == 4
+        assert pi.parity.loop_kit.said(r).contains("toolResult:echo:hello\n")
+        assert std.text.join(pi.parity.loop_kit.said(r), "|").ends_with("assistant:final answer|user:follow-up|assistant:again")
+    }
+}
+
+test "emits the expected event order for a single prompt" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.text("hello")], prompts: ["hi"] })?
+        assert std.text.join(pi.parity.loop_kit.order(r), " ") == "agent_start turn_start message_start:user message_end:user message_start:assistant message_update message_end:assistant turn_end agent_end agent_settled"
+    }
+}
+
+test "emits the expected event order for a tool call turn" {
+    provide { pi.World } {
+        let call = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("t1", "bash", "{\"command\":\"echo hello\"}")] })
+        let r = run(pi.parity.loop_kit.Play { turns: [call, pi.parity.loop_kit.text("done")], prompts: ["hi"] })?
+        assert std.text.join(pi.parity.loop_kit.order(r), " ") == "agent_start turn_start message_start:user message_end:user message_start:assistant message_update message_end:assistant tool_execution_start:bash tool_execution_end:bash message_start:toolResult message_end:toolResult turn_end turn_start message_start:assistant message_update message_end:assistant turn_end agent_end agent_settled"
+    }
+}
+
+test "emits streaming deltas for text, thinking, and tool calls in message_update events" {
+    provide { pi.World } {
+        let turn = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { thinking: "plan", text: "answer", calls: [("t1", "bash", "{\"command\":\"true\"}")] })
+        let r = run(pi.parity.loop_kit.Play { turns: [turn, pi.parity.loop_kit.text("done")] })?
+        let kinds: Vec<str> = []
+        for v in pi.parity.loop_kit.of(r, "message_update") { kinds.push(pi.tool.text_at(v.get_view("assistantMessageEvent") ?? std.json.Value.Null, "type")) }
+        for want in ["thinking_delta", "text_delta", "toolcall_delta"] { assert kinds.contains(want) }
+    }
+}
+
+test "emits agent_end for error responses" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.broken("broken")] })?
+        assert pi.parity.loop_kit.of(r, "agent_end").len() == 1
+        assert pi.parity.loop_kit.kind(r.events[r.events.len() - 1]) == "agent_settled"
+    }
+}
+
+test "emits agent_end for aborted runs and persists the aborted assistant message" {
+    provide { pi.World } {
+        let held = pi.parity.ai_mock.stall("anthropic-messages", pi.parity.ai_mock.Say { text: std.text.repeat("x", 200) }, 3)
+        let r = run(pi.parity.loop_kit.Play { turns: [held], when: "_delta", do: "stop" })?
+        assert pi.parity.loop_kit.of(r, "agent_end").len() == 1
+        assert pi.parity.loop_kit.kind(r.events[r.events.len() - 1]) == "agent_settled"
+        let .Assistant { reply } = r.messages[r.messages.len() - 1] else { assert false; return }
+        assert reply.stop == pi.message.Stop.Aborted
+        assert r.entries[r.entries.len() - 1].contains("\"stopReason\":\"aborted\"")
+    }
+}
+
+/// One failure with `message`, then a reply: the request is made twice and the retry succeeds.
+fn recovers(message: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let r = run(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.broken(message), pi.parity.loop_kit.text("recovered after reconnect")], settings: bounded(3) })?
+    let told = pi.parity.loop_kit.field(r, "auto_retry_start", "errorMessage")
+    let said = pi.parity.loop_kit.said(r)
+    if r.requests.len() == 2 && told.contains(pi.tool.quoted(message)[1..pi.tool.quoted(message).len() - 1]) && retries(r) == "start:1 end:true" && said[said.len() - 1] == "assistant:recovered after reconnect" { "" } else { "${r.requests.len()} ${retries(r)} $told" }
+}
+
+test "retries transient Network connection lost failures" {
+    provide { pi.World } { assert recovers("Network connection lost.")? == "" }
+}
+
+test "retries a transient DNS lookup failure" {
+    provide { pi.World } { assert recovers("The pending stream has been canceled (caused by: getaddrinfo ENOTFOUND bedrock-runtime.us-east-1.amazonaws.com)")? == "" }
+}
+
+test "retries explicit retry guidance of openai and bedrock" {
+    provide { pi.World } {
+        assert recovers("An error occurred while processing your request. You can retry your request, or contact us through our help center at help.openai.com if the error persists. Please include the request ID req_******** in your message.")? == ""
+        assert recovers(r#"{"message":"The system encountered an unexpected error during processing. Try your request again."}"#)? == ""
+    }
+}
+
+test "retries the turn without the failed partial response or re-running completed tools" {
+    provide { pi.World } {
+        let limit = "Codex error: Responses websocket connection limit reached (60 minutes). Create a new websocket connection to continue."
+        let call = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("completed_call", "bash", "{\"command\":\"echo recorded\"}")] })
+        let partial = pi.parity.ai_mock.sse([
+            "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}",
+            "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"unfinished thinking\"}}",
+            "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"$limit\"}}",
+        ])
+        let r = run(pi.parity.loop_kit.Play { turns: [call, pi.parity.ai_mock.Turn { body: partial }, pi.parity.loop_kit.text("recovered")], settings: bounded(3) })?
+        assert r.requests.len() == 3
+        assert pi.parity.loop_kit.of(r, "tool_execution_start").len() == 1
+        assert !r.requests[2].contains("unfinished thinking") && r.requests[2].contains("recorded")
+        assert pi.parity.loop_kit.field(r, "auto_retry_start", "attempt") == "1"
+        assert pi.parity.loop_kit.field(r, "auto_retry_start", "errorMessage").contains(limit)
+        assert retries(r) == "start:1 end:true"
+        assert pi.parity.loop_kit.said(r)[r.messages.len() - 1] == "assistant:recovered"
+    }
+}
