@@ -54,6 +54,7 @@ land() { # lanes; sets $in to those merged
 }
 while :; do
 	[ "$(du -sm .blood/store-main 2>/dev/null | cut -f1)" -gt 2500 ] 2>/dev/null && rm -rf .blood/store-main
+	"$HOME/.blood/bin/blood" cache prune --max-gb 5 >/dev/null 2>&1
 	lanes=(); for f in $q/*.ask; do [ -e "$f" ] || continue; l=$(basename "$f" .ask); mv "$f" $q/$l.now; lanes+=("$l"); done
 	[ ${#lanes[@]} -gt 0 ] || exit 0
 	land "${lanes[@]}"; r=$?
