@@ -72,3 +72,86 @@ test "does not mark short output as truncated" {
 test "a color code split between two reads leaves nothing behind" {
     provide { pi.World } { assert run("printf 'a\\033['; sleep 0.2; printf '31mb\\033'; sleep 0.2; printf '[0mc\\n'", "/tmp", true).text == "abc\n" }
 }
+
+fn feed(mut o: pi.tools.Output, text: str) needs { pi.Crew } { o.add(std.bytes.of_str(text)) }
+
+/// `seq 1 300000`, about 2 MB, in the 64 KiB pieces a pipe gives.
+fn long_output(mut o: pi.tools.Output) needs { pi.Crew } {
+    let chunk = ""
+    for i in 1..300001 {
+        chunk.push("$i\n")
+        if chunk.len() >= 65536 { feed(mut o, chunk); chunk.clear() }
+    }
+    feed(mut o, chunk)
+}
+
+test "drops a partially written file and does not hang on close" {
+    provide { pi.World } {
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/out")?
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 100000 })
+            let o = pi.tools.Output.new("/out", false)
+            feed(mut o, "x\n".repeat(30000))
+            assert o.error.is_empty() && std.sys.Fs.exists(o.file)?
+            feed(mut o, "y\n".repeat(30000))
+            assert o.error.contains("ENOSPC") && !(std.sys.Fs.exists(o.file)?)
+            feed(mut o, "more\n")
+            o.finish()
+            assert o.error.contains("ENOSPC") && !(std.sys.Fs.exists(o.file)?)
+        }
+    }
+}
+
+test "leaves a file it did not create in place" {
+    provide { pi.World } {
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/out")?
+            std.sys.Fs.write("/out/taken.log", pi.parity.output_file.bytes("partial"))?
+            let o = pi.tools.Output.new("/out", false)
+            feed(mut o, "data")
+            o.spill_to("/out/taken.log")
+            assert o.error.contains("EEXIST") && std.sys.Fs.read_text("/out/taken.log")? == "partial"
+        }
+    }
+}
+
+test "ignores writes once closing started" {
+    provide { pi.World } {
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/out")?
+            let o = pi.tools.Output.new("/out", false)
+            feed(mut o, "x\n".repeat(30000))
+            o.finish()
+            feed(mut o, "late\n")
+            assert o.error.is_empty() && std.sys.Fs.read_text(o.file)? == "x\n".repeat(30000)
+        }
+    }
+}
+
+test "keeps the output tail when the temp file open or write fails" {
+    provide { pi.World } {
+        provide { std.sim.SimDisk(), std.sys.SimFs } {
+            std.sys.Fs.make_dir_all("/out")?
+            // A directory that is not there fails the open; a full disk fails the write.
+            let cases: Vec<(str, u64, str)> = [("/missing", 0, "ENOENT"), ("/out", 100000, "ENOSPC")]
+            for (dir, space, code) in cases {
+                std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space })
+                let o = pi.tools.Output.new(dir, false)
+                long_output(mut o)
+                o.finish()
+                let (text, details) = o.shown("")
+                assert text.contains("\n299999\n300000\n") && text.contains("-300000 of 300000") && text.contains("Could not save the full output: $code")
+                assert details.contains("\"fullOutputError\":\"$code") && !details.contains("fullOutputPath")
+                let (whole, cut) = o.whole()
+                assert cut && whole.starts_with("[... ") && whole.contains(" bytes omitted ...]\n\n") && whole.ends_with("299999\n300000\n")
+                assert o.error.contains(code) && !(std.sys.Fs.exists(o.file)?)
+            }
+        }
+    }
+}
+
+fn bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) { out.push(b) }
+    out
+}
