@@ -1,0 +1,218 @@
+namespace pi.parity.extension_regressions
+
+/// What the handlers noted down with `pi.notify`, one line each.
+fn told(r: pi.parity.ext_kit.Run) -> Vec<str> { pi.parity.ext_kit.notices(r).split("\n") }
+
+fn user_texts(r: pi.parity.ext_kit.Run) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in r.entries {
+        let v = std.json.Value.parse(e) ?? continue
+        let .Some(m) = v.get_view("message") else { continue }
+        if pi.parity.ext_kit.role(m) == "user" { out.push(pi.parity.ext_kit.text(m)) }
+    }
+    out
+}
+
+test "settles only after follow-ups queued by agent_end handlers run" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            let queued = false;
+            pi.on("agent_end", () => { if (queued) return; queued = true; pi.sendUserMessage("status follow-up", { deliverAs: "followUp" }); });
+            pi.on("agent_settled", (_event, ctx) => pi.notify("settled " + ctx.isIdle()));
+        }"#
+        let r = pi.parity.ext_kit.play([ext], [pi.parity.ext_kit.reply("first"), pi.parity.ext_kit.reply("second")], ["hello"])?
+        assert user_texts(r) == ["hello", "status follow-up"]
+        assert pi.parity.ext_kit.of(r, "agent_end").len() == 2
+        assert pi.parity.ext_kit.of(r, "agent_settled").len() == 1
+        assert told(r) == ["settled true"]
+    }
+}
+
+test "lets a tool_call handler terminate the run after blocking execution" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            pi.registerTool({ name: "echo", description: "Echo text back", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] }, execute: () => { throw new Error("tool should have been blocked"); } });
+            pi.on("tool_call", async () => ({ block: true, reason: "Blocked by terminating policy", terminate: true }));
+        }"#
+        let r = pi.parity.ext_kit.play([ext], [pi.parity.ext_kit.calls([("echo", r#"{"text":"hello"}"#)]), pi.parity.ext_kit.reply("should not run")], ["hi"])?
+        assert r.seen.len() == 1
+        let ended = pi.parity.ext_kit.of(r, "tool_execution_end")
+        assert ended.len() == 1 && ended[0].contains("\"terminate\":true") && ended[0].contains("\"isError\":true")
+    }
+}
+
+const SWITCH: str = r#"export default function (pi) {
+    pi.on("session_start", () => pi.setActiveTools(["switch_tools"]));
+    pi.registerTool({ name: "switch_tools", description: "Switch the active extension tool set", promptSnippet: "Switch to the next extension tool", parameters: { type: "object", properties: {} }, execute: async () => { pi.setActiveTools(["after_switch"]); return "switched"; } });
+    pi.registerTool({ name: "after_switch", description: "Tool that should be available after switching", promptSnippet: "Run after the active tool set changes", parameters: { type: "object", properties: {} }, execute: async () => "after" });
+}"#;
+
+fn sent(seen: pi.parity.ai_mock.Seen) -> std.json.Value { std.json.Value.parse(seen.body) ?? std.json.Value.Null }
+
+fn tool_names(seen: pi.parity.ai_mock.Seen) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = sent(seen)
+    let .Some(tools) = v.get_view("tools") else { return out }
+    for i in 0..tools.len() { if tools.at_view(i) is .Some(t) { out.push(pi.tool.text_at(t, "name")) } }
+    out
+}
+
+fn switched(sources: Vec<str>) -> pi.parity.ext_kit.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.ext_kit.play(sources, [pi.parity.ext_kit.calls([("switch_tools", "{}")]), pi.parity.ext_kit.reply("done")], ["start"])?
+}
+
+test "applies pi.setActiveTools before the next provider request in the same run" {
+    provide { pi.World } {
+        let r = switched([SWITCH])?
+        assert r.seen.len() == 2
+        assert tool_names(r.seen[0]) == ["switch_tools"]
+        assert tool_names(r.seen[1]) == ["after_switch"]
+    }
+}
+
+test "preserves before_agent_start system prompt overrides when tools change mid-run" {
+    provide { pi.World } {
+        let keep = r#"export default function (pi) { pi.on("before_agent_start", async (event) => ({ systemPrompt: event.systemPrompt + "\n\nkeep this run override" })); }"#
+        let r = switched([keep, SWITCH])?
+        assert tool_names(r.seen[0]) == ["switch_tools"] && tool_names(r.seen[1]) == ["after_switch"]
+        assert r.seen.len() == 2
+        assert r.seen[0].body.contains("keep this run override") && r.seen[1].body.contains("keep this run override")
+    }
+}
+
+test "allows extensions to replace finalized assistant usage cost" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            pi.on("message_end", (event) => {
+                if (event.message.role !== "assistant") return;
+                return { message: { ...event.message, usage: { ...event.message.usage, cost: { ...event.message.usage.cost, total: 0.123 } } } };
+            });
+        }"#
+        let r = pi.parity.ext_kit.play([ext], [pi.parity.ext_kit.reply("hello")], ["hi"])?
+        assert r.entries.any({ e => e.contains("\"role\":\"assistant\"") && e.contains("\"total\":0.123") })
+        assert pi.parity.ext_kit.of(r, "message_end").any({ e => e.contains("\"role\":\"assistant\"") && e.contains("\"total\":0.123") })
+    }
+}
+
+test "reports the refreshed system prompt during the run" {
+    provide { pi.World } {
+        let watch = r#"export default function (pi) { pi.on("before_provider_request", (_e, ctx) => pi.appendEntry("seen", ctx.getSystemPrompt())); }"#
+        let r = switched([watch, SWITCH])?
+        let prompts: Vec<str> = []
+        for s in r.seen {
+            let v = sent(s)
+            let .Some(blocks) = v.get_view("system") else { continue }
+            if blocks.at_view(0) is .Some(b) { prompts.push(pi.tool.text_at(b, "text")) }
+        }
+        assert prompts.len() == 2 && prompts[0] != prompts[1]
+        let noted: Vec<str> = []
+        for e in r.entries {
+            let v = std.json.Value.parse(e) ?? continue
+            if pi.tool.text_at(v, "customType") == "seen" { noted.push(pi.tool.text_at(v, "data")) }
+        }
+        assert noted == prompts
+    }
+}
+
+/// An agent without a model, for commands the user runs.
+fn shell(move source: str, keep: bool) -> (str, u64, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path().clone()
+    let agent = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), pi.model.Model { provider: "p", id: "m", name: "m", api: "anthropic-messages", base: "" }, "off", pi.session.Session.new("", dir, "", ""))
+    defer agent.close()
+    pi.parity.extensions_input_event.load(mut agent.host, dir, [source])
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let steer = std.sync.Channel.new<str>(0)
+    let answer = pi.tui.perform(mut agent, pi.tui.Job.Shell { command: "echo ran > marker", keep }, io, steer)
+    std.sync.Channel.release(move steer)
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    let ran: u64 = if std.sys.Fs.exists("$dir/marker") ?? false { 1 } else { 0 }
+    (answer, ran, agent.messages.len())
+}
+
+test "fails closed for %s when a handler returns an empty result" {
+    provide { pi.World } {
+        for keep in [true, false] {
+            let (answer, ran, recorded) = shell(r#"export default function (pi) { pi.on("user_bash", async () => ({})); }"#, keep)?
+            assert answer.contains("Invalid user_bash handler result")
+            assert ran == 0 && recorded == 0
+        }
+    }
+}
+
+test "executes bash normally when a handler returns undefined" {
+    provide { pi.World } {
+        let (_, ran, recorded) = shell(r#"export default function (pi) { pi.on("user_bash", async () => undefined); }"#, true)?
+        assert ran == 1 && recorded == 1
+    }
+}
+
+const BUS: str = r#"export default function (pi) {
+    let calls = 0;
+    pi.events.on("test:boom", () => { throw new Error("handler failed"); });
+    pi.events.on("reload:test", () => pi.notify("heard"));
+    pi.registerCommand("boom", { handler: async () => pi.events.emit("test:boom") });
+    pi.registerCommand("emit", { handler: async () => pi.events.emit("reload:test") });
+}"#;
+
+test "reports a throwing handler to the extension error listener instead of stderr" {
+    provide { pi.World } {
+        let r = pi.parity.ext_kit.play([BUS], [], ["/boom"])?
+        let errors = pi.parity.ext_kit.of(r, "extension_error")
+        assert errors.len() == 1
+        assert errors[0].contains("/extensions/e0.js\",\"event\":\"events:test:boom\",\"error\":\"handler failed\"")
+    }
+}
+
+test "removes extension-owned event-bus listeners on reload and dispose" {
+    provide { pi.World } {
+        let r = pi.parity.ext_kit.play([BUS], [], ["/emit", "/reload", "/emit", "/reload", "/emit"])?
+        assert told(r) == ["heard", "heard", "heard"]
+    }
+}
+
+/// The RPC answer to `bash`, the events before it, and whether the command ran here.
+fn over_rpc(move source: str) -> (str, str, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path().clone()
+    let agent = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), pi.model.Model { provider: "p", id: "m", name: "m", api: "anthropic-messages", base: "" }, "off", pi.session.Session.new("", dir, "", ""))
+    defer agent.close()
+    pi.parity.extensions_input_event.load(mut agent.host, dir, [source])
+    let events = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move events)
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.queued(events, stop)
+    let request = std.json.Value.parse(r#"{"id":"bash-request","type":"bash","command":"echo local; echo ran > marker"}"#) ?? std.json.Value.Null
+    let answer = pi.rpc.answer(mut agent, request, io)
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    let told = ""
+    while events.try_recv() is .Ok(line) { told.push(line) }
+    let ran: u64 = if std.sys.Fs.exists("$dir/marker") ?? false { 1 } else { 0 }
+    (answer, told, ran)
+}
+
+test "fails the RPC bash request without executing when a user_bash handler fails" {
+    provide { pi.World } {
+        for (source, error) in [
+            (r#"export default function (pi) { pi.on("user_bash", async () => { throw new Error("Routing failed"); }); }"#, "Routing failed"),
+            (r#"export default function (pi) { pi.on("user_bash", async () => ({})); }"#, "Invalid user_bash handler result"),
+            (r#"export default function (pi) { pi.on("user_bash", async () => undefined); }"#, ""),
+        ] {
+            let (answer, told, ran) = over_rpc(source.clone())?
+            let v = std.json.Value.parse(answer) ?? std.json.Value.Null
+            assert pi.tool.text_at(v, "id") == "bash-request" && pi.tool.text_at(v, "command") == "bash"
+            if error.is_empty() {
+                assert answer.contains("\"success\":true") && answer.contains("\"output\":\"local\\n\"") && ran == 1
+            } else {
+                assert answer.contains("\"success\":false") && pi.tool.text_at(v, "error").contains(error)
+                assert told.contains("\"type\":\"extension_error\"") && told.contains("\"event\":\"user_bash\"") && told.contains(error)
+                assert ran == 0
+            }
+        }
+    }
+}

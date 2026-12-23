@@ -14,154 +14,179 @@ pub fn why(e: std.sys.IoError) -> str {
     "${e.path}: $reason"
 }
 
-pub fn resolve(path: str, cwd: str, home: str) -> str {
-    if path == "~" { return home.clone() }
-    if path.starts_with("~/") {
-        let rest = path[2..].clone()
-        return std.path.normalize(std.path.join(home, rest))
+fn code(e: std.sys.IoError) -> (str, str) {
+    match e.kind {
+        .NotFound => ("ENOENT", "no such file or directory"),
+        .Denied => ("EACCES", "permission denied"),
+        .NotDir => ("ENOTDIR", "not a directory"),
+        .IsDir => ("EISDIR", "illegal operation on a directory"),
+        .Exists => ("EEXIST", "file already exists"),
+        _ => ("EIO", "i/o error"),
     }
-    if path.starts_with("/") { return std.path.normalize(path) }
-    std.path.normalize(std.path.join(cwd, path))
 }
 
-/// `offset` is 1-based; a `limit` of 0 means no limit.
-pub fn read(path: str, offset: u64, limit: u64) -> pi.tool.Outcome needs { pi.Crew } { read_with(path, offset, limit, true, pi.images.Limits {}) }
+/// The message Node gives for `e`, which is what upstream's tools show.
+pub fn node_error(e: std.sys.IoError, call: str, path: str) -> str {
+    let (name, about) = code(e)
+    if name == "EISDIR" && call == "read" { return "$name: $about, read" }
+    "$name: $about, $call '$path'"
+}
 
-/// `read`, with the image settings of the user and the model. An image that is resized, converted or
+pub fn resolve(path: str, cwd: str, home: str) -> str { pi.paths.resolve(path, cwd, home) }
+
+/// Metadata of what `path` leads to: `std.sys.Fs.stat` describes a link itself.
+pub fn followed(path: str) -> Option<std.sys.Stat> needs { pi.Crew } {
+    let st = std.sys.Fs.stat(path) ?? return .None
+    if !(st.kind is .Symlink) { return .Some(st) }
+    let real = std.sys.Fs.stat(pi.paths.canonical(path)) ?? return .None
+    if real.kind is .Symlink { .None } else { .Some(real) }
+}
+
+/// `offset` is 1-based. `shown` names the file in the note of an image. An image that is resized, converted or
 /// left out says so in the text.
-pub fn read_with(path: str, offset: u64, limit: u64, shrink: bool, limits: pi.images.Limits) -> pi.tool.Outcome needs { pi.Crew } {
-    let raw = try { std.sys.Fs.read(path)? } catch { e => return refused(why(e)) }
+pub fn read(path: str, offset: u64 = 0, limit: Option<u64> = .None, shown: str = "", shrink: bool = true, limits: pi.images.Limits = pi.images.Limits {}) -> pi.tool.Outcome needs { pi.Crew } {
+    let raw = try { std.sys.Fs.read(path)? } catch { e => return refused(node_error(e, if e.kind is .IsDir { "read" } else { "access" }, path)) }
     let mime = pi.images.sniff(raw)
     if !mime.is_empty() {
+        let named = if shown.is_empty() { path.clone() } else { shown.clone() }
         return match pi.images.process(raw, mime, shrink, limits) {
             .Ok(p) => {
-                let o = pi.tool.ok("Read image file [${p.mime}]")
+                let o = pi.tool.ok("Read image file $named [${p.mime}]")
                 for h in p.hints { o.text.push("\n"); o.text.push(h) }
                 o.images.push(pi.tool.Image { mime: p.mime.clone(), data: p.data.clone() })
                 o
             }
-            .Err(why) => pi.tool.ok("Read image file [$mime]\n$why"),
+            .Err(why) => pi.tool.ok("Read image file $named [$mime]\n$why"),
         }
     }
-    let d: [u8] = raw
-    let first: u64 = if offset == 0 { 1 } else { offset }
+    let text = std.text.from_utf8_lossy(raw)
+    let d: [u8] = text
+    let start = if offset == 0 { 0 } else { offset - 1 }
+    let starts: Vec<u64> = [0]
     let at: u64 = 0
-    let line: u64 = 1
-    while line < first && at < d.len() {
-        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
-        line += 1
+    loop {
+        at = std.bytes.find_byte(d, at, d.len(), '\n')
+        if at >= d.len() { break }
+        at += 1
+        starts.push(at)
     }
-    let total = pi.truncate.count_lines(d)
-    if first > 1 && first > total {
-        return refused("Offset $first is past the end of the file ($total lines).")
-    }
-    let from = std.num.min<u64>(at, d.len())
-    let max = if limit == 0 { pi.truncate.MAX_LINES } else { std.num.min<u64>(limit, pi.truncate.MAX_LINES) }
-    let cut = pi.truncate.head(d[from..], max, pi.truncate.MAX_BYTES)
+    let total = starts.len()
+    if start >= total { return refused("Offset $offset is beyond end of file ($total lines total)") }
+    let from = starts[start]
+    let stop = start + (limit ?? total)
+    if limit is .Some(n) { if n == 0 { stop = start } }
+    let to = if stop >= total { d.len() } else if stop == start { from } else { starts[stop] - 1 }
+    let part = d[from..to]
+    let cut = pi.truncate.head(part)
+    let first = start + 1
     if cut.first_too_long {
-        return refused("Line $first is longer than ${pi.truncate.size(pi.truncate.MAX_BYTES)}. Read part of it with bash.")
+        let line_end = std.bytes.find_byte(part, 0, part.len(), '\n')
+        let out = "[Line $first is ${pi.truncate.size(line_end)}, exceeds ${pi.truncate.size(pi.truncate.MAX_BYTES)} limit. Use bash: sed -n '${first}p' ${if shown.is_empty() { path } else { shown }} | head -c ${pi.truncate.MAX_BYTES}]"
+        return pi.tool.Outcome { text: out, details: "{\"truncation\":${cut.json("")}}" }
     }
-    let text = std.text.from_utf8_lossy(d[from..from + cut.end])
+    let out = text[from..from + cut.end].clone()
     if cut.truncated() {
         let last = first + cut.lines - 1
-        text.push("\n\n[Lines $first-$last of $total shown. Continue with offset=${last + 1}.]")
+        let why = if cut.by == pi.truncate.Limit.Lines { "" } else { " (${pi.truncate.size(pi.truncate.MAX_BYTES)} limit)" }
+        let details = "{\"truncation\":${cut.json(out)}}"
+        out.push("\n\n[Showing lines $first-$last of $total$why. Use offset=${last + 1} to continue.]")
+        return pi.tool.Outcome { text: out, details }
     }
-    pi.tool.Outcome { text }
-}
-
-pub fn write(path: str, content: str) -> pi.tool.Outcome needs { pi.Crew } {
-    try {
-        let dir = std.path.parent(path) ?? "/"
-        std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.write_atomic(path, content)?
-        pi.tool.Outcome { text: "Wrote ${content.len()} bytes to $path" }
-    } catch { e => refused(why(e)) }
-}
-
-pub fn edit(path: str, edits: Vec<pi.edit.Edit>) -> pi.tool.Outcome needs { pi.Crew } {
-    let src = try { std.sys.Fs.read_text(path)? } catch {
-        std.sys.IoError { kind, path: p } => return refused(why(std.sys.IoError { kind, path: p })),
-        std.Malformed { .. } => return refused("$path is not UTF-8 text."),
-    }
-    let done = try { pi.edit.apply(src, edits)? } catch { r => return refused(r.explain(path)) }
-    try {
-        std.sys.Fs.write_atomic(path, done)?
-        pi.tool.Outcome { text: "Applied ${edits.len()} edit(s) to $path" }
-    } catch { e => refused(why(e)) }
-}
-
-pub fn ls(path: str, limit: u64) -> pi.tool.Outcome needs { pi.Crew } {
-    let entries = try { std.sys.Fs.list(path)? } catch { e => return refused(why(e)) }
-    if entries.len() == 0 { return pi.tool.Outcome { text: "(empty directory)" } }
-    entries.sort_by({ (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering =>
-        std.text.lower(a.name).cmp(std.text.lower(b.name))
-    })
-    let max: u64 = if limit == 0 { 500 } else { limit }
-    let out = ""
-    let n: u64 = 0
-    for e in entries {
-        if n == max { break }
-        if n > 0 { out.push("\n") }
-        out.push(e.name)
-        if e.kind is .Dir { out.push("/") }
-        n += 1
-    }
-    if entries.len() > max { out.push("\n\n[$max of ${entries.len()} entries shown.]") }
+    if limit is .Some(n) { if start + n < total { out.push("\n\n[${total - start - n} more lines in file. Use offset=${start + n + 1} to continue.]") } }
     pi.tool.Outcome { text: out }
 }
 
-/// `timeout_s` of 0 means no timeout. The child leads its own process group, so a
-/// timeout or cancel also kills what it started.
-pub fn bash(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew } {
-    bash_in("/bin/bash", command, cwd, timeout_s, limit_ns, stop)
+/// `shown` is the path as the caller wrote it.
+/// Writes in place, as Node does: the file keeps its mode, and a link stays a link.
+fn put(path: str, content: str) needs { pi.Crew } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.Truncate, 0o666)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, content)?
 }
 
-/// `bash` with the `shellPath` setting.
-pub fn bash_in(shell: str, command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew } {
-    let cmd = std.sys.command(shell)
-    cmd.args = ["-c", command.clone()]
-    cmd.cwd = cwd.clone()
-    cmd.stderr = std.sys.Stream.MergeStdout
-    let options = std.sys.SpawnOptions.piped()
-    options.stdin = std.sys.StdinMode.Null
-    options.stderr = std.sys.Stream.MergeStdout
-    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => return refused(why(e)) }
-    let out = std.bytes.Bytes.new()
-    let began = std.sys.Clock.now()
-    let window = if limit_ns > 0 && (timeout_s == 0 || limit_ns < timeout_s * 1000000000) { limit_ns } else { timeout_s * 1000000000 }
-    let code: i64 = -1
-    let expired = false
-    let stopped = false
-    loop {
-        if stop.is_cancelled() { stopped = true; break }
-        if window > 0 && std.sys.Clock.now() - began >= window { expired = true; break }
-        let more = try { child.read_stdout_within(mut out, 100000000)? > 0 } catch {
-            std.sys.IoError { kind: .TimedOut, .. } => true,
-            _ => false,
-        }
-        if !more { break }
+pub fn write(path: str, content: str, shown: str = "") -> pi.tool.Outcome needs { pi.Crew } {
+    let dir = std.path.parent(path) ?? "/"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => return refused(node_error(e, "mkdir", dir)) }
+    try { put(path, content)? } catch { e => return refused(node_error(e, "open", path)) }
+    pi.tool.ok("Successfully wrote to ${if shown.is_empty() { path } else { shown }}")
+}
+
+/// Read and write permission, asked without changing the file.
+fn access(path: str) needs { pi.Crew } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.ReadWrite, 0o600)?
+    std.sys.Fs.close_quiet(move fd)
+}
+
+pub fn edit(path: str, edits: Vec<pi.edit.Edit>, shown: str = "") -> pi.tool.Outcome needs { pi.Crew } {
+    if edits.len() == 0 { return refused("Edit tool input is invalid. edits must contain at least one replacement.") }
+    let name = if shown.is_empty() { path.clone() } else { shown.clone() }
+    try { access(path)? } catch { e => return refused("Could not edit file: $name. Error code: ${code(e).0}.") }
+    let src = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => return refused("Could not edit file: $name. Error code: ${code(std.sys.IoError { kind, path: p }).0}."),
+        std.Malformed { .. } => return refused("$name is not UTF-8 text."),
     }
-    let status = if stopped {
-        std.sys.IoChild.abort(move child)
-        "Command aborted"
-    } else if expired {
-        std.sys.IoChild.abort(move child)
-        "Command timed out after ${window / 1000000000} seconds"
-    } else {
-        let exit = try { std.sys.IoChild.close_exit(move child)? } catch { e => return refused(why(e)) }
-        match exit {
-            .Code { code: c } => { code = c.to_i64(); if c == 0 { "" } else { "Command exited with code $c" } }
-            .Signal { number } => "Command was killed by signal $number",
-            .Unknown => "Command ended without an exit code",
-        }
+    let (after, applied) = try { pi.edit.apply_file(src, edits)? } catch { r => return refused(r.explain(name)) }
+    // Made before the write, so a failure to diff leaves the file as it was.
+    let d = pi.edit.diff(name, applied)
+    try { put(path, after)? } catch { e => return refused(node_error(e, "open", path)) }
+    let line = if d.first == 0 { "" } else { ",\"firstChangedLine\":${d.first}" }
+    pi.tool.Outcome { text: "Successfully replaced ${edits.len()} block(s) in $name.", details: "{\"diff\":${pi.tool.quoted(d.diff)},\"patch\":${pi.tool.quoted(d.patch)}$line}" }
+}
+
+/// Where ASCII punctuation and digits sort under the root collation that `localeCompare` uses.
+const ORDER: str = " _-,;:!?.'\"()[]{}@*/\\&#%`^+<=>|~$$0123456789abcdefghijklmnopqrstuvwxyz";
+
+fn rank(c: std.text.Char) -> u64 {
+    for i in 0..ORDER.len() { if ORDER.byte(i).to_u64() == c.to_u64() { return i } }
+    1000 + c.to_u64()
+}
+
+fn collate(a: str, b: str) -> Ordering {
+    let x: Vec<u64> = []
+    for c in std.text.lower(a).chars() { x.push(rank(c)) }
+    let y: Vec<u64> = []
+    for c in std.text.lower(b).chars() { y.push(rank(c)) }
+    for i in 0..std.num.min<u64>(x.len(), y.len()) { if x[i] != y[i] { return x[i].cmp(y[i]) } }
+    x.len().cmp(y.len())
+}
+
+pub fn ls(path: str, limit: u64 = 500) -> pi.tool.Outcome needs { pi.Crew } {
+    let st = followed(path) ?? return refused("Path not found: $path")
+    if !(st.kind is .Dir) { return refused("Not a directory: $path") }
+    let entries = try { std.sys.Fs.list(path)? } catch { e => return refused("Cannot read directory: ${node_error(e, "scandir", path)}") }
+    entries.sort_by({ (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering => collate(a.name, b.name) })
+    let max = std.num.max<u64>(limit, 1)
+    let out = ""
+    let n: u64 = 0
+    let more = false
+    for e in entries {
+        if n == max { more = true; break }
+        let kind = followed(std.path.join(path, e.name)) ?? continue
+        if n > 0 { out.push("\n") }
+        out.push(e.name)
+        if kind.kind is .Dir { out.push("/") }
+        n += 1
     }
-    let cut = pi.truncate.tail(out, pi.truncate.MAX_LINES, pi.truncate.MAX_BYTES)
-    let text = std.text.from_utf8_lossy(out.view_of()[cut.start..cut.end])
-    if text.is_empty() { text = "(no output)" }
-    if cut.truncated() { text.push("\n\n[Last ${cut.lines} of ${cut.total_lines} lines shown. Full output: ${pi.spill(out, ".log")}]") }
-    if !status.is_empty() { text.push("\n\n$status") }
-    let ms = (std.sys.Clock.now() - began) / 1000000
-    let whole = pi.tool.quoted(std.text.from_utf8_lossy(out))
-    let structured = "{\"output\":$whole,\"exit_code\":$code,\"wall_time_seconds\":${ms / 1000}.${ms / 100 % 10}}"
-    pi.tool.Outcome { text, failed: !status.is_empty(), structured }
+    if n == 0 { return pi.tool.ok("(empty directory)") }
+    let notes: Vec<str> = []
+    let details: Vec<str> = []
+    if more {
+        notes.push("$max entries limit reached. Use limit=${max * 2} for more")
+        details.push("\"entryLimitReached\":$max")
+    }
+    listed(out, notes, details)
+}
+
+/// Cuts a listing at the byte limit and says why it is short.
+pub fn listed(text: str, notes: Vec<str>, details: Vec<str>) -> pi.tool.Outcome {
+    let cut = pi.truncate.head(text, 18446744073709551615)
+    let out = text[..cut.end].clone()
+    let said = notes.clone()
+    let kept = details.clone()
+    if cut.truncated() {
+        said.push("${pi.truncate.size(pi.truncate.MAX_BYTES)} limit reached")
+        kept.push("\"truncation\":${cut.json(out, 18446744073709551615)}")
+    }
+    if said.len() > 0 { out.push("\n\n[${std.text.join(said, ". ")}]") }
+    pi.tool.Outcome { text: out, details: if kept.len() == 0 { "" } else { "{${std.text.join(kept, ",")}}" } }
 }

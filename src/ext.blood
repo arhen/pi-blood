@@ -19,6 +19,8 @@ pub struct Extensions {
     flags: Vec<(str, str, str)>,
     /// Tools an extension switched off.
     inactive: Vec<str>,
+    /// The keys of [[bindings]], as of the last load.
+    keys: Vec<(str, str)>,
     /// Some file draws tool calls itself.
     draws: bool,
     /// What handlers asked the agent to do: an operation and its JSON.
@@ -35,6 +37,8 @@ pub struct Extensions {
     /// Prompts extensions want sent once the agent is idle.
     say: Vec<str>,
     notices: Vec<str>,
+    /// The `extension_error` events of failed handlers, for programs that listen.
+    errors: Vec<str>,
     next: u64,
     /// Nested calls in progress. Extensions do not hear about work they start themselves.
     depth: u64,
@@ -42,8 +46,8 @@ pub struct Extensions {
 
 pub fn Extensions.none() -> Extensions {
     Extensions {
-        vm: .None, files: [], hears: [], commands: [], shortcuts: [], flags: [], inactive: [], draws: false, actions: [],
-        state: "", stale: false, reads_session: false, reason: "startup", quit: false, say: [], notices: [], next: 1, depth: 0,
+        vm: .None, files: [], hears: [], commands: [], shortcuts: [], flags: [], inactive: [], draws: false, keys: [], actions: [],
+        state: "", stale: false, reads_session: false, reason: "startup", quit: false, say: [], notices: [], errors: [], next: 1, depth: 0,
     }
 }
 
@@ -99,6 +103,11 @@ fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World
     }
     if op == "fetch" { return fetch(v) }
     if op == "ui" { return (true, h.dialog(raw, pi.tool.count_at(v, "timeout", 0))) }
+    if op == "run" {
+        let cwd = pi.tool.text_at(v, "cwd")
+        let got = pi.tools.exec(pi.tool.text_at(v, "command"), pi.tool.strings_at(v, "args"), if cwd.is_empty() { h.cwd.clone() } else { cwd }, h.stop, pi.tool.count_at(v, "timeout", 0), pi.tool.count_at(v, "maxBuffer", pi.tools.MAX_BUFFER))
+        return (true, "{\"stdout\":${pi.tool.quoted(got.stdout)},\"stderr\":${pi.tool.quoted(got.stderr)},\"code\":${got.code},\"killed\":${got.killed},\"truncated\":${got.truncated}}")
+    }
     if op == "exec" {
         let cwd = pi.tool.text_at(v, "cwd")
         let o = pi.tools.bash(pi.tool.text_at(v, "command"), if cwd.is_empty() { h.cwd.clone() } else { cwd }, pi.tool.count_at(v, "timeout", 0), 0, h.stop)
@@ -127,7 +136,7 @@ fn drive(mut h: pi.host.Host, vm: pi.js.Vm, id: u64) -> Done needs { pi.World, s
                 h.offer(move pi.tool.Def {
                     name: at(v, 1), about: at(v, 2), schema: at(v, 3), output: at(v, 4),
                     reach: pi.tool.Reach.parse(at(v, 5)) ?? pi.tool.Reach.Direct, runner: pi.tool.Runner.Extension,
-                    space: at(v, 6), space_about: at(v, 7),
+                    space: at(v, 6), space_about: at(v, 7), snippet: at(v, 8), guidelines: strings(at(v, 9)),
                 })
             } else if kind == "commands" { h.ext.commands = pairs(at(v, 1)) }
             else if kind == "hears" { if !h.ext.hears.contains(at(v, 1)) { h.ext.hears.push(at(v, 1)) } }
@@ -141,6 +150,10 @@ fn drive(mut h: pi.host.Host, vm: pi.js.Vm, id: u64) -> Done needs { pi.World, s
                 if at(v, 1) == "ui" { { let shown = at(v, 2); h.show(shown) } } else { h.ext.actions.push((at(v, 1), at(v, 2))) }
             }
             else if kind == "notify" { h.ext.notices.push(at(v, 1)) }
+            else if kind == "error" {
+                h.ext.notices.push("${at(v, 1)}: ${at(v, 2)} handler failed: ${at(v, 4)}")
+                h.ext.errors.push("{\"type\":\"extension_error\",\"extensionPath\":${pi.tool.quoted(at(v, 1))},\"event\":${pi.tool.quoted(at(v, 2))},\"error\":${pi.tool.quoted(at(v, 3))}}")
+            }
             else if kind == "say" { h.ext.say.push(at(v, 1)) }
             else if kind == "result" && n == id {
                 let ok = false
@@ -299,7 +312,8 @@ pub fn pi.host.Host.load_extensions(mut h: pi.host.Host, dirs: Vec<str>) needs {
     let given: Vec<str> = []
     for (name, value) in h.flags { given.push("${pi.tool.quoted(name)}:${if value.is_empty() { "true" } else { pi.tool.quoted(value) }}") }
     let keys: Vec<str> = []
-    for (action, bound) in pi.ext.keys() { keys.push("\"$action\":\"$bound\"") }
+    h.ext.keys = pi.ext.bindings(h.dir)
+    for (action, bound) in h.ext.keys { keys.push("\"$action\":\"$bound\"") }
     let info = "{\"flags\":{${std.text.join(given, ",")}},\"keys\":{${std.text.join(keys, ",")}},\"cwd\":${pi.tool.quoted(h.cwd)},\"home\":${pi.tool.quoted(h.home)},\"dir\":${pi.tool.quoted(h.dir)},\"version\":\"${pi.VERSION}\"}"
     if (try vm.eval("$RUNTIME(__send, $info)", "pi-extensions.js")) is .Err(e) { h.notes.push(e.text.clone()); vm.free(); return }
     h.ext.vm = .Some(Handle { vm })
@@ -346,10 +360,12 @@ pub fn pi.host.Host.call_extension(mut h: pi.host.Host, name: str, args: str) ->
     let v = std.json.Value.parse(d.text) ?? return pi.tool.ok("(no output)")
     if v.as_str() is .Some(s) { return pi.tool.ok(pi.truncate.middle(s, pi.truncate.MAX_BYTES)) }
     let o = pi.tool.Outcome { text: "", failed: pi.tool.flag_at(v, "isError", false), structured: pi.tool.raw_at(v, "structuredContent") }
+    let stops = pi.tool.flag_at(v, "terminate", false)
     if v.get_view("text") is .Some(_) { o.text = pi.tool.text_at(v, "text") }
     else if v.get_view("content") is .Some(_) { o = pi.mcp.outcome("extension", name, v, false); o.structured = pi.tool.raw_at(v, "structuredContent") }
     else { o.text = v.encode(); o.structured = v.encode() }
     o.text = pi.truncate.middle(o.text, pi.truncate.MAX_BYTES)
+    o.terminate = stops
     o
 }
 
@@ -366,7 +382,7 @@ pub fn pi.host.Host.command(mut h: pi.host.Host, name: str, args: str) -> Option
 
 /// Runs the handler of the shortcut on `key`, such as "ctrl+g". False when no extension has it.
 pub fn pi.host.Host.shortcut(mut h: pi.host.Host, key: str) -> bool needs { pi.World, std.tasks.Tasks } {
-    if !pi.ext.bound(h.ext.shortcuts, pi.ext.keys()).0.any({ s => s.0 == key }) { return false }
+    if !pi.ext.bound(h.ext.shortcuts, h.ext.keys).0.any({ s => s.0 == key }) { return false }
     let d = call(mut h, "shortcut", key, "null")
     if !d.ok { h.ext.notices.push("$key: ${d.text}") }
     true
