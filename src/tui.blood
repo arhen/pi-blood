@@ -4,7 +4,7 @@ const FRAME_MS: i64 = 16;
 /// Two presses of a key within this are a double press, in nanoseconds.
 const TWICE: u64 = 500000000;
 
-struct Tool { id: str, name: str, args: str, shown: str = "" }
+struct Tool { id: str, name: str, args: str, shown: str = "", partial: str = "" }
 
 /// One finished piece of the screen, kept so that it can be drawn again.
 enum Item {
@@ -206,6 +206,12 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         return
     }
     if kind == "tool_execution_start" { u.tools.push(Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args"), shown: pi.tool.text_at(v, "shown") }); return }
+    if kind == "tool_execution_update" {
+        let id = pi.tool.text_at(v, "toolCallId")
+        let k = u.tools.find_index({ t => t.id == id }) ?? return
+        if v.get_view("partialResult") is .Some(r) { if r.get_view("content") is .Some(c) { if c.at_view(0) is .Some(b) { u.tools[k].partial = pi.tool.text_at(b, "text") } } }
+        return
+    }
     if kind == "tool_execution_end" {
         let id = pi.tool.text_at(v, "toolCallId")
         let k = u.tools.find_index({ t => t.id == id }) ?? return
@@ -283,7 +289,15 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         tail(lines, std.num.min<u64>(room, 6), mut out)
     }
     if !u.text.is_empty() { tail(pi.markdown.render(u.text, u.cols - u.style.pad * 2), room, mut out) }
-    for t in u.tools { if out.len() < room + 4 { out.push(pi.ansi.fit("${u.paint("warning", "●")} ${pi.view.title(t.name, t.args, t.shown, u.style)}", u.cols - 1)) } }
+    for t in u.tools {
+        if out.len() >= room + 4 { continue }
+        out.push(pi.ansi.fit("${u.paint("warning", "●")} ${pi.view.title(t.name, t.args, t.shown, u.style)}", u.cols - 1))
+        // The last lines of a running command, as many as upstream's collapsed view shows.
+        if t.partial.is_empty() { continue }
+        let lines: Vec<str> = []
+        for l in pi.ansi.clean(t.partial).trim_end().split("\n") { lines.push(u.paint("dim", pi.ansi.fit("  $l", u.cols - 1))) }
+        tail(lines, 5, mut out)
+    }
     if u.busy {
         let secs = (std.sys.Clock.now() - u.began) / 1000000000
         let spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -693,8 +707,6 @@ fn blank() -> Ui { Ui { raw: std.bytes.Bytes.new(), style: pi.view.Style { theme
 
 // ---- state ----
 
-fn model_key(a: pi.agent.Agent, m: pi.model.Model) -> bool needs { pi.World, std.tasks.Tasks } { !a.models.key(m).is_empty() || m.base.starts_with("http://") }
-
 fn levels(m: pi.model.Model) -> Vec<str> {
     let out: Vec<str> = []
     for l in "off minimal low medium high xhigh max".split(" ") { if m.clamp(l) == l { out.push(l.clone()) } }
@@ -705,8 +717,7 @@ fn levels(m: pi.model.Model) -> Vec<str> {
 fn Ui.account(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
     u.models.clear()
     let providers: Vec<str> = []
-    for m in a.models.all() {
-        if !model_key(a, m) { continue }
+    for m in a.models.available() {
         u.models.push("${m.provider}/${m.id}")
         if !providers.contains(m.provider) { providers.push(m.provider.clone()) }
     }
@@ -738,7 +749,7 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     for t in a.res.templates { u.offers.push((t.name.clone(), t.about.clone())) }
     for s in a.res.skills { if a.res.skill_commands { u.offers.push(("skill:${s.name}", s.about.clone())) } }
     u.shortcuts.clear()
-    for (key, _) in pi.ext.bound(a.host.ext.shortcuts, pi.ext.keys()).0 { u.shortcuts.push(key.clone()) }
+    for (key, _) in pi.ext.bound(a.host.ext.shortcuts, a.host.ext.keys).0 { u.shortcuts.push(key.clone()) }
     u.report.name = a.name.clone()
     u.dirty = true
 }
@@ -1042,10 +1053,13 @@ fn Ui.open_session(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, path
     a.replay()
     a.switched("resume")
     a.name = a.session.name()
+    let lost = pi.commands.restore_model(mut a)
     u.log.clear()
     u.redraw()
     u.replay(a)
+    u.refresh(a)
     u.note(said, "muted")
+    if !lost.is_empty() { u.note("Warning: $lost", "warning") }
 }
 
 fn Ui.resume_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
@@ -1082,10 +1096,9 @@ fn Ui.resume_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs
 fn Ui.model_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, filter: str) needs { pi.World, std.tasks.Tasks } {
     let own: Vec<pi.model.Model> = []
     let rows: Vec<pi.selector.Row> = []
-    for m in a.models.all() {
-        if !model_key(a, m) { continue }
+    for m in pi.commands.model_choices(mut a) {
         own.push(m.clone())
-        rows.push(pi.selector.Row { label: "${m.provider}/${m.id}", detail: m.name.clone(), current: m.provider == a.model.provider && m.id == a.model.id })
+        rows.push(pi.selector.Row { label: "${m.provider}/${m.id}", detail: pi.model_search.distinct_name(m.id, m.name), search: pi.model_search.selector_text(m.provider, m.id, m.name), current: m.provider == a.model.provider && m.id == a.model.id })
     }
     let s = pi.selector.Selector.new("Model", move rows)
     s.savable = true
@@ -1185,7 +1198,7 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     }
     if line == "/thinking" { u.thinking_menu(mut a, mut p); return true }
     if line == "/model" { u.model_menu(mut a, mut p, ""); return true }
-    if line.starts_with("/model ") && a.models.find(line[7..].trim(), "") is .None { u.model_menu(mut a, mut p, line[7..].trim()); return true }
+    if line.starts_with("/model ") && pi.commands.find_model(a, line[7..].trim()) is .None { u.model_menu(mut a, mut p, line[7..].trim()); return true }
     if line == "/settings" { u.settings_menu(mut a, mut p); return true }
     if line == "/trust" { u.ask_trust(mut a, mut p); return true }
     if line == "/theme" { u.theme_menu(a, mut p); return true }
@@ -1248,7 +1261,7 @@ fn attached(text: str, cwd: str, home: str, shrink: bool, limits: pi.images.Limi
         for word in w.split("\n") {
             if !word.starts_with("@") || word.len() < 2 { continue }
             let path = pi.tools.resolve(word[1..].clone(), cwd, home)
-            let o = pi.tools.read_with(path, 0, 0, shrink, limits)
+            let o = pi.tools.read(path, 0, .None, "", shrink, limits)
             if o.failed { continue }
             for i in o.images { images.push(i.clone()) }
             extra.push("\n\n<file name=\"$path\">\n${o.text}\n</file>")
@@ -1310,7 +1323,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     if a.host.ask_trust { u.ask_trust(mut a, mut p) }
     a.host.notes.clear()
     if !broken.is_empty() { u.note(broken, "warning") }
-    for w in pi.ext.bound(a.host.ext.shortcuts, pi.ext.keys()).1 { u.note(w, "warning") }
+    for w in pi.ext.bound(a.host.ext.shortcuts, a.host.ext.keys).1 { u.note(w, "warning") }
     u.say("")
     let (greeted, _, _) = during(mut a, move u, Job.Start, "Starting")
     u = move greeted
@@ -1346,8 +1359,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
                     continue
                 }
                 .Cycle { by } => {
-                    let own: Vec<pi.model.Model> = []
-                    for m in a.models.all() { if model_key(a, m) { own.push(m.clone()) } }
+                    let own = pi.commands.cycle_choices(a)
                     let n = own.len()
                     if n < 2 { u.status_line("Only one model available"); continue }
                     let k = own.find_index({ m => m.provider == a.model.provider && m.id == a.model.id }) ?? 0
