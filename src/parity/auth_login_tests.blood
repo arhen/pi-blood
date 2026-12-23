@@ -1,0 +1,371 @@
+namespace pi.parity.auth_login
+
+const USAGE: str = "Usage: pi auth login <provider> [--api-key] [--no-browser]\n";
+
+struct Ran { code: u8, out: str, err: str }
+
+fn none() -> Vec<str> { [] }
+
+/// `pi auth login <args>` on a scripted terminal that answers with `input`.
+fn run(dir: str, args: Vec<str>, input: str, tty: bool) -> Ran needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("PI_OFFLINE", "1")
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.set_tty(tty)
+        std.sys.Stdio.Capture.feed_text(input)
+        let terminal = pi.auth_login.Terminal { raw: false }
+        let code = pi.auth_login.run(dir, args, mut terminal)
+        Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "", err: std.sys.Stdio.Capture.stderr_text() ?? "" }
+    }
+}
+
+fn servers(v: std.json.Value) -> str { if v.get_view("mcpServers") is .Some(x) { x.encode() } else { "" } }
+
+fn script(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o700)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.write_all(file, body)?
+}
+
+/// A browser that only notes what it was asked to open.
+fn recorder(dir: str) needs { std.sys.Fs, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    script("$dir/open", "#!/bin/sh\nprintf '%s\\n' \"$$1\" >> \"$$(dirname \"$$0\")/opened\"\n")?
+    std.sys.Env.Test.set("BROWSER", "$dir/open")
+}
+
+fn opened(dir: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text("$dir/opened") ?? "" }
+
+fn device_replies() -> Vec<(u16, str)> {
+    let access = "aaa.${std.enc.base64_str("{\"https://api.openai.com/auth\":{\"chatgpt_account_id\":\"acc\"}}", std.enc.Base64.Standard)}.signature"
+    [
+        (200u16, "{\"device_auth_id\":\"id\",\"user_code\":\"ABCD-1234\",\"interval\":\"0\"}"),
+        (200u16, "{\"authorization_code\":\"code\",\"code_challenge\":\"c\",\"code_verifier\":\"v\"}"),
+        (200u16, pi.parity.login.tokens(access, "refresh")),
+    ]
+}
+
+/// Signs in to Codex through a local server, the browser answering by itself when `args` lets it open.
+fn codex(dir: str, args: Vec<str>, device: bool) -> (Ran, str) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Env.Test.set("PI_CODEX_AUTH_URL", base)
+    std.sys.Env.Test.set("PI_OAUTH_CALLBACK_PORT", "0")
+    let replies = device_replies()
+    if !device { replies = [replies[2].clone()].to_vec() }
+    let ran = scope {
+        let server = fork { pi.parity.login.serve(listener, replies) }
+        let out = run(dir, args, "", true)
+        let _ = std.tasks.Task.join_ok(move server)
+        out
+    }
+    (ran, pi.parity.login.credential(dir, "openai-codex", "access"))
+}
+
+test "requires exactly one provider and known options" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            for (args, tty) in [(none(), false), (["--api-key"], true), (["--provider", "openai"], true), (["openai", "extra"], true)] {
+                let ran = run(tmp.path(), args.clone(), "", tty)
+                assert ran.code == 1 && ran.err == USAGE && ran.out == ""
+            }
+        }
+    }
+}
+
+test "rejects --no-browser with --api-key" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let ran = run(tmp.path(), ["openai", "--api-key", "--no-browser"], "", true)
+            assert ran.code == 1 && ran.err == "--no-browser only applies to account sign-in; omit it with --api-key.\n"
+        }
+    }
+}
+
+test "rejects an unknown provider and lists the providers with a login flow" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let ran = run(tmp.path(), ["nope"], "", true)
+            let lines = ran.err.split("\n")
+            assert ran.code == 1 && lines[0] == "Unknown provider \"nope\"."
+            assert lines[1].starts_with("Providers: ") && lines[1].contains("openai-codex") && lines[1].contains("radius")
+        }
+    }
+}
+
+test "requires an interactive terminal after checking the arguments" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let ran = run(tmp.path(), ["openai"], "", false)
+            assert ran.code == 1 && ran.err == "\"pi auth login <provider> [--api-key] [--no-browser]\" requires an interactive terminal\n"
+        }
+    }
+}
+
+test "signs in with an account in the browser without asking for a method" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            script("$dir/browser", pi.parity.login.BROWSER)?
+            std.sys.Env.Test.set("BROWSER", "$dir/browser")
+            // Matches the provider name as well as the id.
+            let (ran, access) = codex(dir, ["openai codex"], false)?
+            assert ran.code == 0 && !ran.out.contains("Select")
+            assert ran.out.contains("Open this URL to sign in:\n  http://127.0.0.1:")
+            assert ran.out.contains("To use \"Device code login (headless)\" instead, run \"pi auth login openai-codex --no-browser\"")
+            assert !access.is_empty() && ran.out.contains("Logged in to OpenAI Codex. Credentials saved to $dir/auth.json")
+        }
+    }
+}
+
+test "lists several other sign-in methods" {
+    provide { pi.World } {
+        provide { std.sys.Stdio.Capture } {
+            let ways: Vec<(str, str)> = [("browser", "Browser"), ("device", "Device code"), ("copy", "Copy code")]
+            let terminal = pi.auth_login.Terminal { raw: false }
+            let chosen = pi.auth_login.way(mut terminal, "Login Test", ways, true) ?? pi.auth_login.Way { method: "" }
+            assert chosen.method == "browser"
+            assert pi.auth_login.hint("login-test", chosen.skipped) == "Other sign-in methods: \"Device code\", \"Copy code\". Run \"pi auth login login-test --no-browser\" to choose one."
+        }
+    }
+}
+
+test "offers no other sign-in methods when the provider has no method choice" {
+    provide { pi.World } {
+        provide { std.sys.Stdio.Capture } {
+            let terminal = pi.auth_login.Terminal { raw: false }
+            let chosen = pi.auth_login.way(mut terminal, "OpenAI", pi.login.methods("openai"), true) ?? pi.auth_login.Way { method: "" }
+            assert chosen.method == "browser" && pi.auth_login.hint("openai", chosen.skipped) == ""
+        }
+    }
+}
+
+test "--no-browser takes the only other sign-in method and opens nothing" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            recorder(dir)?
+            let (ran, access) = codex(dir, ["openai-codex", "--no-browser"], true)?
+            assert ran.code == 0 && !ran.out.contains("Select 1-")
+            assert ran.out.starts_with("Select OpenAI Codex login method: Device code login (headless)\n")
+            assert ran.out.contains("/codex/device and enter code: ABCD-1234")
+            assert opened(dir) == "" && !ran.out.contains("--no-browser") && !access.is_empty()
+        }
+    }
+}
+
+test "--no-browser asks among several other sign-in methods and re-asks on an invalid selection" {
+    provide { pi.World } {
+        provide { std.sys.Stdio.Capture } {
+            std.sys.Stdio.Capture.feed_text("7\n2\n")
+            let ways: Vec<(str, str)> = [("browser", "Browser"), ("device", "Device code"), ("copy", "Copy code")]
+            let terminal = pi.auth_login.Terminal { raw: false }
+            let chosen = pi.auth_login.way(mut terminal, "Login Test", ways, false) ?? pi.auth_login.Way { method: "" }
+            let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+            assert out.starts_with("Select Login Test login method:\n  1. Device code\n  2. Copy code\n")
+            assert out.contains("Enter a number from 1 to 2.") && chosen.method == "copy"
+        }
+    }
+}
+
+test "--no-browser keeps a provider's only sign-in method without opening the browser" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PI_OFFLINE", "1")
+            std.sys.Env.Test.set("PI_OAUTH_CALLBACK_PORT", "0")
+            recorder(dir)?
+            let (listener, base) = pi.parity.login.open()?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Env.Test.set("PI_CHATGPT_AUTH_URL", base)
+            let reply = "{\"access_token\":\"a\",\"refresh_token\":\"r\",\"expires_in\":3600,\"id_token\":\"i\",\"scope\":\"openid chatgpt.tokens.use.direct\"}"
+            provide { std.sys.Stdio.Capture } {
+                std.sys.Stdio.Capture.set_tty(true)
+                let code = scope {
+                    let server = fork { pi.parity.login.serve(listener, [(200u16, reply.clone())]) }
+                    // The user copies the address the browser ends on, after reading the one shown.
+                    let user = fork {
+                        let shown = ""
+                        for _ in 0..500 {
+                            shown = std.sys.Stdio.Capture.stdout_text() ?? ""
+                            if shown.contains("redirect URL here") { break }
+                            std.sys.Clock.sleep(std.time.millis(10))
+                        }
+                        let url = shown[shown.find("http") ?? 0..].clone().split("\n")[0].clone()
+                        std.sys.Stdio.Capture.feed_text("${pi.oauth.query(url, "redirect_uri")}?code=c&state=${pi.oauth.query(url, "state")}&client_id=issued\n")
+                    }
+                    let terminal = pi.auth_login.Terminal { raw: false }
+                    let out = pi.auth_login.run(dir, ["openai", "--no-browser"], mut terminal)
+                    std.tasks.Task.join_ok(move user)
+                    let _ = std.tasks.Task.join_ok(move server)
+                    out
+                }
+                let out = std.sys.Stdio.Capture.stdout_text() ?? ""
+                assert code == 0 && !out.contains("Select") && opened(dir) == ""
+                assert pi.parity.login.credential(dir, "openai", "access") == "a"
+            }
+        }
+    }
+}
+
+test "cancels a pending prompt without cancelling the login when the browser callback wins" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            script("$dir/browser", pi.parity.login.BROWSER)?
+            std.sys.Env.Test.set("BROWSER", "$dir/browser")
+            // Nothing is ever typed at the paste prompt.
+            let (ran, access) = codex(dir, ["openai-codex"], false)?
+            assert ran.code == 0 && ran.out.contains("Or paste the authorization code / redirect URL here.")
+            assert !access.is_empty() && !ran.err.contains("cancelled")
+        }
+    }
+}
+
+test "--api-key saves an API key" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            let ran = run(dir, ["openai", "--api-key"], "sk-test\n", true)
+            assert ran.code == 0 && ran.out.starts_with("Enter OpenAI API key: ")
+            assert pi.parity.login.credential(dir, "openai", "type") == "api_key" && pi.parity.login.credential(dir, "openai", "key") == "sk-test"
+            assert ran.out.contains("Saved API key for OpenAI. Credentials saved to $dir/auth.json")
+        }
+    }
+}
+
+test "uses the API key login of providers without account sign-in" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let ran = run(tmp.path(), ["opencode"], "sk-test\n", true)
+            assert ran.code == 0 && ran.out.starts_with("Enter OpenCode Zen API key: ")
+        }
+    }
+}
+
+test "--api-key fails for providers without API key login" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let ran = run(tmp.path(), ["openai-codex", "--api-key"], "", true)
+            assert ran.code == 1 && ran.err == "OpenAI Codex has no API key login. Omit --api-key to sign in.\n"
+        }
+    }
+}
+
+test "reports cancellation" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let ran = run(tmp.path(), ["opencode"], "sk-te\x03", true)
+            assert ran.code == 1 && ran.err == "Login cancelled.\n" && pi.login.stored(tmp.path(), "opencode").is_none()
+        }
+    }
+}
+
+test "rejects and cancels the login when stdin closes before an answer" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let ran = run(tmp.path(), ["opencode"], "", true)
+            assert ran.code == 1 && ran.err == "Login cancelled.\n" && pi.login.stored(tmp.path(), "opencode").is_none()
+        }
+    }
+}
+
+test "keeps an answer delivered immediately before EOF, and a normal answer cancels nothing" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            for input in ["sk-test\n", "sk-test"] {
+                let ran = run(tmp.path(), ["opencode"], input, true)
+                assert ran.code == 0 && ran.err == "" && pi.parity.login.credential(tmp.path(), "opencode", "key") == "sk-test"
+            }
+        }
+    }
+}
+
+test "keeps unrelated MCP servers when radius-mcp is occupied" {
+    provide { pi.World } {
+        for fallback in ["radius-mcp", "radius_mcp"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir = tmp.path()
+            std.sys.Fs.write("$dir/mcp.json", std.bytes.of_str("{\"mcpServers\":{\"radius\":{\"command\":\"original-one\"},\"$fallback\":{\"command\":\"original-two\"},\"radius-mcp-2\":{\"command\":\"original-three\"}}}"))?
+            provide { std.sys.Env.Test } {
+                let ran = run(dir, ["radius", "--api-key"], "sk-test\n", true)
+                assert ran.code == 0 && ran.out.contains("Added MCP server \"radius-mcp-3\" in $dir/mcp.json using the Radius login.")
+                let v = std.json.Value.parse(std.sys.Fs.read_text("$dir/mcp.json")?) ?? std.json.Value.Null
+                assert servers(v) == "{\"radius\":{\"command\":\"original-one\"},\"$fallback\":{\"command\":\"original-two\"},\"radius-mcp-2\":{\"command\":\"original-three\"},\"radius-mcp-3\":{\"url\":\"https://radius.pi.dev/mcp\",\"auth\":{\"provider\":\"radius\"}}}"
+            }
+        }
+    }
+}
+
+test "configures the Radius MCP server without asking, once" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            let first = run(dir, ["radius", "--api-key"], "sk-test\n", true)
+            assert first.code == 0 && first.out.starts_with("Enter Radius API key: ")
+            assert first.out.contains("Added MCP server \"radius\" in $dir/mcp.json using the Radius login.")
+            assert std.sys.Fs.read_text("$dir/mcp.json")?.contains("\"provider\": \"radius\"")
+            let second = run(dir, ["radius", "--api-key"], "sk-test\n", true)
+            assert second.code == 0 && !second.out.contains("MCP server")
+        }
+    }
+}
+
+test "an existing Radius MCP server gets the sign-in instead of its own OAuth" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/mcp.json", std.bytes.of_str("{\"mcpServers\":{\"web\":{\"url\":\"https://radius.pi.dev/mcp/\",\"oauth\":{}}}}"))?
+        provide { std.sys.Env.Test } {
+            let ran = run(dir, ["radius", "--api-key"], "sk-test\n", true)
+            assert ran.out.contains("Updated MCP server \"web\" in ")
+            let v = std.json.Value.parse(std.sys.Fs.read_text("$dir/mcp.json")?) ?? std.json.Value.Null
+            assert servers(v) == "{\"web\":{\"url\":\"https://radius.pi.dev/mcp/\",\"auth\":{\"provider\":\"radius\"}}}"
+        }
+    }
+}
+
+test "without a provider, the menu leads to the first providers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            let ran = run(dir, none(), "1\nsk-zen\n", true)
+            assert ran.code == 0 && ran.out.starts_with("Sign in to:\n  1. OpenCode (API key)\n  2. GPT: OpenAI\n")
+            assert pi.parity.login.credential(dir, "opencode", "key") == "sk-zen"
+            let gpt = run(dir, none(), "2\n4\nsk-gpt\n", true)
+            assert gpt.code == 0 && pi.parity.login.credential(dir, "openai", "key") == "sk-gpt"
+        }
+    }
+}
