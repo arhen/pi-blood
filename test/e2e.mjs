@@ -64,10 +64,11 @@ const model = createServer((req, res) => {
 	req.on("data", (d) => (body += d)).on("end", async () => {
 		const sent = JSON.parse(body);
 		// Effort markers of models with mid-conversation effort are not part of the conversation.
-		if (req.url.includes("/messages") && sent.messages) sent.messages = sent.messages.filter((m) => m.role !== "system");
+		const all = sent.messages;
+		if (req.url.includes("/messages") && all) sent.messages = all.filter((m) => m.role !== "system");
 		const names = req.rawHeaders.filter((_, i) => i % 2 === 0).map((n) => n.toLowerCase());
 		if (new Set(names).size !== names.length) return res.writeHead(400).end("a header was sent twice: " + names);
-		seen.push({ url: req.url, headers: req.headers, body: sent });
+		seen.push({ url: req.url, headers: req.headers, body: sent, all });
 		const r = script.shift() ?? { text: "(script ran out)" };
 		if (r.status) return res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: r.error } }));
 		const shape = req.url.startsWith("/radius/") ? "gateway" : req.url.includes("/messages") ? "anthropic" : req.url.includes("/responses") ? "responses" : req.url.includes("GenerateContent") ? "google" : "completions";
@@ -326,7 +327,7 @@ export default function (pi) {
 		assert.ok(!seen[1].body.tools.some((t) => t.name === "fresh"));
 		// The request's tool list stays as it was, so the cache holds; the new tool is declared in the conversation.
 		assert.deepEqual(seen[2].body.tools.map((t) => t.name), seen[1].body.tools.map((t) => t.name));
-		assert.ok(seen[2].body.messages.some((m) => m.role === "system" && m.content.some((b) => b.type === "tool_addition" && b.tool.definition.name === "fresh")));
+		assert.ok(seen[2].all.some((m) => m.role === "system" && m.content.some((b) => b.type === "tool_addition" && b.tool.definition.name === "fresh")));
 		assert.deepEqual(lastResult(3), ["it works"]);
 	},
 	async "project resources wait for trust"() {
