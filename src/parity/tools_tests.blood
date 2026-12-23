@@ -1,0 +1,550 @@
+namespace pi.parity.tools
+
+fn scratch() -> str needs { pi.World } {
+    let dir = "/tmp/pi-tools-${std.sys.Clock.wall().ns}-${pi.random_hex(4)}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+fn gone(dir: str) needs { pi.World } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+fn put(path: str, content: str) needs { pi.World } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")
+    let _ = try std.sys.Fs.write_atomic(path, content)
+}
+
+fn disk(path: str) -> str needs { pi.World } { std.sys.Fs.read_text(path) ?? "<missing>" }
+
+fn there(path: str) -> bool needs { pi.World } { std.sys.Fs.exists(path) ?? false }
+
+fn chmod(path: str, mode: str) needs { pi.World, std.tasks.Tasks } { let _ = sh(path, "chmod $mode \"$$0\"") }
+
+fn link(target: str, at: str) needs { pi.World, std.tasks.Tasks } { let _ = sh(at, "ln -s '$target' \"$$0\"") }
+
+fn sh(arg: str, script: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", script.clone(), arg.clone()]
+    try { let _ = std.sys.run_bytes(cmd, 100000)?; true } catch { std.sys.IoError { .. } => false }
+}
+
+/// One call of a built-in tool, the way the host makes it.
+fn call(cwd: str, name: str, args: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let job = pi.builtin.Job { at: 0, name: name.clone(), args: args.clone(), cwd: cwd.clone(), home: "/nonexistent-home", limit_ns: 0 }
+    pi.builtin.run_all([job], stop)[0].clone()
+}
+
+fn q(s: str) -> str { pi.tool.quoted(s) }
+
+fn read(cwd: str, path: str, more: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } { call(cwd, "read", "{\"path\":${q(path)}$more}") }
+
+fn write(cwd: str, path: str, content: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } { call(cwd, "write", "{\"path\":${q(path)},\"content\":${q(content)}}") }
+
+fn edits_json(edits: Vec<(str, str)>) -> str {
+    let list: Vec<str> = []
+    for (old, new) in edits { list.push("{\"oldText\":${q(old)},\"newText\":${q(new)}}") }
+    "[${std.text.join(list, ",")}]"
+}
+
+fn edit(cwd: str, path: str, edits: Vec<(str, str)>) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    call(cwd, "edit", "{\"path\":${q(path)},\"edits\":${edits_json(edits)}}")
+}
+
+fn detail(o: pi.tool.Outcome, key: str) -> std.json.Value {
+    let v = std.json.Value.parse(o.details) ?? std.json.Value.Null
+    let .Some(x) = v.get_view(key) else { return std.json.Value.Null }
+    std.json.Value.parse(x.encode()) ?? std.json.Value.Null
+}
+
+fn patch_of(o: pi.tool.Outcome) -> str { detail(o, "patch").as_str() ?? "" }
+
+fn diff_of(o: pi.tool.Outcome) -> str { detail(o, "diff").as_str() ?? "" }
+
+/// Applies a unified patch the way jsdiff's `applyPatch` does, for patches made against `old`.
+fn apply(old: str, patch: str) -> str {
+    let lines = pi.diff.lines_of(old)
+    let out = ""
+    let at: u64 = 0
+    let last: u64 = 0
+    let dropped = false
+    for row in patch.split("\n") {
+        if row.starts_with("@@ -") {
+            let from = row[4..(row.find(",") ?? row.len())].clone()
+            let count_at = (row.find(",") ?? 0) + 1
+            let count = row[count_at..(row.find_from(" ", count_at) ?? row.len())].clone()
+            let start = std.num.parse_u64(from) ?? 0
+            let first = if count == "0" { start } else { start - 1 }
+            while at < first && at < lines.len() { out.push(lines[at]); at += 1 }
+        } else if row.starts_with("---") || row.starts_with("+++") || row.is_empty() {
+            continue
+        } else if row.starts_with("\\") {
+            if !dropped && out.ends_with("\n") { out = out[..out.len() - 1].clone() }
+        } else if row.starts_with("+") {
+            out.push("${row[1..]}\n")
+            dropped = false
+        } else if row.starts_with("-") {
+            at += 1
+            dropped = true
+        } else {
+            out.push(lines[at])
+            at += 1
+            dropped = false
+        }
+    }
+    while at < lines.len() { out.push(lines[at]); at += 1 }
+    out
+}
+
+fn newlines(s: str) -> u64 { pi.diff.lines_of(s).len() }
+
+fn numbered(n: u64, f: |u64| -> str) -> str {
+    let out: Vec<str> = []
+    for i in 0..n { out.push(f(i + 1)) }
+    std.text.join(out, "\n")
+}
+
+const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=="
+
+// ---- read ----
+
+test "should read file contents that fit within limits" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/test.txt", "Hello, world!\nLine 2\nLine 3")
+        let o = read(d, "$d/test.txt", "")
+        assert o.text == "Hello, world!\nLine 2\nLine 3"
+        assert o.details.is_empty() && o.structured.is_empty()
+        gone(d)
+    }
+}
+
+test "should handle non-existent files" {
+    provide { pi.World } {
+        let d = scratch()
+        let o = read(d, "$d/nonexistent.txt", "")
+        assert o.failed && o.text.contains("ENOENT")
+        gone(d)
+    }
+}
+
+test "should truncate files exceeding line limit" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/large.txt", numbered(2500, { i => "Line $i" }))
+        let o = read(d, "$d/large.txt", "")
+        assert o.text.contains("Line 1") && o.text.contains("Line 2000") && !o.text.contains("Line 2001")
+        assert o.text.contains("[Showing lines 1-2000 of 2500. Use offset=2001 to continue.]")
+        gone(d)
+    }
+}
+
+test "should truncate when byte limit exceeded" {
+    provide { pi.World } {
+        let d = scratch()
+        let x = "x".repeat(200)
+        put("$d/large-bytes.txt", numbered(500, { i => "Line $i: $x" }))
+        let o = read(d, "$d/large-bytes.txt", "")
+        assert o.text.contains("Line 1:")
+        let shown = detail(o, "truncation")
+        let .Some(n) = shown.get_view("outputLines") else { assert false; return }
+        let kept = n.as_u64() ?? 0
+        assert o.text.ends_with("[Showing lines 1-$kept of 500 (50.0KB limit). Use offset=${kept + 1} to continue.]")
+        gone(d)
+    }
+}
+
+test "should handle offset parameter" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/offset-test.txt", numbered(100, { i => "Line $i" }))
+        let o = read(d, "$d/offset-test.txt", ",\"offset\":51")
+        assert !o.text.contains("Line 50") && o.text.contains("Line 51") && o.text.contains("Line 100")
+        assert !o.text.contains("Use offset=")
+        gone(d)
+    }
+}
+
+test "should handle limit parameter" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/limit-test.txt", numbered(100, { i => "Line $i" }))
+        let o = read(d, "$d/limit-test.txt", ",\"limit\":10")
+        assert o.text.contains("Line 1") && o.text.contains("Line 10") && !o.text.contains("Line 11")
+        assert o.text.contains("[90 more lines in file. Use offset=11 to continue.]")
+        gone(d)
+    }
+}
+
+test "should handle offset + limit together" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/offset-limit-test.txt", numbered(100, { i => "Line $i" }))
+        let o = read(d, "$d/offset-limit-test.txt", ",\"offset\":41,\"limit\":20")
+        assert !o.text.contains("Line 40") && o.text.contains("Line 41") && o.text.contains("Line 60") && !o.text.contains("Line 61")
+        assert o.text.contains("[40 more lines in file. Use offset=61 to continue.]")
+        gone(d)
+    }
+}
+
+test "should show error when offset is beyond file length" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/short.txt", "Line 1\nLine 2\nLine 3")
+        let o = read(d, "$d/short.txt", ",\"offset\":100")
+        assert o.failed && o.text == "Offset 100 is beyond end of file (3 lines total)"
+        gone(d)
+    }
+}
+
+test "should include truncation details when truncated" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/large-file.txt", numbered(2500, { i => "Line $i" }))
+        let t = detail(read(d, "$d/large-file.txt", ""), "truncation").encode()
+        assert t.contains("\"truncated\":true") && t.contains("\"truncatedBy\":\"lines\"")
+        assert t.contains("\"totalLines\":2500") && t.contains("\"outputLines\":2000")
+        gone(d)
+    }
+}
+
+test "should detect image MIME type from file magic (not extension)" {
+    provide { pi.World } {
+        let d = scratch()
+        let _ = try std.sys.Fs.write("$d/image.txt", std.enc.base64_decode_vec(PNG, std.enc.Base64.Standard) ?? [])
+        let o = read(d, "$d/image.txt", "")
+        assert o.text.contains("Read image file $d/image.txt [image/png]")
+        assert o.images.len() == 1 && o.images[0].mime == "image/png" && o.images[0].data.len() > 0
+        gone(d)
+    }
+}
+
+test "should treat files with image extension but non-image content as text" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/not-an-image.png", "definitely not a png")
+        let o = read(d, "$d/not-an-image.png", "")
+        assert o.text.contains("definitely not a png") && o.images.len() == 0
+        gone(d)
+    }
+}
+
+// ---- write ----
+
+test "should write file contents" {
+    provide { pi.World } {
+        let d = scratch()
+        let o = write(d, "$d/write-test.txt", "Test content")
+        assert o.text == "Successfully wrote to $d/write-test.txt" && o.details.is_empty()
+        assert disk("$d/write-test.txt") == "Test content"
+        gone(d)
+    }
+}
+
+test "should create parent directories" {
+    provide { pi.World } {
+        let d = scratch()
+        assert write(d, "$d/nested/dir/test.txt", "Nested content").text.contains("Successfully wrote")
+        assert disk("$d/nested/dir/test.txt") == "Nested content"
+        gone(d)
+    }
+}
+
+// ---- edit ----
+
+test "should replace text in file" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/edit-test.txt", "Hello, world!")
+        let o = edit(d, "$d/edit-test.txt", [("world", "testing")])
+        assert o.text.contains("Successfully replaced")
+        assert diff_of(o).contains("testing")
+        let p = patch_of(o)
+        assert p.contains("--- ") && p.contains("+++ ") && p.contains("@@")
+        assert p.contains("-Hello, world!") && p.contains("+Hello, testing!")
+        assert apply("Hello, world!", p) == "Hello, testing!"
+        gone(d)
+    }
+}
+
+test "should fail if text not found" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/edit-test.txt", "Hello, world!")
+        let o = edit(d, "$d/edit-test.txt", [("nonexistent", "testing")])
+        assert o.failed && o.text.contains("Could not find the exact text")
+        gone(d)
+    }
+}
+
+test "should include ENOENT when the edit target does not exist" {
+    provide { pi.World } {
+        let d = scratch()
+        let o = edit(d, "$d/missing.txt", [("hello", "world")])
+        assert o.failed && o.text == "Could not edit file: $d/missing.txt. Error code: ENOENT."
+        gone(d)
+    }
+}
+
+test "should fail if text appears multiple times" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/edit-test.txt", "foo foo foo")
+        let o = edit(d, "$d/edit-test.txt", [("foo", "bar")])
+        assert o.failed && o.text.contains("Found 3 occurrences")
+        gone(d)
+    }
+}
+
+test "should replace multiple disjoint regions in one call" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/edit-multi.txt", "alpha\nbeta\ngamma\ndelta\n")
+        let o = edit(d, "$d/edit-multi.txt", [("alpha\n", "ALPHA\n"), ("gamma\n", "GAMMA\n")])
+        assert o.text.contains("Successfully replaced 2 block(s)")
+        assert disk("$d/edit-multi.txt") == "ALPHA\nbeta\nGAMMA\ndelta\n"
+        assert diff_of(o).contains("ALPHA") && diff_of(o).contains("GAMMA")
+        gone(d)
+    }
+}
+
+test "should collapse large unchanged gaps in multi-edit diffs" {
+    provide { pi.World } {
+        let d = scratch()
+        let text = numbered(600, { i => "line ${if i < 10 { "00$i" } else if i < 100 { "0$i" } else { "$i" }}" })
+        put("$d/gap.txt", "$text\n")
+        let diff = diff_of(edit(d, "$d/gap.txt", [("line 100\n", "LINE 100\n"), ("line 300\n", "LINE 300\n"), ("line 500\n", "LINE 500\n")]))
+        assert diff.contains("LINE 100") && diff.contains("LINE 300") && diff.contains("LINE 500")
+        assert diff.contains("...") && !diff.contains("line 250")
+        assert newlines(diff) < 49
+        gone(d)
+    }
+}
+
+test "should match edits against the original file, not incrementally" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/o.txt", "foo\nbar\nbaz\n")
+        let _ = edit(d, "$d/o.txt", [("foo\n", "foo bar\n"), ("bar\n", "BAR\n")])
+        assert disk("$d/o.txt") == "foo bar\nBAR\nbaz\n"
+        gone(d)
+    }
+}
+
+test "should fail when edits is empty" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/e.txt", "hello\nworld\n")
+        let o = edit(d, "$d/e.txt", [])
+        assert o.failed && o.text.contains("edits must contain at least one replacement")
+        gone(d)
+    }
+}
+
+test "should fail when multi-edit regions overlap" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/v.txt", "one\ntwo\nthree\n")
+        let o = edit(d, "$d/v.txt", [("one\ntwo\n", "ONE\nTWO\n"), ("two\nthree\n", "TWO\nTHREE\n")])
+        assert o.failed && o.text.contains("overlap")
+        gone(d)
+    }
+}
+
+test "should not partially apply edits when one edit fails" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/n.txt", "alpha\nbeta\ngamma\n")
+        let o = edit(d, "$d/n.txt", [("alpha\n", "ALPHA\n"), ("missing\n", "MISSING\n")])
+        assert o.failed && o.text.contains("Could not find")
+        assert disk("$d/n.txt") == "alpha\nbeta\ngamma\n"
+        gone(d)
+    }
+}
+
+test "should include EACCES for read-only files" {
+    provide { pi.World } {
+        let d = scratch()
+        put("$d/ro.txt", "hello\n")
+        chmod("$d/ro.txt", "444")
+        let o = edit(d, "$d/ro.txt", [("hello", "world")])
+        assert o.failed && o.text == "Could not edit file: $d/ro.txt. Error code: EACCES."
+        assert disk("$d/ro.txt") == "hello\n"
+        gone(d)
+    }
+}
+
+// ---- bash ----
+
+fn bash(cwd: str, command: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } { call(cwd, "bash", "{\"command\":${q(command)}}") }
+
+fn said(o: pi.tool.Outcome, key: str) -> str {
+    let v = std.json.Value.parse(o.structured) ?? std.json.Value.Null
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? x.encode()
+}
+
+test "should execute simple commands" {
+    provide { pi.World } {
+        let o = bash("/", "echo 'test output'")
+        assert o.text.contains("test output") && o.details.is_empty()
+    }
+}
+
+test "should report non-zero exit codes as error results with structured content" {
+    provide { pi.World } {
+        let o = bash("/", "echo out; exit 3")
+        assert o.failed && o.text == "out\n\n\nCommand exited with code 3"
+        assert said(o, "output") == "out\n" && said(o, "truncated") == "false" && said(o, "exit_code") == "3" && !said(o, "wall_time_seconds").is_empty()
+        let ok = bash("/", "echo fine")
+        assert !ok.failed && said(ok, "output") == "fine\n" && said(ok, "exit_code") == "0"
+        let empty = bash("/", "true")
+        assert empty.text == "(no output)" && said(empty, "output") == "" && said(empty, "truncated") == "false"
+    }
+}
+
+test "should return up to 1 MiB of output in structured content" {
+    provide { pi.World } {
+        let medium = bash("/", "seq 1 3000")
+        assert !medium.text.contains("\n1\n2\n")
+        assert detail(medium, "truncation").encode().contains("\"truncated\":true")
+        assert said(medium, "truncated") == "false"
+        assert said(medium, "output") == "${numbered(3000, { i => "$i" })}\n"
+        let large = bash("/", "seq 1 300000")
+        assert said(large, "truncated") == "true"
+        let out = said(large, "output")
+        assert out.starts_with("1\n2\n3\n") && out.ends_with("299999\n300000\n")
+        assert out.contains(" bytes omitted ...]\n\n") && out.contains("\n\n[... ") && out.len() < 1048576 + 100
+        let path = said(large, "full_output_path")
+        assert path == (detail(large, "fullOutputPath").as_str() ?? "")
+        assert disk(path).ends_with("300000\n")
+    }
+}
+
+test "should map signal-killed commands to 128 plus the signal number" {
+    provide { pi.World } {
+        for (signal, code) in [("KILL", "137"), ("TERM", "143")] { assert said(bash("/", "kill -$signal $$$$"), "exit_code") == code }
+    }
+}
+
+test "should report signal-killed commands as errors while preserving partial output" {
+    provide { pi.World } {
+        for (signal, code) in [("KILL", "137"), ("TERM", "143")] {
+            let o = bash("/", "printf 'before-kill\\n'; kill -$signal $$$$")
+            assert o.failed && o.text == "before-kill\n\n\nCommand exited with code $code"
+        }
+    }
+}
+
+test "should respect timeout" {
+    provide { pi.World } {
+        let o = call("/", "bash", "{\"command\":\"sleep 10\",\"timeout\":0.05}")
+        assert o.failed && o.text == "Command timed out after 0.05 seconds"
+    }
+}
+
+test "should include full output path for truncated timeout and abort errors" {
+    provide { pi.World } {
+        let o = call("/", "bash", "{\"command\":\"seq 1 3000; sleep 10\",\"timeout\":1}")
+        assert o.failed && o.text.ends_with("Command timed out after 1 seconds")
+        assert o.text.contains("[Showing lines 1001-3000 of 3000. Full output: ")
+        let full = disk(detail(o, "fullOutputPath").as_str() ?? "")
+        assert full.contains("1\n2\n3") && full.contains("2998\n2999\n3000")
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        let a = pi.tools.bash("seq 1 3000", "/", 0, 0, stop)
+        assert a.failed && a.text == "Command aborted"
+    }
+}
+
+test "should throw error when cwd does not exist" {
+    provide { pi.World } {
+        let o = bash("/this/directory/definitely/does/not/exist/12345", "echo test")
+        assert o.failed && o.text.contains("Working directory does not exist")
+    }
+}
+
+test "should pass shellPath through to shell resolution" {
+    provide { pi.World } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let o = pi.tools.bash("echo test", "/", 0, 0, stop, pi.tools.Shell { path: "/custom/bash" })
+        assert o.failed && o.text == "Custom shell path not found: /custom/bash"
+    }
+}
+
+fn run(command: str, with: pi.tools.Shell) -> str needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    pi.tools.bash(command, "/", 0, 0, stop, with).text.clone()
+}
+
+test "should prepend command prefix when configured" {
+    provide { pi.World } { assert run("echo $$TEST_VAR", pi.tools.Shell { prefix: "export TEST_VAR=hello" }).trim() == "hello" }
+}
+
+test "should include output from both prefix and command" {
+    provide { pi.World } { assert run("echo command-output", pi.tools.Shell { prefix: "echo prefix-output" }).trim() == "prefix-output\ncommand-output" }
+}
+
+test "should work without command prefix" {
+    provide { pi.World } { assert run("echo no-prefix", pi.tools.Shell {}).trim() == "no-prefix" }
+}
+
+test "should not count a trailing newline as an extra truncated bash output line" {
+    provide { pi.World } {
+        let o = bash("/", "for i in $$(seq 1 4000); do printf 'line-%04d\\n' $$i; done")
+        let t = detail(o, "truncation").encode()
+        assert t.contains("\"totalLines\":4000") && t.contains("\"outputLines\":2000")
+        assert o.text.contains("line-2001") && o.text.contains("line-4000") && !o.text.contains("line-4001")
+        assert o.text.contains("[Showing lines 2001-4000 of 4000. Full output: ")
+    }
+}
+
+test "should show the end of an over-long last line after a short line" {
+    provide { pi.World } {
+        let o = bash("/", "echo 'first line'; head -c 219000 /dev/zero | tr '\\0' y; echo END")
+        assert detail(o, "truncation").encode().contains("\"lastLinePartial\":true")
+        assert o.text.contains("yyyyEND") && o.text.contains("[Showing last 50.0KB of line 2 ")
+    }
+}
+
+test "should show the end of an over-long line followed by a blank line" {
+    provide { pi.World } {
+        let cases: Vec<(u64, str)> = [(60000, "\\n"), (219000, "\\n"), (219000, "\\r\\n")]
+        for (length, eol) in cases {
+            let o = bash("/", "printf 'first line$eol'; head -c $length /dev/zero | tr '\\0' y; printf 'END$eol$eol'")
+            assert detail(o, "truncation").encode().contains("\"lastLinePartial\":true")
+            assert o.text.starts_with("yyy") && (o.text.contains("yEND\n") || o.text.contains("yEND\r\n"))
+            assert o.text.contains("[Showing last 50.0KB of line 2 ")
+        }
+    }
+}
+
+test "should decode UTF-8 characters split across output chunks" {
+    provide { pi.World } { assert bash("/", "printf '\\342'; sleep 0.2; printf '\\202\\254\\n'").text.trim() == "€" }
+}
+
+test "should preserve executeBash sanitization when using local bash operations" {
+    provide { pi.World } { assert run("printf '\\033[31mred\\033[0m\\r\\n'", pi.tools.Shell { clean: true }) == "red\n" }
+}
+
+test "should persist full output when truncation happens by line count only" {
+    provide { pi.World } {
+        let o = bash("/", "seq 3000")
+        let t = detail(o, "truncation").encode()
+        assert t.contains("\"truncated\":true") && t.contains("\"truncatedBy\":\"lines\"")
+        assert o.text.contains("[Showing lines 1001-3000 of 3000. Full output: ")
+        let full = disk(detail(o, "fullOutputPath").as_str() ?? "")
+        assert full.contains("1\n2\n3") && full.contains("2998\n2999\n3000")
+    }
+}
+
+test "bash uses ctx.cwd when provided" {
+    provide { pi.World } {
+        let d = scratch()
+        assert bash(d, "pwd").text.contains(d)
+        gone(d)
+    }
+}
