@@ -1,0 +1,133 @@
+namespace pi.parity.cache_retention
+
+fn ask(cache: str, session: str) -> pi.provider.Ask {
+    pi.provider.Ask { system: "You are a helpful assistant.", tools: [], messages: [pi.message.Message.User { text: "Hello", images: [], at_ms: 1 }], max_tokens: 1024, cache: cache.clone(), session: session.clone() }
+}
+
+fn haiku(base: str, compat: str) -> pi.model.Model {
+    let m = pi.parity.ai_mock.model("anthropic", "claude-haiku-4-5", "anthropic-messages")
+    m.base = base.clone()
+    if !compat.is_empty() { m.compat = compat.clone() }
+    m
+}
+
+/// The request `ask` becomes with `PI_CACHE_RETENTION` set to `env`, parsed.
+fn anthropic(m: pi.model.Model, cache: str, env: str) -> std.json.Value fails { std.json.Bad } {
+    provide { std.sys.Env.Test } {
+        if !env.is_empty() { std.sys.Env.Test.set("PI_CACHE_RETENTION", env) }
+        std.json.Value.parse(pi.anthropic.body(m, pi.provider.prepare(ask(cache, ""))))?
+    }
+}
+
+fn system_mark(v: std.json.Value) -> str {
+    let .Some(s) = v.get_view("system") else { return "no system" }
+    let .Some(first) = s.at_view(0) else { return "no system" }
+    pi.tool.raw_at(first, "cache_control")
+}
+
+const PLAIN: str = r#"{"type":"ephemeral"}"#;
+const HOUR: str = r#"{"type":"ephemeral","ttl":"1h"}"#;
+const PROXY: str = "https://my-proxy.example.com/v1";
+
+test "should use default cache TTL (no ttl field) when PI_CACHE_RETENTION is not set" { assert system_mark(anthropic(haiku("https://api.anthropic.com", ""), "", "")?) == PLAIN }
+
+test "should use 1h cache TTL when PI_CACHE_RETENTION=long" { assert system_mark(anthropic(haiku("https://api.anthropic.com", ""), "", "long")?) == HOUR }
+
+test "should add ttl for non-api.anthropic.com baseUrl by default" { assert system_mark(anthropic(haiku(PROXY, ""), "", "long")?) == HOUR }
+
+test "should omit ttl when supportsLongCacheRetention is false" { assert system_mark(anthropic(haiku(PROXY, r#"{"supportsLongCacheRetention":false}"#), "long", "")?) == PLAIN }
+
+test "should omit cache_control when cacheRetention is none" { assert system_mark(anthropic(haiku("", ""), "none", "")?) == "" }
+
+fn last_of(list: std.json.Value) -> std.json.Value { if list.at_view(list.len() - 1) is .Some(x) { x.to_owned() } else { std.json.Value.Null } }
+
+test "should add cache_control to string user messages" {
+    let v = anthropic(haiku("", ""), "", "")?
+    let .Some(messages) = v.get_view("messages") else { assert false; return }
+    let last = last_of(messages.to_owned())
+    let .Some(content) = last.get_view("content") else { assert false; return }
+    assert content.is_array()
+    assert pi.tool.raw_at(last_of(content.to_owned()), "cache_control") == PLAIN
+}
+
+test "should set 1h cache TTL when cacheRetention is long" { assert system_mark(anthropic(haiku("", ""), "long", "")?) == HOUR }
+
+// ---- OpenAI ----
+
+fn openai(id: str) -> pi.model.Model { pi.parity.ai_mock.model("openai", id, "openai-responses") }
+
+/// `key|retention|options` of a Responses request, absent members empty.
+fn cache_of(body: str) -> str fails { std.json.Bad } {
+    let v = std.json.Value.parse(body)?
+    "${pi.tool.text_at(v, "prompt_cache_key")}|${pi.tool.text_at(v, "prompt_cache_retention")}|${pi.tool.raw_at(v, "prompt_cache_options")}"
+}
+
+fn responses(m: pi.model.Model, cache: str, session: str, env: str) -> str fails { std.json.Bad } {
+    provide { std.sys.Env.Test } {
+        if !env.is_empty() { std.sys.Env.Test.set("PI_CACHE_RETENTION", env) }
+        cache_of(pi.responses.body(m, pi.provider.prepare(ask(cache, session))))?
+    }
+}
+
+test "should not set prompt_cache_retention when PI_CACHE_RETENTION is not set" { assert responses(openai("gpt-4o-mini"), "", "", "")?.split("|")[1] == "" }
+
+test "should set prompt_cache_retention to 24h when PI_CACHE_RETENTION=long" { assert responses(openai("gpt-4o-mini"), "", "", "long")?.split("|")[1] == "24h" }
+
+test "should set prompt_cache_retention for non-api.openai.com baseUrl by default" {
+    let m = openai("gpt-4o-mini")
+    m.base = "https://my-proxy.example.com/v1"
+    assert responses(m, "", "", "long")?.split("|")[1] == "24h"
+}
+
+test "should omit prompt_cache_retention when supportsLongCacheRetention is false" {
+    let m = openai("gpt-4o-mini")
+    m.compat = r#"{"supportsLongCacheRetention":false}"#
+    assert responses(m, "long", "session-compat-false", "")?.split("|")[1] == ""
+}
+
+test "should omit prompt_cache_key and disable implicit writes when cacheRetention is none" { assert responses(openai("gpt-5.6-sol"), "none", "session-1", "")? == r#"||{"mode":"explicit"}"# }
+
+test "should omit prompt_cache_options for models that reject it" { assert responses(openai("gpt-4o-mini"), "none", "session-1", "")? == "||" }
+
+test "should use the supported long cache field" {
+    assert responses(openai("gpt-4o-mini"), "long", "session-2", "")? == "session-2|24h|"
+    for id in ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna"] { assert responses(openai(id), "long", "session-2", "")? == r#"session-2||{"ttl":"30m"}"# }
+}
+
+fn completions(compat: str) -> pi.model.Model { pi.model.Model { provider: "test-openai-completions", id: "test-model", name: "Test Model", api: "openai-completions", base: "https://my-proxy.example.com/v1", max_output: 4096, compat: compat.clone() } }
+
+fn chat(m: pi.model.Model, session: str) -> str needs { std.sys.Env } fails { std.json.Bad } {
+    cache_of(pi.openai.body(m, pi.provider.prepare(ask("long", session))))?
+}
+
+test "completions: should set prompt_cache_retention for non-api.openai.com baseUrl by default" {
+    provide { std.sys.Env.Test } { assert chat(completions(""), "session-completions")? == "session-completions|24h|" }
+}
+
+test "completions: should omit prompt_cache_retention when supportsLongCacheRetention is false" {
+    provide { std.sys.Env.Test } { assert chat(completions(r#"{"supportsLongCacheRetention":false}"#), "session-completions-false")? == "||" }
+}
+
+test "should omit long cache retention for OpenCode models that lack it" {
+    provide { std.sys.Env.Test } {
+        for id in ["deepseek-v4.1-flash", "deepseek-v4-pro", "minimax-m2.7"] {
+            let m = pi.model.builtin("opencode", id) ?? { assert false; continue }
+            assert m.compat.contains("\"supportsLongCacheRetention\":false")
+            assert chat(m, "session-opencode-long-cache-unsupported")? == "||"
+        }
+    }
+}
+
+test "should omit strict field on tools for cerebras" {
+    provide { std.sys.Env.Test } {
+        for id in ["gpt-oss-120b", "qwen-3.8-27b"] {
+            let m = pi.model.builtin("cerebras", id) ?? { assert false; continue }
+            assert !m.compat.contains("supportsStrictMode")
+            let q = ask("", "test")
+            q.tools = [pi.tool.Def { name: "t1", about: "strict tool", schema: r#"{"type":"object","properties":{"x":{"type":"string"}},"required":["x"]}"# }, pi.tool.Def { name: "t2", about: "non-strict tool", schema: r#"{"type":"object","properties":{"y":{"type":"string"}},"required":["y"]}"# }]
+            let v = std.json.Value.parse(pi.openai.body(m, pi.provider.prepare(q)))?
+            let tools = pi.tool.raw_at(v, "tools")
+            assert tools.contains("\"t1\"") && tools.contains("\"t2\"") && !tools.contains("\"strict\"")
+        }
+    }
+}
