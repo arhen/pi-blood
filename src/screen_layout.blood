@@ -1,0 +1,290 @@
+namespace pi.screen
+
+@derive(Copy)
+pub struct Rect { x: i64 = 0, y: i64 = 0, w: i64 = 0, h: i64 = 0 }
+
+fn intersect(a: Rect, b: Rect) -> Rect {
+    let x = std.num.max<i64>(a.x, b.x)
+    let y = std.num.max<i64>(a.y, b.y)
+    let right = std.num.min<i64>(a.x + a.w, b.x + b.w)
+    let bottom = std.num.min<i64>(a.y + a.h, b.y + b.h)
+    Rect { x, y, w: std.num.max<i64>(0, right - x), h: std.num.max<i64>(0, bottom - y) }
+}
+
+fn inside(r: Rect, x: i64, y: i64) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+
+pub struct Place {
+    node: u64,
+    rect: Rect,
+    clip: Rect,
+    children: Vec<u64> = [],
+    /// The rendered lines in `Frame.store` this box paints, from `offset`.
+    lines: Option<u64> = Option.None,
+    offset: u64 = 0,
+    scroll: bool = false,
+    /// The lines of a scroll view's whole content.
+    content: Option<u64> = Option.None,
+}
+
+/// One laid out screen. Box 0 is the root.
+pub struct Frame {
+    boxes: Vec<Place> = [],
+    store: Vec<Vec<str>> = [],
+    /// Node and width, to an index in `store`.
+    keys: Map<u64, u64> = Map.new<u64, u64>(),
+    lines: Vec<str> = [],
+    width: u64 = 1,
+    height: u64 = 1,
+    primary: Option<u64> = Option.None,
+}
+
+fn key(node: u64, width: u64) -> u64 { node * 100000 + width }
+
+/// The lines of `node` at `width`: from this frame, else from `old` if the content did not change, else rendered.
+fn Screen.cached(mut s: Screen, mut f: Frame, mut old: Frame, node: u64, width: u64) -> u64 {
+    let k = key(node, width)
+    if f.keys.lookup(k) is .Some(at) { return at }
+    let lines: Vec<str> = []
+    if old.keys.lookup(k) is .Some(at) { lines = std.mem.take(mut old.store[at]) }
+    else { lines = s.render(node, width) }
+    f.store.push(move lines)
+    f.keys.insert(k, f.store.len() - 1)
+    f.store.len() - 1
+}
+
+fn Screen.place(mut s: Screen, mut f: Frame, mut old: Frame, node: u64, x: i64, y: i64, width: i64, height: Option<i64>, clip: Rect) -> u64 {
+    let safe = size(std.num.max<i64>(1, width))
+    let w = count(safe)
+    let kind = s.nodes[node].kind
+    if !(kind is .Scroll | .VStack | .HStack) {
+        let at = s.cached(mut f, mut old, node, safe)
+        let n = count(f.store[at].len())
+        let room = if height is .Some(h) { std.num.max<i64>(0, h) } else { n }
+        let offset: u64 = 0
+        if n > room && room > 0 {
+            for i in 0..f.store[at].len() {
+                if f.store[at][i].contains(CURSOR) { if count(i) >= room { offset = size(count(i) - room + 1) }; break }
+            }
+        }
+        let rect = Rect { x, y, w, h: room }
+        f.boxes.push(Place { node, rect, clip: intersect(clip, rect), lines: .Some(at), offset })
+        return f.boxes.len() - 1
+    }
+    let me = f.boxes.len()
+    f.boxes.push(Place { node, rect: Rect { x, y, w, h: 0 }, clip })
+    if kind is .Scroll {
+        let before = s.nodes[node].scroll.top
+        let inner = s.content_width(node, safe)
+        s.layout_widths.insert(node, safe)
+        let child_node = s.nodes[node].children[0]
+        let child = s.place(mut f, mut old, child_node, x, y - before, count(inner), .None, clip)
+        let content = f.boxes[child].rect.h
+        let view = if height is .Some(h) { std.num.max<i64>(0, h) } else { content }
+        s.update_scroll(node, content, view)
+        f.shift(child, before - s.nodes[node].scroll.top)
+        if s.nodes[node].scroll.primary || f.primary.is_none() { f.primary = .Some(node) }
+        let rect = Rect { x, y, w, h: view }
+        let inner_clip = intersect(clip, rect)
+        let at = s.cached(mut f, mut old, child_node, inner)
+        f.boxes[me] = Place { node, rect, clip: inner_clip, children: [child], scroll: true, content: .Some(at) }
+        f.reclip(child, inner_clip)
+        return me
+    }
+    let ids = s.entries(node)
+    let gap = s.nodes[node].gap
+    let gaps = if ids.len() > 1 { count(ids.len() - 1) * gap } else { 0 }
+    let children: Vec<u64> = []
+    if kind is .VStack {
+        let natural: Vec<i64> = []
+        for c in ids {
+            if s.nodes[c].entry.basis is .Some(b) { natural.push(b) }
+            else { natural.push(count(f.store[s.cached(mut f, mut old, c, safe)].len())) }
+        }
+        let sizes = s.allocate(ids, natural, height, gap)
+        let total = gaps
+        for v in sizes { total += v }
+        let h = if height is .Some(limit) { std.num.max<i64>(0, limit) } else { total }
+        let rect = Rect { x, y, w, h }
+        let own = intersect(clip, rect)
+        let at = y
+        for i in 0..ids.len() {
+            children.push(s.place(mut f, mut old, ids[i], x, at, w, .Some(sizes[i]), own))
+            at += sizes[i] + gap
+        }
+        f.boxes[me] = Place { node, rect, clip: own, children: move children }
+        return me
+    }
+    let natural: Vec<i64> = []
+    for c in ids {
+        if s.nodes[c].entry.basis is .Some(b) { natural.push(b) }
+        else { natural.push(widest(f.store[s.cached(mut f, mut old, c, safe)])) }
+    }
+    let widths = s.allocate(ids, natural, .Some(w), gap)
+    let heights: Vec<i64> = []
+    for i in 0..ids.len() { heights.push(count(f.store[s.cached(mut f, mut old, ids[i], size(std.num.max<i64>(1, widths[i])))].len())) }
+    let h: i64 = 0
+    if height is .Some(limit) { h = std.num.max<i64>(0, limit) } else { for v in heights { h = std.num.max<i64>(h, v) } }
+    let rect = Rect { x, y, w, h }
+    let own = intersect(clip, rect)
+    let align = s.nodes[node].align.clone()
+    let at = x
+    for i in 0..ids.len() {
+        let child_h = if align == "stretch" { h } else { std.num.min<i64>(h, heights[i]) }
+        let child_y = if align == "center" { y + (h - child_h) / 2 } else if align == "end" { y + h - child_h } else { y }
+        if widths[i] == 0 {
+            f.boxes.push(Place { node: ids[i], rect: Rect { x: at, y: child_y, w: 0, h: child_h }, clip: Rect { x: at, y: child_y } })
+            children.push(f.boxes.len() - 1)
+        } else {
+            children.push(s.place(mut f, mut old, ids[i], at, child_y, widths[i], .Some(child_h), own))
+        }
+        at += widths[i] + gap
+    }
+    f.boxes[me] = Place { node, rect, clip: own, children: move children }
+    me
+}
+
+fn Frame.shift(mut f: Frame, at: u64, dy: i64) {
+    f.boxes[at].rect.y += dy
+    for c in f.boxes[at].children.clone() { f.shift(c, dy) }
+}
+
+fn Frame.reclip(mut f: Frame, at: u64, clip: Rect) {
+    let own = intersect(clip, f.boxes[at].rect)
+    f.boxes[at].clip = own
+    for c in f.boxes[at].children.clone() { f.reclip(c, own) }
+}
+
+/// Lays out `root` in `width` by `height` cells and paints it. `old` gives the output of the last
+/// frame; pass an empty frame when the content changed.
+pub fn Screen.layout(mut s: Screen, root: u64, width: u64, height: u64, mut old: Frame) -> Frame {
+    let w = std.num.max<u64>(1, width)
+    let h = std.num.max<u64>(1, height)
+    let f = Frame { width: w, height: h }
+    let _ = s.place(mut f, mut old, root, 0, 0, count(w), .Some(count(h)), Rect { w: count(w), h: count(h) })
+    for _ in 0..h { f.lines.push("") }
+    s.paint(mut f, 0)
+    f
+}
+
+/// The thumb and track of a scroll view's bar.
+pub struct Bar { column: i64, top: i64, height: i64, thumb_top: i64, thumb: i64, most: i64 }
+
+pub fn Screen.bar(s: Screen, f: Frame, at: u64, hidden_too: bool) -> Option<Bar> {
+    let p = f.boxes[at]
+    if !p.scroll || p.rect.w <= 0 || p.rect.h <= 0 { return .None }
+    let content = f.boxes[p.children[0]].rect.h
+    let track = p.rect.h
+    let reveal = hidden_too && s.nodes[p.node].scroll.bar == "auto" && content > track
+    if !s.bar_visible(p.node) && !reveal { return .None }
+    let least = std.num.min<i64>(2, track)
+    // Rounded to the nearest cell.
+    let ideal = if content > 0 { (track * track * 2 + content) / (content * 2) } else { track }
+    let thumb = std.num.max<i64>(least, std.num.min<i64>(track, ideal))
+    let most = std.num.max<i64>(0, content - track)
+    let offset = if most == 0 { 0 } else { (s.nodes[p.node].scroll.top * (track - thumb) * 2 + most) / (most * 2) }
+    let column = p.rect.x + p.rect.w - 1
+    if column < p.clip.x || column >= p.clip.x + p.clip.w { return .None }
+    .Some(Bar { column, top: p.rect.y, height: track, thumb_top: p.rect.y + offset, thumb, most })
+}
+
+fn bar_cell(line: str, column: u64, total: u64, glyph: str, keep_background: bool) -> str {
+    let (start, end) = pi.ansi.cell_range(line, column) ?? (column, column + 1)
+    let before = pi.ansi.slice(line, 0, start, true)
+    let target = pi.ansi.slice(line, start, end - start, true)
+    let after = pi.ansi.slice(line, end, if total > end { total - end } else { 0 }, true)
+    let prefix = ""
+    let at: u64 = 0
+    while at < target.len() {
+        let n = pi.ansi.ansi_len(target, at)
+        if n == 0 { break }
+        prefix.push(target[at..at + n])
+        at += n
+    }
+    let width = pi.ansi.width(before)
+    let pad = " ".repeat(if start > width { start - width } else { 0 })
+    let background = if keep_background { pi.ansi.active_background(prefix) } else { "" }
+    "$before$pad${pi.ansi.SEGMENT_RESET}$background${" ".repeat(column - start)}$glyph${" ".repeat(end - column - 1)}$after"
+}
+
+fn Screen.paint_bar(mut s: Screen, mut f: Frame, at: u64) {
+    let .Some(b) = s.bar(f, at, false) else { return }
+    let p = f.boxes[at]
+    let node = p.node
+    let clip = p.clip
+    let v = s.nodes[node].scroll
+    for i in 0..size(b.height) {
+        let row = b.top + count(i)
+        if row < clip.y || row >= clip.y + clip.h || row < 0 || row >= count(f.lines.len()) { continue }
+        let on = row >= b.thumb_top && row < b.thumb_top + b.thumb
+        let glyph = if on { "${v.thumb}${if v.active { "█" } else { "┃" }}\x1b[39m" } else { "${v.track}│\x1b[39m" }
+        let r = size(row)
+        f.lines[r] = bar_cell(f.lines[r], size(b.column), f.width, glyph, v.bar != "always")
+    }
+}
+
+/// Removes the semantic prompt marks a line starts with.
+pub fn without_marks(line: str) -> str {
+    let at: u64 = 0
+    while line.len() - at > 7 {
+        if !line[at..line.len()].starts_with("\x1b]133;") { break }
+        let n = pi.ansi.ansi_len(line, at)
+        if n == 0 { break }
+        at += n
+    }
+    line[at..line.len()].clone()
+}
+
+fn Screen.paint(mut s: Screen, mut f: Frame, at: u64) {
+    let p = f.boxes[at]
+    let rect = p.rect
+    let clip = p.clip
+    let offset = p.offset
+    let is_scroll = p.scroll
+    if p.lines is .Some(source) {
+        let first = std.num.max<i64>(std.num.max<i64>(rect.y, clip.y), 0)
+        let last = std.num.min<i64>(std.num.min<i64>(rect.y + rect.h, clip.y + clip.h), count(f.lines.len()))
+        let row = first
+        while row < last {
+            let k = offset + size(row - rect.y)
+            if k < f.store[source].len() {
+                let line = without_marks(f.store[source][k])
+                let r = size(row)
+                if rect.x == 0 && rect.w >= count(f.width) && f.lines[r].is_empty() { f.lines[r] = line }
+                else { f.lines[r] = pi.ansi.composite(f.lines[r], line, size(rect.x), size(rect.w), f.width) }
+            }
+            row += 1
+        }
+    }
+    for c in f.boxes[at].children.clone() { s.paint(mut f, c) }
+    if is_scroll { s.paint_bar(mut f, at) }
+}
+
+/// The boxes under a cell, the deepest first.
+pub fn Frame.boxes_at(f: Frame, x: i64, y: i64) -> Vec<u64> {
+    let found: Vec<(u64, u64)> = []
+    if f.boxes.len() > 0 { f.visit(0, 0, x, y, mut found) }
+    let most: u64 = 0
+    for (_, d) in found { most = std.num.max<u64>(most, d) }
+    let out: Vec<u64> = []
+    for k in 0..=most { for (b, d) in found { if d == most - k { out.push(b) } } }
+    out
+}
+
+fn Frame.visit(f: Frame, at: u64, depth: u64, x: i64, y: i64, mut out: Vec<(u64, u64)>) {
+    if !inside(f.boxes[at].clip, x, y) { return }
+    out.push((at, depth))
+    for c in f.boxes[at].children { f.visit(c, depth + 1, x, y, mut out) }
+}
+
+/// The box of a scroll view.
+pub fn Frame.scroll_box(f: Frame, node: u64) -> Option<u64> {
+    for i in 0..f.boxes.len() { if f.boxes[i].node == node && f.boxes[i].scroll { return .Some(i) } }
+    .None
+}
+
+/// The scroll views under a cell, the innermost first.
+pub fn Frame.scrolls_at(f: Frame, x: i64, y: i64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for b in f.boxes_at(x, y) { if f.boxes[b].scroll && inside(f.boxes[b].rect, x, y) { out.push(f.boxes[b].node) } }
+    out
+}

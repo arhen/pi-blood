@@ -1,0 +1,382 @@
+namespace pi.screen
+
+/// A number of cells, or a share of the terminal. `Bad` stands for a share that could not be read.
+@derive(Copy)
+pub enum Size { Cells { n: i64 }, Percent { p: f64 }, Bad }
+
+pub struct Options {
+    width: Option<Size> = Option.None,
+    min_width: Option<i64> = Option.None,
+    max_height: Option<Size> = Option.None,
+    anchor: str = "center",
+    offset_x: i64 = 0,
+    offset_y: i64 = 0,
+    row: Option<Size> = Option.None,
+    col: Option<Size> = Option.None,
+    margin_top: i64 = 0,
+    margin_right: i64 = 0,
+    margin_bottom: i64 = 0,
+    margin_left: i64 = 0,
+    /// Shown only on terminals at least this wide.
+    min_cols: u64 = 0,
+    non_capturing: bool = false,
+}
+
+pub struct Overlay {
+    id: u64,
+    node: u64,
+    options: Options,
+    before: Option<u64> = Option.None,
+    hidden: bool = false,
+    /// Set by the owner when its own condition for showing the overlay does not hold.
+    invisible: bool = false,
+    order: u64 = 0,
+    bounds: Option<Rect> = Option.None,
+}
+
+/// Which overlay gets the focus back after something else took it.
+struct Restore {
+    /// 0 none, 1 the overlay may take it, 2 `blocker` holds it until it lets go.
+    state: u64 = 0,
+    overlay: u64 = 0,
+    blocker: u64 = 0,
+    to_overlay: bool = true,
+    target: Option<u64> = Option.None,
+}
+
+fn Screen.index(s: Screen, id: u64) -> Option<u64> {
+    for i in 0..s.overlays.len() { if s.overlays[i].id == id { return .Some(i) } }
+    .None
+}
+
+fn Screen.overlay_of(s: Screen, node: u64) -> Option<u64> {
+    for i in 0..s.overlays.len() { if s.overlays[i].node == node { return .Some(i) } }
+    .None
+}
+
+fn Screen.shown(s: Screen, i: u64) -> bool {
+    let o = s.overlays[i]
+    !o.hidden && !o.invisible && s.cols >= o.options.min_cols
+}
+
+pub fn Screen.has_overlay(s: Screen) -> bool {
+    for i in 0..s.overlays.len() { if s.shown(i) { return true } }
+    false
+}
+
+fn Screen.overlay_focused(s: Screen) -> bool {
+    let .Some(f) = s.focus else { return false }
+    if s.overlay_of(f) is .Some(i) { return s.shown(i) }
+    false
+}
+
+/// The front shown overlay that takes keys.
+fn Screen.topmost(s: Screen) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    for i in 0..s.overlays.len() {
+        if s.overlays[i].options.non_capturing || !s.shown(i) { continue }
+        let better = if best is .Some(b) { s.overlays[i].order > s.overlays[b].order } else { true }
+        if better { best = .Some(i) }
+    }
+    best
+}
+
+pub fn Screen.set_focus(mut s: Screen, node: Option<u64>) { s.focus_on(node, true) }
+
+fn Screen.restoring(s: Screen) -> u64 {
+    if s.restore.state == 0 { return 0 }
+    if s.index(s.restore.overlay) is .Some(i) { return if s.shown(i) { s.restore.state } else { 0 } }
+    0
+}
+
+fn Screen.resume(mut s: Screen) -> Option<u64> {
+    if s.restore.to_overlay { return if s.index(s.restore.overlay) is .Some(i) { .Some(s.overlays[i].node) } else { .None } }
+    s.restore.state = 0
+    s.restore.target
+}
+
+/// Whether `node` had the focus before `overlay`, directly or through other overlays.
+fn Screen.came_from(s: Screen, overlay: u64, node: u64) -> bool {
+    let seen: Vec<u64> = []
+    let at = s.overlays[overlay].before
+    loop {
+        let .Some(n) = at else { return false }
+        if seen.contains(n) { return false }
+        seen.push(n)
+        if n == node { return true }
+        at = if s.overlay_of(n) is .Some(i) { s.overlays[i].before } else { Option.None }
+    }
+    false
+}
+
+fn Screen.focus_on(mut s: Screen, node: Option<u64>, clear: bool) {
+    s.change_content()
+    let previous = s.focus
+    let next = node
+    let previous_overlay: Option<u64> = Option.None
+    if previous is .Some(p) { if s.overlay_of(p) is .Some(i) { if s.shown(i) { previous_overlay = .Some(i) } } }
+    let restoring = s.restoring()
+    let blocked = restoring == 2 && previous == .Some(s.restore.blocker)
+    if next is .Some(n) {
+        if s.overlay_of(n).is_none() {
+            if blocked {
+                if !s.restore.to_overlay || !s.mounted(s.restore.blocker) { next = s.resume() } else { s.restore.blocker = n }
+            } else if previous_overlay is .Some(i) {
+                if restoring != 0 && s.restore.overlay == s.overlays[i].id && !s.came_from(i, n) {
+                    s.restore = Restore { state: 2, overlay: s.overlays[i].id, blocker: n }
+                }
+            }
+        }
+    } else if blocked { next = s.resume() }
+    else if clear { s.restore.state = 0 }
+    if s.focus is .Some(old) { s.nodes[old].focused = false }
+    s.focus = next
+    if next is .Some(n) {
+        s.nodes[n].focused = true
+        if s.overlay_of(n) is .Some(i) { if s.shown(i) { s.restore = Restore { state: 1, overlay: s.overlays[i].id } } }
+    }
+}
+
+/// Shows `node` over the screen and returns the overlay's id.
+pub fn Screen.show_overlay(mut s: Screen, node: u64, move options: Options = Options {}) -> u64 {
+    s.order += 1
+    let id = s.order
+    let capturing = !options.non_capturing
+    s.overlays.push(Overlay { id, node, options: move options, before: s.focus, order: s.order })
+    if capturing && s.shown(s.overlays.len() - 1) { s.set_focus(.Some(node)) }
+    s.change_content()
+    id
+}
+
+fn Screen.drop_overlay(mut s: Screen, i: u64) {
+    let id = s.overlays[i].id
+    let node = s.overlays[i].node
+    let before = s.overlays[i].before
+    if s.restore.state != 0 && s.restore.overlay == id { s.restore.state = 0 }
+    for k in 0..s.overlays.len() { if k != i && s.overlays[k].before == .Some(node) { s.overlays[k].before = before } }
+    let _ = try s.overlays.remove(i)
+    if s.focus == .Some(node) {
+        let next: Option<u64> = if s.topmost() is .Some(t) { .Some(s.overlays[t].node) } else { before }
+        s.set_focus(next)
+    }
+    s.change_content()
+}
+
+/// Removes an overlay for good.
+pub fn Screen.hide(mut s: Screen, id: u64) { if s.index(id) is .Some(i) { s.drop_overlay(i) } }
+
+/// Removes the overlay shown last.
+pub fn Screen.hide_overlay(mut s: Screen) { if s.overlays.len() > 0 { s.drop_overlay(s.overlays.len() - 1) } }
+
+pub fn Screen.set_hidden(mut s: Screen, id: u64, hidden: bool) {
+    let .Some(i) = s.index(id) else { return }
+    if s.overlays[i].hidden == hidden { return }
+    s.overlays[i].hidden = hidden
+    let node = s.overlays[i].node
+    if hidden {
+        if s.restore.state != 0 && s.restore.overlay == id { s.restore.state = 0 }
+        if s.focus == .Some(node) {
+            let next: Option<u64> = if s.topmost() is .Some(t) { .Some(s.overlays[t].node) } else { s.overlays[i].before }
+            s.set_focus(next)
+        }
+    } else if !s.overlays[i].options.non_capturing && s.shown(i) {
+        s.order += 1
+        s.overlays[i].order = s.order
+        s.set_focus(.Some(node))
+    }
+    s.change_content()
+}
+
+pub fn Screen.is_hidden(s: Screen, id: u64) -> bool { if s.index(id) is .Some(i) { s.overlays[i].hidden } else { false } }
+
+/// Focuses an overlay and brings it to the front.
+pub fn Screen.focus_overlay(mut s: Screen, id: u64) {
+    let .Some(i) = s.index(id) else { return }
+    if !s.shown(i) { return }
+    s.order += 1
+    s.overlays[i].order = s.order
+    s.set_focus(.Some(s.overlays[i].node))
+    s.change_content()
+}
+
+pub fn Screen.is_focused(s: Screen, id: u64) -> bool { if s.index(id) is .Some(i) { s.focus == .Some(s.overlays[i].node) } else { false } }
+
+/// Lets an overlay's focus go: to `target` when `explicit`, else to the next overlay or what had it before.
+pub fn Screen.unfocus(mut s: Screen, id: u64, explicit: bool = false, target: Option<u64> = Option.None) {
+    let .Some(i) = s.index(id) else { return }
+    let node = s.overlays[i].node
+    let focused = s.focus == .Some(node)
+    let pending = s.restore.state != 0 && s.restore.overlay == id
+    if !focused && !pending { return }
+    if s.restore.state == 2 && s.restore.overlay == id && s.focus == .Some(s.restore.blocker) {
+        if explicit { s.restore.to_overlay = false; s.restore.target = target }
+        else { s.restore.state = 0 }
+        s.change_content()
+        return
+    }
+    if s.restore.state != 0 && s.restore.overlay == id { s.restore.state = 0 }
+    if focused || explicit {
+        let fallback = s.overlays[i].before
+        if s.topmost() is .Some(t) { if t != i { fallback = .Some(s.overlays[t].node) } }
+        s.set_focus(if explicit { target } else { fallback })
+    }
+    s.change_content()
+}
+
+pub fn Screen.bounds(s: Screen, id: u64) -> Option<Rect> {
+    let .Some(i) = s.index(id) else { return .None }
+    if !s.shown(i) { return .None }
+    s.overlays[i].bounds
+}
+
+/// Moves the focus where keys should go now: an overlay may have become invisible, or be waiting.
+fn Screen.settle_focus(mut s: Screen) {
+    if s.focus is .Some(f) {
+        if s.overlay_of(f) is .Some(i) {
+            if !s.shown(i) {
+                if s.topmost() is .Some(t) { s.set_focus(.Some(s.overlays[t].node)) }
+                else { s.focus_on(s.overlays[i].before, false) }
+            }
+        }
+    }
+    if s.focus is .Some(f) { if s.overlay_of(f).is_some() { return } }
+    let state = s.restoring()
+    if state == 0 { return }
+    let .Some(i) = s.index(s.restore.overlay) else { return }
+    let node = s.overlays[i].node
+    if state == 1 { s.set_focus(.Some(node)) }
+    else if s.focus != .Some(s.restore.blocker) {
+        if s.restore.to_overlay { s.set_focus(.Some(node)) }
+        else {
+            s.restore.state = 0
+            let target = s.restore.target
+            s.set_focus(target)
+        }
+    }
+}
+
+// ---- placing ----
+
+struct Spot { width: i64, row: i64, col: i64, max_height: Option<i64> }
+
+fn cells(size: Option<Size>, of: i64) -> Option<i64> {
+    let .Some(v) = size else { return .None }
+    match v {
+        .Cells { n } => .Some(n),
+        .Percent { p } => .Some((of.to_f64() * p / 100.0).to_i64()),
+        .Bad => .None,
+    }
+}
+
+fn anchored(anchor: str, len: i64, room: i64, margin: i64, low: str, high: str) -> i64 {
+    if anchor.starts_with(low) || anchor.ends_with(low) { margin }
+    else if anchor.starts_with(high) || anchor.ends_with(high) { margin + room - len }
+    else { margin + (room - len) / 2 }
+}
+
+fn place_at(given: Option<Size>, len: i64, room: i64, margin: i64, centered: i64) -> Option<i64> {
+    let .Some(v) = given else { return .None }
+    .Some(match v {
+        .Cells { n } => n,
+        .Percent { p } => margin + (std.num.max<i64>(0, room - len).to_f64() * p / 100.0).to_i64(),
+        .Bad => centered,
+    })
+}
+
+fn resolve(o: Options, height: i64, cols: i64, rows: i64) -> Spot {
+    let top = std.num.max<i64>(0, o.margin_top)
+    let right = std.num.max<i64>(0, o.margin_right)
+    let bottom = std.num.max<i64>(0, o.margin_bottom)
+    let left = std.num.max<i64>(0, o.margin_left)
+    let wide = std.num.max<i64>(1, cols - left - right)
+    let tall = std.num.max<i64>(1, rows - top - bottom)
+    let width = cells(o.width, cols) ?? std.num.min<i64>(80, wide)
+    if o.min_width is .Some(m) { width = std.num.max<i64>(width, m) }
+    width = std.num.max<i64>(1, std.num.min<i64>(width, wide))
+    let max_height: Option<i64> = if cells(o.max_height, rows) is .Some(h) { .Some(std.num.max<i64>(1, std.num.min<i64>(h, tall))) } else { .None }
+    let shown = if max_height is .Some(h) { std.num.min<i64>(height, h) } else { height }
+    // "left-center" and "right-center" are centered vertically, "top-center" horizontally.
+    let row = place_at(o.row, shown, tall, top, top + (tall - shown) / 2) ?? anchored(o.anchor, shown, tall, top, "top", "bottom")
+    let col = place_at(o.col, width, wide, left, left + (wide - width) / 2) ?? anchored(o.anchor, width, wide, left, "left", "right")
+    row += o.offset_y
+    col += o.offset_x
+    row = std.num.max<i64>(top, std.num.min<i64>(row, rows - bottom - shown))
+    col = std.num.max<i64>(left, std.num.min<i64>(col, cols - right - width))
+    Spot { width, row, col, max_height }
+}
+
+/// Fake cursors in reverse video, without the one a shown terminal cursor stands on.
+pub fn resolve_cursor(line: str, hardware: bool) -> str {
+    if !line.contains(FAKE_START) { return line.clone() }
+    let out = line.clone()
+    if hardware {
+        let pair = "$CURSOR$FAKE_START"
+        if at_of(out, pair) is .Some(at) {
+            let head = out[0..at].clone()
+            let rest = out[at + pair.len()..out.len()].clone()
+            out = "$head$CURSOR${without_first(rest, FAKE_END)}"
+        }
+    }
+    out.replace(FAKE_START, "\x1b[7m").replace(FAKE_END, "\x1b[27m")
+}
+
+fn without_first(s: str, what: str) -> str {
+    let .Some(at) = at_of(s, what) else { return s.clone() }
+    "${s[0..at]}${s[at + what.len()..s.len()]}"
+}
+
+/// Puts the shown overlays on `lines`, the back ones first.
+pub fn Screen.composite(mut s: Screen, mut lines: Vec<str>) {
+    if s.overlays.len() == 0 { return }
+    let cols = count(s.cols)
+    let rows = count(s.rows)
+    for i in 0..s.overlays.len() { s.overlays[i].bounds = .None }
+    let drawn: Vec<(u64, Vec<str>)> = []
+    let needed = lines.len()
+    let last: u64 = 0
+    loop {
+        // The next shown overlay from the back.
+        let next: Option<u64> = Option.None
+        for i in 0..s.overlays.len() {
+            if !s.shown(i) || s.overlays[i].order <= last { continue }
+            let better = if next is .Some(n) { s.overlays[i].order < s.overlays[n].order } else { true }
+            if better { next = .Some(i) }
+        }
+        let .Some(i) = next else { break }
+        last = s.overlays[i].order
+        let first = resolve(s.overlays[i].options, 0, cols, rows)
+        let body = s.render(s.overlays[i].node, size(first.width))
+        let most = size(first.max_height ?? HUGE)
+        let kept: Vec<str> = []
+        for k in 0..std.num.min<u64>(body.len(), most) { kept.push(resolve_cursor(body[k], false)) }
+        let spot = resolve(s.overlays[i].options, count(kept.len()), cols, rows)
+        s.overlays[i].bounds = .Some(Rect { x: spot.col, y: spot.row, w: spot.width, h: count(kept.len()) })
+        needed = std.num.max<u64>(needed, size(spot.row) + kept.len())
+        drawn.push((i, move kept))
+    }
+    let working = std.num.max<u64>(std.num.max<u64>(lines.len(), s.rows), needed)
+    while lines.len() < working { lines.push("") }
+    let start = working - std.num.min<u64>(working, s.rows)
+    for (i, body) in drawn {
+        let .Some(b) = s.overlays[i].bounds else { continue }
+        for k in 0..body.len() {
+            let at = count(start) + b.y + count(k)
+            if at < 0 || at >= count(lines.len()) { continue }
+            let text = if pi.ansi.width(body[k]) > size(b.w) { pi.ansi.slice(body[k], 0, size(b.w), true) } else { body[k].clone() }
+            let r = size(at)
+            lines[r] = pi.ansi.composite(lines[r], text, size(b.x), size(b.w), s.cols)
+        }
+    }
+}
+
+/// The front overlay under a cell.
+fn Screen.overlay_at(s: Screen, x: i64, y: i64) -> Option<u64> {
+    let best: Option<u64> = Option.None
+    for i in 0..s.overlays.len() {
+        let .Some(b) = s.overlays[i].bounds else { continue }
+        if !s.shown(i) || !inside(b, x, y) { continue }
+        let better = if best is .Some(n) { s.overlays[i].order > s.overlays[n].order } else { true }
+        if better { best = .Some(i) }
+    }
+    best
+}

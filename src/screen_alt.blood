@@ -1,0 +1,662 @@
+/// The alternate-screen viewport: drawing, the mouse, the viewport keys, selection and flashes.
+namespace pi.screen
+
+const PAGE_OVERLAP: i64 = 4;
+const ALT_WHEEL: i64 = 5;
+const DOUBLE_CLICK: u64 = 500;
+const ENTER: str = "\x1b[?1049h\x1b[?7l";
+const MOTION: str = "\x1b[?1000h\x1b[?1002h\x1b[?1004h\x1b[?1006h";
+const ALL_MOTION: str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1004h\x1b[?1006h";
+const MOUSE_OFF: str = "\x1b[?1006l\x1b[?1004l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+const BEGIN: str = "\x1b[?2026h";
+const END: str = "\x1b[?2026l";
+
+struct Flash { text: str, until: u64 }
+
+struct Point { row: i64, col: i64, scroll: Option<u64> = Option.None, boundary: bool = false }
+
+struct Click { at: u64, count: u64, row: i64, scroll: Option<u64>, from: i64, to: i64 }
+
+/// A node that answered a mouse event, and where it is.
+pub struct Hit {
+    node: u64,
+    x: i64,
+    y: i64,
+    width: i64,
+    height: i64,
+    focus_target: Option<u64> = Option.None,
+    capture: bool = false,
+    focus: bool = false,
+    render: Option<bool> = Option.None,
+}
+
+struct Press { hit: Hit, x: i64, y: i64, moved: bool = false }
+
+pub struct Viewport {
+    frame: Frame = Frame {},
+    previous: Vec<str> = [],
+    previous_cols: u64 = 0,
+    previous_rows: u64 = 0,
+    full_redraws: u64 = 0,
+    active: bool = false,
+    mouse: bool = true,
+    /// Button-motion tracking only: multiplexers lag when every movement is forwarded.
+    multiplexed: bool = false,
+    copy_on_select: bool = true,
+    /// The program copies and answers with `copied`; otherwise the terminal is asked (OSC 52).
+    host_copy: bool = false,
+    wheel: Wheel = Wheel { fixed: 1.0 },
+    right_paste: bool = false,
+    hardware_cursor: bool = false,
+    /// The label that jumps to the end while scrolled away from it, or "" for none.
+    indicator: str = "",
+    indicator_at: Option<Rect> = Option.None,
+    match_open: str = "\x1b[4m",
+    match_close: str = "\x1b[24m",
+    current_open: str = "\x1b[1;7m",
+    current_close: str = "\x1b[22;27m",
+    keys: pi.keybindings.Bindings = pi.keybindings.Bindings {},
+    flashes: Vec<Flash> = [],
+    anchor: Option<Point> = Option.None,
+    head: Option<Point> = Option.None,
+    /// 1 words, 2 lines.
+    unit: u64 = 0,
+    initial: Option<(Point, Point)> = Option.None,
+    click: Option<Click> = Option.None,
+    pressing: bool = false,
+    dragged: bool = false,
+    pressed_url: str = "",
+    auto: i64 = 0,
+    pointer_x: i64 = 0,
+    pointer_y: i64 = 0,
+    next_auto: u64 = 0,
+    drag_bar: Option<(u64, i64)> = Option.None,
+    hover: Option<u64> = Option.None,
+    capture: Option<Press> = Option.None,
+    component_click: Option<(u64, u64, u64, i64, i64)> = Option.None,
+    search: Option<Search> = Option.None,
+}
+
+pub fn Viewport.new() -> Viewport { Viewport {} }
+
+fn copy_point(p: Point) -> Point { Point { row: p.row, col: p.col, scroll: p.scroll, boundary: p.boundary } }
+
+// ---- lifecycle ----
+
+/// Takes the terminal over: the alternate screen, the mouse, no autowrap.
+pub fn Screen.start(mut s: Screen) {
+    s.clear_selection()
+    s.view.click = .None
+    s.view.flashes.clear()
+    s.view.active = true
+    s.view.previous.clear()
+    s.view.frame = Frame {}
+    s.stale = true
+    s.dirty = true
+    let mouse = if !s.view.mouse { "" } else if s.view.multiplexed { MOTION } else { ALL_MOTION }
+    s.write("$ENTER$mouse\x1b[2J\x1b[H\x1b[?25l")
+}
+
+/// Gives the terminal back. Unless `keep`, the whole document is printed on the normal screen.
+pub fn Screen.stop(mut s: Screen, keep: bool = false) {
+    s.close_search()
+    s.clear_selection()
+    s.view.flashes.clear()
+    if !s.view.active { return }
+    s.view.active = false
+    s.write("$BEGIN${if s.view.mouse { MOUSE_OFF } else { "" }}\x1b[?7h$END")
+    if keep { s.write("$BEGIN\x1b[?1049l\x1b[?25h$END"); return }
+    let width = std.num.max<u64>(1, s.cols)
+    let lines: Vec<str> = []
+    if s.layout_root is .Some(root) { lines = s.render(root, width) } else { lines = s.render(s.document, width) }
+    s.write("$BEGIN\x1b[?1049l\x1b[?7l")
+    for i in 0..lines.len() {
+        let line = terminal_line(without_marks(resolve_cursor(lines[i], s.view.hardware_cursor)), width)
+        s.write("${if i > 0 { "\r\n" } else { "" }}\r\x1b[2K$line")
+    }
+    s.write("\x1b[0m\x1b[?7h\r\n\x1b[?25h$END")
+}
+
+/// What restores the terminal when the program ends without `stop`.
+pub fn Screen.restore_on_exit(s: Screen) -> str {
+    if !s.view.active { return "\x1b[?25h" }
+    "$END${if s.view.mouse { MOUSE_OFF } else { "" }}\x1b[?7h\x1b[?25h\x1b[?1049l\x1b[?25h"
+}
+
+/// A line as it is written: no cursor marks, styles closed, no wider than the screen.
+fn terminal_line(line: str, width: u64) -> str {
+    let bare = if line.contains(CURSOR) { line.replace(CURSOR, "") } else { line.clone() }
+    let out = "${pi.ansi.normalize_output(bare)}${pi.ansi.SEGMENT_RESET}"
+    if pi.ansi.width(out) <= width { out } else { pi.ansi.slice(out, 0, width, true) }
+}
+
+// ---- drawing ----
+
+pub fn Screen.primary(s: Screen) -> u64 { s.view.frame.primary ?? s.implicit }
+
+pub fn Screen.full_redraws(s: Screen) -> u64 { s.view.full_redraws }
+
+/// The lines of the last frame, one per terminal row.
+pub fn Screen.screen_lines(s: Screen) -> Vec<str> { s.view.previous.clone() }
+
+/// Draws a frame: only the rows that differ from the last one are written.
+pub fn Screen.render_frame(mut s: Screen) {
+    if !s.view.active { return }
+    s.dirty = false
+    let width = std.num.max<u64>(1, s.cols)
+    let height = std.num.max<u64>(1, s.rows)
+    let root = s.layout_root ?? s.implicit
+    let old = std.mem.replace(mut s.view.frame, Frame {})
+    if s.stale { old = Frame {} }
+    s.stale = false
+    let f = s.layout(root, width, height, mut old)
+    s.view.frame = move f
+    if s.refresh_search() {
+        let again = std.mem.replace(mut s.view.frame, Frame {})
+        let next = s.layout(root, width, height, mut again)
+        s.view.frame = move next
+    }
+    let screen: Vec<str> = []
+    for l in s.view.frame.lines { screen.push(resolve_cursor(without_marks(l), s.view.hardware_cursor)) }
+    s.highlight_matches(mut screen)
+    s.put_indicator(mut screen)
+    s.place_search(width)
+    s.composite(mut screen)
+    if screen.len() > height {
+        let cut = screen.len() - height
+        let kept: Vec<str> = []
+        for i in cut..screen.len() { kept.push(screen[i].clone()) }
+        screen = move kept
+    }
+    s.apply_selection(mut screen)
+    s.put_flashes(mut screen)
+
+    let cursor: Option<(u64, u64)> = Option.None
+    for k in 0..screen.len() {
+        let row = screen.len() - 1 - k
+        if at_of(screen[row], CURSOR) is .Some(at) { cursor = .Some((row, pi.ansi.width(screen[row][0..at].clone()))); break }
+    }
+    for i in 0..screen.len() { screen[i] = terminal_line(screen[i], width) }
+
+    let full = s.view.previous.len() == 0 || s.view.previous_cols != width || s.view.previous_rows != height
+    let out = BEGIN.clone()
+    if full { s.view.full_redraws += 1; out.push("\x1b[2J") }
+    for row in 0..height {
+        let line = if row < screen.len() { screen[row].clone() } else { "" }
+        if !full && row < s.view.previous.len() && s.view.previous[row] == line { continue }
+        out.push("\x1b[${row + 1};1H\x1b[2K$line")
+    }
+    if cursor is .Some(c) {
+        out.push("\x1b[${c.0 + 1};${std.num.min<u64>(width, c.1) + 1}H${if s.view.hardware_cursor { "\x1b[?25h" } else { "\x1b[?25l" }}")
+    } else { out.push("\x1b[?25l") }
+    out.push(END)
+    s.write(out)
+    s.view.previous = move screen
+    s.view.previous_cols = width
+    s.view.previous_rows = height
+}
+
+fn Screen.put_indicator(mut s: Screen, mut screen: Vec<str>) {
+    s.view.indicator_at = .None
+    let node = s.primary()
+    if s.view.indicator.is_empty() || !s.nodes[node].scroll.follow_end || s.nodes[node].scroll.following { return }
+    let .Some(box) = s.view.frame.scroll_box(node) else { return }
+    let clip = s.view.frame.boxes[box].clip
+    if clip.w <= 0 || clip.h <= 0 { return }
+    let row = clip.y + clip.h - 1
+    if row >= count(screen.len()) { return }
+    let edge = if s.bar(s.view.frame, box, false) is .Some(b) { b.column } else { clip.x + clip.w }
+    let label = pi.ansi.truncate(s.view.indicator, size(clip.w), "", false)
+    let column = clip.x + (clip.w - count(pi.ansi.width(label))) / 2
+    let text = pi.ansi.truncate(label, size(edge - column), "", false)
+    let w = pi.ansi.width(text)
+    if w == 0 { return }
+    let r = size(row)
+    screen[r] = pi.ansi.composite(screen[r], text, size(column), w, s.cols)
+    s.view.indicator_at = .Some(Rect { x: column, y: row, w: count(w), h: 1 })
+}
+
+// ---- flashes ----
+
+/// Shows a message in the top right corner for a while.
+pub fn Screen.flash(mut s: Screen, message: str, ms: u64 = 1000) {
+    s.view.flashes.push(Flash { text: message.clone(), until: s.now + ms })
+    s.change()
+}
+
+fn Screen.put_flashes(s: Screen, mut screen: Vec<str>) {
+    let n = s.view.flashes.len()
+    if n == 0 { return }
+    while screen.len() < s.rows { screen.push("") }
+    let skip = if n > s.rows { n - s.rows } else { 0 }
+    for row in 0..n - skip {
+        let message = pi.ansi.truncate(" ${s.view.flashes[row + skip].text} ", s.cols, "", false)
+        let w = pi.ansi.width(message)
+        if w == 0 { continue }
+        screen[row] = pi.ansi.composite(screen[row], "\x1b[7m$message\x1b[27m", s.cols - w, w, s.cols)
+    }
+}
+
+/// Runs what is due at `now`: flashes and scrollbars go, a drag at an edge scrolls on.
+pub fn Screen.tick(mut s: Screen, now: u64) {
+    s.now = std.num.max<u64>(s.now, now)
+    let i: u64 = 0
+    while i < s.view.flashes.len() {
+        if s.view.flashes[i].until > s.now { i += 1; continue }
+        let _ = try s.view.flashes.remove(i)
+        s.change()
+    }
+    for n in 0..s.nodes.len() {
+        if s.nodes[n].scroll.hide_at is .Some(at) { if at <= s.now { s.hide_bar(n); s.change() } }
+    }
+    while s.view.auto != 0 && s.view.next_auto <= s.now { s.auto_scroll() }
+}
+
+/// Milliseconds until `tick` has work again.
+pub fn Screen.due(s: Screen) -> Option<u64> {
+    let best: Option<u64> = if s.view.auto != 0 { .Some(s.view.next_auto) } else { .None }
+    for f in s.view.flashes { best = .Some(std.num.min<u64>(best ?? f.until, f.until)) }
+    for n in s.nodes { if n.scroll.hide_at is .Some(at) { best = .Some(std.num.min<u64>(best ?? at, at)) } }
+    let at = best ?? return .None
+    .Some(if at > s.now { at - s.now } else { 0 })
+}
+
+// ---- input ----
+
+/// Takes one input sequence; returns the node it was delivered to.
+pub fn Screen.input(mut s: Screen, data: str) -> Option<u64> {
+    if s.view.active && s.viewport_input(data) { return .None }
+    s.settle_focus()
+    let .Some(f) = s.focus else { return .None }
+    if !s.nodes[f].takes_input { return .None }
+    if pi.keys.is_release(data) && !s.nodes[f].releases { return .None }
+    s.nodes[f].inputs.push(data.clone())
+    if s.view.search is .Some(search) { if search.node == f { s.search_type(data) } }
+    s.change_content()
+    .Some(f)
+}
+
+fn Screen.lose_focus(mut s: Screen) {
+    let was = s.view.pressing
+    let visible = was && s.selection().is_some()
+    s.view.pressing = false
+    s.stop_auto()
+    s.set_hover(.None)
+    s.view.drag_bar = .None
+    s.view.pressed_url = ""
+    s.view.dragged = false
+    s.view.capture = .None
+    s.view.component_click = .None
+    if was {
+        s.view.anchor = .None
+        s.view.head = .None
+        s.view.unit = 0
+        s.view.initial = .None
+        if visible { s.change() }
+    }
+    s.view.click = .None
+}
+
+struct Report { button: i64, x: i64, y: i64, release: bool }
+
+/// An SGR mouse report, or an old-style one for the wheel.
+fn report(data: str) -> Option<Report> {
+    if data.starts_with("\x1b[<") && (data.ends_with("M") || data.ends_with("m")) {
+        let parts = data[3..data.len() - 1].clone().split(";")
+        if parts.len() != 3 { return .None }
+        let button = (try std.num.parse_i64(parts[0])).ok() ?? return .None
+        let x = (try std.num.parse_i64(parts[1])).ok() ?? return .None
+        let y = (try std.num.parse_i64(parts[2])).ok() ?? return .None
+        return .Some(Report { button, x: x - 1, y: y - 1, release: data.ends_with("m") })
+    }
+    if data.len() == 6 && data.starts_with("\x1b[M") {
+        let button = count(data.byte(3).to_u64()) - 32
+        return .Some(Report { button, x: count(data.byte(4).to_u64()) - 33, y: count(data.byte(5).to_u64()) - 33, release: false })
+    }
+    .None
+}
+
+fn bit(value: i64, mask: i64) -> bool { (value / mask) % 2 == 1 }
+
+fn button_name(button: i64) -> str {
+    match button % 4 { 0 => "left", 1 => "middle", 2 => "right", _ => "none" }
+}
+
+fn Screen.event(s: Screen, kind: str, r: Report, wheel: i64 = 0, clicks: u64 = 0) -> Mouse {
+    Mouse {
+        kind: kind.clone(),
+        button: if kind == "wheel" { "none" } else { button_name(r.button) },
+        x: r.x,
+        y: r.y,
+        screen_x: r.x,
+        screen_y: r.y,
+        width: count(std.num.max<u64>(1, s.cols)),
+        height: count(std.num.max<u64>(1, s.rows)),
+        shift: bit(r.button, 4),
+        alt: bit(r.button, 8),
+        ctrl: bit(r.button, 16),
+        wheel,
+        clicks,
+    }
+}
+
+fn Screen.viewport_input(mut s: Screen, data: str) -> bool {
+    if data == "\x1b[O" { s.lose_focus(); return true }
+    if data == "\x1b[I" { return true }
+    if report(data) is .Some(r) {
+        if bit(r.button, 64) && r.button % 4 < 2 { s.wheel(r); return true }
+        if data.starts_with("\x1b[<") { s.mouse_event(r) }
+        return true
+    }
+    s.viewport_key(data)
+}
+
+fn Screen.wheel(mut s: Screen, r: Report) {
+    let direction: i64 = if r.button % 4 == 0 { -1 } else { 1 }
+    let lines = s.view.wheel.next(direction, s.now.to_f64())
+    let delta = direction * (if bit(r.button, 8) { lines * ALT_WHEEL } else { lines })
+    let ev = s.event("wheel", r, delta)
+    let (over, hit) = s.dispatch_overlay(ev)
+    if hit is .None && !over { hit = s.dispatch_layout(ev) }
+    if hit is .Some(h) { if s.apply(ev, h) { s.change_content() }; return }
+    let left = delta
+    let seen: Vec<u64> = []
+    for view in s.view.frame.scrolls_at(r.x, r.y) {
+        seen.push(view)
+        left = s.scroll_by(view, left)
+        if left == 0 || s.nodes[view].scroll.contain { break }
+    }
+    let primary = s.primary()
+    if left != 0 && !seen.contains(primary) { let _ = s.scroll_by(primary, left) }
+    s.update_hover(r.x, r.y)
+    s.change()
+}
+
+// ---- dispatch to components ----
+
+fn Screen.rule(s: Screen, node: u64, kind: str) -> Option<u64> {
+    for i in 0..s.nodes[node].rules.len() {
+        let types = s.nodes[node].rules[i].types.clone()
+        if types.is_empty() || types.split(" ").contains(kind.clone()) { return .Some(i) }
+    }
+    .None
+}
+
+/// Gives `ev`, local to `node`, to the node or the child under it.
+fn Screen.dispatch(mut s: Screen, node: u64, ev: Mouse) -> Option<Hit> {
+    let kids = s.nodes[node].children.clone()
+    let inner = Mouse { kind: ev.kind.clone(), button: ev.button.clone(), ..ev.clone() }
+    let child: Option<u64> = Option.None
+    match s.nodes[node].kind {
+        .Container | .VStack | .Box => {
+            let pad_x = if s.nodes[node].kind is .Box { count(s.nodes[node].pad_x) } else { 0 }
+            let pad_y = if s.nodes[node].kind is .Box { count(s.nodes[node].pad_y) } else { 0 }
+            let width = std.num.max<i64>(1, ev.width - pad_x * 2)
+            let x = ev.x - pad_x
+            let y = ev.y - pad_y
+            if y >= 0 && x >= 0 && x < width && ev.y < ev.height {
+                let top: i64 = 0
+                for c in kids {
+                    let h = count(s.render(c, size(width)).len())
+                    if y >= top && y < top + h {
+                        inner.x = x
+                        inner.y = y - top
+                        inner.width = width
+                        inner.height = h
+                        child = .Some(c)
+                        break
+                    }
+                    top += h + s.nodes[node].gap
+                }
+            }
+        }
+        .Region => if kids.len() > 0 { child = .Some(kids[0]) },
+        _ => (),
+    }
+    if child is .Some(c) {
+        if s.dispatch(c, inner) is .Some(found) {
+            if found.focus && s.nodes[node].takes_input { found.focus_target = .Some(node) }
+            return .Some(found)
+        }
+    }
+    if s.nodes[node].rules.len() == 0 { return .None }
+    let rule = s.rule(node, ev.kind)
+    s.nodes[node].events.push(ev.clone())
+    let .Some(i) = rule else { return .None }
+    let r = s.nodes[node].rules[i].clone()
+    if !r.handled && !r.capture && !r.focus { return .None }
+    .Some(Hit {
+        node,
+        x: ev.screen_x - ev.x,
+        y: ev.screen_y - ev.y,
+        width: ev.width,
+        height: ev.height,
+        focus_target: if r.focus { Option.Some(node) } else { Option.None },
+        capture: r.capture,
+        focus: r.focus,
+        render: r.render,
+    })
+}
+
+fn local(ev: Mouse, x: i64, y: i64, width: i64, height: i64) -> Mouse {
+    let out = ev.clone()
+    out.x = ev.screen_x - x
+    out.y = ev.screen_y - y
+    out.width = width
+    out.height = height
+    out
+}
+
+fn Screen.dispatch_overlay(mut s: Screen, ev: Mouse) -> (bool, Option<Hit>) {
+    let .Some(i) = s.overlay_at(ev.screen_x, ev.screen_y) else { return (false, .None) }
+    let .Some(b) = s.overlays[i].bounds else { return (false, .None) }
+    let node = s.overlays[i].node
+    let hit = s.dispatch(node, local(ev, b.x, b.y, b.w, b.h))
+    if hit is .Some(h) { if h.focus { h.focus_target = .Some(node) } }
+    (true, hit)
+}
+
+fn Screen.dispatch_layout(mut s: Screen, ev: Mouse) -> Option<Hit> {
+    let visited: Vec<u64> = []
+    for b in s.view.frame.boxes_at(ev.screen_x, ev.screen_y) {
+        let node = s.view.frame.boxes[b].node
+        let rect = s.view.frame.boxes[b].rect
+        if visited.contains(node) { continue }
+        if (s.nodes[node].kind is .VStack | .HStack | .Scroll) && s.nodes[node].rules.len() == 0 { continue }
+        visited.push(node)
+        let hit = s.dispatch(node, local(ev, rect.x, rect.y, rect.w, rect.h))
+        if hit.is_some() { return hit }
+    }
+    .None
+}
+
+/// Applies what a node asked for; returns whether to draw again.
+fn Screen.apply(mut s: Screen, ev: Mouse, h: Hit) -> bool {
+    let wanted = h.focus_target ?? h.node
+    for k in 0..s.overlays.len() {
+        let i = s.overlays.len() - 1 - k
+        if s.shown(i) && s.contains(s.overlays[i].node, wanted) { wanted = s.overlays[i].node; break }
+    }
+    let changed = h.focus && s.focus != .Some(wanted)
+    if h.focus { s.set_focus(.Some(wanted)) }
+    if h.capture && s.view.capture.is_none() { s.view.capture = .Some(Press { hit: copy_hit(h), x: ev.screen_x, y: ev.screen_y }) }
+    h.render ?? (changed || ev.kind == "press" || ev.kind == "click" || ev.kind == "drag" || ev.kind == "wheel")
+}
+
+fn copy_hit(h: Hit) -> Hit {
+    Hit { node: h.node, x: h.x, y: h.y, width: h.width, height: h.height, focus_target: h.focus_target, capture: h.capture, focus: h.focus, render: h.render }
+}
+
+fn Screen.retarget(mut s: Screen, ev: Mouse, h: Hit) -> Option<Hit> { s.dispatch(h.node, local(ev, h.x, h.y, h.width, h.height)) }
+
+fn Screen.click_count(mut s: Screen, node: u64, x: i64, y: i64) -> u64 {
+    let n: u64 = 1
+    if s.view.component_click is .Some(c) {
+        if s.now - c.0 <= DOUBLE_CLICK && c.2 == node && c.3 == x && c.4 == y { n = c.1 % 3 + 1 }
+    }
+    s.view.component_click = .Some((s.now, n, node, x, y))
+    n
+}
+
+fn Screen.mouse_event(mut s: Screen, r: Report) {
+    let motion = bit(r.button, 32)
+    let kind = if r.release { "release" } else if motion { if button_name(r.button) == "none" { "move" } else { "drag" } } else { "press" }
+    let ev = s.event(kind, r)
+    if s.view.capture is .Some(p) {
+        let target = copy_hit(p.hit)
+        let moved = p.moved || r.x != p.x || r.y != p.y
+        let from = (p.x, p.y)
+        if moved { s.view.component_click = .None }
+        if s.view.capture is .Some(q) { q.moved = moved }
+        let redraw = false
+        if s.retarget(ev, target) is .Some(h) { redraw = s.apply(ev, h) }
+        if r.release {
+            if !moved && from.0 == r.x && from.1 == r.y {
+                let click = s.event("click", r, 0, s.click_count(target.node, r.x, r.y))
+                if s.retarget(click, target) is .Some(h) { let again = s.apply(click, h); redraw = again || redraw }
+            }
+            s.view.capture = .None
+        }
+        if redraw { s.change_content() }
+        return
+    }
+    if s.search_mouse(r) { return }
+    let (over, hit) = s.dispatch_overlay(ev)
+    if !over {
+        if s.indicator_press(r) { return }
+        let handled = s.bar_mouse(r)
+        if s.view.drag_bar.is_none() { s.update_hover(r.x, r.y) }
+        if handled { return }
+    } else { s.set_hover(.None) }
+    if hit is .None && !over { hit = s.dispatch_layout(ev) }
+    if hit is .Some(h) {
+        let redraw = s.apply(ev, h)
+        if kind == "press" {
+            s.clear_selection()
+            s.view.capture = .Some(Press { hit: copy_hit(h), x: r.x, y: r.y })
+        }
+        if redraw { s.change_content() }
+        return
+    }
+    if s.view.right_paste && !r.release && r.button == 2 { s.signals.push(Signal.Paste); return }
+    s.select_mouse(r)
+}
+
+fn Screen.indicator_press(mut s: Screen, r: Report) -> bool {
+    let .Some(rect) = s.view.indicator_at else { return false }
+    if r.release || bit(r.button, 32) || r.button % 4 != 0 || !inside(rect, r.x, r.y) { return false }
+    s.scroll_to_bottom()
+    true
+}
+
+// ---- viewport scrolling ----
+
+pub fn Screen.scroll_lines(mut s: Screen, lines: i64) { let _ = s.scroll_by(s.primary(), lines); s.change() }
+
+pub fn Screen.scroll_to_top(mut s: Screen) { s.scroll_to_start(s.primary()); s.change() }
+
+pub fn Screen.scroll_to_bottom(mut s: Screen) { s.scroll_to_end(s.primary()); s.change() }
+
+pub fn Screen.viewport_top(s: Screen) -> i64 { s.nodes[s.primary()].scroll.top }
+
+pub fn Screen.following(s: Screen) -> bool { s.nodes[s.primary()].scroll.following }
+
+fn Screen.to_prompt(mut s: Screen, direction: i64) {
+    let node = s.primary()
+    let .Some(box) = s.view.frame.scroll_box(node) else { return }
+    let .Some(at) = s.view.frame.boxes[box].content else { return }
+    let row = s.nodes[node].scroll.top + direction
+    while row >= 0 && row < count(s.view.frame.store[at].len()) {
+        if s.view.frame.store[at][size(row)].starts_with("\x1b]133;A") { s.scroll_to(node, row); s.change(); return }
+        row += direction
+    }
+}
+
+fn Screen.viewport_key(mut s: Screen, data: str) -> bool {
+    let keys = s.view.keys.clone()
+    let released = pi.keys.is_release(data)
+    if keys.matches(data, "tui.altScreen.search") { if !released { s.toggle_search() }; return true }
+    let searching = false
+    if s.view.search is .Some(search) { searching = s.focus == .Some(search.node) }
+    if searching {
+        if keys.matches(data, "tui.altScreen.searchNext") { if !released { s.navigate_search(1) }; return true }
+        if keys.matches(data, "tui.altScreen.searchPrevious") { if !released { s.navigate_search(-1) }; return true }
+        if keys.matches(data, "tui.altScreen.searchClose") { if !released { s.close_search() }; return true }
+    }
+    // A focused overlay or a component that wants them gets the viewport keys.
+    let defer = s.overlay_focused() && !searching
+    if s.focus is .Some(f) { defer = defer || s.nodes[f].captures_viewport }
+    if defer { return false }
+    let node = s.primary()
+    let view = s.nodes[node].scroll.view
+    let page = std.num.max<i64>(1, view - PAGE_OVERLAP)
+    let half = std.num.max<i64>(1, view / 2)
+    let lines: i64 = if keys.matches(data, "tui.altScreen.pageUp") { 0 - page }
+        else if keys.matches(data, "tui.altScreen.pageDown") { page }
+        else if keys.matches(data, "tui.altScreen.halfPageUp") { 0 - half }
+        else if keys.matches(data, "tui.altScreen.halfPageDown") { half }
+        else if keys.matches(data, "tui.altScreen.lineUp") { -1 }
+        else if keys.matches(data, "tui.altScreen.lineDown") { 1 }
+        else { 0 }
+    if lines != 0 { if !released { s.scroll_lines(lines) }; return true }
+    if keys.matches(data, "tui.altScreen.previousPrompt") { if !released { s.to_prompt(-1) }; return true }
+    if keys.matches(data, "tui.altScreen.nextPrompt") { if !released { s.to_prompt(1) }; return true }
+    if keys.matches(data, "tui.altScreen.top") { if !released { s.scroll_to_top() }; return true }
+    if keys.matches(data, "tui.altScreen.bottom") { if !released { s.scroll_to_bottom() }; return true }
+    false
+}
+
+// ---- scrollbar ----
+
+fn Screen.bar_at(s: Screen, x: i64, y: i64, hidden_too: bool) -> Option<(u64, Bar)> {
+    if s.has_overlay() { return .None }
+    for node in s.view.frame.scrolls_at(x, y) {
+        let .Some(box) = s.view.frame.scroll_box(node) else { continue }
+        if s.bar(s.view.frame, box, hidden_too) is .Some(b) {
+            if x == b.column && y >= b.top && y < b.top + b.height {
+                return .Some((node, Bar { column: b.column, top: b.top, height: b.height, thumb_top: b.thumb_top, thumb: b.thumb, most: b.most }))
+            }
+        }
+    }
+    .None
+}
+
+fn Screen.set_hover(mut s: Screen, node: Option<u64>) {
+    if s.view.hover == node { return }
+    if s.view.hover is .Some(old) { s.set_bar_active(old, false) }
+    s.view.hover = node
+    if node is .Some(n) { s.set_bar_active(n, true) }
+}
+
+fn Screen.update_hover(mut s: Screen, x: i64, y: i64) {
+    let node: Option<u64> = if s.bar_at(x, y, true) is .Some(found) { .Some(found.0) } else { .None }
+    s.set_hover(node)
+}
+
+fn Screen.drag_to(mut s: Screen, node: u64, b: Bar, y: i64, grab: i64) {
+    let room = b.height - b.thumb
+    let offset = std.num.max<i64>(0, std.num.min<i64>(room, y - b.top - grab))
+    let top = if room == 0 { 0 } else { (offset * b.most * 2 + room) / (room * 2) }
+    s.scroll_to(node, top)
+}
+
+fn Screen.bar_mouse(mut s: Screen, r: Report) -> bool {
+    if s.view.drag_bar is .Some(d) {
+        if r.release { s.view.drag_bar = .None; return true }
+        if s.view.frame.scroll_box(d.0) is .Some(box) {
+            if s.bar(s.view.frame, box, false) is .Some(b) { s.drag_to(d.0, b, r.y, d.1) }
+        }
+        return true
+    }
+    if r.release || bit(r.button, 32) || r.button % 4 != 0 { return false }
+    let .Some(found) = s.bar_at(r.x, r.y, false) else { return false }
+    let (node, b) = found
+    s.clear_selection()
+    s.view.click = .None
+    s.set_hover(.Some(node))
+    let on = r.y >= b.thumb_top && r.y < b.thumb_top + b.thumb
+    let grab = if on { r.y - b.thumb_top } else { b.thumb / 2 }
+    if !on { s.drag_to(node, b, r.y, grab) }
+    s.view.drag_bar = .Some((node, grab))
+    true
+}
