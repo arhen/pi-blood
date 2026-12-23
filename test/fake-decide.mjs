@@ -6,13 +6,28 @@ import { createServer } from "node:http";
 const script = JSON.parse(process.argv[2]);
 const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
+// Answers to `/decision` wait until four calls are open or no other comes, so that `active` shows how many ran at once.
+let active = 0;
+let held = [];
+let timer;
+const release = () => { for (const go of held.splice(0)) go(); };
+const together = (go) => {
+	held.push(go);
+	clearTimeout(timer);
+	if (held.length >= 4) setTimeout(release, 100);
+	else timer = setTimeout(release, 300);
+};
+
 const server = createServer((request, response) => {
 	let body = "";
 	request.on("data", (d) => (body += d)).on("end", () => {
 		const sent = JSON.parse(body);
 		const path = request.url.split("/").at(-1);
 		appendFileSync(script.log, `${JSON.stringify({ path: request.url, key: request.headers.authorization, secret: request.headers["x-secret"], body: sent })}\n`);
-		const json = (status, value) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+		if (path === "decision") active++;
+		appendFileSync(`${script.log}-active`, `${active}\n`);
+		const answer = (status, value) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+		const json = (status, value) => (path === "decision" ? together(() => { active--; answer(status, value); }) : answer(status, value));
 		const state = sent.context?.state ?? sent.state;
 		const prompt = sent.context?.input?.find((b) => b.type === "text")?.text;
 		if (path === "decision") {
