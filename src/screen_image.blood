@@ -1,0 +1,141 @@
+/// Kitty graphics in the viewport: what an image line says, cropping it, and reusing an upload.
+namespace pi.screen
+
+pub struct Picture { columns: u64 = 0, rows: u64, width_px: u64, height_px: u64, generation: u64 = 0 }
+
+const CACHED: u64 = 16;
+const CACHED_SENT: u64 = 33554432;
+const CACHED_DECODED: u64 = 67108864;
+
+pub fn Screen.register_image(mut s: Screen, id: u64, move p: Picture) {
+    s.generations += 1
+    p.generation = s.generations
+    s.tallest = std.num.max<u64>(s.tallest, p.rows)
+    let _ = s.pictures.remove(id)
+    s.pictures.insert(id, move p)
+}
+
+/// Where the first graphics command starts, its controls and where its payload starts.
+fn command(line: str) -> Option<(u64, str, u64)> {
+    let at = at_of(line, "\x1b_G") ?? return .None
+    let rest = line[at + 3..line.len()].clone()
+    let end = at_of(rest, ";") ?? return .None
+    .Some((at, rest[0..end].clone(), at + 3 + end + 1))
+}
+
+fn control_of(controls: str, key: str) -> Option<u64> {
+    for c in controls.split(",") {
+        if c.starts_with("$key=") { return (try std.num.parse_u64(c[key.len() + 1..c.len()].clone())).ok() }
+    }
+    .None
+}
+
+/// The picture of an image line. A PNG says its own size, so one that nothing registered is learned.
+fn Screen.picture_of(mut s: Screen, line: str) -> Option<(u64, Picture)> {
+    let (_, controls, payload) = command(line) ?? return .None
+    let id = control_of(controls, "i") ?? return .None
+    if s.pictures.get_view(id) is .None {
+        let rows = control_of(controls, "r") ?? return .None
+        let head = line[payload..std.num.min<u64>(line.len(), payload + 32)].clone()
+        let (width_px, height_px) = pi.term_image.dimensions(head) ?? return .None
+        s.register_image(id, Picture { columns: control_of(controls, "c") ?? 0, rows, width_px, height_px })
+    }
+    let .Some(p) = s.pictures.get_view(id) else { return .None }
+    .Some((id, Picture { columns: p.columns, rows: p.rows, width_px: p.width_px, height_px: p.height_px, generation: p.generation }))
+}
+
+/// The rows an image line covers.
+fn Screen.image_rows(mut s: Screen, line: str) -> Option<u64> {
+    let (_, controls, _) = command(line) ?? return .None
+    if control_of(controls, "r") is .Some(r) { return .Some(r) }
+    let id = control_of(controls, "i") ?? return .None
+    let .Some(p) = s.pictures.get_view(id) else { return .None }
+    .Some(p.rows)
+}
+
+/// The line showing `visible` rows of its picture from row `hidden`.
+fn Screen.crop(mut s: Screen, line: str, hidden: u64, visible: u64) -> str {
+    let .Some(found) = s.picture_of(line) else { return line.clone() }
+    let .Some(cmd) = command(line) else { return line.clone() }
+    let p = found.1
+    if hidden >= p.rows || visible == 0 { return line.clone() }
+    let rows = std.num.min<u64>(visible, p.rows - hidden)
+    if hidden == 0 && rows == p.rows { return line.clone() }
+    let from = p.height_px * hidden / p.rows
+    let to = (p.height_px * (hidden + rows) + p.rows - 1) / p.rows
+    let height = std.num.max<u64>(1, std.num.min<u64>(p.height_px, to) - from)
+    let controls: Vec<str> = []
+    for c in cmd.1.split(",") { if !(c.starts_with("y=") || c.starts_with("h=") || c.starts_with("r=")) { controls.push(c.clone()) } }
+    controls.push("y=$from")
+    controls.push("h=$height")
+    controls.push("r=$rows")
+    "${line[0..cmd.0]}\x1b_G${std.text.join(controls, ",")};${line[cmd.2..line.len()]}"
+}
+
+struct Upload { generation: u64, sent: u64, decoded: u64 }
+
+struct Placement { id: u64, upload: Upload, line: str }
+
+/// The line that shows an uploaded picture again without sending it.
+fn Screen.placement(mut s: Screen, line: str) -> Option<Placement> {
+    let (id, p) = s.picture_of(line) ?? return .None
+    let (start, controls, _) = command(line) ?? return .None
+    let at = start
+    let more = controls.split(",").contains("m=1")
+    let end: u64 = 0
+    loop {
+        let rest = line[at + 3..line.len()].clone()
+        end = at + 3 + (at_of(rest, "\x1b\\") ?? return .None) + 2
+        if !more { break }
+        at = end
+        if !line[at..line.len()].starts_with("\x1b_G") { return .None }
+        let body = line[at + 3..line.len()].clone()
+        more = body[0..at_of(body, ";") ?? return .None].clone().split(",").contains("m=1")
+    }
+    let kept: Vec<str> = []
+    for c in controls.split(",") {
+        let key = c[0..at_of(c, "=") ?? c.len()].clone()
+        if " i p c r x y w h X Y z C U P Q H V ".contains(" $key ") { kept.push(c.clone()) }
+    }
+    .Some(Placement {
+        id,
+        upload: Upload { generation: p.generation, sent: end - start, decoded: p.width_px * p.height_px * 4 },
+        line: "${line[0..start]}\x1b_Ga=p,q=2,${std.text.join(kept, ",")}\x1b\\${line[end..line.len()]}",
+    })
+}
+
+/// Swaps the uploads that are already in the terminal for placements, and says what to free.
+fn Screen.reuse_images(mut s: Screen, mut screen: Vec<str>) -> str {
+    let visible: Vec<u64> = []
+    for i in 0..screen.len() {
+        if !screen[i].contains("\x1b_G") { continue }
+        let .Some(found) = s.placement(screen[i]) else { continue }
+        visible.push(found.id)
+        let known = if s.view.uploads.remove(found.id) is .Some(u) { u.generation == found.upload.generation } else { false }
+        if known { screen[i] = found.line.clone() }
+        s.view.uploads.insert(found.id, Upload { generation: found.upload.generation, sent: found.upload.sent, decoded: found.upload.decoded })
+    }
+    let hidden: Vec<u64> = []
+    let count: u64 = 0
+    let sent: u64 = 0
+    let decoded: u64 = 0
+    for id in s.view.uploads.keys_view() {
+        if visible.contains(id) { continue }
+        let .Some(u) = s.view.uploads.get_view(id) else { continue }
+        hidden.push(id)
+        count += 1
+        sent += u.sent
+        decoded += u.decoded
+    }
+    let freed = ""
+    // The least recently shown go first.
+    for id in hidden {
+        if count <= CACHED && sent <= CACHED_SENT && decoded <= CACHED_DECODED { break }
+        let .Some(u) = s.view.uploads.remove(id) else { continue }
+        freed.push(pi.term_image.delete_kitty(id))
+        count -= 1
+        sent -= u.sent
+        decoded -= u.decoded
+    }
+    freed
+}

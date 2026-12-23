@@ -48,6 +48,9 @@ pub struct Viewport {
     wheel: Wheel = Wheel { fixed: 1.0 },
     right_paste: bool = false,
     hardware_cursor: bool = false,
+    /// "kitty", "iterm2" or "".
+    images: str = "",
+    uploads: Map<u64, Upload> = Map.new<u64, Upload>(),
     /// The label that jumps to the end while scrolled away from it, or "" for none.
     indicator: str = "",
     indicator_at: Option<Rect> = Option.None,
@@ -94,6 +97,7 @@ pub fn Screen.start(mut s: Screen) {
     s.view.flashes.clear()
     s.view.active = true
     s.view.previous.clear()
+    s.view.uploads = Map.new<u64, Upload>()
     s.view.frame = Frame {}
     s.stale = true
     s.dirty = true
@@ -108,7 +112,9 @@ pub fn Screen.stop(mut s: Screen, keep: bool = false) {
     s.view.flashes.clear()
     if !s.view.active { return }
     s.view.active = false
-    s.write("$BEGIN${if s.view.mouse { MOUSE_OFF } else { "" }}\x1b[?7h$END")
+    let images = if s.view.images == "kitty" { pi.term_image.delete_all_kitty() } else { "" }
+    s.write("$BEGIN$images${if s.view.mouse { MOUSE_OFF } else { "" }}\x1b[?7h$END")
+    s.view.uploads = Map.new<u64, Upload>()
     if keep { s.write("$BEGIN\x1b[?1049l\x1b[?25h$END"); return }
     let width = std.num.max<u64>(1, s.cols)
     let lines: Vec<str> = []
@@ -123,9 +129,10 @@ pub fn Screen.stop(mut s: Screen, keep: bool = false) {
 
 /// A line as it is written: no cursor marks, styles closed, no wider than the screen.
 fn terminal_line(line: str, width: u64) -> str {
+    if pi.term_image.is_image_line(line) { return line.clone() }
     let bare = if line.contains(CURSOR) { line.replace(CURSOR, "") } else { line.clone() }
     let out = "${pi.ansi.normalize_output(bare)}${pi.ansi.SEGMENT_RESET}"
-    if pi.ansi.width(out) <= width { out } else { pi.ansi.slice(out, 0, width, true) }
+    if pi.ansi.width(out) <= width { out } else { "${pi.ansi.slice(out, 0, width, true)}${pi.ansi.SEGMENT_RESET}" }
 }
 
 // ---- drawing ----
@@ -177,12 +184,52 @@ pub fn Screen.render_frame(mut s: Screen) {
     for i in 0..screen.len() { screen[i] = terminal_line(screen[i], width) }
 
     let full = s.view.previous.len() == 0 || s.view.previous_cols != width || s.view.previous_rows != height
-    let out = BEGIN.clone()
-    if full { s.view.full_redraws += 1; out.push("\x1b[2J") }
+    let changed: Vec<bool> = []
+    let any = false
+    let anchors = false
     for row in 0..height {
         let line = if row < screen.len() { screen[row].clone() } else { "" }
-        if !full && row < s.view.previous.len() && s.view.previous[row] == line { continue }
-        out.push("\x1b[${row + 1};1H\x1b[2K$line")
+        let before = if row < s.view.previous.len() { s.view.previous[row].clone() } else { "" }
+        let differs = row >= s.view.previous.len() || line != before
+        changed.push(differs)
+        any = any || differs
+        if differs && (pi.term_image.is_image_line(line) || pi.term_image.is_image_line(before)) { anchors = true }
+    }
+    // Some terminals keep an image in the cells it covers: writing one of them erases that part.
+    let covered = false
+    if !anchors && any && s.view.images == "kitty" {
+        for row in 0..screen.len() {
+            let .Some(rows) = s.image_rows(screen[row]) else { continue }
+            for k in row..std.num.min<u64>(row + rows, height) { covered = covered || changed[k] }
+        }
+    }
+    let images = anchors || covered
+    let redraw = full || images
+    let had = s.view.uploads.len() > 0
+    while screen.len() < height { screen.push("") }
+    let shown = screen.clone()
+    let freed = if redraw && s.view.images == "kitty" { s.reuse_images(mut shown) } else { "" }
+
+    let out = BEGIN.clone()
+    if full {
+        s.view.full_redraws += 1
+        // Kitty frees an image without placements on a screen clear; every row is cleared below anyway.
+        if s.view.images == "kitty" && had { out.push(pi.term_image.delete_all_placements()) }
+        else { out.push("${if s.view.images == "kitty" { pi.term_image.delete_all_kitty() } else { "" }}\x1b[2J") }
+    } else if images {
+        if s.view.images == "iterm2" { out.push("\x1b[2J") }
+        else if s.view.images == "kitty" { out.push(pi.term_image.delete_all_placements()) }
+    }
+    out.push(freed)
+    let last = false
+    if redraw && s.view.images == "kitty" { for l in screen { last = last || pi.term_image.is_image_line(l) } }
+    if last {
+        // Placements go after every clear and write, so nothing later cuts into them.
+        for row in 0..height { if redraw || changed[row] { out.push("\x1b[${row + 1};1H\x1b[2K") } }
+        for row in 0..height { if (redraw || changed[row]) && !pi.term_image.is_image_line(shown[row]) { out.push("\x1b[${row + 1};1H${shown[row]}") } }
+        for row in 0..height { if (redraw || changed[row]) && pi.term_image.is_image_line(shown[row]) { out.push("\x1b[${row + 1};1H${shown[row]}") } }
+    } else {
+        for row in 0..height { if redraw || changed[row] { out.push("\x1b[${row + 1};1H\x1b[2K${shown[row]}") } }
     }
     if cursor is .Some(c) {
         out.push("\x1b[${c.0 + 1};${std.num.min<u64>(width, c.1) + 1}H${if s.view.hardware_cursor { "\x1b[?25h" } else { "\x1b[?25l" }}")
