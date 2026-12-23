@@ -1,0 +1,106 @@
+namespace pi.parity.print_mode
+
+// `coding-agent/test/print-mode.test.ts`.
+
+const ENDS: str = r#"export default function (pi) {
+    pi.on("session_shutdown", (event) => pi.notify("shutdown " + event.reason));
+}"#;
+
+struct Ran { done: pi.print_mode.Printed, notices: Vec<str>, requests: Vec<str>, appended: Vec<str> }
+
+fn ran(turn: pi.parity.ai_mock.Turn, prompts: Vec<str>, json: bool, images: Vec<pi.tool.Image> = [], extension: str = ENDS) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path().clone()
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    std.sys.Fs.write_atomic("$dir/extensions/e.js", extension)?
+    let m = pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages")
+    m.base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    m.context = 200000
+    m.max_output = 100
+    let models = pi.model.Registry.load(dir)
+    models.override_key = "test-key"
+    let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), models, m, "off", pi.session.Session.new("", dir, "", ""))
+    defer agent.close()
+    agent.host.reload(false, true)
+    agent.configure(pi.settings.Settings.memory("{\"retry\":{\"enabled\":false}}"))
+    let events = std.sync.Channel.new<str>(0)
+    let steer = std.sync.Channel.new<str>(0)
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.queued(events, stop)
+    let done = std.sync.Atomic.new(false)
+    let (seen, printed) = scope {
+        let server = fork { pi.parity.loop_kit.served(listener, [turn.clone(), turn.clone(), turn.clone()], [], steer, done) }
+        let printed = pi.print_mode.run(mut agent, prompts, images, json, io, steer)
+        done.store(true, std.sync.Ordering.Release)
+        (std.tasks.Task.join_ok(move server).0.clone(), printed)
+    }
+    let notices: Vec<str> = []
+    let appended: Vec<str> = []
+    while events.try_recv() is .Ok(line) {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == "extension_notice" { notices.push(pi.tool.text_at(v, "text")) }
+        if pi.tool.text_at(v, "type") == "entry_appended" { appended.push(pi.tool.raw_at(v, "entry")) }
+    }
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move steer)
+    Ran { done: printed, notices, requests: seen, appended }
+}
+
+fn said(text: str, stop: str = "end_turn", output: u64 = 5) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: text.clone(), stop: stop.clone(), output }) }
+
+test "emits session_shutdown in text mode" {
+    provide { pi.World } {
+        let r = ran(said("done"), ["Say done"], false, [pi.tool.Image { mime: "image/png", data: "abc" }])?
+        assert r.done.out == "done\n" && r.done.error == ""
+        assert r.requests.len() == 1 && r.requests[0].contains("Say done") && r.requests[0].contains("\"data\":\"abc\"")
+        assert r.notices == ["shutdown quit"]
+    }
+}
+
+test "emits session_shutdown in json mode" {
+    provide { pi.World } {
+        let r = ran(said("done"), ["hello"], true)?
+        assert r.done.error == "" && r.done.out == ""
+        assert r.requests.len() == 1 && r.requests[0].contains("hello")
+        assert r.notices == ["shutdown quit"]
+    }
+}
+
+test "emits session_shutdown and returns non-zero on assistant error" {
+    provide { pi.World } {
+        let r = ran(pi.parity.loop_kit.broken("provider failure"), ["hi"], false)?
+        assert r.done.error.contains("provider failure") && r.done.out == ""
+        assert r.notices == ["shutdown quit"]
+    }
+}
+
+test "warns on stderr and returns non-zero when the response was truncated" {
+    provide { pi.World } {
+        // The whole output limit was used, so there is nothing to recover.
+        let r0 = said("cut", "max_tokens", 100)
+        let r = ran(r0, ["hi"], false)?
+        assert r.done.error == "Response was truncated: the model reached its output token limit." && r.done.out == "cut\n"
+        assert r.notices == ["shutdown quit"]
+    }
+}
+
+const RENEWS: str = r#"export default function (pi) {
+    pi.on("session_start", (event) => pi.appendEntry("start-marker", event.reason));
+    pi.registerCommand("renew", { handler: async (_args, ctx) => { await ctx.newSession(); } });
+}"#;
+
+test "streams entries appended by session_start at startup and after ctx.newSession()" {
+    provide { pi.World } {
+        let r = ran(said("done"), ["/renew"], true, [], RENEWS)?
+        assert r.done.error == "" && r.requests.len() == 0
+        let markers: Vec<str> = []
+        for e in r.appended { markers.push(pi.tool.text_at(std.json.Value.parse(e) ?? std.json.Value.Null, "data")) }
+        assert markers == ["startup", "new"]
+    }
+}

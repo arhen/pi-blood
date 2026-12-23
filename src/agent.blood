@@ -254,7 +254,10 @@ pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     // What handlers said so far must outlive their extension.
     let said = std.mem.replace(mut a.host.ext.notices, [])
     pi.configure(mut a)
+    // New extension instances must not take this for the start of the program.
+    let reason = a.host.ext.reason.clone()
     a.load_resources()
+    a.host.ext.reason = reason
     for n in a.host.ext.notices { said.push(n.clone()) }
     a.host.ext.notices = said
     a.trust()
@@ -266,16 +269,15 @@ pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     a.models.override_key = key
     a.models.override_provider = owner
     for p in a.models.problems { a.host.notes.push(p.clone()) }
-    a.host.ext.reason = "reload"
     if a.defer_start { a.defer_start = false } else { a.started() }
 }
 
-pub fn Agent.set_model(mut a: Agent, m: pi.model.Model) needs { pi.World, std.tasks.Tasks } {
+pub fn Agent.set_model(mut a: Agent, m: pi.model.Model, source: str = "set") needs { pi.World, std.tasks.Tasks } {
     let previous = a.model.clone()
     a.model = m.clone()
     a.host.limits = pi.images.Limits.read(m.resize())
     let _ = a.session.add_model(m.provider, m.id)
-    a.model_selected(previous, "set")
+    a.model_selected(previous, source)
 }
 
 /// A model the user or an extension picked: its own thinking level from the settings, else the general one, else
@@ -425,6 +427,7 @@ pub fn put_result(mut out: std.bytes.Bytes, o: pi.tool.Outcome) {
 
 fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut turn: std.bytes.Bytes) -> bool needs { pi.World, std.tasks.Tasks } {
     a.host.session_env = [("PI_SESSION_ID", a.session.id.clone()), ("PI_PROVIDER", a.model.provider.clone()), ("PI_MODEL", a.model.id.clone()), ("PI_REASONING_LEVEL", a.thinking.clone())]
+        if !a.session.path.is_empty() { a.host.session_env.push(("PI_SESSION_FILE", a.session.path.clone())) }
     if !a.session.path.is_empty() { a.host.session_env.push(("PI_SESSION_FILE", a.session.path.clone())) }
     for c in calls {
         let head = std.bytes.Bytes.new()
@@ -496,7 +499,8 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     a.host.session = a.session.id.clone()
     std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, move io.stop.share()))
     let from = a.messages.len()
-    let text = a.res.expand(prompt)
+    // `offered`: the caller already expanded the prompt and showed it to the `input` handlers.
+    let text = if offered { prompt.clone() } else { a.res.expand(prompt) }
     if !offered && !a.input(mut text, mut images, "") { a.flush(io); return }
     a.models.run_commands(a.model)
     a.host.connect(true)
@@ -518,8 +522,16 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     a.flush(io)
 }
 
+/// Going back in the tree can leave the level in use on another branch; the branch then records it. A level that
+/// differs only because this model limits it is left as it was asked for.
+fn Agent.record_thinking(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let c = a.session.context()
+    if c.thought && a.model.clamp(c.thinking) != a.thinking { let _ = a.session.add_thinking(a.thinking) }
+}
+
 /// Answers one user message, from `agent_start` to `agent_end`. Returns whether it was aborted.
 fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>) -> bool needs { pi.World, std.tasks.Tasks } {
+    a.record_thinking()
     let system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
     a.system = system.clone()
     let added = a.before_start(text, images, mut system)
@@ -573,6 +585,8 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             answer.put(mut turn)
             turn.push_str(",\"toolResults\":[")
             a.push(move answer)
+            // `tool_call` handlers see the message that asks for the call.
+            if a.host.ext.hears("tool_call") { a.sync() }
             let ended = !failed && a.tools(calls, stop == pi.message.Stop.Length, io, mut turn)
             turn.push_str("]}")
             let done = turn.to_str() ?? "{}"
@@ -617,7 +631,8 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             a.omit_last()
             reason = "retry"
             failure = .Some(last.clone())
-            if a.pause(wait, steer, io) { continue }
+            // A request made again takes the steering that waits; follow-ups go after its answer.
+            if a.pause(wait, steer, io) { next = a.take(true, io); continue }
             retry_cancelled(attempt, io)
             aborted = io.stop.is_cancelled()
             break
@@ -629,6 +644,8 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
         if a.recover(last, mut recovered, io) {
             reason = "retry"
             failure = .Some(last.clone())
+            a.drain(steer, io)
+            next = a.take(true, io)
             continue
         }
         if io.stop.is_cancelled() { aborted = true; break }

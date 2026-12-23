@@ -81,3 +81,70 @@ test "records bash output through custom operations" {
         assert answer(h, "get_messages").contains("\"role\":\"bashExecution\"") && answer(h, "get_messages").contains("hello from custom ops")
     }
 }
+
+/// What `command` streamed, what it answered and what the session kept, each as JSON text.
+fn chunked(command: str) -> (str, str, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let h = talk(pi.parity.rpc_kit.Talk { steps: [("", bash(command)), ("\"command\":\"bash\"", MESSAGES)], until: "\"command\":\"get_messages\"" })?
+    let kept = answer(h, "get_messages")
+    let from = (kept.find("\"output\":") ?? 0) + 9
+    let to = kept.find(",\"exitCode\"") ?? from
+    let sent = std.json.Value.parse(answer(h, "bash")) ?? std.json.Value.Null
+    (pi.tool.quoted(streamed(h)), pi.tool.raw_at(sent.get_view("data") ?? std.json.Value.Null, "output"), kept[from..to].clone())
+}
+
+fn streamed(h: pi.parity.rpc_kit.Heard) -> str {
+    let out = ""
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == "bash_execution_update" { out.push(pi.tool.text_at(v, "delta")) }
+    }
+    out
+}
+
+test "streams bash output to the callback and session events" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('user_bash', () => ({ operations: { exec: async (command, cwd, options) => { options.onData('hello '); options.onData('world'); return { exitCode: 0 } } } }))"
+        let h = talk(pi.parity.rpc_kit.Talk { extension, steps: [("", "{\"type\":\"bash\",\"id\":\"bash-1\",\"command\":\"custom\"}")], until: "\"command\":\"bash\"" })?
+        let updates: Vec<str> = []
+        for line in h.lines { if line.contains("\"bash_execution_update\"") { updates.push(line.clone()) } }
+        assert updates == ["{\"type\":\"bash_execution_update\",\"id\":\"bash-1\",\"delta\":\"hello \"}", "{\"type\":\"bash_execution_update\",\"id\":\"bash-1\",\"delta\":\"world\"}"]
+    }
+}
+
+test "strips a color reset split inside its parameters" {
+    provide { pi.World } {
+        let want = pi.tool.quoted("ERROR: file.py:1\n")
+        assert chunked(r#"printf '\033[31mERROR: file.py:1\033[0'; sleep 0.2; printf 'm\n'"#)? == (want.clone(), want.clone(), want.clone())
+    }
+}
+
+test "strips a color code split right after ESC" {
+    provide { pi.World } {
+        let (seen, output, _) = chunked(r#"printf 'before\033'; sleep 0.2; printf '[32mafter\n'"#)?
+        let want = pi.tool.quoted("beforeafter\n")
+        assert seen == want && output == want
+    }
+}
+
+test "strips an OSC sequence split before its terminator" {
+    provide { pi.World } {
+        let (_, output, _) = chunked(r#"printf 'a\033]0;window '; sleep 0.2; printf 'title\033'; sleep 0.2; printf '\\b\n'"#)?
+        assert output == pi.tool.quoted("ab\n")
+    }
+}
+
+test "flushes an incomplete multi-byte character at the end of output" {
+    provide { pi.World } {
+        let (seen, output, _) = chunked(r#"printf 'ok\303'"#)?
+        let want = pi.tool.quoted("ok\u{fffd}")
+        assert seen == want && output == want
+    }
+}
+
+test "does not hold back output behind a long unterminated sequence" {
+    provide { pi.World } {
+        let command = r#"printf '\033]%s' "$(printf 'x%.0s' $(seq 300))"; sleep 20"#
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", bash(command)), ("bash_execution_update", "{\"type\":\"abort_bash\"}")], until: "\"command\":\"bash\"" })?
+        assert streamed(h) == "]${"x".repeat(300)}"
+    }
+}

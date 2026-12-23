@@ -1,0 +1,122 @@
+/// `coding-agent/test/suite/agent-session-model-extension.test.ts`: the default settings and the model cycle.
+namespace pi.parity.agent_session_model_extension
+
+const MODELS: str = "{\"providers\":{\"faux\":{\"baseUrl\":\"http://127.0.0.1:1\",\"api\":\"anthropic-messages\",\"apiKey\":\"k\",\"models\":[{\"id\":\"faux-1\",\"reasoning\":true},{\"id\":\"faux-2\",\"reasoning\":true},{\"id\":\"plain\",\"reasoning\":false},{\"id\":\"wide\",\"reasoning\":true,\"thinkingLevelMap\":{\"xhigh\":\"xhigh\",\"max\":\"max\"}}]}}}"
+
+fn scratch(settings: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = "/tmp/pi-model-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.Fs.write_atomic("$dir/models.json", MODELS)?
+    if !settings.is_empty() { std.sys.Fs.write_atomic("$dir/settings.json", settings.clone())? }
+    dir
+}
+
+/// A session on `faux-1` with this cycle scope.
+fn open(dir: str, scope: Vec<str>) -> pi.agent.Agent needs { pi.World, std.tasks.Tasks } {
+    let models = pi.model.Registry.load(dir)
+    let first = pi.parity.ai_mock.model("faux", "faux-1", "anthropic-messages")
+    if models.find("faux-1", "faux") is .Some(m) { first = m.clone() }
+    let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), models, first, "off", pi.session.Session.new("", dir, "", ""))
+    agent.scope = scope.clone()
+    agent
+}
+
+const DEFAULTS: str = "{\"defaultProvider\":\"faux\",\"defaultModel\":\"faux-1\",\"defaultThinkingLevel\":\"low\"}"
+
+fn saved(dir: str) -> str needs { pi.World } { std.sys.Fs.read_text("$dir/settings.json") ?? "" }
+
+fn now(a: pi.agent.Agent) -> str { "${a.model.id}:${a.thinking}" }
+
+fn pick(mut a: pi.agent.Agent, id: str) needs { pi.World, std.tasks.Tasks } {
+    if a.models.find(id, "faux") is .Some(m) { a.switch_model(m.clone()) }
+}
+
+test "only persists model and thinking defaults when requested" {
+    provide { pi.World } {
+        let dir = scratch("")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let a = open(dir, [])
+        defer a.close()
+        pick(mut a, "faux-2")
+        a.set_thinking("low")
+        assert !saved(dir).contains("default")
+        let _ = pi.model_picker.save_default(mut a, a.model.clone())
+        assert saved(dir).contains("faux-2") && saved(dir).contains("defaultProvider") && !saved(dir).contains("Thinking")
+        let _ = pi.model_picker.save_thinking(a, "high")
+        assert saved(dir).contains("defaultThinkingLevel") && saved(dir).contains("high")
+    }
+}
+
+test "cycleModel and cycleThinkingLevel are session-only by default" {
+    provide { pi.World } {
+        let dir = scratch(DEFAULTS)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let a = open(dir, ["faux/faux-1", "faux/faux-2"])
+        defer a.close()
+        assert pi.commands.cycle(mut a, 1) == .Some(true) && a.model.id == "faux-2"
+        a.set_thinking("off")
+        assert pi.commands.cycle_thinking(mut a) == .Some("minimal")
+        assert saved(dir) == DEFAULTS
+    }
+}
+
+test "cycles through scoped models and preserves the scoped thinking preference" {
+    provide { pi.World } {
+        let dir = scratch("")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let a = open(dir, ["faux/faux-1:high", "faux/plain"])
+        defer a.close()
+        a.set_thinking("high")
+        assert pi.commands.cycle(mut a, 1) == .Some(true) && now(a) == "plain:off"
+        assert pi.commands.cycle(mut a, 1) == .Some(true) && now(a) == "faux-1:high"
+    }
+}
+
+test "cycles to the only scoped model and to the first scoped model from outside the scope" {
+    provide { pi.World } {
+        let dir = scratch("")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let a = open(dir, ["faux/faux-2"])
+        defer a.close()
+        assert pi.commands.cycle(mut a, 1) == .Some(true) && a.model.id == "faux-2"
+        assert pi.commands.cycle(mut a, 1) == .None && a.model.id == "faux-2"
+        pick(mut a, "faux-1")
+        a.scope = ["faux/faux-2", "faux/plain"]
+        assert pi.commands.cycle(mut a, 1) == .Some(true) && a.model.id == "faux-2"
+        pick(mut a, "faux-1")
+        assert pi.commands.cycle(mut a, -1) == .Some(true) && a.model.id == "plain"
+    }
+}
+
+test "clamps thinking levels to model capabilities and cycles available levels" {
+    provide { pi.World } {
+        let dir = scratch("")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let a = open(dir, [])
+        defer a.close()
+        pick(mut a, "plain")
+        a.set_thinking("high")
+        assert a.thinking == "off" && pi.commands.cycle_thinking(mut a) == .None
+    }
+}
+
+test "cycles xhigh before max when both are supported" {
+    provide { pi.World } {
+        let dir = scratch("")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let a = open(dir, [])
+        defer a.close()
+        pick(mut a, "wide")
+        assert a.model.thinking_levels() == ["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+        a.set_thinking("high")
+        for want in ["xhigh", "max", "off"] { assert pi.commands.cycle_thinking(mut a) == .Some(want.clone()) }
+    }
+}
+
+test "throws when setModel is called without configured auth" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.registerCommand('do', { description: 'd', handler: async (a, ctx) => { pi.notify(String(await pi.setModel(ctx.modelRegistry.find('openai', 'gpt-6.2')))); pi.notify(ctx.model.id) } })"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [], prompts: ["/do"], scripted: true, extension })?
+        assert pi.parity.loop_kit.field(r, "extension_notice", "text") == "\"false\" \"mock-model\""
+    }
+}

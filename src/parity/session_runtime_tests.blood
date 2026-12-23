@@ -1,0 +1,527 @@
+namespace pi.parity.session_runtime
+
+// `coding-agent/test/suite/agent-session-runtime.test.ts` and `agent-session-runtime-events.test.ts`, over RPC.
+
+const SETTLED: str = "\"agent_settled\"";
+
+/// Notes down the events of session replacement, and cancels the ones `CANCEL` names.
+const RECORDER: str = r#"export default function (pi) {
+    for (const name of ["session_before_switch", "session_before_fork", "session_shutdown", "session_start"]) {
+        pi.on(name, (event, ctx) => {
+            pi.notify("event " + JSON.stringify(event));
+            if (event.reason === "CANCEL" || (name === "session_before_fork" && "CANCEL" === "fork")) return { cancel: true };
+        });
+    }
+}"#;
+
+fn recorder(cancel: str) -> str { std.text.replace(RECORDER, "CANCEL", cancel) }
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn ask(id: str, type_: str) -> str { pi.parity.rpc_kit.command(id, type_) }
+
+fn prompt(id: str, t: str) -> str { pi.parity.rpc_kit.prompt(id, t) }
+
+fn switch(id: str, path: str) -> str { "{\"id\":\"$id\",\"type\":\"switch_session\",\"sessionPath\":${pi.tool.quoted(path)}}" }
+
+fn fork(id: str, entry: str) -> str { "{\"id\":\"$id\",\"type\":\"fork\",\"entryId\":\"$entry\"}" }
+
+/// The first command at once, each next one after the answer to the one before.
+fn chain(commands: Vec<str>) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let want = ""
+    for c in commands {
+        out.push((want.clone(), c.clone()))
+        let id = pi.tool.raw_at(std.json.Value.parse(c) ?? std.json.Value.Null, "id")
+        want = if pi.tool.text_at(std.json.Value.parse(c) ?? std.json.Value.Null, "type") == "prompt" { SETTLED.clone() } else { "\"type\":\"response\",\"id\":$id" }
+    }
+    out
+}
+
+fn said(h: pi.parity.rpc_kit.Heard, id: str, name: str) -> str { pi.tool.text_at(pi.parity.rpc_kit.data(h, id), name) }
+
+fn failed(h: pi.parity.rpc_kit.Heard, id: str) -> str { pi.tool.text_at(pi.parity.rpc_kit.reply(h, id), "error") }
+
+fn events(h: pi.parity.rpc_kit.Heard) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        let message = pi.tool.text_at(v, "text")
+        if message.starts_with("event ") { out.push(std.json.Value.parse(message[6..].clone()) ?? std.json.Value.Null) }
+    }
+    out
+}
+
+/// `type reason position entryId`, what is set of them, for each event.
+fn named(list: Vec<std.json.Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in list {
+        let parts: Vec<str> = []
+        for key in ["type", "reason", "position", "entryId"] { let v = pi.tool.text_at(e, key); if !v.is_empty() { parts.push(v) } }
+        out.push(std.text.join(parts, " "))
+    }
+    out
+}
+
+fn header(id: str, cwd: str) -> str { "{\"type\":\"session\",\"version\":3,\"id\":\"$id\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":${pi.tool.quoted(cwd)}}" }
+
+/// A stored session with one question `u1` and its answer `a1`.
+fn stored(dir: str, id: str, cwd: str, more: str = "") -> str needs { pi.World, std.tasks.Tasks } {
+    let path = "$dir/$id.jsonl"
+    let _ = try std.sys.Fs.write_atomic(path, "${header(id, cwd)}\n${pi.parity.session_kit.user("u1", "", "hello")}\n${pi.parity.session_kit.answer("a1", "u1", "hi")}\n$more")
+    path
+}
+
+fn read(path: str) -> str needs { pi.World } { std.sys.Fs.read_text(path) ?? "" }
+
+fn roles(file: str) -> str {
+    let out: Vec<str> = []
+    for line in file.lines() {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == "message" { out.push(pi.tool.text_at(v.get_view("message") ?? std.json.Value.Null, "role")) }
+    }
+    std.text.join(out, " ")
+}
+
+fn folder(path: str) -> str { path[0..path.rfind("/") ?? 0].clone() }
+
+test "persists message_end assistant replacements to the session manager" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            pi.on("message_end", (event) => {
+                if (event.message.role !== "assistant") return;
+                return { message: { ...event.message, usage: { ...event.message.usage, cost: { ...event.message.usage.cost, total: 0.123 } } } };
+            });
+        }"#
+        let steps = chain([prompt("p", "hello"), ask("m", "get_messages")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("one")], steps, until: "\"id\":\"m\"", saved: true, extensions: [ext] })?
+        assert pi.parity.rpc_kit.at(h, "m", "messages").contains("\"total\":0.123")
+        assert h.file.contains("\"total\":0.123")
+    }
+}
+
+test "keeps a custom session directory across resume, new session and fork" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let other = stored(dir, "other", dir)
+        let steps = chain([prompt("p", "hello"), ask("n", "new_session"), switch("w", other), ask("n2", "new_session"), ask("s2", "get_state"), switch("w2", other), ask("k", "clone"), ask("s4", "get_state")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("one")], steps, until: "\"id\":\"s4\"", saved: true, dir: dir.clone() })?
+        assert folder(said(h, "s2", "sessionFile")) == "$dir/sessions"
+        assert folder(said(h, "s4", "sessionFile")) == "$dir/sessions"
+        assert said(h, "s4", "sessionFile") != other
+    }
+}
+
+test "clones a session continued in another cwd into that cwd" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let gone = stored(dir, "gone", "$dir/removed")
+        let steps = chain([switch("w", gone), ask("k", "clone"), ask("s", "get_state")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", saved: true, dir: dir.clone() })?
+        assert pi.tool.text_at(std.json.Value.parse(read(said(h, "s", "sessionFile")).split("\n")[0].clone()) ?? std.json.Value.Null, "cwd") == dir
+    }
+}
+
+test "preserves an existing session when importing a file with the same name" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        for d in ["sessions", "import"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+        let kept = "${header("stored", dir)}\n"
+        std.sys.Fs.write_atomic("$dir/sessions/collision.jsonl", kept)?
+        std.sys.Fs.write_atomic("$dir/import/collision.jsonl", "${header("imported", dir)}\n")?
+        let steps = chain([ask("s0", "get_state"), "{\"id\":\"i\",\"type\":\"prompt\",\"message\":\"/import $dir/import/collision.jsonl\"}", ask("s", "get_state")])
+        steps[2] = ("\"command_result\"", ask("s", "get_state"))
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", saved: true, dir: dir.clone() })?
+        let now = said(h, "s", "sessionFile")
+        assert read("$dir/sessions/collision.jsonl") == kept
+        assert now != "$dir/sessions/collision.jsonl" && read(now).contains("\"id\":\"imported\"")
+    }
+}
+
+test "emits session_before_switch and session_start for new and resume flows" {
+    provide { pi.World } {
+        let steps = chain([prompt("p", "hello"), ask("s1", "get_state"), ask("n", "new_session"), ask("s2", "get_state"), "{\"id\":\"w\",\"type\":\"switch_session\",\"sessionPath\":\"@\"}"])
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let other = stored(dir, "other", dir)
+        steps[4] = (steps[4].0.clone(), switch("w", other))
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("one")], steps, until: "\"id\":\"w\"", saved: true, dir: dir.clone(), extensions: [recorder("")] })?
+        let all = events(h)
+        assert named(all.clone()) == ["session_start startup", "session_before_switch new", "session_shutdown new", "session_start new",
+            "session_before_switch resume", "session_shutdown resume", "session_start resume"]
+        let first = said(h, "s1", "sessionFile")
+        let second = said(h, "s2", "sessionFile")
+        assert all[1].get_view("targetSessionFile") is .None
+        assert pi.tool.text_at(all[2], "targetSessionFile") == second && pi.tool.text_at(all[3], "previousSessionFile") == first
+        assert pi.tool.text_at(all[4], "targetSessionFile") == other && pi.tool.text_at(all[5], "targetSessionFile") == other
+        assert pi.tool.text_at(all[6], "previousSessionFile") == second
+    }
+}
+
+test "honors session_before_switch cancellation for new and resume" {
+    provide { pi.World } {
+        for reason in ["new", "resume"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir = tmp.path().clone()
+            let other = stored(dir, "other", dir)
+            let replace = if reason == "new" { ask("r", "new_session") } else { switch("r", other) }
+            let steps = chain([prompt("p", "hello"), ask("s1", "get_state"), replace, ask("s2", "get_state")])
+            let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("one")], steps, until: "\"id\":\"s2\"", saved: true, dir: dir.clone(), extensions: [recorder(reason)] })?
+            assert pi.parity.rpc_kit.at(h, "r", "cancelled") == "true"
+            assert said(h, "s2", "sessionFile") == said(h, "s1", "sessionFile")
+    
+        assert named(events(h)) == ["session_start startup", "session_before_switch $reason"]
+        }
+    }
+}
+
+test "emits session_before_fork and session_start and honors cancellation" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let other = stored(dir, "other", dir)
+        let steps = chain([switch("w", other), fork("f", "u1"), ask("s", "get_state")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", saved: true, dir: dir.clone(), extensions: [recorder("")] })?
+        assert said(h, "f", "text") == "hello" && pi.parity.rpc_kit.at(h, "f", "cancelled") == "false"
+        let all = events(h)
+        assert named(all.clone())[4..7] == ["session_before_fork before u1", "session_shutdown fork", "session_start fork"]
+        let file = said(h, "s", "sessionFile")
+        assert pi.tool.text_at(all[5], "targetSessionFile") == file && pi.tool.text_at(all[6], "previousSessionFile") == other
+        assert file.ends_with("_${said(h, "s", "sessionId")}.jsonl")
+
+        let cancelled = chain([switch("w", other), fork("f", "u1"), "{\"id\":\"c\",\"type\":\"fork\",\"entryId\":\"missing-entry\"}", ask("s", "get_state")])
+        let n = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps: cancelled, until: "\"id\":\"s\"", saved: true, dir: dir.clone(), extensions: [recorder("fork")] })?
+        assert pi.parity.rpc_kit.at(n, "f", "cancelled") == "true" && pi.parity.rpc_kit.at(n, "c", "cancelled") == "true"
+        assert said(n, "s", "sessionFile") == other
+        assert named(events(n))[4..6] == ["session_before_fork before u1", "session_before_fork before missing-entry"]
+    }
+}
+
+/// What an extension hears when its command clones at an entry that is not there.
+test "honors cancellation of a fork at a position" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let other = stored(dir, "other", dir)
+        let steps = chain([switch("w", other), ask("k", "clone"), ask("s", "get_state")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", saved: true, dir: dir.clone(), extensions: [recorder("fork")] })?
+        assert pi.parity.rpc_kit.at(h, "k", "cancelled") == "true" && said(h, "s", "sessionFile") == other
+        assert named(events(h))[4..5] == ["session_before_fork at a1"]
+    }
+}
+
+test "emits session_start after reload when extensions were bound without bindings" {
+    provide { pi.World } {
+        let steps = chain([ask("r", "reload")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"r\"", extensions: [recorder("")] })?
+        assert named(events(h)) == ["session_start startup", "session_shutdown reload", "session_start reload"]
+    }
+}
+
+test "reports why an unflushed session cannot be forked" {
+    provide { pi.World } {
+        let steps = chain(["{\"id\":\"t\",\"type\":\"set_thinking_level\",\"level\":\"high\"}", ask("k", "clone")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"k\"", saved: true })?
+        assert failed(h, "k") == "This session has not been saved yet. Send a message before cloning or forking it."
+    }
+}
+
+/// Two prompts, then a clone of the whole branch.
+fn cloned(saved: bool) -> pi.parity.rpc_kit.Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let steps = chain([prompt("p", "hello"), prompt("q", "again"), ask("before", "get_messages"), ask("s1", "get_state"), ask("k", "clone"), ask("after", "get_messages"), ask("s2", "get_state")])
+    pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("one"), text("two")], steps, until: "\"id\":\"s2\"", saved })?
+}
+
+test "duplicates the current active branch when forking at the current position" {
+    provide { pi.World } {
+        let h = cloned(true)?
+        assert pi.parity.rpc_kit.at(h, "k", "cancelled") == "false"
+        assert said(h, "s2", "sessionFile") != said(h, "s1", "sessionFile")
+        assert pi.parity.rpc_kit.at(h, "after", "messages") == pi.parity.rpc_kit.at(h, "before", "messages")
+    }
+}
+
+test "duplicates the current active branch in-memory when forking at the current position" {
+    provide { pi.World } {
+        let h = cloned(false)?
+        assert said(h, "s1", "sessionFile") == "" && said(h, "s2", "sessionFile") == ""
+        assert pi.parity.rpc_kit.at(h, "after", "messages") == pi.parity.rpc_kit.at(h, "before", "messages")
+        assert pi.parity.rpc_kit.at(h, "before", "messages").contains("again")
+    }
+}
+
+test "throws when forking with an invalid entry id" {
+    provide { pi.World } {
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps: chain([fork("f", "missing-entry")]), until: "\"id\":\"f\"" })?
+        assert failed(h, "f") == "Invalid entry ID for forking"
+    }
+}
+
+test "updates the runtime session cwd on cross-cwd session replacement" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = pi.paths.canonical(tmp.path())
+        std.sys.Fs.make_dir_all("$dir/second")?
+        let other = stored(dir, "other", "$dir/second")
+        let steps = chain([switch("w", other), "{\"id\":\"b\",\"type\":\"bash\",\"command\":\"pwd -P\"}"])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"b\"", saved: true, dir: dir.clone() })?
+        assert said(h, "b", "output").trim() == "$dir/second"
+    }
+}
+
+test "restores model and thinking state from the destination session" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        std.sys.Fs.write_atomic("$dir/models.json", "{\"providers\":{\"faux\":{\"baseUrl\":\"http://127.0.0.1:1\",\"api\":\"anthropic-messages\",\"apiKey\":\"k\",\"models\":[{\"id\":\"faux-2\",\"reasoning\":true}]}}}")?
+        let other = stored(dir, "other", dir, "${pi.parity.session_kit.model("m1", "a1", "faux", "faux-2")}\n${pi.parity.session_kit.thinking("t1", "m1", "high")}\n")
+        let steps = chain([ask("s1", "get_state"), switch("w", other), ask("s2", "get_state")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s2\"", saved: true, dir: dir.clone() })?
+        assert said(h, "s1", "thinkingLevel") == "off"
+        assert pi.tool.text_at(pi.parity.rpc_kit.data(h, "s2").get_view("model") ?? std.json.Value.Null, "id") == "faux-2"
+        assert said(h, "s2", "thinkingLevel") == "high"
+    }
+}
+
+// `suite/regressions/3686-session-name-event.test.ts` and `5996-session-name-newlines.test.ts`.
+
+/// Names the session from a command, and notes what its handler hears.
+const NAMER: str = r#"export default function (pi) {
+    pi.on("session_info_changed", (event) => pi.notify("event " + JSON.stringify(event)));
+    pi.registerCommand("name-it", { description: "names", handler: async (args) => pi.setSessionName(args.replaceAll("|", "\n")) });
+}"#;
+
+fn set_name(id: str, name: str) -> str { "{\"id\":\"$id\",\"type\":\"set_session_name\",\"name\":${pi.tool.quoted(name)}}" }
+
+fn name_it(id: str, name: str) -> str { "{\"id\":\"$id\",\"type\":\"prompt\",\"message\":\"/name-it $name\"}" }
+
+/// The names of each `session_info_changed`: the events of the output, then what the extension heard.
+fn naming(commands: Vec<str>) -> (Vec<str>, Vec<str>, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all = commands.clone()
+    all.push(ask("s", "get_state"))
+    let steps: Vec<(str, str)> = []
+    for i in 0..all.len() { steps.push((if i == 0 { "" } else if all[i - 1].contains("\"prompt\"") { "\"command_result\"" } else { "session_info_changed" }, all[i].clone())) }
+    let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", saved: true, extensions: [NAMER] })?
+    let out: Vec<str> = []
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == "session_info_changed" { out.push(pi.tool.text_at(v, "name")) }
+    }
+    let heard: Vec<str> = []
+    for e in events(h) { heard.push(pi.tool.text_at(e, "name")) }
+    (out, heard, said(h, "s", "sessionName"))
+}
+
+test "emits session_info_changed when AgentSession.setSessionName is called" {
+    provide { pi.World } {
+        let (out, _, name) = naming([set_name("a", "hello world")])?
+        assert name == "hello world" && out == ["hello world"]
+    }
+}
+
+test "emits session_info_changed when an extension calls pi.setSessionName" {
+    provide { pi.World } {
+        let (out, _, name) = naming([name_it("a", "from extension")])?
+        assert name == "from extension" && out == ["from extension"]
+    }
+}
+
+test "emits session_info_changed to extensions" {
+    provide { pi.World } {
+        let (_, heard, _) = naming([name_it("a", "first"), set_name("b", "second")])?
+        assert heard == ["first", "second"]
+    }
+}
+
+test "filters newlines when AgentSession.setSessionName is called" {
+    provide { pi.World } {
+        let (out, _, name) = naming([set_name("a", "hello\nworld\r\nagain")])?
+        assert name == "hello world again" && out == ["hello world again"]
+    }
+}
+
+test "filters newlines when an extension calls pi.setSessionName" {
+    provide { pi.World } {
+        let (out, _, name) = naming([name_it("a", "from|extension")])?
+        assert name == "from extension" && out == ["from extension"]
+    }
+}
+
+// `suite/regressions/10470-rpc-session-replacement-start-once.test.ts`.
+
+const MARKER: str = r#"let starts = 0;
+export default function (pi) {
+    pi.on("session_start", (event) => { pi.appendEntry("start-marker", event.reason + ":" + starts++); });
+}"#;
+
+/// The data of each `entry_appended` for the marker, in order.
+fn markers(h: pi.parity.rpc_kit.Heard) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") != "entry_appended" { continue }
+        let e = v.get_view("entry") ?? continue
+        if pi.tool.text_at(e, "customType") == "start-marker" { out.push(pi.tool.text_at(e, "data")) }
+    }
+    out
+}
+
+/// Runs the commands in `dir`, so that the stored sessions belong to it, and gives the markers.
+fn replaced(dir: str, commands: Vec<str>) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let all = commands.clone()
+    all.push(ask("last", "get_state"))
+    let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("reply")], steps: chain(all), until: "\"id\":\"last\"", saved: true, dir: dir.clone(), extensions: [MARKER] })?
+    markers(h)
+}
+
+/// The markers of the commands `of` gives for a stored session.
+fn after_switch(of: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path().clone()
+    let other = stored(dir, "other", dir)
+    let steps: Vec<str> = if of == "fork" { [switch("w", other), fork("f", "u1")] } else if of == "clone" { [switch("w", other), ask("k", "clone")] }
+        else if of == "switch" { [ask("n", "new_session"), switch("w", other)] } else if of == "new" { [ask("n", "new_session")] } else { [] }
+    replaced(dir, steps)?
+}
+
+test "streams entries appended by the startup session_start" {
+    provide { pi.World } { assert after_switch("")? == ["startup:0"] }
+}
+
+test "rpc new_session runs session_start once" {
+    provide { pi.World } { assert after_switch("new")? == ["startup:0", "new:1"] }
+}
+
+test "rpc switch_session runs session_start once" {
+    provide { pi.World } { assert after_switch("switch")? == ["startup:0", "new:1", "resume:2"] }
+}
+
+test "rpc fork runs session_start once" {
+    provide { pi.World } { assert after_switch("fork")? == ["startup:0", "resume:1", "fork:2"] }
+}
+
+test "rpc clone runs session_start once" {
+    provide { pi.World } { assert after_switch("clone")? == ["startup:0", "resume:1", "fork:2"] }
+}
+
+// `rpc-prompt-response-semantics.test.ts`: what input handlers make of a prompt or a queued message.
+
+const INPUT: str = r#"export default function (pi) {
+    pi.registerCommand("handled", { description: "does nothing", handler: async () => {} });
+    pi.on("input", (event) => {
+        if (event.text === "handled input") return { action: "handled" };
+        if (event.text === "A" && event.source === "rpc" && "MODE" === "handle") {
+            pi.sendUserMessage("B", { deliverAs: "DELIVER" });
+            return { action: "handled" };
+        }
+        if (event.text === "A" && "MODE" === "transform") return { action: "transform", text: "B" };
+    });
+}"#;
+
+fn input_ext(mode: str, deliver: str) -> str { std.text.replace(std.text.replace(INPUT, "MODE", mode), "DELIVER", deliver) }
+
+fn lines_with(h: pi.parity.rpc_kit.Heard, type_: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == type_ { out.push(v.clone()) }
+    }
+    out
+}
+
+fn queued_texts(h: pi.parity.rpc_kit.Heard, name: str) -> Vec<str> {
+    for v in lines_with(h, "queue_update") {
+        let texts = pi.tool.strings_at(v, name)
+        if texts.len() > 0 { return texts }
+    }
+    []
+}
+
+fn typed(id: str, type_: str, message: str) -> str { "{\"id\":\"$id\",\"type\":\"$type_\",\"message\":\"$message\"}" }
+
+test "reports extension commands and intercepted input as handled without starting a run" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [("", prompt("command", "/handled")), ("\"id\":\"command\"", prompt("input", "handled input")), ("\"id\":\"input\"", ask("s", "get_state"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", extensions: [input_ext("", "")] })?
+        for id in ["command", "input"] { assert said(h, id, "disposition") == "handled" }
+        assert lines_with(h, "agent_start").len() == 0 && h.requests.len() == 0
+    }
+}
+
+test "reports %s as queued after input transformation" {
+    provide { pi.World } {
+        for type_ in ["steer", "follow_up"] {
+            let steps: Vec<(str, str)> = [("", typed("A", type_, "A")), ("\"id\":\"A\"", ask("s", "get_state"))]
+            let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", extensions: [input_ext("transform", "")] })?
+            assert said(h, "A", "disposition") == "queued"
+            assert queued_texts(h, if type_ == "steer" { "steering" } else { "followUp" }) == ["B"]
+        }
+    }
+}
+
+test "writes the command response before shutting down for a shutdown requested by an extension command" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) { pi.registerCommand("quit-now", { description: "quits", handler: async (args, ctx) => ctx.shutdown() }); }"#
+        // The input stays open; a command sent after the request gets no answer.
+        let steps: Vec<(str, str)> = [("", prompt("q", "/quit-now")), ("\"command_result\"", ask("s", "get_state"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { steps, until: "\"id\":\"s\"", extensions: [ext] })?
+        assert said(h, "q", "disposition") == "handled"
+        assert pi.parity.rpc_kit.reply(h, "s") == std.json.Value.Null
+    }
+}
+
+// `coding-agent/test/agent-session-concurrent.test.ts`, the part a client sees.
+
+/// A first reply that stays open until it is aborted, then `commands` in turn.
+fn busy(commands: Vec<str>, last: str) -> pi.parity.rpc_kit.Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let steps: Vec<(str, str)> = [("", prompt("p", "First message"))]
+    let want = "\"agent_start\""
+    for c in commands {
+        steps.push((want.clone(), c.clone()))
+        want = "\"type\":\"response\",\"id\":${pi.tool.raw_at(std.json.Value.parse(c) ?? std.json.Value.Null, "id")}"
+    }
+    pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [pi.parity.ai_mock.Turn { body: text("one").body, hold: true }], steps, until: last.clone() })?
+}
+
+test "should throw when prompt() called while streaming" {
+    provide { pi.World } {
+        let h = busy([prompt("q", "Second message"), ask("x", "abort")], "\"agent_settled\"")?
+        assert failed(h, "q") == "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message."
+    }
+}
+
+test "should allow steer() while streaming" {
+    provide { pi.World } {
+        let h = busy([typed("q", "steer", "Steering message"), ask("s", "get_state"), ask("x", "abort")], "\"agent_settled\"")?
+        assert said(h, "q", "disposition") == "queued" && pi.parity.rpc_kit.at(h, "s", "pendingMessageCount") == "1"
+    }
+}
+
+test "should allow followUp() while streaming" {
+    provide { pi.World } {
+        let h = busy([typed("q", "follow_up", "Follow-up message"), ask("s", "get_state"), ask("x", "abort")], "\"agent_settled\"")?
+        assert said(h, "q", "disposition") == "queued" && pi.parity.rpc_kit.at(h, "s", "pendingMessageCount") == "1"
+    }
+}
+
+test "should allow prompt() after previous completes" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [("", prompt("p", "First message")), ("\"agent_settled\"", ask("s", "get_state")), ("\"id\":\"s\"", prompt("q", "Second message"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("Done"), text("Done")], steps, until: "\"id\":\"q\"" })?
+        assert pi.parity.rpc_kit.at(h, "s", "isStreaming") == "false"
+        assert said(h, "q", "disposition") == "started"
+    }
+}
