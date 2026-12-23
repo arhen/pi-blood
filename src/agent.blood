@@ -116,11 +116,15 @@ pub linear struct Agent {
     custom: str,
     appended: str,
     auto_compact: bool,
+    /// `--model` chose the model, so the session's own selection does not replace it.
+    pinned: bool = false,
     /// The `compaction` settings object.
     compaction: str = "{}",
     retry: pi.retry.Policy,
     /// The session whose strict tools Claude refused; its later requests send preferred tools non-strict.
     loose_session: str = "",
+    /// The Radius credit pool of the last response, as "provider/model pool".
+    credit_pool: str = "",
     mcp: bool,
     extensions: bool,
     steering_mode: str,
@@ -128,6 +132,8 @@ pub linear struct Agent {
     queues: std.sync.Shared<std.sync.Mutex<Queues>>,
     /// Messages of extensions that go with the next prompt.
     next_turn: Vec<str> = [],
+    /// Named prompt sections that `before_agent_start` handlers added to this run.
+    sections: Vec<(str, str)> = [],
     /// The system prompt of the latest run.
     system: str = "",
     /// A run is under way, for `ctx.isIdle()`.
@@ -243,8 +249,12 @@ fn Agent.load_resources(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
 pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     pi.docs.install(a.host.dir)
     a.shutdown_event("reload")
+    // What handlers said so far must outlive their extension.
+    let said = std.mem.replace(mut a.host.ext.notices, [])
     pi.configure(mut a)
     a.load_resources()
+    for n in a.host.ext.notices { said.push(n.clone()) }
+    a.host.ext.notices = said
     a.trust()
     a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, a.composed)
     for d in a.res.diagnostics { a.host.notes.push("Warning: ${d.path}: ${d.message}") }
@@ -254,6 +264,7 @@ pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     a.models.override_key = key
     a.models.override_provider = owner
     for p in a.models.problems { a.host.notes.push(p.clone()) }
+    a.host.ext.reason = "reload"
     if a.defer_start { a.defer_start = false } else { a.started() }
 }
 
@@ -315,9 +326,15 @@ pub fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
     a.host.ext.errors.clear()
 }
 
+fn Agent.prompt_parts(a: Agent) -> pi.context.Prompt {
+    let p = pi.context.prompt(a.res, a.host, a.custom, a.appended, a.model)
+    for (name, content) in a.sections { p.sections.push((name.clone(), content.clone())) }
+    move p
+}
+
 /// Records how the prompt and the tools differ from what the transcript says, before a request.
 fn Agent.declare(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
-    let sections = pi.transcript.Sections.of(pi.context.sections(pi.context.prompt(a.res, a.host, a.custom, a.appended, a.model)))
+    let sections = pi.transcript.Sections.of(pi.context.sections(a.prompt_parts()))
     let have = pi.transcript.current(a.messages) ?? pi.transcript.Change {}
     let tools: Vec<pi.tool.Def> = []
     for d in a.host.declared() { if d.reach == pi.tool.Reach.Direct { tools.push(d.clone()) } }
@@ -402,6 +419,8 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         for c in calls { got.push(pi.tool.bad("${c.name} was not run: the reply hit the output token limit, so its arguments may be incomplete.")) }
     } else {
         a.host.session = a.session.id.clone()
+        // Handlers of the calls read the session as it is now.
+        if a.host.ext.hears("tool_call") || a.host.ext.hears("tool_result") { a.sync() }
         a.host.watch(io.share())
         got = a.host.batch(calls, false, 0)
         a.host.unwatch()
@@ -478,6 +497,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
     a.apply(io)
     // What a handler wrote stays for the whole run; our own prompt follows the tools.
     let written = system != a.system
+    if !written { system = pi.context.render(a.prompt_parts()) }
     a.system = system.clone()
     pi.compact.before_prompt(mut a, io)
     a.drain(steer, io)
@@ -488,6 +508,10 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
     let attempt: u64 = 0
     let recovered = false
     let aborted = false
+    // Why the next request is made, for a virtual model's router.
+    let reason = "user"
+    let failure: Option<pi.message.Reply> = .None
+    a.record_selection()
     loop {
         let from = a.messages.len()
         a.tell(io, "{\"type\":\"agent_start\"}")
@@ -499,7 +523,9 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
         added.clear()
         let last = pi.message.Reply { api: "", provider: "", model: "" }
         loop {
-            let reply = a.ask(if written { system.clone() } else { "" }, io)
+            let reply = a.ask_routed(if written { system.clone() } else { "" }, reason, failure.clone(), io)
+            reason = "continuation"
+            failure = .None
             last = reply.clone()
             let calls = reply.calls()
             let stop = reply.stop
@@ -538,15 +564,16 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
                 if queued.is_empty() { queued = a.take(true, io) }
             }
             if !written {
-                system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
+                system = pi.context.render(a.prompt_parts())
                 a.system = system.clone()
             }
             a.tell(io, "{\"type\":\"turn_start\"}")
             a.declare(io)
+            if queued.len() > 0 { reason = "user" }
             for s in queued { a.said(s, io) }
         }
         let retry = !aborted && last.stop == pi.message.Stop.Error && a.retry.enabled && attempt < a.retry.max_retries
-            && pi.retry.retryable(last.error) && !pi.retry.overflowed(last, a.model.context)
+            && pi.retry.retryable(last.error) && !pi.retry.overflowed(last, a.maker(last).context)
         a.ended(from, retry, io)
         if aborted {
             if attempt > 0 { retry_cancelled(attempt, io) }
@@ -557,6 +584,8 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             let wait = pi.retry.delay_ms(a.retry, attempt)
             io.emit("{\"type\":\"auto_retry_start\",\"attempt\":$attempt,\"maxAttempts\":${a.retry.max_retries},\"delayMs\":$wait,\"errorMessage\":${pi.tool.quoted(last.error)}}")
             a.omit_last()
+            reason = "retry"
+            failure = .Some(last.clone())
             if a.pause(wait, steer, io) { continue }
             retry_cancelled(attempt, io)
             aborted = io.stop.is_cancelled()
@@ -566,7 +595,11 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             io.emit("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":$attempt,\"finalError\":${pi.tool.quoted(last.error)}}")
             attempt = 0
         }
-        if pi.compact.after(mut a, last, mut recovered, io) { continue }
+        if pi.compact.after(mut a, last, mut recovered, io) {
+            reason = "retry"
+            failure = .Some(last.clone())
+            continue
+        }
         if io.stop.is_cancelled() { aborted = true; break }
         a.drain(steer, io)
         let queued = a.take(true, io)
@@ -581,6 +614,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             if queued.is_empty() { queued = a.take(false, io) }
             if queued.is_empty() { break }
         }
+        reason = "user"
         for s in queued { next.push(s.clone()) }
     }
     aborted

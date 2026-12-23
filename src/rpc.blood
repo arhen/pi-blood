@@ -65,7 +65,7 @@ fn tree(s: pi.session.Session, id: str) -> str {
 pub fn stats(a: pi.agent.Agent) -> str {
     let n = a.session.stats()
     let u = n.usage
-    let window = a.model.context
+    let window = a.limits_model().context
     let used = match pi.compact.usage(a) {
         .Some(t) => "\"tokens\":$t,\"contextWindow\":$window,\"percent\":${t.to_f64() * 100.0 / window.to_f64()}",
         .None => "\"tokens\":null,\"contextWindow\":$window,\"percent\":null",
@@ -279,12 +279,12 @@ fn feed(out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew
 }
 
 /// What can be told about the agent while it is busy: what was true when the work began.
-struct Calm { state: str, messages: str, last: str, commands: Vec<str> }
+struct Calm { state: str, messages: str, last: str, commands: Vec<str>, hears_input: bool }
 
 fn during(a: pi.agent.Agent, compacting: bool) -> Calm {
     let names: Vec<str> = []
     for (name, _) in a.host.ext.commands { names.push(name.clone()) }
-    Calm { state: state(a, !compacting, compacting, 0), messages: messages(a), last: last_text(a), commands: names }
+    Calm { state: state(a, !compacting, compacting, 0), messages: messages(a), last: last_text(a), commands: names, hears_input: a.host.ext.hears("input") }
 }
 
 /// Answers commands that arrive while the agent works. Anything that changes the session goes to `later`.
@@ -305,10 +305,10 @@ fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.t
             else if starting { let _ = later.try_send(line.clone()); "" }
             else if kind == "abort_retry" { let _ = steer.try_send(pi.agent.abort_retry()); yes(id, kind, "") }
             else if (kind == "steer" || kind == "follow_up") && calm.commands.contains(command_name(text)) { no(id, kind, unqueueable(text)) }
-            else if kind == "steer" || kind == "follow_up" { queue(steer, kind == "follow_up", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
+            else if kind == "steer" || kind == "follow_up" { take(calm, steer, queues, out, kind == "follow_up", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
             else if kind == "prompt" && calm.state.contains("\"isCompacting\":true") { no(id, kind, "Cannot prompt while compaction is in progress. Wait for it to finish or abort it.") }
             else if kind == "prompt" && !text.starts_with("/") {
-                if behavior == "steer" || behavior == "followUp" { queue(steer, behavior == "followUp", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
+                if behavior == "steer" || behavior == "followUp" { take(calm, steer, queues, out, behavior == "followUp", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
                 else { no(id, kind, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.") }
             }
             else if kind == "clear_queue" {
@@ -330,6 +330,13 @@ fn keep(queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, line: str) {
     if line == pi.agent.abort_retry() { return }
     let (follow, item) = pi.agent.parse_line(line)
     pi.agent.add_queued(queues, follow, item)
+}
+
+/// A message for the running prompt. With `input` handlers it goes through the run, which asks them.
+fn take(calm: Calm, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, out: std.sync.Channel<str>, follow: bool, text: str, images: Vec<pi.tool.Image>) {
+    if calm.hears_input { queue(steer, follow, text, images); return }
+    pi.agent.add_queued(queues, follow, pi.agent.Queued { text: text.clone(), images: images.clone() })
+    let _ = out.try_send(pi.agent.queued_event(queues))
 }
 
 fn queue(steer: std.sync.Channel<str>, follow: bool, text: str, images: Vec<pi.tool.Image>) {
@@ -418,7 +425,7 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
     let first = a.host.post.share()
     let waiting = a.queues()
     scope {
-        let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null", commands: [] }, waiting.share(), true) }
+        let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null", commands: [], hears_input: false }, waiting.share(), true) }
         a.started()
         starting.store(false, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move watch)

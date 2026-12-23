@@ -235,7 +235,8 @@ fn base(a: pi.agent.Agent) -> u64 { (pi.estimate.units(a.system) + pi.estimate.u
 
 /// Whether the conversation is to be compacted before the next request of a run.
 pub fn before_next(a: pi.agent.Agent) -> bool {
-    full(projected(a.session, a.session.leaf, base(a)).tokens, a.model.context, a.compaction, a.model)
+    let m = a.limits_model()
+    full(projected(a.session, a.session.leaf, base(a)).tokens, m.context, a.compaction, m)
 }
 
 /// Where the kept part starts, as an index into the projection, and the turn it splits.
@@ -463,17 +464,17 @@ pub fn prepare(s: pi.session.Session, leaf: str, keep: u64, base_tokens: u64) ->
 }
 
 /// One summarization request with the retry policy. `source` is the JSON members that name it in events.
-pub fn ask(mut a: pi.agent.Agent, prompt: str, source: str, limit: u64, cache: str, io: pi.agent.Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+pub fn ask(mut a: pi.agent.Agent, by: pi.agent.Routed, prompt: str, source: str, cache: str, io: pi.agent.Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
     let quiet = pi.agent.Io.new(pi.agent.Out.None, io.stop)
     let q = pi.provider.Ask {
         system: SYSTEM, tools: [], messages: [pi.message.Message.User { text: prompt.clone(), images: [], at_ms: pi.now_ms() }],
-        max_tokens: pi.estimate.output_limit(a.model, pi.estimate.text(prompt), limit), thinking: if a.model.has("r") { a.thinking.clone() } else { "off" },
+        max_tokens: pi.estimate.output_limit(by.model, pi.estimate.text(prompt), by.model.max_output), thinking: if !by.model.has("r") { "off" } else if by.thinking.is_empty() { a.thinking.clone() } else { by.thinking.clone() },
         session: (std.Uuid.v7() ?? std.Uuid.nil()).text(), cache: cache.clone(),
     }
-    let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone() }
-    let reply = pi.retry.run(a.retry, a.model.context, blank, { step, mut reply =>
+    let blank = pi.message.Reply { api: by.model.api.clone(), provider: by.model.provider.clone(), model: by.model.id.clone() }
+    let reply = pi.retry.run(a.retry, by.model.context, blank, { step, mut reply =>
         match step {
-            .Call => { let (got, _) = pi.login.stream(a.models, a.model, q, quiet); reply = move got }
+            .Call => { let (got, _) = pi.login.stream(a.models, by.model, q, quiet); reply = move got }
             .Scheduled { attempt, max, delay_ms } => io.emit("{\"type\":\"summarization_retry_scheduled\",\"attempt\":$attempt,\"maxAttempts\":$max,\"delayMs\":$delay_ms,\"errorMessage\":${pi.tool.quoted(reply.error)}}"),
             .Started => io.emit("{\"type\":\"summarization_retry_attempt_start\",$source}"),
             .Finished { .. } => io.emit("{\"type\":\"summarization_retry_finished\"}"),
@@ -508,20 +509,20 @@ fn prefix_prompt(messages: Vec<pi.message.Message>, focus: str) -> str {
 /// The summary of a preparation and the usage of the one or two requests it took, or why there is none.
 pub struct Made { summary: str = "", usage: pi.message.Usage = pi.message.Usage {}, problem: str = "" }
 
-pub fn write(mut a: pi.agent.Agent, p: Prep, focus: str, reason: str, io: pi.agent.Io) -> Made needs { pi.World, std.tasks.Tasks } {
+pub fn write(mut a: pi.agent.Agent, by: pi.agent.Routed, p: Prep, focus: str, reason: str, io: pi.agent.Io) -> Made needs { pi.World, std.tasks.Tasks } {
     let source = "\"source\":\"compaction\",\"reason\":\"$reason\""
     let split = p.split && p.prefix.len() > 0
     let out = Made {}
     let text = if !split { "" } else if p.previous.is_empty() { "No prior history." } else { p.previous.clone() }
     if !split || p.history.len() > 0 {
-        let reply = ask(mut a, history_prompt(p.history, p.previous, focus), source, a.model.max_output, "none", io)
+        let reply = ask(mut a, by, history_prompt(p.history, p.previous, focus), source, "none", io)
         let problem = failure(reply, "Summarization")
         if !problem.is_empty() { return Made { problem } }
         out.usage.add(reply.usage)
         text = reply.text()
     }
     if split {
-        let reply = ask(mut a, prefix_prompt(p.prefix, focus), source, a.model.max_output, "none", io)
+        let reply = ask(mut a, by, prefix_prompt(p.prefix, focus), source, "none", io)
         let problem = failure(reply, "Turn prefix summarization")
         if !problem.is_empty() { return Made { problem } }
         out.usage.add(reply.usage)
@@ -546,7 +547,7 @@ fn listed(messages: Vec<pi.message.Message>) -> str {
 /// The `preparation` an extension sees.
 fn shown(a: pi.agent.Agent, p: Prep) -> str {
     let previous = if p.previous.is_empty() { "" } else { ",\"previousSummary\":${pi.tool.quoted(p.previous)}" }
-    "{\"firstKeptEntryId\":${pi.tool.quoted(p.first_kept)},\"messagesToSummarize\":${listed(p.history)},\"turnPrefixMessages\":${listed(p.prefix)},\"isSplitTurn\":${p.split},\"tokensBefore\":${p.tokens_before}$previous,\"fileOps\":{\"read\":${quoted_list(p.read)},\"written\":[],\"edited\":${quoted_list(p.changed)}},\"settings\":{\"enabled\":${a.auto_compact},\"reserveTokens\":${tokens(a.compaction, a.model, "reserveTokens")},\"keepRecentTokens\":${tokens(a.compaction, a.model, "keepRecentTokens")}}}"
+    "{\"firstKeptEntryId\":${pi.tool.quoted(p.first_kept)},\"messagesToSummarize\":${listed(p.history)},\"turnPrefixMessages\":${listed(p.prefix)},\"isSplitTurn\":${p.split},\"tokensBefore\":${p.tokens_before}$previous,\"fileOps\":{\"read\":${quoted_list(p.read)},\"written\":[],\"edited\":${quoted_list(p.changed)}},\"settings\":{\"enabled\":${a.auto_compact},\"reserveTokens\":${tokens(a.compaction, a.limits_model(), "reserveTokens")},\"keepRecentTokens\":${tokens(a.compaction, a.limits_model(), "keepRecentTokens")}}}"
 }
 
 /// Replaces older messages with a summary the model writes. Returns "" or why it did not happen.
@@ -566,12 +567,12 @@ pub fn retry(mut a: pi.agent.Agent, io: pi.agent.Io) -> str needs { pi.World, st
 
 fn compact(mut a: pi.agent.Agent, reason: str, focus: str, again: bool, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
     let manual = reason == "manual"
-    let wrong = invalid(a.compaction, a.model)
+    let wrong = invalid(a.compaction, a.limits_model())
     if !wrong.is_empty() {
         io.emit("{\"type\":\"compaction_start\",\"reason\":\"$reason\"}")
         return failed(mut a, reason, wrong, false, false, io)
     }
-    let found = prepare(a.session, a.session.leaf, tokens(a.compaction, a.model, "keepRecentTokens"), base(a))
+    let found = prepare(a.session, a.session.leaf, tokens(a.compaction, a.limits_model(), "keepRecentTokens"), base(a))
     if !manual && found.is_none() { return "Nothing to compact" }
     io.emit("{\"type\":\"compaction_start\",\"reason\":\"$reason\"}")
     let .Some(p) = found else {
@@ -586,8 +587,9 @@ fn compact(mut a: pi.agent.Agent, reason: str, focus: str, again: bool, io: pi.a
         let (summary, first, before, details, usage) = proposed.given(p)
         return store(mut a, reason, summary, first, before, details, usage, true, again, io)
     }
-    if a.models.key(a.model).is_empty() && !a.model.base.starts_with("http://") { return failed(mut a, reason, "No API key found for ${a.model.provider}.", false, false, io) }
-    let made = write(mut a, p, focus, reason, io)
+    let by = match a.summarizer() { .Ok(found) => found.clone(), .Err(why) => return failed(mut a, reason, why, false, false, io) }
+    if a.models.key(by.model).is_empty() && !by.model.base.starts_with("http://") { return failed(mut a, reason, "No API key found for ${by.model.provider}.", false, false, io) }
+    let made = write(mut a, by, p, focus, reason, io)
     if io.stop.is_cancelled() { return failed(mut a, reason, "Compaction cancelled", true, false, io) }
     if !made.problem.is_empty() { return failed(mut a, reason, made.problem, false, false, io) }
     let used = std.bytes.Bytes.new()
@@ -648,10 +650,11 @@ pub fn after(mut a: pi.agent.Agent, reply: pi.message.Reply, mut recovered: bool
     }
     let items = a.session.projection(a.session.leaf)
     let visible = id.is_empty() || items.any({ x => a.session.entries[x.0].id == id && x.1 is .Some(.Assistant { .. }) })
-    let same = reply.provider == a.model.provider && reply.model == a.model.id
+    let model = a.maker(reply)
+    let same = reply.provider == model.provider && reply.model == model.id
     let explicit = reply.stop == pi.message.Stop.Error && pi.retry.overflowed(reply, 0)
-    let over = same && ((explicit && !omitted) || (visible && !edited && pi.retry.overflowed(reply, a.model.context)))
-    let short = same && visible && pi.retry.recoverable_length(reply, a.model.max_output)
+    let over = same && ((explicit && !omitted) || (visible && !edited && pi.retry.overflowed(reply, model.context)))
+    let short = same && visible && pi.retry.recoverable_length(reply, model.max_output)
     if over || short {
         // A reply that succeeded has nothing to run again.
         if reply.stop == pi.message.Stop.Stop { let _ = run(mut a, "overflow", "", io); return false }
@@ -674,7 +677,7 @@ pub fn after(mut a: pi.agent.Agent, reply: pi.message.Reply, mut recovered: bool
         if found.last_usage is .Some(i) { if stale(a.session, a.ids[i]) { return false } }
         used = found.tokens
     }
-    if full(used, a.model.context, a.compaction, a.model) { let _ = run(mut a, "threshold", "", io) }
+    if full(used, model.context, a.compaction, model) { let _ = run(mut a, "threshold", "", io) }
     false
 }
 

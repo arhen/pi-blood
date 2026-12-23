@@ -1,0 +1,186 @@
+/// `agent-session-retry*`, `agent-session-concurrent` and the extension cases of `agent-session-model-extension`,
+/// through the real loop.
+namespace pi.parity.agent_session_loop
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn over() -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.broken("overloaded_error") }
+
+fn echo_call() -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("t1", "echo", "{\"text\":\"hello\"}")] }) }
+
+fn run(p: pi.parity.loop_kit.Play) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { pi.parity.loop_kit.play(p)? }
+
+fn said(r: pi.parity.loop_kit.Ran) -> str { std.text.join(pi.parity.loop_kit.said(r), "|") }
+
+fn field(r: pi.parity.loop_kit.Ran, type_: str, name: str) -> str { pi.parity.loop_kit.field(r, type_, name) }
+
+fn retries(r: pi.parity.loop_kit.Ran) -> str {
+    let out: Vec<str> = []
+    for line in r.events {
+        let v = std.json.Value.parse(line) ?? continue
+        let t = pi.tool.text_at(v, "type")
+        if t == "auto_retry_start" { out.push("start:${pi.tool.raw_at(v, "attempt")}") }
+        if t == "auto_retry_end" { out.push("end:${pi.tool.raw_at(v, "success")}") }
+    }
+    std.text.join(out, " ")
+}
+
+fn bounded(most: u64) -> str { "{\"retry\":{\"enabled\":true,\"maxRetries\":$most,\"baseDelayMs\":1}}" }
+
+fn echo(more: str) -> str { "export default (pi) => { pi.registerTool({ name: 'echo', description: 'Echo text back', parameters: { type: 'object', properties: { text: { type: 'string' } } }, execute: (a) => ({ content: [{ type: 'text', text: a.text }], details: { text: a.text }, usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10 } }) }); $more }" }
+
+test "retries after a transient error and succeeds" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), text("ok")], settings: bounded(3) })?
+        assert r.requests.len() == 2 && retries(r) == "start:1 end:true"
+    }
+}
+
+test "exhausts max retries and emits failure" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), over(), over()], settings: bounded(2) })?
+        assert r.requests.len() == 3 && retries(r) == "start:1 start:2 end:false"
+        assert field(r, "agent_end", "willRetry") == "true true false"
+    }
+}
+
+test "caps agent retry delay" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), over(), over(), over(), text("ok")], settings: "{\"retry\":{\"enabled\":true,\"maxRetries\":5,\"baseDelayMs\":1,\"maxAgentDelayMs\":5}}" })?
+        assert field(r, "auto_retry_start", "delayMs") == "1 2 4 5"
+    }
+}
+
+fn delayed() -> str { "export default (pi) => pi.on('message_end', async (e, ctx) => { if (e.message.role === 'assistant') await pi.exec('sleep', ['0.04']) })" }
+
+test "prompt waits for retry completion even when assistant message_end handling is delayed" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), text("ok")], settings: bounded(3), extension: delayed() })?
+        assert r.requests.len() == 2 && said(r).ends_with("assistant:ok")
+        assert field(r, "agent_settled", "aborted") == "false"
+    }
+}
+
+test "retries provider network_error failures" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.broken("Provider finish_reason: network_error"), text("Recovered after retry")], settings: bounded(3) })?
+        assert r.requests.len() == 2 && retries(r) == "start:1 end:true"
+    }
+}
+
+test "prompt waits for full agent loop when retry produces tool calls" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), echo_call(), text("after tool")], settings: bounded(3), extension: echo("") })?
+        assert r.requests.len() == 3
+        assert said(r) == "user:test|assistant:|toolResult:hello|assistant:after tool"
+    }
+}
+
+test "finalizes retry state when abort is requested after a retry attempt fails" {
+    provide { pi.World } {
+        let extension = "export default (pi) => { let errors = 0; pi.on('message_end', (e, ctx) => { if (e.message.role === 'assistant' && e.message.stopReason === 'error' && ++errors === 2) ctx.abort() }) }"
+        let r = run(pi.parity.loop_kit.Play { turns: [over(), over(), text("unused")], settings: "{\"retry\":{\"enabled\":true,\"maxRetries\":3,\"baseDelayMs\":0}}", extension })?
+        assert r.requests.len() == 2
+        assert field(r, "agent_end", "willRetry").ends_with("false")
+        let ends = pi.parity.loop_kit.of(r, "auto_retry_end")
+        assert ends.len() == 1 && pi.tool.raw_at(ends[0], "success") == "false" && pi.tool.raw_at(ends[0], "attempt") == "1"
+        assert pi.tool.text_at(ends[0], "finalError") == "Retry cancelled"
+    }
+}
+
+fn messages(r: pi.parity.loop_kit.Ran) -> str {
+    let out: Vec<str> = []
+    for e in r.entries {
+        let v = std.json.Value.parse(e) ?? continue
+        if pi.tool.text_at(v, "type") == "custom_message" { out.push("custom") }
+        if v.get_view("message") is .Some(m) { out.push(pi.tool.text_at(m, "role")) }
+    }
+    std.text.join(out, " ")
+}
+
+test "emits extension events before public event subscribers" {
+    provide { pi.World } {
+        let extension = "export default (pi) => { for (const t of ['message_start', 'message_end']) pi.on(t, (e) => { pi.notify(e.type + ':' + e.message.role) }) }"
+        let r = run(pi.parity.loop_kit.Play { turns: [text("done")], prompts: ["hi"], extension })?
+        let seen: Vec<str> = []
+        for v in pi.parity.loop_kit.of(r, "extension_notice") { seen.push(pi.tool.text_at(v, "text")) }
+        assert seen == ["message_start:system", "message_end:system", "message_start:user", "message_end:user", "message_start:assistant", "message_end:assistant"]
+    }
+}
+
+test "should allow prompt() after previous completes" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [text("one"), text("two")], prompts: ["First", "Second"] })?
+        assert said(r) == "user:First|assistant:one|user:Second|assistant:two"
+    }
+}
+
+test "should persist message_end events in order with slow extension handlers" {
+    provide { pi.World } {
+        let extension = echo("pi.on('message_end', async (e) => { if (e.message.role === 'assistant') await pi.exec('sleep', ['0.02']) })")
+        let r = run(pi.parity.loop_kit.Play { turns: [echo_call(), text("done")], prompts: ["hi"], extension })?
+        assert messages(r) == "system user assistant toolResult assistant"
+    }
+}
+
+test "should wait for queued agent events before emitting tool_call" {
+    provide { pi.World } {
+        let extension = echo("let ended = 0; pi.on('message_end', async (e) => { if (e.message.role === 'assistant') { await pi.exec('sleep', ['0.02']); ended++ } }); pi.on('tool_call', (e, ctx) => { pi.notify('ended ' + ended + ' ' + ctx.sessionManager.getEntries().filter((x) => x.message?.role === 'assistant').length) })")
+        let r = run(pi.parity.loop_kit.Play { turns: [echo_call(), text("done")], prompts: ["hi"], extension })?
+        assert field(r, "extension_notice", "text") == "\"ended 1 1\""
+    }
+}
+
+test "allows extension tool_call handlers to block tool execution" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [echo_call(), text("seen")], extension: echo("pi.on('tool_call', () => ({ block: true, reason: 'Blocked by test' }))") })?
+        assert r.requests[1].contains("Blocked by test")
+        assert field(r, "tool_execution_end", "isError") == "true"
+    }
+}
+
+test "allows extension tool_result handlers to modify tool results" {
+    provide { pi.World } {
+        let extension = echo("pi.on('tool_result', (e) => { pi.notify('usage ' + e.usage.input + ' ' + e.usage.totalTokens); return { content: [{ type: 'text', text: 'patched result' }], details: { patched: true }, usage: { input: 5, output: 6, cacheRead: 7, cacheWrite: 8, totalTokens: 26 } } })")
+        let r = run(pi.parity.loop_kit.Play { turns: [echo_call(), text("done")], extension })?
+        assert r.requests[1].contains("patched result")
+        assert field(r, "extension_notice", "text") == "\"usage 1 10\""
+        assert r.entries.any({ e => e.contains("\"role\":\"toolResult\"") && e.contains("\"details\":{\"patched\":true}") && e.contains("\"input\":5,\"output\":6,\"cacheRead\":7,\"cacheWrite\":8,\"totalTokens\":26") })
+    }
+}
+
+test "allows extension context handlers to modify messages before the LLM call" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('context', (e) => ({ messages: e.messages.map((m) => m.role === 'user' ? { ...m, content: [{ type: 'text', text: 'rewritten' }] } : m) }))"
+        let r = run(pi.parity.loop_kit.Play { turns: [text("done")], prompts: ["original"], extension })?
+        assert r.requests[0].contains("rewritten") && !r.requests[0].contains("\"original\"")
+        assert said(r).starts_with("user:original|")
+    }
+}
+
+test "allows extension input handlers to transform or handle input" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('input', (e) => e.text === 'ping' ? { action: 'handled' } : { action: 'transform', text: 'transformed:' + e.text })"
+        let r = run(pi.parity.loop_kit.Play { turns: [text("done")], prompts: ["hello", "ping"], extension })?
+        assert r.requests.len() == 1 && said(r) == "user:transformed:hello|assistant:done"
+    }
+}
+
+test "allows before_agent_start handlers to inject custom messages and modify the system prompt" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('before_agent_start', (e) => ({ message: { customType: 'before-start', content: 'injected', display: true, details: { injected: true } }, systemPrompt: e.systemPrompt + '\\n\\nextra instructions' }))"
+        let r = run(pi.parity.loop_kit.Play { turns: [text("done")], prompts: ["hello"], extension })?
+        assert r.requests[0].contains("extra instructions") && r.requests[0].contains("injected")
+        assert r.entries.any({ e => e.contains("\"type\":\"custom_message\"") && e.contains("\"customType\":\"before-start\"") })
+    }
+}
+
+test "bindExtensions emits session_start and reload emits session_shutdown then session_start" {
+    provide { pi.World } {
+        let extension = "export default (pi) => { for (const t of ['session_start', 'session_shutdown']) pi.on(t, (e) => { pi.notify(t.slice(8) + ':' + e.reason) }); pi.registerCommand('again', { description: 'd', handler: (a, ctx) => { pi.notify('handled'); return ctx.reload() } }) }"
+        let r = run(pi.parity.loop_kit.Play { turns: [text("done")], prompts: ["/again", "go"], scripted: true, extension })?
+        let seen: Vec<str> = []
+        for v in pi.parity.loop_kit.of(r, "extension_notice") { seen.push(pi.tool.text_at(v, "text")) }
+        assert std.text.join(seen, " ") == "start:startup handled shutdown:reload start:reload"
+    }
+}

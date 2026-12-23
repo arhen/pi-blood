@@ -1,0 +1,197 @@
+/// Upstream's `test/suite/virtual-models.test.ts`: routing in an agent session.
+namespace pi.parity.suite_virtual_models
+
+/// Two physical models behind the scripted server, a router `router/auto` over them, an `echo` tool and
+/// `/go`, which selects the router with `high`. `route` is the router's body.
+fn router(route: str, extra: str) -> str {
+    let head = r#"
+export default function (pi) {
+  pi.registerProvider("faux", { api: "anthropic-messages", baseUrl: "__SERVER__", apiKey: "k", models: [
+    { id: "small", contextWindow: 1000, maxTokens: 100 },
+    { id: "large", contextWindow: 50000, maxTokens: 4000, reasoning: true },
+  ] });
+  pi.registerTool({ name: "echo", description: "Echo text back", parameters: { type: "object", properties: { text: { type: "string" } } }, execute: async () => ({ content: [{ type: "text", text: "echoed" }] }) });
+  pi.registerCommand("go", { description: "select", handler: async (args, ctx) => {
+    await pi.setModel(ctx.modelRegistry.find("router", "auto"));
+    pi.setThinkingLevel(args || "high");
+  } });
+  pi.registerCommand("compact-now", { description: "compact", handler: async (args, ctx) => ctx.compact() });
+  const usual = (request, ctx) => {
+    const find = (id) => ctx.modelRegistry.find("faux", id);
+    if (request.reason === "direct") return { model: find("large"), thinkingLevel: "low" };
+    const sticky = request.failed ?? request.previous;
+    if (request.reason !== "user" && sticky) return { model: sticky.model, thinkingLevel: sticky.thinkingLevel ?? "high" };
+    return request.thinkingLevel === "high" ? { model: find("large"), thinkingLevel: "high" } : { model: find("small"), thinkingLevel: "off" };
+  };
+  let fail = false;
+  pi.registerCommand("break", { description: "break", handler: async () => { fail = true; } });
+  pi.registerVirtualModel({ provider: "router", id: "auto", name: "Auto", thinkingLevels: ["low", "high"], contextWindow: 1000, route(request, ctx) {
+    pi.appendEntry("request", { reason: request.reason, previous: request.previous && request.previous.model.id, failed: request.failed && request.failed.model.id, error: request.failed && request.failed.message.errorMessage, stopped: request.failed && request.failed.message.stopReason, state: request.state ?? null });
+"#
+    "$head$route\n  } });\n$extra\n}"
+}
+
+const USUAL: str = "return usual(request, ctx);";
+const RETRY: str = r#"{"retry":{"enabled":true,"maxRetries":3,"baseDelayMs":1}}"#;
+
+/// A reply the provider counts `tokens` for.
+fn said(text: str, tokens: u64) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.say("anthropic-messages", pi.parity.ai_mock.Say { text: text.clone(), output: tokens }) }
+
+fn overloaded() -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.failure(529, "overloaded_error") }
+
+fn run(route: str, extra: str, turns: Vec<pi.parity.ai_mock.Turn>, prompts: Vec<str>, settings: str) -> pi.parity.ext_kit.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.ext_kit.play([router(route, extra)], turns, prompts, "print", [], settings)?
+}
+
+/// The router's requests, one member of each, "-" where absent.
+fn asked(r: pi.parity.ext_kit.Run, member: str) -> str {
+    let out: Vec<str> = []
+    for e in r.entries {
+        let v = std.json.Value.parse(e) ?? continue
+        if pi.tool.text_at(v.clone(), "customType") != "request" { continue }
+        let data = v.get_view("data") ?? continue
+        let value = pi.tool.text_at(data.to_owned(), member)
+        out.push(if value.is_empty() { "-" } else { value })
+    }
+    std.text.join(out, " ")
+}
+
+/// Physical model and thinking level recorded on each successful reply.
+fn dispatched(r: pi.parity.ext_kit.Run) -> str {
+    let out: Vec<str> = []
+    for e in r.entries {
+        let v = std.json.Value.parse(e) ?? continue
+        let m = v.get_view("message") ?? continue
+        let owned = m.to_owned()
+        if pi.tool.text_at(owned.clone(), "role") != "assistant" || pi.tool.text_at(owned.clone(), "stopReason") == "error" { continue }
+        out.push("${pi.tool.text_at(owned.clone(), "provider")}/${pi.tool.text_at(owned.clone(), "model")}:${pi.tool.text_at(owned, "thinkingLevel")}")
+    }
+    std.text.join(out, " ")
+}
+
+fn entries_of(r: pi.parity.ext_kit.Run, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in r.entries { if e.contains("\"type\":\"$kind\"") { out.push(e.clone()) } }
+    out
+}
+
+test "routes each request, including retries, while the selection stays virtual" {
+    provide { pi.World } {
+        let r = run(USUAL, "", [overloaded(), pi.parity.ext_kit.calls([("echo", "{\"text\":\"hi\"}")]), pi.parity.ext_kit.reply("done")], ["/go", "hello"], RETRY)?
+        assert asked(r, "reason") == "user retry continuation"
+        assert asked(r, "error").contains("overloaded_error") && asked(r, "previous") == "- - large"
+        assert dispatched(r) == "faux/large:high faux/large:high"
+        let changes = entries_of(r, "model_change")
+        assert changes[changes.len() - 1].contains("\"modelId\":\"auto\"")
+    }
+}
+
+test "retries the first request of a turn on the model routed for that turn" {
+    provide { pi.World } {
+        let r = run(USUAL, "", [pi.parity.ext_kit.reply("easy answer"), overloaded(), pi.parity.ext_kit.reply("hard answer")], ["/go low", "easy", "/go high", "hard"], RETRY)?
+        assert asked(r, "reason") == "user user retry"
+        assert asked(r, "failed") == "- - large" && asked(r, "previous") == "- small small"
+        assert dispatched(r) == "faux/small:off faux/large:high"
+    }
+}
+
+test "routes the compact-and-retry after a truncated response as a retry" {
+    provide { pi.World } {
+        let supplied = r#"pi.on("session_before_compact", async ({ preparation }) => ({ compaction: { summary: "overflow compacted", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } }));"#
+        let cut = pi.parity.ai_mock.say("anthropic-messages", pi.parity.ai_mock.Say { text: "x".repeat(64), stop: "max_tokens", output: 16 })
+        let r = run(USUAL, supplied, [cut, pi.parity.ext_kit.reply("done")], ["/go", "x".repeat(5000)], r#"{"compaction":{"keepRecentTokens":1,"reserveTokens":0}}"#)?
+        assert pi.parity.ext_kit.of(r, "compaction_start").len() == 1 && pi.parity.ext_kit.of(r, "compaction_start")[0].contains("overflow")
+        assert asked(r, "reason") == "user retry" && asked(r, "failed") == "- large" && asked(r, "stopped") == "- length"
+    }
+}
+
+test "routes the first request of a prompt as a user turn when extension messages follow the prompt" {
+    provide { pi.World } {
+        let extra = r#"pi.on("before_agent_start", () => ({ message: { customType: "context", content: "Extra context.", display: false } }));"#
+        let r = run(USUAL, extra, [pi.parity.ext_kit.reply("first"), pi.parity.ext_kit.reply("second")], ["/go", "hello", "again"], "")?
+        assert entries_of(r, "custom_message").len() == 2 && asked(r, "reason") == "user user"
+    }
+}
+
+test "ends the run with an error response when routing fails and keeps the last physical limits" {
+    provide { pi.World } {
+        let route = "if (fail) throw new Error(\"router unavailable\");\n    return usual(request, ctx);"
+        let extra = r#"pi.registerCommand("window", { description: "w", handler: async (args, ctx) => pi.appendEntry("window", { window: String(ctx.getContextUsage().contextWindow) }) });"#
+        let r = run(route, extra, [pi.parity.ext_kit.reply("answer")], ["/go", "hello", "/break", "again", "/window"], "")?
+        let replies = entries_of(r, "message")
+        let last = replies[replies.len() - 1].clone()
+        assert last.contains("\"provider\":\"router\"") && last.contains("\"model\":\"auto\"") && last.contains("\"stopReason\":\"error\"") && last.contains("router unavailable")
+        assert r.seen.len() == 1
+        // The declared window of the virtual model is 1000; the large model's applies.
+        let window = entries_of(r, "custom")
+        assert window[window.len() - 1].contains("\"window\":\"50000\"")
+    }
+}
+
+test "checks compaction against the physical model that produced the response" {
+    provide { pi.World } {
+        // About 20k tokens exceed the virtual model's declared 1k window but fit the large model's 50k.
+        let r = run(USUAL, "", [pi.parity.ext_kit.reply("short answer"), pi.parity.ext_kit.reply("long answer")], ["/go", "hello", "x".repeat(80000)], "")?
+        assert dispatched(r) == "faux/large:high faux/large:high" && pi.parity.ext_kit.of(r, "compaction_start").len() == 0
+    }
+}
+
+const SUPPLIED: str = r#"pi.on("session_before_compact", async ({ preparation }) => ({ compaction: { summary: "extension summary", firstKeptEntryId: preparation.firstKeptEntryId, tokensBefore: preparation.tokensBefore } }));"#;
+const KEEP_LITTLE: str = r#"{"compaction":{"keepRecentTokens":1,"reserveTokens":0}}"#;
+
+test "compacts before a request routed to a model with a smaller window" {
+    provide { pi.World } {
+        let r = run(USUAL, SUPPLIED, [said("y".repeat(8000), 2000), pi.parity.ext_kit.reply("small answer")], ["/go", "hello", "/go low", "next"], KEEP_LITTLE)?
+        assert pi.parity.ext_kit.of(r, "compaction_start").len() == 1 && pi.parity.ext_kit.of(r, "compaction_start")[0].contains("threshold")
+        // The summary was written before the small model was asked.
+        assert !r.seen[1].body.contains("y".repeat(8000))
+        assert dispatched(r).ends_with("faux/small:off")
+    }
+}
+
+test "compacts between turns of a run when the next request is routed to a smaller window" {
+    provide { pi.World } {
+        let route = "if (request.reason === \"continuation\") return { model: ctx.modelRegistry.find(\"faux\", \"small\"), thinkingLevel: \"off\" };\n    return usual(request, ctx);"
+        let r = run(route, SUPPLIED, [pi.parity.ai_mock.say("anthropic-messages", pi.parity.ai_mock.Say { calls: [("c1", "echo", "{\"text\":\"hi\"}")], input: 2000 }), pi.parity.ext_kit.reply("small answer")], ["/go", "x".repeat(8000)], KEEP_LITTLE)?
+        assert pi.parity.ext_kit.of(r, "compaction_start").len() == 1 && !r.seen[1].body.contains("x".repeat(8000))
+        assert dispatched(r) == "faux/large:high faux/small:off"
+    }
+}
+
+test "stores router state on the branch and passes it to later requests" {
+    provide { pi.World } {
+        let route = "const turns = request.state?.turns ?? 0;\n    const next = usual(request, ctx);\n    if (request.reason === \"continuation\") return { ...next, state: request.state };\n    return { ...next, state: { turns: turns + 1 } };"
+        let turns: Vec<pi.parity.ai_mock.Turn> = [pi.parity.ext_kit.calls([("echo", "{\"text\":\"hi\"}")]), pi.parity.ext_kit.reply("first"), pi.parity.ext_kit.reply("second"), pi.parity.ext_kit.reply("summary")]
+        let r = run(route, "", turns, ["/go", "one", "two", "/compact-now"], r#"{"compaction":{"keepRecentTokens":1}}"#)?
+        let stored: Vec<str> = []
+        for e in entries_of(r, "custom") { if e.contains("\"customType\":\"pi.virtual-model-state\"") { stored.push(e.clone()) } }
+        assert stored.len() == 2
+        assert stored[0].contains("\"data\":{\"provider\":\"router\",\"modelId\":\"auto\",\"state\":{\"turns\":1}}")
+        assert stored[1].contains("\"state\":{\"turns\":2}")
+        assert asked(r, "reason") == "user continuation user direct"
+        let states: Vec<str> = []
+        for e in entries_of(r, "custom") { if e.contains("\"customType\":\"request\"") { states.push(if e.contains("\"state\":null") { "-" } else if e.contains("\"state\":{\"turns\":1}") { "1" } else { "?" }) } }
+        assert std.text.join(states, " ") == "- 1 1 -"
+    }
+}
+
+test "does not route compactions that an extension supplies" {
+    provide { pi.World } {
+        let route = "if (request.reason === \"direct\") throw new Error(\"router unavailable\");\n    return usual(request, ctx);"
+        let r = run(route, SUPPLIED, [pi.parity.ext_kit.reply("first answer"), pi.parity.ext_kit.reply("second answer")], ["/go", "first", "second", "/compact-now"], r#"{"compaction":{"keepRecentTokens":1}}"#)?
+        assert entries_of(r, "compaction")[0].contains("extension summary")
+        assert asked(r, "reason") == "user user"
+    }
+}
+
+test "routes compaction summaries to the resolved model" {
+    provide { pi.World } {
+        let turns: Vec<pi.parity.ai_mock.Turn> = [pi.parity.ext_kit.reply("first answer"), pi.parity.ext_kit.reply("second answer"), pi.parity.ext_kit.reply("summary")]
+        let r = run(USUAL, "", turns, ["/go", "first", "second", "/compact-now"], r#"{"compaction":{"keepRecentTokens":1}}"#)?
+        assert entries_of(r, "compaction")[0].contains("summary")
+        assert asked(r, "reason") == "user user direct"
+        assert r.seen[2].body.contains("\"model\":\"large\"") && r.seen[2].body.contains("\"thinking\":{\"type\":\"enabled\"")
+        // Sized from the routed model, not the virtual one, which declares none.
+        assert r.seen[2].body.contains("\"max_tokens\":4000")
+    }
+}
