@@ -8,7 +8,8 @@ of your lane as `case<TAB>title<TAB>status<TAB>blood test<TAB>note`; a case id i
 
 1. Take an upstream test file. Read it and the source it tests.
 2. Write its cases as Blood tests in `src/parity/<short-file-name>_tests.blood`, `namespace pi.parity.<short_file_name>`.
-   Keep upstream's inputs and expected values. Name each test after the upstream title; add the file's subject
+   Keep upstream's inputs and expected values. Every file in `src/parity`, helpers too, ends in
+   `_tests.blood`, or it is compiled into the program. Name each test after the upstream title; add the file's subject
    when that alone is not unique, since the ledger finds tests by name.
 3. A failing test means pi-blood is wrong or lacks the feature: **fix or add the feature** in `src/`. That is the
    point of this work. Do not change an expected value to fit the port.
@@ -28,8 +29,12 @@ Tests may run short scripts of their own through codemode or an extension when t
 ## Provider priority (user decision)
 
 First: **OpenCode** (`opencode`, `opencode-go`), **GPT** (`openai` with an API key or ChatGPT sign-in, `openai-codex`),
-**Claude** (`anthropic` with an API key or Claude sign-in) and **Radius** (`radius`). Sign-in, model listing, streaming
+**Claude** (`anthropic` with an API key) and **Radius** (`radius`). Sign-in, model listing, streaming
 and errors of these four work end to end before anyone starts on another provider.
+
+**Claude works with an API key only** (user decision, 23 December): no sign-in with a Claude account, and nothing that
+presents pi-blood as Claude Code (client id, `claude-cli` user agent, "You are Claude Code", its tool names, its beta
+flags). Upstream cases about that are `na` with `user-dropped: Claude account sign-in`.
 
 Everything that belongs only to another provider waits: Bedrock, Mistral, Azure, Vertex, GitHub Copilot, Meta, xAI, Kimi,
 Google AI Ultra and OpenRouter sign-in. Leave their rows `pending` with the note `later: <provider>`. They are not `na`.

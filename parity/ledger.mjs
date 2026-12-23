@@ -16,7 +16,7 @@ const REASONS = {
 	live: "needs a real provider account",
 	windows: "Windows only",
 	repo: "tests upstream's own repository, docs, generators or release files",
-	"user-dropped": "belongs to something the user excluded (durable, chord)",
+	"user-dropped": "belongs to something the user excluded (durable, chord, signing in with a Claude account)",
 };
 const R = (s) => new RegExp(s);
 // First match wins.
