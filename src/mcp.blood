@@ -89,6 +89,8 @@ pub linear struct Server {
     stale: bool,
     /// The open `subscriptions/listen` request, 0 without one.
     listen: u64,
+    /// The last `WWW-Authenticate` header of the server; a sign-in starts from it.
+    challenge: str,
     /// The names of the tools it listed, hidden ones too.
     listed: Vec<str>,
     /// What the server sent that is not a message.
@@ -251,7 +253,7 @@ pub fn Server.new(move config: Config, cwd: str, dir: str) -> Server {
         config, state: State.Idle, error: "", instructions: "", caps: "", server_name: "", server_version: "",
         resources: false, kids: Vec.new_linear<std.sys.IoChild>(), inbox: std.bytes.Bytes.new(), errors: "",
         session: "", version: "", next_id: 1, replies: Map.new<u64, str>(), asked: Map.new<u64, Sent>(),
-        bindings: [], excluded: [], stale: false, listen: 0, listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "",
+        bindings: [], excluded: [], stale: false, listen: 0, challenge: "", listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "",
     }
 }
 
@@ -429,12 +431,14 @@ pub fn signs_in(c: Config) -> bool {
     !c.url.is_empty()
 }
 
-/// The key `auth.json` holds for a provider, read on every use so a new one applies.
+/// The credential pi has for a provider, read on every use so a new sign-in applies.
 fn provider_token(dir: str, provider: str) -> str needs { pi.World, std.tasks.Tasks } {
-    let v = std.json.Value.parse(std.sys.Fs.read_text("$dir/auth.json") ?? "{}") ?? return ""
-    let .Some(entry) = v.get_view(provider) else { return "" }
-    let key = pi.tool.text_at(entry, "key")
-    if key.is_empty() { pi.tool.text_at(entry, "access") } else { pi.resolve_value(key) }
+    let stored = pi.login.stored(dir, provider) ?? return pi.model.env_key(provider)
+    if pi.tool.text_at(stored, "type") == "oauth" {
+        let got = pi.login.token(dir, provider, "")
+        return match got { .Ok(t) => t.clone(), .Err(_) => "" }
+    }
+    pi.resolve_value(pi.tool.text_at(stored, "key"))
 }
 
 /// Posts a message, once more with a refreshed token or a new session when the first one is refused.
@@ -450,14 +454,17 @@ fn Server.post(mut s: Server, body: str, id: u64, extra: Vec<(str, str)>) needs 
         s.post_once(body, id, extra)?
         return
     }
-    if e.status != 401 { fail e.clone() }
+    let wants_more = e.status == 403 && s.challenge.contains("insufficient_scope")
+    if e.status != 401 && !wants_more { fail e.clone() }
     if !s.config.auth_provider.is_empty() {
         s.state = State.SignIn
         fail Failure { text: "MCP server \"${s.config.name}\" requires sign-in. Run /login ${s.config.auth_provider} to sign in.", status: 401 }
     }
-    if s.bearer.is_empty() { fail e.clone() }
-    s.bearer = pi.oauth.token(s.dir, s.config, true)
-    if !s.bearer.is_empty() {
+    if s.bearer.is_empty() && !wants_more { fail e.clone() }
+    let cl = pi.oauth.client_of(s.dir, s.config)
+    let renewed = try pi.oauth.refresh(cl, s.bearer, pi.oauth.challenge_of(s.challenge))
+    if renewed is .Ok(_) {
+        s.bearer = pi.oauth.bearer(cl)
         let second = try s.post_once(body, id, extra)
         let .Err(again) = second else { return }
         if again.status != 401 { fail again.clone() }
@@ -483,6 +490,7 @@ fn Server.post_once(mut s: Server, body: str, id: u64, extra: Vec<(str, str)>) n
     let r = try { http.HttpStream.open(req, policy(s.config.url))? } catch { e => fail http_failure(e) }
     defer http.HttpStream.close(move r)
     if r.header("mcp-session-id") is .Some(sid) { s.session = sid.clone() }
+    if r.header("www-authenticate") is .Some(wanted) { s.challenge = wanted.clone() }
     if !r.is_ok() {
         let status = r.status()
         let text = r.read_all_text() ?? ""
@@ -863,7 +871,7 @@ pub fn Server.begin(mut s: Server, home: str) -> u64 needs { pi.World, std.tasks
     s.errors = ""
     s.version = ""
     if !s.config.url.is_empty() {
-        if signs_in(s.config) { s.bearer = pi.oauth.token(s.dir, s.config, false) }
+        if signs_in(s.config) { s.bearer = pi.oauth.bearer(pi.oauth.client_of(s.dir, s.config)) }
         // HTTP requests block, so [[Server.finish]] sends them and can try again.
         return 0
     }

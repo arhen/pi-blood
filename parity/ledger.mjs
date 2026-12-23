@@ -58,7 +58,9 @@ function cases() {
 				// Only what stands above the block's first case belongs to all of them.
 				const block = src.slice(Math.max(0, src.slice(0, m.index).search(/^[ \t]*describe\b(?![\s\S]*^[ \t]*describe\b)/m)), m.index).split(/^[ \t]*(?:it|test)\b/m)[0];
 				const provider = (/getModel\(\s*"([^"]+)"/.exec(own) ?? /getModel\(\s*"([^"]+)"/.exec(block))?.[1];
-				out.set(`${id}:${line}`, { lane, title, provider });
+				// Pure conversion of messages sends nothing, whatever model it names.
+				const sends = !/\bconvert\w*Messages\(/.test(own);
+				out.set(`${id}:${line}`, { lane, title, provider: sends ? provider : undefined });
 			}
 		}
 	return out;
