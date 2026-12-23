@@ -174,6 +174,76 @@ pub fn summary(c: Config, instructions: str) -> str {
     first
 }
 
+// ---- the servers section of the prompt ----
+
+const MAX_DESCRIPTION: u64 = 250;
+pub const MAX_SERVERS_SECTION: u64 = 4096;
+
+/// What the section needs of a server.
+pub struct Listing { config: Config, instructions: str = "" }
+
+fn configured(c: Config, reach: pi.tool.Reach) -> bool {
+    if c.reach == reach { return true }
+    for (_, r) in c.tool_reach { if r == reach { return true } }
+    false
+}
+
+fn shorten(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    if max <= 1 { return "" }
+    // The ellipsis counts as one character but takes three bytes.
+    "${text[0..text.floor_char_boundary(max - 1)].trim_end()}…"
+}
+
+fn chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+/// Every enabled server with codemode or deferred tools, with how those are reached and one line
+/// about it; "" without any. The whole stays within [[MAX_SERVERS_SECTION]] characters.
+pub fn servers_section(servers: Vec<Listing>) -> str {
+    let listed: Vec<(str, u64)> = []
+    for i in 0..servers.len() {
+        let c = servers[i].config
+        if c.enabled && (configured(c, pi.tool.Reach.Codemode) || configured(c, pi.tool.Reach.Deferred)) { listed.push((c.name.clone(), i)) }
+    }
+    if listed.len() == 0 { return "" }
+    listed.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) })
+    let codemode = false
+    let search = false
+    let heads: Vec<str> = []
+    for (name, i) in listed {
+        let by_code = configured(servers[i].config, pi.tool.Reach.Codemode)
+        if by_code { codemode = true } else { search = true }
+        heads.push("- ${namespace_of(name)} (${if by_code { "codemode" } else { "tool_search" }})")
+    }
+    let intro = "MCP servers whose tools are not declared to you."
+    if codemode { intro.push(" Call the tools of `codemode` servers from codemode scripts.") }
+    if search { intro.push(" Load the tools of `tool_search` servers with `tool_search`.") }
+    let kept = heads.len()
+    let size = chars(intro)
+    for h in heads { size += chars(h) + 1 }
+    let omitted = ""
+    while kept > 0 && size + (if omitted.is_empty() { 0 } else { chars(omitted) + 1 }) > MAX_SERVERS_SECTION {
+        kept -= 1
+        size -= chars(heads[kept]) + 1
+        let left = heads.len() - kept
+        omitted = "- … $left more server${if left == 1 { "" } else { "s" }}; find their tools with api()"
+    }
+    let spare = MAX_SERVERS_SECTION - size - (if omitted.is_empty() { 0 } else { chars(omitted) + 1 })
+    let each = if kept == 0 { 0 } else { std.num.min<u64>(MAX_DESCRIPTION, (if spare / kept > 2 { spare / kept - 2 } else { 0 })) }
+    let out: Vec<str> = [intro]
+    for k in 0..kept {
+        let server = servers[listed[k].1]
+        let about = shorten(summary(server.config, server.instructions), each)
+        out.push(if about.is_empty() { heads[k].clone() } else { "${heads[k]}: $about" })
+    }
+    if !omitted.is_empty() { out.push(move omitted) }
+    std.text.join(out, "\n")
+}
+
 // ---- transport ----
 
 pub fn Server.new(move config: Config, cwd: str, dir: str) -> Server {
@@ -792,7 +862,17 @@ pub fn Server.begin(mut s: Server, home: str) -> u64 needs { pi.World, std.tasks
     s.error = ""
     s.errors = ""
     s.version = ""
-    if s.config.url.is_empty() { s.spawn(home)? } else if signs_in(s.config) { s.bearer = pi.oauth.token(s.dir, s.config, false) }
+    if !s.config.url.is_empty() {
+        if signs_in(s.config) { s.bearer = pi.oauth.token(s.dir, s.config, false) }
+        // HTTP requests block, so [[Server.finish]] sends them and can try again.
+        return 0
+    }
+    s.spawn(home)?
+    s.open()?
+}
+
+fn Server.open(mut s: Server) -> u64 needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.version = ""
     if s.config.stateless { s.discover(s.config.timeout_ms)?; return 0 }
     s.send("initialize", "{\"protocolVersion\":\"$LATEST\",\"capabilities\":{\"roots\":{}},\"clientInfo\":{\"name\":\"pi\",\"version\":\"${pi.VERSION}\"}}")?
 }
@@ -847,22 +927,21 @@ fn Server.attempt(mut s: Server, id: u64, home: str) needs { pi.World, std.tasks
 }
 
 pub fn Server.finish(mut s: Server, id: u64, home: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
-    let tried = try s.attempt(id, home)
-    if tried is .Err(e) {
-        let last = e.clone()
-        // HTTP servers that are restarting or overloaded are worth another attempt.
-        let delays: Vec<u64> = [250, 1000]
-        for delay in delays {
-            if s.config.url.is_empty() || !transient(last) { fail last.clone() }
-            std.sys.Clock.sleep(std.time.millis(delay.to_i64()))
-            s.stop()
-            let again = try { let next = s.begin(home)?; s.attempt(next, home)? }
-            match again {
-                .Ok(_) => { s.ready()?; return },
-                .Err(f) => last = f.clone(),
-            }
-        }
-        fail last.clone()
+    if s.config.url.is_empty() {
+        s.attempt(id, home)?
+        s.ready()?
+        return
+    }
+    // HTTP servers that are restarting or overloaded are worth another attempt.
+    let delays: Vec<u64> = [250, 1000]
+    let tries: u64 = 0
+    loop {
+        let tried = try { let n = s.open()?; s.attempt(n, home)? }
+        let .Err(e) = tried else { break }
+        if tries == delays.len() || !transient(e) { fail e.clone() }
+        std.sys.Clock.sleep(std.time.millis(delays[tries].to_i64()))
+        tries += 1
+        s.stop()
     }
     s.ready()?
 }

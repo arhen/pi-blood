@@ -1,0 +1,406 @@
+namespace pi.parity.mcp_extension
+
+// The result, connection and prompt-section cases of `coding-agent/test/mcp-extension.test.ts`.
+
+fn parse(json: str) -> std.json.Value { std.json.Value.parse(json) ?? std.json.Value.Null }
+
+fn def(name: str) -> pi.tool.Def { pi.tool.Def { name: name.clone(), about: "" } }
+
+test "creates provider-safe tool names" {
+    assert pi.mcp.tool_name("docs", "search", []) == "mcp__docs__search"
+    assert pi.mcp.tool_name("my-server", "get.item/v2", []) == "mcp__my_server__get_item_v2"
+    let long = pi.mcp.tool_name("server", "x".repeat(100), [])
+    assert long.len() == 64 && long.starts_with("mcp__server__x")
+    assert pi.mcp.tool_name("server", "${"x".repeat(100)}y", []) != long
+    let taken = pi.mcp.tool_name("s", "a_b", [])
+    let second = pi.mcp.tool_name("s", "a-b", [def(taken)])
+    assert second.starts_with("mcp__s__a_b_") && second.len() == "mcp__s__a_b_".len() + 8
+}
+
+test "converts results, passing the CallToolResult to scripts and flagging errors" {
+    provide { pi.World } {
+        let of = r#"[{"type":"resource_link","uri":"file:///a","name":"a"},{"type":"resource","resource":{"uri":"file:///b","text":"b text"}},{"type":"audio","data":"","mimeType":"audio/wav"}]"#
+        let a = pi.mcp.outcome("docs", "t", parse("{\"content\":$of,\"structuredContent\":{\"ok\":true},\"_meta\":{\"trace\":\"x\"}}"), false)
+        assert a.text == "[Resource file:///a \"a\"]\nb text\n[audio audio/wav omitted]" && !a.failed
+        assert a.structured == "{\"content\":${parse(of).encode()},\"structuredContent\":{\"ok\":true}}"
+        assert pi.mcp.outcome("docs", "t", parse(r#"{"content":[],"structuredContent":{"n":1}}"#), false).text == "{\n  \"n\": 1\n}"
+        let list = pi.mcp.outcome("docs", "t", parse(r#"{"content":[],"structuredContent":[{"id":1}]}"#), false)
+        assert list.text == "[\n  {\n    \"id\": 1\n  }\n]" && list.structured == r#"{"content":[],"structuredContent":[{"id":1}]}"#
+        let nope = pi.mcp.outcome("docs", "t", parse(r#"{"content":[{"type":"text","text":"nope"}],"isError":true}"#), false)
+        assert nope.text == "nope" && nope.failed && nope.structured == r#"{"content":[{"type":"text","text":"nope"}],"isError":true}"#
+        assert pi.mcp.outcome("docs", "t", parse(r#"{"content":[],"isError":true}"#), false).text == "MCP tool docs/t returned an error"
+    }
+}
+
+test "points resource links to read_mcp_resource and saves binary resources" {
+    provide { pi.World } {
+        let o = pi.mcp.outcome("docs", "t", parse(r#"{"content":[{"type":"resource_link","uri":"docs://guide","name":"guide","title":"The Guide","mimeType":"text/markdown","size":2048,"description":"How to use it"},{"type":"resource","resource":{"uri":"file:///r/report.pdf","mimeType":"application/pdf","blob":"JVBERg=="}},{"type":"resource","resource":{"uri":"docs://logo","mimeType":"image/png","blob":"AAAA"}}]}"#), true)
+        let start = "[Resource docs://guide \"The Guide\" (text/markdown, 2.0KB): How to use it. Read it with read_mcp_resource (server \"docs\")]\n[Binary resource file:///r/report.pdf (application/pdf, 4B) saved to "
+        assert o.text.starts_with(start) && o.text.ends_with(".pdf]")
+        let path = o.text[start.len()..o.text.len() - 1].clone()
+        assert std.sys.Fs.read_text(path)? == "%PDF"
+        std.sys.Fs.remove_tree(path)?
+        assert o.images.len() == 1 && o.images[0].data == "AAAA" && o.images[0].mime == "image/png"
+    }
+}
+
+test "cuts the middle of model-facing text over 20KB and keeps the full result for scripts" {
+    provide { pi.World } {
+        let lines: Vec<str> = []
+        for i in 1..3001 { lines.push("line $i") }
+        let full = std.text.join(lines, "\n")
+        let result = "{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(full)}},{\"type\":\"image\",\"data\":\"AAAA\",\"mimeType\":\"image/png\"}]}"
+        let o = pi.mcp.outcome("docs", "snapshot", parse(result), false)
+        assert o.images.len() == 1 && o.images[0].data == "AAAA"
+        assert o.text.starts_with("Warning: truncated output (original token count: ${(full.len() + 3) / 4})\nTotal output lines: 3000\n\nline 1\nline 2\n")
+        assert o.text.contains(" chars truncated…") && o.text.len() < 21 * 1024
+        let from = (o.text.find("[Full output: ") ?? 0) + 14
+        let path = o.text[from..o.text.find_from(" (read", from) ?? from].clone()
+        assert o.text.ends_with("line 3000\n\n[Full output: $path (read it with offset/limit)]")
+        assert std.sys.Fs.read_text(path)? == full
+        std.sys.Fs.remove_tree(path)?
+        assert o.structured == parse(result).encode()
+        assert pi.mcp.outcome("docs", "small", parse(r#"{"content":[{"type":"text","text":"ok"}]}"#), false).text == "ok"
+    }
+}
+
+// ---- connections ----
+
+const ECHO: str = r#"{"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}"#;
+const OK: str = r#"{"result":{"content":[{"type":"text","text":"ok"}]}}"#;
+const OK_RESULT: str = r#"{"content":[{"type":"text","text":"ok"}]}"#;
+
+fn init(capabilities: str) -> str {
+    "{\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":$capabilities,\"serverInfo\":{\"name\":\"fake\",\"version\":\"1.0.0\"}}}"
+}
+
+test "starts a new session and retries once when the session expired" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{\"tools/call\":[{\"status\":404,\"body\":\"gone\"},$OK]}")?
+        defer std.sys.IoChild.abort(move child)
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == OK_RESULT
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == OK_RESULT
+        let sessions: u64 = 0
+        for line in pi.parity.mcp_fake.received(d) { if pi.parity.mcp_fake.at(line, "message method") == "\"initialize\"" { sessions += 1 } }
+        assert sessions == 2
+        s.close()
+    }
+}
+
+test "expands ~ in the command, arguments, and cwd of stdio servers" {
+    provide { pi.World } {
+        let home = pi.parity.mcp_fake.dir()
+        std.sys.Fs.create_dir("$home/work")?
+        std.sys.Fs.write("$home/server.mjs", std.bytes.of_str(r#"import { createInterface } from "node:readline";
+for await (const line of createInterface({ input: process.stdin })) {
+	const message = JSON.parse(line);
+	if (!("id" in message)) continue;
+	const result = message.method === "initialize"
+		? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "cwd", version: "1" } }
+		: { content: [{ type: "text", text: process.cwd() }] };
+	process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\n");
+}"#))?
+        let c = pi.mcp.Config { name: "home", command: "node", args: ["~/server.mjs"], cwd: "~/work" }
+        let s = pi.mcp.Server.new(c, "/tmp", "")
+        let id = try s.begin(home)
+        match id {
+            .Ok(n) => assert (try s.finish(n, home)) is .Ok(_),
+            .Err(_) => assert false,
+        }
+        assert pi.parity.mcp_fake.call(mut s, "cwd", "{}").contains("${home[5..]}/work")
+        s.close()
+    }
+}
+
+test "connects to servers without the tools capability without listing tools" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = pi.parity.mcp_fake.server(d, "\"on\":{\"initialize\":[${init(r#"{"prompts":{}}"#)}]}")
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        assert s.state == pi.mcp.State.Ready && pi.parity.mcp_fake.tool_names(mut s) == ""
+        assert pi.parity.mcp_fake.methods(d) == "initialize notifications/initialized"
+        s.close()
+    }
+}
+
+test "connects to servers with resources without listing them" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = pi.parity.mcp_fake.server(d, "\"on\":{\"initialize\":[${init(r#"{"tools":{},"resources":{}}"#)}],\"tools/list\":[{\"result\":{\"tools\":[]}}]}")
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        let _ = pi.parity.mcp_fake.tool_names(mut s)
+        assert s.state == pi.mcp.State.Ready && s.resources
+        assert pi.parity.mcp_fake.methods(d) == "initialize notifications/initialized tools/list"
+        s.close()
+    }
+}
+
+/// A server that only speaks 2026-07-28 and then, once `initialize` is refused: stays, is gone, refuses or ignores.
+fn modern(d: str, then: str, listens: bool) -> pi.mcp.Server needs { pi.World, std.tasks.Tasks } {
+    let discover = if then == "exit" { "{\"exit\":true}" } else if then == "refuse" { r#"{"error":{"code":-32600,"message":"This connection serves the handshake protocol era"}}"# }
+        else if then == "ignore" { "{\"silent\":true}" } else { "" }
+    let stays = "{\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{\"listChanged\":${if listens { "true" } else { "false" }}}}}}"
+    // The first process rejects `server/discover` as `then` says; the next one is asked without `initialize` and answers.
+    let steps = if discover.is_empty() { stays } else { "$discover,$stays" }
+    pi.parity.mcp_fake.server(d, "\"modern\":true,\"once\":\"$d/once\",\"on\":{\"server/discover\":[$steps],\"tools/list\":[$ECHO],\"tools/call\":[{\"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}],\"subscriptions/listen\":[{\"silent\":true}]}")
+}
+
+test "connects to servers that only speak MCP 2026-07-28, asking for log messages" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.config(d, "\"modern\":true,\"on\":{\"server/discover\":[{\"result\":{\"supportedVersions\":[\"2026-07-28\"],\"capabilities\":{\"tools\":{}}}}],\"tools/list\":[$ECHO],\"tools/call\":[{\"result\":{\"resultType\":\"complete\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}}]}"), ".", d)
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        assert s.version == "2026-07-28" && pi.parity.mcp_fake.tool_names(mut s) == "echo"
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == r#"{"resultType":"complete","content":[{"type":"text","text":"ok"}]}"#
+        assert pi.parity.mcp_fake.methods(d) == "initialize server/discover tools/list tools/call"
+        let meta = pi.parity.mcp_fake.at(pi.parity.mcp_fake.received(d)[1], "params _meta")
+        assert meta.contains("\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"") && meta.contains("\"io.modelcontextprotocol/clientInfo\":{\"name\":\"pi\"")
+        assert meta.contains("\"io.modelcontextprotocol/clientCapabilities\":{\"roots\":{}}") && meta.contains("\"io.modelcontextprotocol/logLevel\":\"info\"")
+        s.close()
+        let p = pi.parity.mcp_fake.dir()
+        let pinned = modern(p, "stay", false)
+        pinned.config.stateless = true
+        assert pi.parity.mcp_fake.connect(mut pinned) == ""
+        let _ = pi.parity.mcp_fake.tool_names(mut pinned)
+        assert pi.parity.mcp_fake.methods(p) == "server/discover tools/list"
+        pinned.close()
+    }
+}
+
+fn restarts(then: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let d = pi.parity.mcp_fake.dir()
+    let s = modern(d, then, false)
+    assert pi.parity.mcp_fake.connect(mut s) == ""
+    assert s.version == "2026-07-28" && pi.parity.mcp_fake.tool_names(mut s) == "echo"
+    assert pi.parity.mcp_fake.methods(d) == "initialize server/discover server/discover tools/list"
+    s.close()
+}
+
+test "starts a stdio server again with MCP 2026-07-28 when it is gone after rejecting initialize" {
+    provide { pi.World } {
+        restarts("exit")
+        // Only once, and not for servers that answer `initialize`.
+        let d = pi.parity.mcp_fake.dir()
+        let legacy = pi.parity.mcp_fake.server(d, "")
+        assert pi.parity.mcp_fake.connect(mut legacy) == ""
+        assert pi.parity.mcp_fake.methods(d) == "initialize notifications/initialized"
+        legacy.close()
+    }
+}
+
+test "starts a stdio server again with MCP 2026-07-28 when it refuses it after rejecting initialize" {
+    provide { pi.World } { restarts("refuse") }
+}
+
+test "reports the first failure when starting the server again does not help, and not after a timeout" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let refusing = pi.parity.mcp_fake.server(d, r#""modern":true,"on":{"server/discover":[{"error":{"code":-32600,"message":"This connection serves the handshake protocol era"}}]}"#)
+        assert pi.parity.mcp_fake.connect(mut refusing) == "This connection serves the handshake protocol era"
+        assert pi.parity.mcp_fake.methods(d) == "initialize server/discover server/discover"
+        refusing.close()
+        let e = pi.parity.mcp_fake.dir()
+        let ignoring = modern(e, "ignore", false)
+        ignoring.config.timeout_ms = 500
+        assert pi.parity.mcp_fake.connect(mut ignoring) == "MCP request timed out after 500ms"
+        assert pi.parity.mcp_fake.methods(e) == "initialize server/discover notifications/cancelled"
+        ignoring.close()
+    }
+}
+
+test "follows tool changes of MCP 2026-07-28 servers through a subscription" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = pi.parity.mcp_fake.server(d, r#""modern":true,"on":{"server/discover":[{"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}}}}],"tools/list":[{"result":{"tools":[]}}],"subscriptions/listen":[{"silent":true,"before":[{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}}]}]}"#)
+        s.config.stateless = true
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        std.sys.Clock.sleep(std.time.millis(300))
+        s.poll()
+        assert s.stale
+        let got = pi.parity.mcp_fake.received(d)
+        assert pi.parity.mcp_fake.at(got[got.len() - 1], "params notifications") == r#"{"toolsListChanged":true}"#
+        s.close()
+    }
+}
+
+fn host(d: str, server: str) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let _ = try std.sys.Fs.write("$d/mcp.json", std.bytes.of_str("{\"mcpServers\":{\"fake\":$server}}"))
+    let h = pi.host.Host.new(pi.here(), d, d)
+    h.reload(true, false)
+    h
+}
+
+test "marks a dropped connection and reconnects on the next call" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let script = "{\"log\":${pi.tool.quoted("$d/log")},\"once\":${pi.tool.quoted("$d/once")},\"on\":{\"tools/list\":[$ECHO],\"tools/call\":[{\"exit\":true},$OK]}}"
+        let h = host(d, "{\"command\":\"node\",\"args\":[\"test/fake-mcp.mjs\",${pi.tool.quoted(script)}],\"exposure\":\"direct\"}")
+        defer h.close()
+        h.connect_all()
+        let call: Vec<pi.tool.Call> = [pi.tool.Call { id: "1", name: "mcp__fake__echo", args: "{}" }]
+        let first = h.batch(call, false, 0)
+        assert first[0].failed && first[0].text == "MCP server fake: MCP connection closed"
+        assert h.servers[0].state == pi.mcp.State.Idle && h.servers[0].error == "MCP connection closed"
+        // The next call opens it again.
+        let second = h.batch(call, false, 0)
+        assert !second[0].failed && second[0].text == "ok" && h.servers[0].state == pi.mcp.State.Ready
+        let opened: u64 = 0
+        for line in pi.parity.mcp_fake.received(d) { if line.contains("\"method\":\"initialize\"") { opened += 1 } }
+        assert opened == 2
+    }
+}
+
+test "retries HTTP connections that fail with a transient error" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{\"initialize\":[{\"status\":503},${init("{}")}]}")?
+        defer std.sys.IoChild.abort(move child)
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
+        assert pi.parity.mcp_fake.connect(mut s) == "" && s.state == pi.mcp.State.Ready
+        s.close()
+        let e = pi.parity.mcp_fake.dir()
+        let (other, bad) = pi.parity.mcp_fake.serve(e, r#""on":{"initialize":[{"status":400,"body":"bad"}]}"#)?
+        defer std.sys.IoChild.abort(move other)
+        let failing = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(bad), ".", "")
+        assert pi.parity.mcp_fake.connect(mut failing).contains("400 bad")
+        assert failing.state != pi.mcp.State.Ready && pi.parity.mcp_fake.received(e).len() == 1
+        failing.close()
+    }
+}
+
+test "retries resource reads, but not tool calls, after a transient HTTP error" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{\"resources/read\":[{\"status\":502},{\"result\":{\"contents\":[{\"uri\":\"docs://a\",\"text\":\"ok\"}]}}],\"tools/call\":[{\"status\":502},$OK]}")?
+        defer std.sys.IoChild.abort(move child)
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        let read = try s.read("docs://a")
+        match read {
+            .Ok(r) => assert r.encode() == r#"{"contents":[{"uri":"docs://a","text":"ok"}]}"#,
+            .Err(_) => assert false,
+        }
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}").contains("502")
+        s.close()
+    }
+}
+
+test "asks OAuth servers that keep rejecting requests for a new sign-in" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, url) = pi.parity.mcp_fake.serve(d, r#""auth":"Bearer never""#)?
+        defer std.sys.IoChild.abort(move child)
+        let h = host(d, "{\"url\":${pi.tool.quoted(url)}}")
+        defer h.close()
+        h.connect_all()
+        assert h.servers[0].state == pi.mcp.State.SignIn
+        assert h.notes.len() == 1 && h.notes[0].contains("needs a sign-in")
+    }
+}
+
+test "sends the provider token and asks for the provider login when the server rejects it" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, url) = pi.parity.mcp_fake.serve(d, r#""auth":"Bearer never""#)?
+        defer std.sys.IoChild.abort(move child)
+        std.sys.Fs.write("$d/auth.json", std.bytes.of_str(r#"{"radius":{"type":"api_key","key":"tok"}}"#))?
+        let c = pi.parity.mcp_fake.http_config(url)
+        c.name = "radius"
+        c.auth_provider = "radius"
+        assert !pi.mcp.signs_in(c)
+        let s = pi.mcp.Server.new(c, ".", d)
+        assert pi.parity.mcp_fake.connect(mut s) == "MCP server \"radius\" requires sign-in. Run /login radius to sign in."
+        let got = pi.parity.mcp_fake.received(d)
+        assert got.len() == 1 && pi.parity.mcp_fake.at(got[0], "headers authorization") == "\"Bearer tok\""
+        s.close()
+    }
+}
+
+test "appends server log messages to the log file" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.config(d, r#""on":{"tools/call":[{"before":[{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","logger":"db","data":"slow\nquery"}},{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"error","data":{"code":7}}}],"result":{"content":[]}}]}"#), ".", d)
+        s.config.name = "fake"
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        let _ = pi.parity.mcp_fake.call(mut s, "x", "{}")
+        s.close()
+        let lines: Vec<str> = []
+        for line in std.sys.Fs.read_text("$d/mcp.log")?.lines() {
+            // Continuation lines are indented; the others start with the time.
+            lines.push(if line.starts_with(" ") { line.clone() } else { line[(line.find(" ") ?? 0) + 1..].clone() })
+        }
+        assert std.text.join(lines, "\n") == "[fake] warning db: slow\n    query\n[fake] error {\"code\":7}"
+    }
+}
+
+test "resolves the OAuth client secret lazily" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{\"tools/call\":[$OK]}")?
+        defer std.sys.IoChild.abort(move child)
+        let c = pi.parity.mcp_fake.http_config(url)
+        c.client_secret = "!exit 1"
+        let s = pi.mcp.Server.new(c.clone(), ".", d)
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == OK_RESULT
+        s.close()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        assert pi.oauth.sign_in(d, c, 1, stop, { _ => () }).contains("oauth.clientSecret")
+    }
+}
+
+// ---- the servers section ----
+
+fn server(name: str, about: str, reach: pi.tool.Reach) -> pi.mcp.Listing {
+    pi.mcp.Listing { config: pi.mcp.Config { name: name.clone(), command: "x", about: about.clone(), reach } }
+}
+
+fn lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in text.lines() { out.push(l.clone()) }
+    out
+}
+
+fn chars(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in text.chars() { n += 1 }
+    n
+}
+
+test "lists servers with how their tools are reached and the first line of their description" {
+    let plain = server("plain", "", pi.tool.Reach.Codemode)
+    plain.instructions = "From instructions."
+    let section = pi.mcp.servers_section([
+        server("docs", "Docs search.\nMore.", pi.tool.Reach.Codemode),
+        server("later", "", pi.tool.Reach.Deferred),
+        server("direct", "Declared.", pi.tool.Reach.Direct),
+        move plain,
+    ])
+    let all = lines(section)
+    assert all.len() == 4 && all[1] == "- mcp__docs (codemode): Docs search." && all[2] == "- mcp__later (tool_search)" && all[3] == "- mcp__plain (codemode): From instructions."
+    assert pi.mcp.servers_section([server("direct", "Declared.", pi.tool.Reach.Direct)]) == ""
+}
+
+test "shortens descriptions to fit the size limit" {
+    let servers: Vec<pi.mcp.Listing> = []
+    for i in 0..40 { servers.push(server("server$i", "x".repeat(400), pi.tool.Reach.Codemode)) }
+    let section = pi.mcp.servers_section(servers)
+    assert chars(section) <= pi.mcp.MAX_SERVERS_SECTION
+    assert lines(section).len() == 41 && section.contains("- mcp__server39 (codemode): x")
+}
+
+test "leaves out the last servers when their names alone do not fit" {
+    let servers: Vec<pi.mcp.Listing> = []
+    for i in 0..200 { servers.push(server("server-with-a-long-name-$i", "desc", pi.tool.Reach.Codemode)) }
+    let section = pi.mcp.servers_section(servers)
+    assert chars(section) <= pi.mcp.MAX_SERVERS_SECTION
+    let all = lines(section)
+    let last = all[all.len() - 1].clone()
+    assert last.starts_with("- … ") && last.ends_with(" more servers; find their tools with api()")
+    let omitted = std.num.parse_u64(last["- … ".len()..last.find(" more") ?? 0].clone()) ?? 0
+    assert all.len() - 2 + omitted == 200
+}
