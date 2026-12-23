@@ -28,6 +28,8 @@ pub struct Ask {
     sampling: str = "",
     /// Retries of a refused request inside this call; 0 leaves retrying to the agent.
     max_retries: u64 = 0,
+    /// Keep the raw stream events in the reply.
+    observe: bool = false,
     max_retry_delay_ms: u64 = 60000,
     /// How many of them are used up.
     retried: u64 = 0,
@@ -204,6 +206,18 @@ pub fn unterminated(mut parser: http.SseParser) -> Option<str> {
     .Some(ev.data.clone())
 }
 
+/// `later`, with what the attempt before it heard from the server.
+fn after(earlier: pi.message.Reply, later: pi.message.Reply) -> pi.message.Reply {
+    let out = later.clone()
+    let responses = earlier.responses.clone()
+    for r in later.responses { responses.push(r.clone()) }
+    let raw = earlier.raw.clone()
+    for e in later.raw { raw.push(e.clone()) }
+    out.responses = responses
+    out.raw = raw
+    out
+}
+
 /// Streams one reply. `on_event` gets each `assistantMessageEvent` with the usage so far. Returns the
 /// reply and whether trying again may help.
 pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
@@ -259,6 +273,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     let problem = try {
         let s = http.HttpStream.open_with_cancel(req, local, token)?
         defer http.HttpStream.close(move s)
+        f.r.responses.push((s.status(), pi.classify.header_list(s.raw_headers())))
         if !s.is_ok() {
             let raw = s.read_all_text()?
             if m.api == "pi-messages" { pi.pi_messages.failed(mut f, req.url, s.status(), raw) }
@@ -269,6 +284,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
             let parser = http.SseParser.new()
             loop {
                 let .Some(ev) = s.next_sse_with_cancel(mut parser, token)? else { break }
+                if q.observe { f.r.raw.push(ev.data.clone()) }
                 if m.api == "anthropic-messages" { pi.anthropic.feed(mut f, ev.event, ev.data)? }
                 else if m.api == "openai-responses" { pi.responses.fold(mut f, ev.data)? }
                 else if codex { pi.codex.fold(mut f, ev.data)? }
@@ -317,7 +333,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         let again = q.clone()
         again.loose_strict = true
         let (reply, retry) = stream(m, again, key, io)
-        let out = reply.clone()
+        let out = after(f.r, reply)
         out.diagnostics.push(loosened.clone())
         return (out, retry)
     }
@@ -331,7 +347,8 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
             .Again => {
                 let again = q.clone()
                 again.retried += 1
-                return stream(m, again, key, io)
+                let (reply, retry) = stream(m, again, key, io)
+                return (after(f.r, reply), retry)
             }
             .TooLong(limit) => f.r.error = if codex { limit.clone() } else { "$limit. ${f.r.error}" }
             .Stop => {}
