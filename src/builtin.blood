@@ -1,10 +1,10 @@
 namespace pi.builtin
 
 const READ: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to read (relative or absolute)"},"offset":{"type":"integer","description":"Line number to start reading from (1-indexed)"},"limit":{"type":"integer","description":"Maximum number of lines to read"}},"required":["path"]}"#;
-const BASH: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"integer","description":"Timeout in seconds (optional, no default timeout)"}},"required":["command"]}"#;
+const BASH: str = r#"{"type":"object","properties":{"command":{"type":"string","description":"Shell command to execute"},"timeout":{"type":"number","description":"Timeout in seconds (optional, no default timeout)"}},"required":["command"]}"#;
 /// Text, or the image block that codemode's `image()` accepts.
 const READ_OUT: str = r#"{"anyOf":[{"type":"string"},{"type":"object","properties":{"type":{"const":"image"},"data":{"type":"string"},"mimeType":{"type":"string"},"note":{"type":"string"}},"required":["type","data","mimeType","note"]}]}"#;
-const BASH_OUT: str = r#"{"type":"object","properties":{"output":{"type":"string","description":"stdout and stderr together, not cut"},"exit_code":{"type":"integer","description":"-1 when killed"},"wall_time_seconds":{"type":"number"}},"required":["output","exit_code","wall_time_seconds"]}"#;
+const BASH_OUT: str = r#"{"type":"object","properties":{"output":{"type":"string","description":"Combined stdout and stderr, possibly truncated"},"truncated":{"type":"boolean"},"full_output_path":{"type":"string","description":"Full output, when truncated"},"full_output_error":{"type":"string","description":"Why the full output could not be saved, when truncated and saving failed"},"exit_code":{"type":"number"},"wall_time_seconds":{"type":"number"}},"required":["output","truncated","exit_code","wall_time_seconds"]}"#;
 const EDIT: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to edit (relative or absolute)"},"edits":{"type":"array","description":"One or more targeted replacements, each matched against the original file, not incrementally.","items":{"type":"object","properties":{"oldText":{"type":"string","description":"Exact text to replace. It must be unique in the original file and must not overlap with any other edits[].oldText in the same call."},"newText":{"type":"string","description":"Replacement text"}},"required":["oldText","newText"]}}},"required":["path","edits"]}"#;
 const WRITE: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Path to the file to write (relative or absolute)"},"content":{"type":"string","description":"Content to write to the file"}},"required":["path","content"]}"#;
 const LS: str = r#"{"type":"object","properties":{"path":{"type":"string","description":"Directory to list (default: current directory)"},"limit":{"type":"integer","description":"Maximum number of entries to return (default: 500)"}}}"#;
@@ -47,8 +47,8 @@ pub fn tool_search() -> pi.tool.Def {
     meta("tool_search", "Search the tools that are not declared yet, by what they do, and declare the best matches so they can be called directly.", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Search query for deferred tools.\"},\"limit\":{\"type\":\"integer\",\"description\":\"Maximum number of tools to return. Defaults to 5.\"}},\"required\":[\"query\"]}", pi.tool.Reach.Direct)
 }
 
-/// One built-in call. `at` is its place in the caller's list; `limit_ns` of 0 means no limit.
-pub struct Job { at: u64, name: str, args: str, cwd: str, home: str, limit_ns: u64 }
+/// One built-in call. `at` is its place in the caller's list; `limit_ns` of 0 means no limit; `env` is for bash.
+pub struct Job { at: u64, name: str, args: str, cwd: str, home: str, limit_ns: u64, env: Vec<(str, str)> = [] }
 
 fn mutates(j: Job) -> bool { j.name == "edit" || j.name == "write" }
 
@@ -76,23 +76,31 @@ fn run(j: Job, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew 
 }
 
 fn work(j: Job, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew } {
-    let v = std.json.Value.parse(j.args) ?? return pi.tool.bad("Tool arguments are not valid JSON.")
-    let limit = pi.tool.count_at(v, "limit", 0)
+    let args = if j.name == "edit" { pi.edit.prepare(j.args) } else { j.args.clone() }
+    let v = std.json.Value.parse(args) ?? return pi.tool.bad("Tool arguments are not valid JSON.")
     if j.name == "bash" {
-        return pi.tools.bash(pi.tool.text_at(v, "command"), j.cwd, pi.tool.count_at(v, "timeout", 0), j.limit_ns, stop)
+        let timeout: u64 = 0
+        if v.get_view("timeout") is .Some(t) {
+            let s = t.as_f64() ?? 0.0
+            if !(s > 0.0) { return pi.tool.bad("Invalid timeout: must be a finite number of seconds") }
+            if s > 2147483.647 { return pi.tool.bad("Invalid timeout: maximum is 2147483.647 seconds") }
+            timeout = (s * 1000.0 + 0.5).to_u64()
+        }
+        return pi.tools.bash(pi.tool.text_at(v, "command"), j.cwd, 0, j.limit_ns, stop, pi.tools.Shell { timeout_ms: timeout, env: j.env.clone() })
     }
     let given = pi.tool.text_at(v, "path")
-    let path = pi.tools.resolve(if given.is_empty() { "." } else { given }, j.cwd, j.home)
-    if j.name == "ls" { return pi.tools.ls(path, limit) }
+    if j.name == "write" { return pi.tools.write(pi.tools.resolve(given, j.cwd, j.home), pi.tool.text_at(v, "content"), given) }
+    // A tool that needs an existing entry also finds it under the spellings macOS gives names.
+    let found = pi.paths.locate(if given.is_empty() { "." } else { given }, j.cwd, j.home)
+    let path = found.path.clone()
+    if j.name == "ls" { return pi.tools.ls(path, pi.tool.limit_at(v, "limit", 500)) }
     if j.name == "grep" { return pi.search.grep(v, path) }
-    if j.name == "find" { return pi.search.find(pi.tool.text_at(v, "pattern"), path, if limit == 0 { 1000 } else { limit }) }
+    if j.name == "find" { return pi.search.find(pi.tool.text_at(v, "pattern"), path, pi.tool.limit_at(v, "limit", 1000)) }
     if j.name == "read" {
-        let o = pi.tools.read(path, pi.tool.count_at(v, "offset", 0), limit)
-        // The note of an image names the file, so a script that shows it can say which it is.
-        if o.images.len() > 0 { o.text = "Read image file $given [${o.images[0].mime}]" }
-        return o
+        let limit: Option<u64> = .None
+        if v.get_view("limit") is .Some(n) { limit = n.as_u64() }
+        return pi.tools.read(path, pi.tool.count_at(v, "offset", 0), limit, found.spelling)
     }
-    if j.name == "write" { return pi.tools.write(path, pi.tool.text_at(v, "content")) }
     let edits: Vec<pi.edit.Edit> = []
     if v.get_view("edits") is .Some(list) {
         for i in 0..list.len() {
@@ -100,6 +108,5 @@ fn work(j: Job, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew
             edits.push(pi.edit.Edit { old: pi.tool.text_at(e, "oldText"), new: pi.tool.text_at(e, "newText") })
         }
     }
-    if edits.len() == 0 { return pi.tool.bad("edit needs at least one edit.") }
-    pi.tools.edit(path, edits)
+    pi.tools.edit(path, edits, found.spelling)
 }
