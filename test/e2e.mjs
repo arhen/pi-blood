@@ -203,16 +203,16 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 			chmodSync(join(at.home, "browser.sh"), 0o755);
 			const env = { BROWSER: join(at.home, "browser.sh") };
 			await run(at, ["mcp", "add", "team", "--url", `http://127.0.0.1:${auth.address().port}/mcp`]);
-			assert.match((await run(at, ["mcp", "list"])).out, /needs a sign-in/);
+			assert.match((await run(at, ["mcp", "list"])).out, /needs sign-in/);
 			const r = await run(at, ["mcp", "login", "team"], { env });
-			assert.equal(r.out, "Signed in to team\n", r.err);
+			assert.equal(r.out, 'Signed in to MCP server "team" (1 tools).\n', r.err);
 			assert.equal(statSync(join(at.dir, "mcp-auth.json")).mode & 0o777, 0o600);
-			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tools/);
+			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tool /);
 			good = "expired-now";
-			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tools/);
+			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tool /);
 			assert.deepEqual(grants, ["authorization_code", "refresh_token"]);
 			await run(at, ["mcp", "logout", "team"]);
-			assert.match((await run(at, ["mcp", "list"])).out, /needs a sign-in/);
+			assert.match((await run(at, ["mcp", "list"])).out, /needs sign-in/);
 		} finally { auth.closeAllConnections(); auth.close(); }
 	},
 	async "mcp: exposure, bad servers and the command line"() {
