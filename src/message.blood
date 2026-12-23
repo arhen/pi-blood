@@ -1,5 +1,8 @@
 namespace pi.message
 
+/// Marks a thinking signature that holds reasoning the provider redacted.
+pub const REDACTED: str = "\u{1}";
+
 /// `args` and `signature` stay as the provider sent them; `args` is JSON text.
 pub enum Block {
     Text { text: str },
@@ -23,6 +26,8 @@ pub struct Usage {
     cost_output: u64 = 0,
     cost_read: u64 = 0,
     cost_write: u64 = 0,
+    /// The part of `cache_write` kept for one hour.
+    cache_write_1h: u64 = 0,
     /// The total the provider itself billed, when it says so.
     billed: Option<u64> = .None,
 }
@@ -40,6 +45,12 @@ pub struct Reply {
     response_id: str = "",
     response_model: str = "",
     raw_stop: str = "",
+    /// The provider's own name for the effort this reply was made with.
+    level: str = "",
+    /// Gemini's thought signatures of text and call blocks, by block index.
+    signatures: Vec<(u64, str)> = [],
+    /// JSON objects.
+    diagnostics: Vec<str> = [],
 }
 
 pub enum Message {
@@ -93,6 +104,7 @@ pub fn Usage.add(mut u: Usage, more: Usage) {
     u.cost_output += more.cost_output
     u.cost_read += more.cost_read
     u.cost_write += more.cost_write
+    u.cache_write_1h += more.cache_write_1h
 }
 
 /// Billionths of a dollar as a decimal number of dollars.
@@ -117,6 +129,7 @@ pub fn Usage.put(u: Usage, mut out: std.bytes.Bytes) {
     put_count(mut out, "cacheWrite", u.cache_write)
     if u.reasoning > 0 { put_count(mut out, "reasoning", u.reasoning) }
     put_count(mut out, "totalTokens", u.total())
+    if u.cache_write_1h > 0 { put_count(mut out, "cacheWrite1h", u.cache_write_1h) }
     put_cost(mut out, ",\"cost\":{\"input\":", u.cost_input)
     put_cost(mut out, ",\"output\":", u.cost_output)
     put_cost(mut out, ",\"cacheRead\":", u.cost_read)
@@ -149,7 +162,10 @@ pub fn Block.put(b: Block, mut out: std.bytes.Bytes) {
         .Thinking { text, signature } => {
             out.push_str("{\"type\":\"thinking\"")
             put_field(mut out, "thinking", text)
-            if !signature.is_empty() { put_field(mut out, "thinkingSignature", signature) }
+            if signature.starts_with(REDACTED) {
+                put_field(mut out, "thinkingSignature", signature[REDACTED.len()..])
+                out.push_str(",\"redacted\":true")
+            } else if !signature.is_empty() { put_field(mut out, "thinkingSignature", signature) }
         }
         .Call { id, name, args } => {
             out.push_str("{\"type\":\"toolCall\"")
@@ -164,11 +180,17 @@ pub fn Block.put(b: Block, mut out: std.bytes.Bytes) {
 
 pub fn Reply.put(r: Reply, mut out: std.bytes.Bytes) {
     out.push_str("{\"role\":\"assistant\",\"content\":[")
-    let first = true
-    for b in r.blocks {
-        if !first { out.push_byte(',') }
-        first = false
-        b.put(mut out)
+    for i in 0..r.blocks.len() {
+        if i > 0 { out.push_byte(',') }
+        let one = std.bytes.Bytes.new()
+        r.blocks[i].put(mut one)
+        let block = one.to_str() ?? "{}"
+        let sign = ""
+        for (at, kept) in r.signatures { if at == i { sign = kept.clone() } }
+        if sign.is_empty() { out.push_str(block); continue }
+        out.push_str(block[0..block.len() - 1])
+        put_field(mut out, if r.blocks[i] is .Text { .. } { "textSignature" } else { "thoughtSignature" }, sign)
+        out.push_byte('}')
     }
     out.push_byte(']')
     put_field(mut out, "api", r.api)
@@ -181,6 +203,8 @@ pub fn Reply.put(r: Reply, mut out: std.bytes.Bytes) {
     r.usage.put(mut out)
     put_field(mut out, "stopReason", r.stop.name())
     if !r.error.is_empty() { put_field(mut out, "errorMessage", r.error) }
+    if !r.level.is_empty() { put_field(mut out, "providerThinkingLevel", r.level) }
+    if r.diagnostics.len() > 0 { out.push_str(",\"diagnostics\":[${std.text.join(r.diagnostics, ",")}]") }
     put_count(mut out, "timestamp", r.at_ms)
     out.push_byte('}')
 }
@@ -236,6 +260,7 @@ pub fn Usage.read(v: std.json.Value) -> Usage {
     let u = Usage {
         input: pi.tool.count_at(v, "input", 0), output: pi.tool.count_at(v, "output", 0),
         cache_read: pi.tool.count_at(v, "cacheRead", 0), cache_write: pi.tool.count_at(v, "cacheWrite", 0),
+        cache_write_1h: pi.tool.count_at(v, "cacheWrite1h", 0),
         reasoning: pi.tool.count_at(v, "reasoning", 0),
     }
     if v.get_view("cost") is .Some(c) {
@@ -274,14 +299,21 @@ pub fn Message.read(v: std.json.Value) -> Option<Message> {
         api: pi.tool.text_at(v, "api"), provider: pi.tool.text_at(v, "provider"), model: pi.tool.text_at(v, "model"),
         stop: stop_named(pi.tool.text_at(v, "stopReason")), error: pi.tool.text_at(v, "errorMessage"), at_ms,
         response_id: pi.tool.text_at(v, "responseId"), response_model: pi.tool.text_at(v, "responseModel"), raw_stop: pi.tool.text_at(v, "rawStopReason"),
+        level: pi.tool.text_at(v, "providerThinkingLevel"),
     }
     if v.get_view("usage") is .Some(u) { r.usage = Usage.read(u) }
+    if v.get_view("diagnostics") is .Some(d) { for i in 0..d.len() { if d.at_view(i) is .Some(x) { r.diagnostics.push(x.encode()) } } }
     if v.get_view("content") is .Some(c) {
         for i in 0..c.len() {
             let .Some(b) = c.at_view(i) else { break }
             let kind = pi.tool.text_at(b, "type")
+            let sign = pi.tool.text_at(b, if kind == "text" { "textSignature" } else { "thoughtSignature" })
+            if !sign.is_empty() { r.signatures.push((r.blocks.len(), sign)) }
             if kind == "text" { r.blocks.push(Block.Text { text: pi.tool.text_at(b, "text") }) }
-            else if kind == "thinking" { r.blocks.push(Block.Thinking { text: pi.tool.text_at(b, "thinking"), signature: pi.tool.text_at(b, "thinkingSignature") }) }
+            else if kind == "thinking" {
+                let signature = pi.tool.text_at(b, "thinkingSignature")
+                r.blocks.push(Block.Thinking { text: pi.tool.text_at(b, "thinking"), signature: if pi.tool.flag_at(b, "redacted", false) { "$REDACTED$signature" } else { signature } })
+            }
             else if kind == "toolCall" { r.blocks.push(Block.Call { id: pi.tool.text_at(b, "id"), name: pi.tool.text_at(b, "name"), args: pi.tool.raw_at(b, "arguments") }) }
         }
     }

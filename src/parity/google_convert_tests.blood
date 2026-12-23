@@ -1,0 +1,246 @@
+namespace pi.parity.google_convert
+
+fn model(api: str, provider: str, id: str, compat: str) -> pi.model.Model {
+    pi.model.Model { provider: provider.clone(), id: id.clone(), name: id.clone(), api: api.clone(), base: "https://example.com", flags: "r", compat: compat.clone() }
+}
+
+fn gemini(id: str) -> pi.model.Model { model("google-generative-ai", "google", id, "") }
+
+fn seeing(id: str) -> pi.model.Model {
+    let m = gemini(id)
+    m.flags = "ri"
+    m
+}
+
+fn turns(m: pi.model.Model, messages: Vec<pi.message.Message>) -> std.json.Value {
+    pi.aag.json(pi.google.contents(m, pi.aag.ask(messages, "off")))
+}
+
+fn called(id: str, command: str) -> pi.message.Block { pi.message.Block.Call { id: id.clone(), name: "bash", args: "{\"command\":\"$command\"}" } }
+
+fn result(call: str, tool: str, text: str, images: Vec<pi.tool.Image>) -> pi.message.Message {
+    pi.message.Message.Result { call: call.clone(), tool: tool.clone(), text: text.clone(), images: images.clone(), failed: false, at_ms: 0 }
+}
+
+/// Two bash calls and their results, the first call signed with `sign`.
+fn history(api: str, provider: str, model: str, sign: str) -> Vec<pi.message.Message> {
+    let signatures: Vec<(u64, str)> = []
+    if !sign.is_empty() { signatures.push((0, sign.clone())) }
+    [
+        pi.aag.user("Hi"),
+        pi.message.Message.Assistant { reply: pi.message.Reply { api: api.clone(), provider: provider.clone(), model: model.clone(), stop: pi.message.Stop.ToolUse, blocks: [called("call_1", "echo hi"), called("call_2", "ls -la")], signatures } },
+        result("call_1", "bash", "hi", []),
+        result("call_2", "bash", "files", []),
+    ]
+}
+
+/// The members `key` of every part that has `of`.
+fn parts(v: std.json.Value, of: str, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let list = pi.aag.at(v, "$i.parts")
+        for k in 0..list.len() {
+            let part = pi.aag.at(list, "$k")
+            if !pi.aag.absent(part, of) { out.push(pi.aag.at(part, key).encode()) }
+        }
+    }
+    out
+}
+
+test "preserves tool call IDs for Gemini 3 history" {
+    for (api, provider, id) in [("google-generative-ai", "google", "gemini-3-pro-preview"), ("google-generative-ai", "google", "gemini-3.6-flash"), ("google-vertex", "google-vertex", "gemini-3-pro-preview")] {
+        let v = turns(model(api, provider, id, ""), history(api, provider, id, ""))
+        assert std.text.join(parts(v, "functionCall", "functionCall.id"), ",") == "\"call_1\",\"call_2\""
+        assert std.text.join(parts(v, "functionResponse", "functionResponse.id"), ",") == "\"call_1\",\"call_2\""
+    }
+}
+
+fn unsigned(v: std.json.Value) {
+    assert std.text.join(parts(v, "functionCall", "thoughtSignature"), ",") == "null,null"
+    assert !v.encode().contains("skip_thought_signature_validator")
+}
+
+test "does not add skip_thought_signature_validator for unsigned Google Gen AI tool calls" {
+    let v = turns(gemini("gemini-3-pro-preview"), history("google-generative-ai", "google", "other-model", ""))
+    unsigned(v)
+    assert !v.encode().contains("Historical context")
+}
+
+test "does not add skip_thought_signature_validator for unsigned Vertex tool calls" {
+    unsigned(turns(model("google-vertex", "google-vertex", "gemini-3-pro-preview", ""), history("google-vertex", "google-vertex", "gemini-3-pro-preview", "")))
+}
+
+test "preserves valid thoughtSignature when present for the same provider and model" {
+    let v = turns(gemini("gemini-3-pro-preview"), history("google-generative-ai", "google", "gemini-3-pro-preview", "AAAAAAAAAAAAAAAAAAAAAA=="))
+    assert std.text.join(parts(v, "functionCall", "thoughtSignature"), ",") == "\"AAAAAAAAAAAAAAAAAAAAAA==\",null"
+}
+
+test "preserves URL-safe base64 thoughtSignature for the same provider and model" {
+    let v = turns(gemini("gemini-3-pro-preview"), history("google-generative-ai", "google", "gemini-3-pro-preview", "AY89a18tFAnVDb0ig_7rIyoV"))
+    assert parts(v, "functionCall", "thoughtSignature")[0] == "\"AY89a18tFAnVDb0ig_7rIyoV\""
+}
+
+test "does not add a thoughtSignature for non-Gemini-3 models" {
+    let v = turns(gemini("gemini-2.5-flash"), history("google-generative-ai", "google", "other-model", ""))
+    assert std.text.join(parts(v, "functionCall", "functionCall.id"), ",") == "null,null"
+    assert std.text.join(parts(v, "functionCall", "thoughtSignature"), ",") == "null,null"
+    assert std.text.join(parts(v, "functionResponse", "functionResponse.id"), ",") == "null,null"
+}
+
+test "falls back to the model ID without compat" {
+    for (want, id) in [(false, "gemini-2.5-flash"), (true, "gemini-3.6-flash"), (true, "randomprefix-gemini-4-argon"), (false, "vendor-gemini-2.5-flash"), (true, "claude-sonnet-4-5"), (true, "gpt-oss-120b"), (false, "gemini-helium")] {
+        assert pi.google.requires_call_id(gemini(id)) == want
+    }
+}
+
+test "follows compat.requiresToolCallId over the model ID" {
+    assert pi.google.requires_call_id(model("google-generative-ai", "google", "gemini-helium", "{\"requiresToolCallId\":true}"))
+    assert !pi.google.requires_call_id(model("google-vertex", "google-vertex", "gemini-4-argon", "{\"requiresToolCallId\":false}"))
+}
+
+fn read(id: str, path: str) -> pi.message.Block { pi.message.Block.Call { id: id.clone(), name: "read", args: "{\"path\":\"$path\"}" } }
+
+/// Three reads, the second giving an image.
+fn reads(id: str, first: str, image_text: str) -> std.json.Value {
+    let calls: Vec<pi.message.Block> = [read("call_a", "a.txt"), read("call_img", "image.png"), read("call_b", "b.txt")]
+    turns(seeing(id), [
+        pi.aag.user("read the files"),
+        pi.aag.reply("google-generative-ai", "google", id, calls),
+        result("call_a", "read", first, []),
+        result("call_img", "read", image_text, [pi.tool.Image { mime: "image/png", data: "abc" }]),
+        result("call_b", "read", "beta text", []),
+    ])
+}
+
+test "keeps separate synthetic image turn for Gemini 2.x Google API models" {
+    let v = reads("gemini-2.5-flash", "alpha text", "")
+    assert v.len() == 5
+    for k in 0..pi.aag.at(v, "2.parts").len() { assert !pi.aag.absent(v, "2.parts.$k.functionResponse") }
+    assert pi.aag.at(v, "3.parts.0.text").as_str() == .Some("Tool result image:")
+    assert !pi.aag.absent(v, "3.parts.1.inlineData")
+    assert !pi.aag.absent(v, "4.parts.0.functionResponse")
+}
+
+test "nests image tool results for Gemini 3 Google API models" {
+    let v = reads("gemini-3-pro-preview", "alpha text", "")
+    assert v.len() == 3 && pi.aag.at(v, "2.parts").len() == 3
+    assert pi.aag.at(v, "2.parts.1.functionResponse.parts").len() == 1
+    assert !pi.aag.absent(v, "2.parts.1.functionResponse.parts.0.inlineData")
+}
+
+test "nests image tool results for prefixed Gemini 3+ IDs" {
+    let v = reads("randomprefix-gemini-4-argon", "alpha text", "")
+    assert v.len() == 3 && !pi.aag.absent(v, "2.parts.1.functionResponse.parts.0.inlineData")
+}
+
+test "treats whitespace-only tool result text as no text" {
+    let v = reads("gemini-3-pro-preview", "\r\n", " \n")
+    assert pi.aag.eq(pi.aag.at(v, "2.parts.0.functionResponse.response"), "{\"output\":\"\"}")
+    assert pi.aag.eq(pi.aag.at(v, "2.parts.1.functionResponse.response"), "{\"output\":\"(see attached image)\"}")
+    assert pi.aag.eq(pi.aag.at(v, "2.parts.2.functionResponse.response"), "{\"output\":\"beta text\"}")
+}
+
+const SIG: str = "AAAAAAAAAAAAAAAAAAAAAA==";
+
+/// The model turn of a reply with `blocks`, written by `author` and replayed to Gemini 3.
+fn model_turn(author: str, blocks: Vec<pi.message.Block>, signatures: Vec<(u64, str)>) -> std.json.Value {
+    let reply = pi.message.Reply { api: "google-generative-ai", provider: "google", model: author.clone(), stop: pi.message.Stop.ToolUse, blocks: blocks.clone(), signatures: signatures.clone() }
+    pi.aag.at(turns(gemini("gemini-3-pro-preview"), [pi.aag.user("Hi"), pi.message.Message.Assistant { reply }]), "1.parts")
+}
+
+fn bash() -> pi.message.Block { called("call_1", "ls") }
+
+test "keeps a signed empty thinking block so its signature is echoed back" {
+    let v = model_turn("gemini-3-pro-preview", [pi.message.Block.Thinking { text: "", signature: SIG }, bash()], [])
+    assert v.len() == 2
+    assert pi.aag.at(v, "0.thoughtSignature").as_str() == .Some(SIG) && pi.aag.eq(pi.aag.at(v, "0.thought"), "true")
+    assert pi.aag.absent(v, "1.thoughtSignature")
+}
+
+test "keeps a signed empty text block the same way" {
+    let v = model_turn("gemini-3-pro-preview", [pi.message.Block.Text { text: "" }, bash()], [(0, SIG)])
+    assert v.len() == 2 && pi.aag.at(v, "0.thoughtSignature").as_str() == .Some(SIG)
+}
+
+test "still drops unsigned empty blocks" {
+    let v = model_turn("gemini-3-pro-preview", [pi.message.Block.Thinking { text: "", signature: "" }, pi.message.Block.Text { text: "   " }, bash()], [])
+    assert v.len() == 1 && !pi.aag.absent(v, "0.functionCall")
+}
+
+test "still drops signed empty blocks from a different provider/model (signature unusable)" {
+    let v = model_turn("other-model", [pi.message.Block.Thinking { text: "", signature: SIG }, pi.message.Block.Text { text: "" }, bash()], [(1, SIG)])
+    assert v.len() == 1 && !pi.aag.absent(v, "0.functionCall") && !v.encode().contains(SIG)
+}
+
+fn tool(schema: str, sampling: str) -> pi.tool.Def { pi.tool.Def { name: "test_tool", about: "A test tool", schema: schema.clone(), sampling: sampling.clone() } }
+
+fn request(m: pi.model.Model, tools: Vec<pi.tool.Def>) -> std.json.Value {
+    let q = pi.aag.ask([pi.aag.user("Hi")], "off")
+    q.tools = tools.clone()
+    pi.aag.payload_google(m, q)
+}
+
+fn declared(schema: str) -> std.json.Value { pi.aag.at(request(gemini("gemini-2.5-pro"), [tool(schema, "")]), "tools.0.functionDeclarations.0.parametersJsonSchema") }
+
+test "preserves $$schema in parametersJsonSchema when useParameters=false" {
+    let schema = "{\"$$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}"
+    assert pi.aag.eq(declared(schema), schema)
+}
+
+test "uses validated function calling for strict tools on Gemini 3" {
+    let empty = "{\"type\":\"object\",\"properties\":{}}"
+    assert pi.google.strict_tools(gemini("gemini-3.1-pro-preview")) && !pi.google.strict_tools(gemini("gemini-2.5-pro"))
+    assert pi.aag.at(request(gemini("gemini-3.1-pro-preview"), [tool(empty, "require")]), "toolConfig.functionCallingConfig.mode").as_str() == .Some("VALIDATED")
+    let q = pi.aag.ask([pi.aag.user("Hi")], "off")
+    q.tools = [tool(empty, "require")]
+    assert pi.google.refusal(gemini("gemini-2.5-pro"), q).contains("Tool \"test_tool\" requires JSON-schema constrained sampling")
+}
+
+test "detects prefixed Gemini 3+ IDs and lets compat.supportsStrictMode override the detection" {
+    assert pi.google.strict_tools(gemini("randomprefix-gemini-4-argon"))
+    assert !pi.google.strict_tools(gemini("vendor-gemini-2.5-pro")) && !pi.google.strict_tools(gemini("argon-latest"))
+    assert pi.google.strict_tools(model("google-generative-ai", "google", "argon-latest", "{\"supportsStrictMode\":true}"))
+    assert !pi.google.strict_tools(model("google-generative-ai", "google", "gemini-3.1-pro-preview", "{\"supportsStrictMode\":false}"))
+}
+
+test "sends VALIDATED for prefixed Gemini 3+ IDs and for compat.supportsStrictMode" {
+    let prefer = tool("{\"type\":\"object\",\"properties\":{}}", "prefer")
+    for api in ["google-generative-ai", "google-vertex"] {
+        let mode = "toolConfig.functionCallingConfig.mode"
+        assert pi.aag.at(request(model(api, "test", "randomprefix-gemini-4-argon", ""), [prefer.clone()]), mode).as_str() == .Some("VALIDATED")
+        assert pi.aag.absent(request(model(api, "test", "argon-latest", ""), [prefer.clone()]), mode)
+        assert pi.aag.at(request(model(api, "test", "argon-latest", "{\"supportsStrictMode\":true}"), [prefer.clone()]), mode).as_str() == .Some("VALIDATED")
+    }
+}
+
+test "returns undefined for empty tool list" { assert pi.aag.absent(request(gemini("gemini-2.5-pro"), []), "tools") }
+
+const LITERAL: str = "{\"const\":\"literal-data\",\"properties\":{\"nested\":{\"const\":1}}}";
+
+test "preserves literal data under keywords" {
+    for key in ["default", "examples", "enum", "const", "x-custom"] {
+        let literal = if key == "enum" || key == "examples" { "[$LITERAL]" } else { LITERAL.clone() }
+        let schema = "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"object\",\"$key\":$literal}}}"
+        assert declared(schema).encode() == pi.aag.json(schema).encode()
+    }
+}
+
+test "preserves names while rewriting schemas in name maps" {
+    for key in ["properties", "patternProperties", "$$defs", "definitions", "dependentSchemas", "dependencies"] {
+        let schema = "{\"type\":\"object\",\"$key\":{\"__proto__\":{\"const\":\"x\"},\"const\":{\"const\":\"y\"},\"properties\":{\"const\":\"z\"}}}"
+        let want = "{\"type\":\"object\",\"$key\":{\"__proto__\":{\"enum\":[\"x\"]},\"const\":{\"enum\":[\"y\"]},\"properties\":{\"enum\":[\"z\"]}}}"
+        assert declared(schema).encode() == pi.aag.json(want).encode()
+    }
+}
+
+test "rewrites only schema-bearing keywords" {
+    let schema = "{\"type\":\"object\",\"additionalProperties\":{\"const\":\"x\"},\"unevaluatedProperties\":false,\"propertyNames\":{\"const\":\"name\"},\"allOf\":[{\"if\":{\"const\":\"x\"},\"then\":{\"const\":\"y\"},\"else\":{\"not\":{\"const\":\"z\"}}}],\"properties\":{\"list\":{\"type\":\"array\",\"items\":[{\"const\":1}],\"prefixItems\":[{\"const\":2}],\"additionalItems\":{\"const\":3},\"contains\":{\"const\":4},\"unevaluatedItems\":{\"const\":5}}},\"dependencies\":{\"list\":[\"other\"]}}"
+    let want = "{\"type\":\"object\",\"additionalProperties\":{\"enum\":[\"x\"]},\"unevaluatedProperties\":false,\"propertyNames\":{\"enum\":[\"name\"]},\"allOf\":[{\"if\":{\"enum\":[\"x\"]},\"then\":{\"enum\":[\"y\"]},\"else\":{\"not\":{\"enum\":[\"z\"]}}}],\"properties\":{\"list\":{\"type\":\"array\",\"items\":[{\"enum\":[1]}],\"prefixItems\":[{\"enum\":[2]}],\"additionalItems\":{\"enum\":[3]},\"contains\":{\"enum\":[4]},\"unevaluatedItems\":{\"enum\":[5]}}},\"dependencies\":{\"list\":[\"other\"]}}"
+    assert pi.aag.eq(declared(schema), want)
+}
+
+test "rewrites string and number const values to single-value enums in parametersJsonSchema" {
+    let schema = "{\"type\":\"object\",\"properties\":{\"origin\":{\"type\":\"string\",\"const\":\"zq-src-7\"},\"mode\":{\"anyOf\":[{\"type\":\"string\",\"const\":\"a\"},{\"type\":\"string\",\"const\":\"b\"}]},\"level\":{\"oneOf\":[{\"const\":1},{\"const\":2}]},\"flag\":{\"type\":\"boolean\",\"const\":true},\"list\":{\"type\":\"array\",\"items\":{\"const\":\"x\"}},\"const\":{\"type\":\"string\"}},\"required\":[\"origin\"]}"
+    let want = "{\"type\":\"object\",\"properties\":{\"origin\":{\"type\":\"string\",\"enum\":[\"zq-src-7\"]},\"mode\":{\"anyOf\":[{\"type\":\"string\",\"enum\":[\"a\"]},{\"type\":\"string\",\"enum\":[\"b\"]}]},\"level\":{\"oneOf\":[{\"enum\":[1]},{\"enum\":[2]}]},\"flag\":{\"type\":\"boolean\",\"const\":true},\"list\":{\"type\":\"array\",\"items\":{\"enum\":[\"x\"]}},\"const\":{\"type\":\"string\"}},\"required\":[\"origin\"]}"
+    assert pi.aag.eq(declared(schema), want)
+}

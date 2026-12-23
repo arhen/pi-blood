@@ -1,0 +1,204 @@
+namespace pi.parity.anthropic_messages
+
+fn mimo(compat: str) -> pi.model.Model {
+    pi.model.Model { provider: "xiaomi-token-plan-ams", id: "mimo-v2.6-pro", name: "MiMo-V2.5-Pro", api: "anthropic-messages", base: "http://127.0.0.1:9/anthropic", flags: "r", max_output: 1024, compat: compat.clone() }
+}
+
+/// The assistant message of a request that replays one thinking block.
+fn replayed(m: pi.model.Model, signature: str, thinking: str) -> std.json.Value {
+    let q = pi.aag.ask([pi.aag.user("first"), pi.aag.reply("anthropic-messages", m.provider, m.id, [pi.message.Block.Thinking { text: thinking.clone(), signature: signature.clone() }]), pi.aag.user("second")], "off")
+    pi.aag.at(pi.aag.payload(m, q), "messages.1.content")
+}
+
+test "converts empty-signature thinking to text by default" {
+    assert pi.aag.eq(replayed(mimo(""), "", "internal reasoning"), "[{\"type\":\"text\",\"text\":\"internal reasoning\"}]")
+}
+
+test "preserves empty thinking text when the signature is present" {
+    assert pi.aag.eq(replayed(mimo(""), "signed-thinking", ""), "[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"signed-thinking\"}]")
+}
+
+test "preserves empty-signature thinking when allowEmptySignature is enabled" {
+    assert pi.aag.eq(replayed(mimo("{\"allowEmptySignature\":true}"), " ", "internal reasoning"), "[{\"type\":\"thinking\",\"thinking\":\"internal reasoning\",\"signature\":\"\"}]")
+}
+
+test "allows empty thinking signatures for every Vercel AI Gateway model" {
+    let count: u64 = 0
+    for line in pi.catalog.ROWS.split("\n") {
+        if !line.starts_with("vercel-ai-gateway\t") { continue }
+        let c = line.split("\t")
+        let m = pi.aag.catalog("vercel-ai-gateway", c[1])
+        if m.api != "anthropic-messages" { continue }
+        assert pi.anthropic.quirk(m, "allowEmptySignature", false)
+        count += 1
+    }
+    assert count > 0
+}
+
+test "preserves unsigned thinking for Fireworks models" {
+    for id in ["accounts/fireworks/models/deepseek-v4p1-flash", "accounts/fireworks/models/qwen3p8-max", "accounts/fireworks/models/qwen3p8-2p4t-a95b", "accounts/fireworks/models/ember-1"] {
+        let m = pi.aag.catalog("fireworks", id)
+        assert pi.anthropic.quirk(m, "allowEmptySignature", false)
+        let blocks: Vec<pi.message.Block> = [pi.message.Block.Thinking { text: "internal reasoning", signature: "" }, pi.message.Block.Text { text: "answer" }]
+        let q = pi.aag.ask([pi.aag.user("first"), pi.aag.reply("anthropic-messages", "fireworks", id, blocks), pi.aag.user("second")], "off")
+        assert pi.aag.eq(pi.aag.at(pi.aag.payload(m, q), "messages.1.content"), "[{\"type\":\"thinking\",\"thinking\":\"internal reasoning\",\"signature\":\"\"},{\"type\":\"text\",\"text\":\"answer\"}]")
+    }
+}
+
+fn pictured() -> pi.model.Model {
+    pi.model.Model { provider: "anthropic", id: "claude-test", name: "Claude Test", api: "anthropic-messages", base: "http://127.0.0.1:9", flags: "i", max_output: 1024 }
+}
+
+fn called(id: str, name: str) -> pi.message.Block { pi.message.Block.Call { id: id.clone(), name: name.clone(), args: "{}" } }
+
+test "keeps error tool results without images unchanged" {
+    let q = pi.aag.ask([
+        pi.aag.user("Run it"),
+        pi.aag.reply("anthropic-messages", "anthropic", "claude-test", [called("call-1", "codemode")]),
+        pi.message.Message.Result { call: "call-1", tool: "codemode", text: "Script failed", images: [], failed: true, at_ms: 0 },
+    ], "off")
+    q.cache = "none"
+    let v = pi.aag.payload(pictured(), q)
+    assert pi.aag.eq(pi.aag.at(v, "messages.2"), "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"call-1\",\"content\":\"Script failed\",\"is_error\":true}]}")
+}
+
+fn read_tool() -> pi.tool.Def {
+    pi.tool.Def { name: "read", about: "Read a file", schema: "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}" }
+}
+
+fn haiku() -> pi.model.Model {
+    pi.model.Model { provider: "anthropic", id: "claude-haiku-4-5", name: "Test Claude", api: "anthropic-messages", base: "https://anthropic.example", max_output: 100 }
+}
+
+/// A request of a conversation where the model already called `read`, under a subscription token.
+fn subscription(own_names: bool) -> std.json.Value {
+    let q = pi.aag.ask([
+        pi.aag.user("Read a.txt"),
+        pi.aag.reply("anthropic-messages", "anthropic", "claude-haiku-4-5", [pi.message.Block.Call { id: "toolu_1", name: "read", args: "{\"path\":\"a.txt\"}" }]),
+        pi.message.Message.Result { call: "toolu_1", tool: "read", text: "hello", images: [], failed: false, at_ms: 0 },
+    ], "off")
+    q.tools = [read_tool()]
+    pi.aag.payload_with(haiku(), q, pi.anthropic.Options { oauth: true, own_names })
+}
+
+fn names(v: std.json.Value) -> str { "${pi.aag.at(v, "tools.0.name").encode()} ${pi.aag.at(v, "messages.1.content.0.name").encode()}" }
+
+test "sends tools under Claude Code's names by default" {
+    assert names(subscription(false)) == "\"Read\" \"Read\""
+}
+
+test "sends tools under their own names when one request asks for it" {
+    assert names(subscription(true)) == "\"read\" \"read\""
+}
+
+test "keeps the Claude Code identity in the system prompt when tools keep their names" {
+    let v = subscription(true)
+    assert pi.aag.at(v, "system").len() == 1
+    assert pi.aag.eq(pi.aag.at(v, "system.0.text"), "\"You are Claude Code, Anthropic's official CLI for Claude.\"")
+}
+
+/// The name a tool call streamed under `sent` comes back as.
+fn round_trip(tool: str, sent: str) -> str {
+    assert pi.anthropic.claude_code_name(tool) == sent
+    let m = pi.aag.catalog("anthropic", "claude-sonnet-4-6")
+    let f = pi.aag.fold_of(m)
+    f.names = [tool.clone()]
+    pi.aag.play(m, [
+        ("content_block_start", "{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"c\",\"name\":\"$sent\"}}"),
+        ("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":0}"),
+    ], mut f) ?? {}
+    f.r.calls()[0].name.clone()
+}
+
+test "should normalize user-defined tool matching CC name (todowrite -> TodoWrite -> todowrite)" {
+    assert round_trip("todowrite", "TodoWrite") == "todowrite"
+}
+
+test "should handle pi's built-in tools (read, write, edit, bash)" {
+    assert round_trip("read", "Read") == "read"
+    assert round_trip("write", "Write") == "write"
+    assert round_trip("edit", "Edit") == "edit"
+    assert round_trip("bash", "Bash") == "bash"
+}
+
+test "should NOT map find to Glob - find is not a CC tool name" { assert round_trip("find", "find") == "find" }
+
+test "should handle custom tools that don't match any CC tool names" { assert round_trip("my_custom_tool", "my_custom_tool") == "my_custom_tool" }
+
+fn lookup() -> pi.tool.Def {
+    pi.tool.Def { name: "lookup", about: "Look up a value", schema: "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}},\"required\":[\"value\"]}" }
+}
+
+/// Body and headers of a request to a test endpoint.
+fn sent(compat: str, tools: Vec<pi.tool.Def>) -> (std.json.Value, str) {
+    let m = pi.model.Model { provider: "test-anthropic", id: "claude-opus-4-8", name: "Claude Opus 4.8", api: "anthropic-messages", base: "http://127.0.0.1:9", flags: "r", max_output: 32000, compat: compat.clone() }
+    let q = pi.aag.ask([pi.aag.user("Use the tool")], "off")
+    q.tools = tools.clone()
+    let o = pi.anthropic.Options {}
+    q.cache = "none"
+    let beta = ""
+    for (name, value) in pi.anthropic.headers(m, q, o, "test-key") { if name == "anthropic-beta" { beta = (value ?? "").clone() } }
+    (pi.aag.payload_with(m, q, o), beta)
+}
+
+test "sends per-tool eager_input_streaming by default" {
+    let (v, beta) = sent("{\"forceAdaptiveThinking\":true}", [lookup()])
+    assert pi.aag.eq(pi.aag.at(v, "tools.0.eager_input_streaming"), "true") && beta == ""
+}
+
+test "uses the legacy fine-grained tool streaming beta when eager tool input streaming is disabled" {
+    let (v, beta) = sent("{\"forceAdaptiveThinking\":true,\"supportsEagerToolInputStreaming\":false}", [lookup()])
+    assert pi.aag.absent(v, "tools.0.eager_input_streaming") && beta == "fine-grained-tool-streaming-2025-05-14"
+}
+
+test "does not send the legacy fine-grained tool streaming beta when there are no tools" {
+    let (v, beta) = sent("{\"forceAdaptiveThinking\":true,\"supportsEagerToolInputStreaming\":false}", [])
+    assert pi.aag.absent(v, "tools") && beta == ""
+}
+
+/// The first tool of a request to a model with strict tool use.
+fn first_tool(schema: str, strict: str) -> std.json.Value {
+    let m = pi.model.Model { provider: "test-anthropic", id: "claude-opus-4-8", name: "Claude Opus 4.8", api: "anthropic-messages", base: "http://127.0.0.1:9", flags: "r", max_output: 32000, compat: "{\"forceAdaptiveThinking\":true,\"supportsStrictTools\":true}" }
+    let q = pi.aag.ask([pi.aag.user("Use the tool")], "off")
+    q.tools = [pi.tool.Def { name: "lookup", about: "Look up a value", schema: schema.clone(), sampling: strict.clone() }]
+    q.cache = "none"
+    pi.aag.at(pi.aag.payload(m, q), "tools.0")
+}
+
+test "only sends the full input schema for strict JSON-schema tools" {
+    let legacy = first_tool("{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}},\"required\":[\"value\"],\"additionalProperties\":false,\"title\":\"LookupInput\"}", "")
+    assert pi.aag.absent(legacy, "strict")
+    assert pi.aag.eq(pi.aag.at(legacy, "input_schema"), "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}},\"required\":[\"value\"],\"additionalProperties\":false}")
+    let strict = first_tool("{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"},\"optional\":{\"type\":\"number\"}},\"required\":[\"value\"],\"title\":\"StrictLookupInput\"}", "prefer")
+    assert pi.aag.eq(pi.aag.at(strict, "strict"), "true")
+    assert pi.aag.eq(pi.aag.at(strict, "input_schema.additionalProperties"), "false")
+    assert pi.aag.eq(pi.aag.at(strict, "input_schema.required"), "[\"value\",\"optional\"]")
+    assert pi.aag.eq(pi.aag.at(strict, "input_schema.properties.optional"), "{\"anyOf\":[{\"type\":\"number\"},{\"type\":\"null\"}]}")
+    assert pi.aag.eq(pi.aag.at(strict, "input_schema.title"), "\"StrictLookupInput\"")
+}
+
+test "keeps root definitions in non-strict schemas so property refs resolve" {
+    for (reference, key) in [("#/$$defs/Settings", "$$defs"), ("#/definitions/Settings", "definitions")] {
+        let schema = "{\"type\":\"object\",\"properties\":{\"settings\":{\"$$ref\":\"$reference\"}},\"required\":[\"settings\"],\"$key\":{\"Settings\":{\"type\":\"object\",\"properties\":{\"verbose\":{\"type\":\"boolean\"}}}}}"
+        let tool = first_tool(schema, "")
+        assert pi.aag.absent(tool, "strict")
+        assert pi.aag.eq(pi.aag.at(tool, "input_schema"), schema)
+    }
+}
+
+test "preserves the declared dialect and tuple syntax in non-strict schemas" {
+    let schema = "{\"$$schema\":\"http://json-schema.org/draft-07/schema#\",\"type\":\"object\",\"properties\":{\"pair\":{\"type\":\"array\",\"items\":[{\"type\":\"string\"},{\"type\":\"string\"}],\"minItems\":2,\"maxItems\":2}},\"required\":[\"pair\"]}"
+    let tool = first_tool(schema, "")
+    assert pi.aag.absent(tool, "strict")
+    assert pi.aag.eq(pi.aag.at(tool, "input_schema"), schema)
+}
+
+test "sends prefer tools non-strict when they use keywords Anthropic strict mode rejects" {
+    for schema in [
+        "{\"type\":\"object\",\"properties\":{\"timeoutMs\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":300000}}}",
+        "{\"type\":\"object\",\"properties\":{\"options\":{\"type\":\"object\",\"properties\":{\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":2}},\"required\":[\"tags\"]}},\"required\":[\"options\"]}",
+        "{\"type\":\"object\",\"properties\":{\"expression\":{\"type\":\"string\",\"format\":\"regex\"}},\"required\":[\"expression\"]}",
+    ] { assert pi.aag.absent(first_tool(schema, "prefer"), "strict") }
+    let fine = first_tool("{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\",\"minLength\":1,\"maxLength\":1000,\"pattern\":\"^[a-z]+$$\"},\"url\":{\"type\":\"string\",\"format\":\"uri\"},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"minItems\":1}},\"required\":[\"code\",\"url\",\"tags\"]}", "prefer")
+    assert pi.aag.eq(pi.aag.at(fine, "strict"), "true")
+}

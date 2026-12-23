@@ -1,160 +1,441 @@
 namespace pi.anthropic
 
-fn put_block(mut out: std.bytes.Bytes, b: pi.message.Block) {
-    match b {
-        .Text { text } => {
-            out.push_str("{\"type\":\"text\"")
-            pi.message.put_field(mut out, "text", text)
-        }
-        .Thinking { text, signature } => {
-            out.push_str("{\"type\":\"thinking\"")
-            pi.message.put_field(mut out, "thinking", text)
-            pi.message.put_field(mut out, "signature", signature)
-        }
-        .Call { id, name, args } => {
-            out.push_str("{\"type\":\"tool_use\"")
-            pi.message.put_field(mut out, "id", id)
-            pi.message.put_field(mut out, "name", name)
-            out.push_str(",\"input\":")
-            out.push_str(if args.is_empty() { "{}" } else { args })
-        }
-    }
-    out.push_byte('}')
+/// What one request sets beyond [[pi.provider.Ask]].
+pub struct Options {
+    /// A subscription token: the request identifies itself as Claude Code.
+    oauth: bool = false,
+    /// Keeps tool names as they are under a subscription token.
+    own_names: bool = false,
+    /// Headers the request must not have, whoever set them.
+    without: Vec<str> = [],
+    /// Sends `strict: "prefer"` tools non-strict, after the API rejected them.
+    loose: bool = false,
 }
 
-/// The API rejects empty text blocks and thinking it did not sign.
-fn sendable(b: pi.message.Block, unsigned: bool) -> bool {
-    match b {
-        .Text { text } => !text.trim().is_empty(),
-        .Thinking { signature, .. } => !signature.is_empty() || unsigned,
-        .Call { .. } => true,
-    }
+const CLAUDE_CODE: str = "Read Write Edit Bash Grep Glob AskUserQuestion EnterPlanMode ExitPlanMode KillShell NotebookEdit Skill Task TaskOutput TodoWrite WebFetch WebSearch";
+
+/// Claude Code's casing of a tool name it also has.
+pub fn claude_code_name(name: str) -> str {
+    let want = std.text.lower(name)
+    for known in CLAUDE_CODE.split(" ") { if std.text.lower(known) == want { return known.clone() } }
+    name.clone()
 }
 
-const CACHE: str = ",\"cache_control\":{\"type\":\"ephemeral\"}";
-
-fn put_images(mut out: std.bytes.Bytes, text: str, images: Vec<pi.tool.Image>) {
-    out.push_str(",\"content\":[")
-    if !text.trim().is_empty() {
-        out.push_str("{\"type\":\"text\"")
-        pi.message.put_field(mut out, "text", text)
-        out.push_str("},")
-    }
-    for k in 0..images.len() {
-        if k > 0 { out.push_byte(',') }
-        out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\"")
-        pi.message.put_field(mut out, "media_type", images[k].mime)
-        pi.message.put_field(mut out, "data", images[k].data)
-        out.push_str("}}")
-    }
-    out.push_byte(']')
+/// Back to the casing of the request's own tool.
+pub fn own_name(name: str, names: Vec<str>) -> str {
+    let want = std.text.lower(name)
+    for n in names { if std.text.lower(n) == want { return n.clone() } }
+    name.clone()
 }
 
-fn budget(level: str) -> u64 {
-    if level == "minimal" { 1024 } else if level == "low" { 2048 } else if level == "medium" { 8192 } else { 16384 }
+/// A boolean of `compat`; `unset` is Anthropic's default where [[pi.compat.Compat.flag]] detects Chat Completions ones.
+pub fn quirk(m: pi.model.Model, key: str, unset: bool) -> bool {
+    if pi.compat.of(m).set.get_view(key) is .Some(v) { return v.as_bool() ?? unset }
+    unset
 }
 
-/// The Messages API request. The system prompt and the last user turn are cache breakpoints.
-pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
-    let out = std.bytes.Bytes.new()
-    let level = m.clamp(q.thinking)
-    out.push_str("{\"stream\":true,\"max_tokens\":")
-    out.push_u64(q.max_tokens)
-    pi.message.put_field(mut out, "model", m.id)
-    if level != "off" {
-        if m.has("a") {
-            let named = m.effort(level)
-            let effort = if named == "minimal" { "low" } else { named }
-            out.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"$effort\"}")
-        } else {
-            let most = if q.max_tokens > 2048 { q.max_tokens - 1024 } else { 1024 }
-            out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":${std.num.min<u64>(budget(level), most)}}")
+fn renamed(o: Options) -> bool { o.oauth && !o.own_names }
+
+/// The environment variables that sign in to Anthropic, in upstream's order. A bearer token comes back as `Bearer <token>`.
+pub fn env_key() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("ANTHROPIC_AUTH_TOKEN") is .Some(t) { return "Bearer $t" }
+    std.sys.Env.var_non_empty("ANTHROPIC_OAUTH_TOKEN") ?? std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
+}
+
+fn openrouter(m: pi.model.Model) -> bool { m.provider == "openrouter" || m.base.contains("openrouter.ai") }
+
+/// The `anthropic-beta` header the caller set: `.Some(.None)` suppresses it.
+fn beta_override(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> Option<Option<str>> {
+    let found: Option<Option<str>> = .None
+    for (name, value) in m.headers { if std.text.lower(name) == "anthropic-beta" { found = .Some(.Some(value.clone())) } }
+    for (name, value) in q.headers { if std.text.lower(name) == "anthropic-beta" { found = .Some(.Some(value.clone())) } }
+    if o.without.contains("anthropic-beta") { found = .Some(.None) }
+    found
+}
+
+fn thinking_on(m: pi.model.Model, q: pi.provider.Ask) -> bool { m.has("r") && q.thinking != "off" && m.clamp(q.thinking) != "off" }
+
+fn thinking_off(m: pi.model.Model, q: pi.provider.Ask) -> bool { m.has("r") && q.thinking == "off" && !m.has("t") && m.mapped("off") != .Some("") }
+
+fn adaptive(m: pi.model.Model) -> bool { quirk(m, "forceAdaptiveThinking", m.has("a")) }
+
+fn managed_effort(m: pi.model.Model, q: pi.provider.Ask) -> bool { quirk(m, "supportsMidConvoEffort", false) && !thinking_off(m, q) }
+
+pub fn betas(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> Vec<str> {
+    let out: Vec<str> = []
+    if beta_override(m, q, o) is .Some(given) {
+        if given is .Some(text) {
+            for f in text.split(",") {
+                let name = f.trim()
+                if !name.is_empty() && !out.contains(name) { out.push(name) }
+            }
         }
+        return out
     }
-    if !q.system.is_empty() {
-        out.push_str(",\"system\":[{\"type\":\"text\"")
-        pi.message.put_field(mut out, "text", q.system)
-        out.push_str(CACHE)
-        out.push_str("}]")
+    if o.oauth { out.push("claude-code-20250219"); out.push("oauth-2025-04-20") }
+    if q.tools.len() > 0 && !quirk(m, "supportsEagerToolInputStreaming", true) { out.push("fine-grained-tool-streaming-2025-05-14") }
+    if thinking_on(m, q) && !adaptive(m) { out.push("interleaved-thinking-2025-05-14") }
+    if fallbacks(m).len() > 0 { out.push("server-side-fallback-2026-07-01") }
+    if quirk(m, "supportsMidConvoEffort", false) {
+        out.push("mid-conversation-output-config-2026-07-01")
+        out.push("thinking-binding-controls-2026-08-01")
     }
-    if q.tools.len() > 0 {
-        out.push_str(",\"tools\":")
-        out.push_str(pi.tool.declare(q.tools))
+    out
+}
+
+/// What the key says about the request.
+pub fn options(m: pi.model.Model, key: str) -> Options {
+    Options { oauth: key.contains("sk-ant-oat") && !key.starts_with("Bearer ") && m.provider != "github-copilot" }
+}
+
+/// Every header of the request but the URL's own, later entries winning.
+pub fn headers(m: pi.model.Model, q: pi.provider.Ask, o: Options, key: str) -> Vec<(str, Option<str>)> {
+    let out: Vec<(str, Option<str>)> = [("anthropic-version", .Some("2023-06-01")), ("anthropic-dangerous-direct-browser-access", .Some("true"))]
+    if key.starts_with("Bearer ") { out.push(("authorization", .Some(key.clone()))) }
+    else if !key.is_empty() {
+        if m.provider == "cloudflare-ai-gateway" { out.push(("cf-aig-authorization", .Some("Bearer $key"))) }
+        else if o.oauth || m.provider == "github-copilot" { out.push(("authorization", .Some("Bearer $key"))) }
+        else { out.push(("x-api-key", .Some(key.clone()))) }
     }
-    let last: u64 = 0
-    for i in 0..q.messages.len() { if !(q.messages[i] is .Assistant { .. }) { last = i } }
-    out.push_str(",\"messages\":[")
-    let first = true
-    let in_results = false
-    for i in 0..q.messages.len() {
-        let x = q.messages[i]
-        // Results of one tool batch must share a single user message.
-        if in_results && !(x is .Result { .. }) {
-            out.push_str("]}")
-            in_results = false
+    if o.oauth {
+        out.push(("user-agent", .Some("claude-cli/2.1.322")))
+        out.push(("x-app", .Some("cli")))
+    } else {
+        out.push(("user-agent", .Some("pi-blood/${pi.VERSION}")))
+    }
+    if !o.oauth { for (name, value) in pi.openai.affinity(m, q) { out.push((name.clone(), .Some(value.clone()))) } }
+    let wanted = betas(m, q, o)
+    if wanted.len() > 0 { out.push(("anthropic-beta", .Some(std.text.join(wanted, ",")))) }
+    for (name, raw) in m.headers { if std.text.lower(name) != "anthropic-beta" { out.push((name.clone(), .Some(raw.clone()))) } }
+    for (name, value) in q.headers { if std.text.lower(name) != "anthropic-beta" { out.push((name.clone(), .Some(value.clone()))) } }
+    for name in o.without { out.push((name.clone(), .None)) }
+    out
+}
+
+fn fallbacks(m: pi.model.Model) -> Vec<str> {
+    let out: Vec<str> = []
+    let c = pi.compat.of(m)
+    let .Some(list) = c.set.get_view("allowedFallbackModels") else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(pi.tool.text_at(x, "model")) } }
+    out
+}
+
+/// Closes an object after adding the cache marker.
+fn marked(block: str, cache: str) -> str {
+    if cache.is_empty() { return block.clone() }
+    "${block[0..block.len() - 1]},\"cache_control\":$cache}"
+}
+
+fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}" }
+
+fn image_block(i: pi.tool.Image) -> str {
+    "{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${pi.tool.quoted(i.mime)},\"data\":${pi.tool.quoted(i.data)}}}"
+}
+
+fn call_id(id: str) -> str {
+    let safe = pi.openai.safe_id(id)
+    safe[0..std.num.min<u64>(safe.len(), 64)].clone()
+}
+
+/// One message of the request. `plain` is string content, used when `blocks` is empty.
+struct Entry { role: str, blocks: Vec<str> = [], plain: str = "", effort: str = "" }
+
+fn render(e: Entry, cache: str) -> str {
+    let head = "{\"role\":\"${e.role}\",\"content\":"
+    let marker = e.role == "user" && !cache.is_empty()
+    if e.blocks.len() == 0 {
+        if !marker { return "$head${pi.tool.quoted(e.plain)}}" }
+        return "$head[${marked(text_block(e.plain), cache)}]}"
+    }
+    let blocks = e.blocks.clone()
+    if marker { let at = blocks.len() - 1; blocks[at] = marked(blocks[at], cache) }
+    "$head[${std.text.join(blocks, ",")}]}"
+}
+
+fn known_effort(level: str) -> bool { "low medium high xhigh max".split(" ").contains(level) }
+
+fn convert(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let results: Vec<str> = []
+    let pictures: Vec<str> = []
+    let renames: Vec<(str, str)> = []
+    let messages = pi.provider.repair(q.messages.clone())
+    for x in messages {
+        if !(x is .Result { .. }) && results.len() > 0 {
+            results.append_cloned(pictures)
+            out.push(Entry { role: "user", blocks: results.clone() })
+            results.clear()
+            pictures.clear()
         }
         match x {
             .User { text, images, .. } => {
-                if !first { out.push_byte(',') }
-                out.push_str("{\"role\":\"user\"")
-                if images.len() > 0 { put_images(mut out, text, images) } else {
-                    out.push_str(",\"content\":[{\"type\":\"text\"")
-                    pi.message.put_field(mut out, "text", text)
-                    if i == last { out.push_str(CACHE) }
-                    out.push_str("}]")
+                if images.len() == 0 {
+                    if !text.trim().is_empty() { out.push(Entry { role: "user", plain: text.clone() }) }
+                    continue
                 }
-                out.push_byte('}')
+                let blocks: Vec<str> = []
+                if !text.trim().is_empty() { blocks.push(text_block(text)) }
+                for i in images { blocks.push(image_block(i)) }
+                out.push(Entry { role: "user", blocks })
             }
             .Assistant { reply } => {
-                let any = false
-                let own = reply.api == "anthropic-messages" && reply.model == m.id
+                let own = reply.provider == m.provider && reply.api == m.api && reply.model == m.id
+                let blocks: Vec<str> = []
                 for b in reply.blocks {
-                    if !sendable(b, own && m.has("z")) || (b is .Thinking { .. } && !own) { continue }
-                    if any { out.push_byte(',') } else {
-                        if !first { out.push_byte(',') }
-                        out.push_str("{\"role\":\"assistant\",\"content\":[")
+                    match b {
+                        .Text { text } => { if !text.trim().is_empty() { blocks.push(text_block(text)) } }
+                        .Thinking { text, signature } => {
+                            if !own { continue }
+                            if signature.starts_with(pi.message.REDACTED) {
+                                blocks.push("{\"type\":\"redacted_thinking\",\"data\":${pi.tool.quoted(signature[pi.message.REDACTED.len()..])}}")
+                                continue
+                            }
+                            let signed = !signature.trim().is_empty()
+                            if text.trim().is_empty() && !signed { continue }
+                            if signed || quirk(m, "allowEmptySignature", m.has("z")) {
+                                blocks.push("{\"type\":\"thinking\",\"thinking\":${pi.tool.quoted(text)},\"signature\":${pi.tool.quoted(if signed { signature } else { "" })}}")
+                            } else { blocks.push(text_block(text)) }
+                        }
+                        .Call { id, name, args } => {
+                            let sent = if own { id.clone() } else { call_id(id) }
+                            if sent != id { renames.push((id.clone(), sent.clone())) }
+                            let called = if renamed(o) { claude_code_name(name) } else { name.clone() }
+                            blocks.push("{\"type\":\"tool_use\",\"id\":${pi.tool.quoted(sent)},\"name\":${pi.tool.quoted(called)},\"input\":${if args.is_empty() { "{}" } else { args }}}")
+                        }
                     }
-                    any = true
-                    put_block(mut out, b)
                 }
-                if !any { continue }
-                out.push_str("]}")
+                if blocks.len() == 0 { continue }
+                let effort = if reply.api == "anthropic-messages" && reply.provider == m.provider && known_effort(reply.level) { reply.level.clone() } else { "" }
+                out.push(Entry { role: "assistant", blocks, effort })
             }
-            .Result { call, text, images, failed, .. } => {
-                if in_results { out.push_byte(',') } else {
-                    if !first { out.push_byte(',') }
-                    out.push_str("{\"role\":\"user\",\"content\":[")
+            .Result { call, tool, text, images, failed, .. } => {
+                let id = call.clone()
+                for (old, new) in renames { if old == call { id = new.clone() } }
+                let content = if images.len() == 0 { pi.tool.quoted(text) } else if failed {
+                    pictures.push(text_block("Images from the error result of tool call $id ($tool):"))
+                    for i in images { pictures.push(image_block(i)) }
+                    let note = "(image attached after the tool results)"
+                    pi.tool.quoted(if text.is_empty() { note.clone() } else { "$text\n$note" })
+                } else {
+                    let parts: Vec<str> = [text_block(if text.is_empty() { "(see attached image)" } else { text })]
+                    for i in images { parts.push(image_block(i)) }
+                    "[${std.text.join(parts, ",")}]"
                 }
-                in_results = true
-                out.push_str("{\"type\":\"tool_result\"")
-                pi.message.put_field(mut out, "tool_use_id", call)
-                if images.len() > 0 { put_images(mut out, text, images) } else { pi.message.put_field(mut out, "content", text) }
-                if i == last { out.push_str(CACHE) }
-                out.push_str(if failed { ",\"is_error\":true}" } else { "}" })
+                results.push("{\"type\":\"tool_result\",\"tool_use_id\":${pi.tool.quoted(id)},\"content\":$content,\"is_error\":$failed}")
             }
         }
-        first = false
     }
-    if in_results { out.push_str("]}") }
-    out.push_str("]}")
+    if results.len() > 0 {
+        results.append_cloned(pictures)
+        out.push(Entry { role: "user", blocks: results })
+    }
+    out
+}
+
+/// The strict schema `d` is sent with, or `.None` for its own schema.
+fn strict_schema(m: pi.model.Model, d: pi.tool.Def, o: Options) -> Option<str> {
+    if d.sampling.is_empty() || !quirk(m, "supportsStrictTools", false) || (o.loose && d.sampling == "prefer") { return .None }
+    pi.strict.make(d.schema)
+}
+
+/// Why a tool that requires strict sampling cannot be sent, or "".
+pub fn refusal(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    for d in q.tools {
+        if d.sampling != "require" { continue }
+        let why = "Tool \"${d.name}\" requires JSON-schema constrained sampling, but "
+        if !quirk(m, "supportsStrictTools", false) { return "${why}strict tools are unsupported." }
+        if pi.strict.make(d.schema).is_none() { return "${why}its schema cannot be made strict." }
+    }
+    ""
+}
+
+fn input_schema(schema: str) -> str {
+    let v = std.json.Value.parse(schema) ?? std.json.Value.Null
+    let properties = if v.get_view("properties") is .Some(p) { p.encode() } else { "{}" }
+    let required = if v.get_view("required") is .Some(r) { r.encode() } else { "[]" }
+    let out = "{\"type\":\"object\",\"properties\":$properties,\"required\":$required"
+    for key in ["additionalProperties", "$$schema", "$$defs", "definitions"] {
+        if v.get_view(key) is .Some(x) { out.push(",\"$key\":${x.encode()}") }
+    }
+    out.push("}")
+    out
+}
+
+fn tool_list(m: pi.model.Model, q: pi.provider.Ask, o: Options, cache: str) -> Vec<str> {
+    let defs: Vec<pi.tool.Def> = []
+    for d in q.tools { if d.reach == pi.tool.Reach.Direct { defs.push(d.clone()) } }
+    let out: Vec<str> = []
+    let eager = quirk(m, "supportsEagerToolInputStreaming", true)
+    for i in 0..defs.len() {
+        let d = defs[i]
+        let name = if renamed(o) { claude_code_name(d.name) } else { d.name.clone() }
+        let one = "{\"name\":${pi.tool.quoted(name)},\"description\":${pi.tool.quoted(d.about)}"
+        if eager { one.push(",\"eager_input_streaming\":true") }
+        match strict_schema(m, d, o) {
+            .Some(s) => one.push(",\"strict\":true,\"input_schema\":$s}"),
+            .None => one.push(",\"input_schema\":${input_schema(d.schema)}}"),
+        }
+        let last = i == defs.len() - 1 && quirk(m, "supportsCacheControlOnTools", true)
+        out.push(if last { marked(one, cache) } else { one })
+    }
+    out
+}
+
+fn budget(q: pi.provider.Ask, level: str) -> u64 {
+    let step = if level == "xhigh" || level == "max" { "high" } else { level.clone() }
+    for (name, tokens) in q.budgets { if name == step { return tokens } }
+    if level == "minimal" { 1024 } else if level == "low" { 2048 } else if level == "medium" { 8192 } else { 16384 }
+}
+
+/// Anthropic's effort for a thinking level.
+fn effort(m: pi.model.Model, level: str) -> str {
+    if m.mapped(level) is .Some(v) { if !v.is_empty() { return v } }
+    let named = m.effort(level)
+    if named != level || m.extra.split(",").contains(level) { return named }
+    if level == "minimal" || level == "low" { "low" } else if level == "medium" { "medium" } else { "high" }
+}
+
+/// The effort a reply to this request is made with, "" when the model does not replay it.
+pub fn reply_effort(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    if !managed_effort(m, q) { return "" }
+    if thinking_on(m, q) { effort(m, m.clamp(q.thinking)) } else { "high" }
+}
+
+fn cache_marker(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    if q.cache == "none" { return "" }
+    let long = q.cache == "long" && quirk(m, "supportsLongCacheRetention", true)
+    if long { "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}" } else { "{\"type\":\"ephemeral\"}" }
+}
+
+pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str { body_with(m, q, Options {}) }
+
+/// The Messages API request. The system prompt, the last tool and the last user turn are cache breakpoints.
+pub fn body_with(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> str {
+    let cache = cache_marker(m, q)
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"stream\":true,\"max_tokens\":")
+    out.push_u64(q.max_tokens)
+    pi.message.put_field(mut out, "model", m.id)
+
+    let system: Vec<str> = []
+    if o.oauth { system.push(marked(text_block("You are Claude Code, Anthropic's official CLI for Claude."), cache)) }
+    if !q.system.is_empty() { system.push(marked(text_block(q.system), cache)) }
+    if system.len() > 0 { out.push_str(",\"system\":[${std.text.join(system, ",")}]") }
+
+    let on = thinking_on(m, q)
+    let managed = managed_effort(m, q)
+    if !q.temperature.is_empty() && !on && !quirk(m, "supportsMidConvoEffort", false) && quirk(m, "supportsTemperature", true) {
+        out.push_str(",\"temperature\":${q.temperature}")
+    }
+    let tools = tool_list(m, q, o, cache)
+    if tools.len() > 0 { out.push_str(",\"tools\":[${std.text.join(tools, ",")}]") }
+
+    if thinking_off(m, q) { out.push_str(",\"thinking\":{\"type\":\"disabled\"}") }
+    else if managed {
+        out.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}},\"output_config\":{\"effort\":\"low\"}")
+    } else if on {
+        let level = m.clamp(q.thinking)
+        if adaptive(m) {
+            out.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"${effort(m, level)}\"}")
+        } else {
+            let most = if q.max_tokens > 1024 { q.max_tokens - 1024 } else { 0 }
+            let want = budget(q, level)
+            let tokens = if q.max_tokens <= want { std.num.min<u64>(want, most) } else { want }
+            out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":${std.num.max<u64>(tokens, 1024)},\"display\":\"summarized\"}")
+        }
+    }
+    if !q.tool_choice.is_empty() {
+        out.push_str(",\"tool_choice\":")
+        out.push_str(if q.tool_choice.starts_with("{") { q.tool_choice.clone() } else { "{\"type\":${q.tool_choice}}" })
+    }
+    let spare = fallbacks(m)
+    if spare.len() > 0 {
+        let list: Vec<str> = []
+        for f in spare { list.push("{\"model\":${pi.tool.quoted(f)}}") }
+        out.push_str(",\"fallbacks\":[${std.text.join(list, ",")}]")
+    }
+
+    let entries = convert(m, q, o)
+    let sent: Vec<str> = []
+    for i in 0..entries.len() {
+        let e = entries[i]
+        if managed && !e.effort.is_empty() { sent.push(effort_marker(e.effort)) }
+        sent.push(render(e, if i == entries.len() - 1 { cache.clone() } else { "" }))
+    }
+    if managed { sent.push(effort_marker(reply_effort(m, q))) }
+    out.push_str(",\"messages\":[${std.text.join(sent, ",")}]}")
     out.to_str() ?? ""
 }
+
+fn effort_marker(level: str) -> str { "{\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"$level\"}}" }
 
 fn take_usage(mut u: pi.message.Usage, v: std.json.Value) {
     u.input = pi.tool.count_at(v, "input_tokens", u.input)
     u.output = pi.tool.count_at(v, "output_tokens", u.output)
     u.cache_read = pi.tool.count_at(v, "cache_read_input_tokens", u.cache_read)
     u.cache_write = pi.tool.count_at(v, "cache_creation_input_tokens", u.cache_write)
+    if v.get_view("cache_creation") is .Some(c) { u.cache_write_1h = pi.tool.count_at(c, "ephemeral_1h_input_tokens", u.cache_write_1h) }
 }
 
-/// Folds one SSE payload into `f`. Deltas of block types this port does not know are skipped.
+const EVENTS: str = "message message_start message_delta message_stop content_block_start content_block_delta content_block_stop";
+
+/// Folds one server-sent event. Events Anthropic does not define are dropped unread.
+pub fn feed(mut f: pi.stream.Fold, event: str, data: str) fails { std.json.Bad } {
+    if f.r.stop == pi.message.Stop.Error { return }
+    if event == "error" { fold(mut f, data)?; return }
+    if EVENTS.split(" ").contains(event) { fold(mut f, data)? }
+}
+
+/// Call when the stream has ended.
+pub fn finish(mut f: pi.stream.Fold) {
+    if f.began && !f.ended && f.r.stop != pi.message.Stop.Error { f.refuse("Anthropic stream ended before message_stop") }
+}
+
+fn repair_args(mut f: pi.stream.Fold, slot: u64) {
+    let at = f.at(slot) ?? return
+    if f.r.blocks[at].clone() is .Call { id, name, args } {
+        if args.is_empty() || (try std.json.Value.parse(args)) is .Ok(_) { return }
+        let fixed = pi.json_repair.repair(args)
+        f.r.blocks[at] = pi.message.Block.Call { id: id.clone(), name: name.clone(), args: fixed }
+    }
+}
+
+fn stopped(mut f: pi.stream.Fold, why: str, delta: std.json.Value) {
+    f.r.raw_stop = why.clone()
+    if why == "tool_use" { f.r.stop = pi.message.Stop.ToolUse }
+    else if why == "max_tokens" { f.r.stop = pi.message.Stop.Length }
+    else if why == "end_turn" || why == "pause_turn" || why == "stop_sequence" { f.r.stop = pi.message.Stop.Stop }
+    else if why == "refusal" {
+        let said = if delta.get_view("stop_details") is .Some(d) { pi.tool.text_at(d, "explanation") } else { "" }
+        f.refuse(if said.is_empty() { "The model refused to complete the request" } else { said })
+    } else if why == "sensitive" { f.refuse("Provider stopped with: sensitive") }
+    else if why == "schema_enforcement_failed" { f.refuse("Claude's output did not match a strict schema ($why); the request can be sent again") }
+    else { f.refuse("Unhandled stop reason: $why") }
+}
+
+fn take_transformations(mut f: pi.stream.Fold, v: std.json.Value) {
+    let .Some(list) = v.get_view("input_transformations") else { return }
+    if list.is_array() { f.transformations = list.encode() }
+}
+
+/// Folds one payload into `f`. Deltas of block types this port does not know are skipped.
 pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
-    let v = std.json.Value.parse(data)?
+    let v = pi.json_repair.parse(data)?
     let kind = pi.tool.text_at(v, "type")
     if kind == "message_start" {
-        if v.get_view("message") is .Some(m) {
-            f.r.response_id = pi.tool.text_at(m, "id")
-            if m.get_view("usage") is .Some(u) { take_usage(mut f.r.usage, u) }
+        f.began = true
+        let .Some(m) = v.get_view("message") else { return }
+        f.r.response_id = pi.tool.text_at(m, "id")
+        let served = pi.tool.text_at(m, "model")
+        if !served.is_empty() && served != f.r.model { f.r.response_model = served }
+        take_transformations(mut f, m)
+        if m.get_view("usage") is .Some(u) { take_usage(mut f.r.usage, u) }
+        return
+    }
+    if kind == "message_stop" {
+        f.ended = true
+        if !f.transformations.is_empty() && f.transformations != "[]" {
+            f.r.diagnostics.push("{\"type\":\"anthropic_input_transformations\",\"details\":{\"transformations\":${f.transformations}}}")
         }
         return
     }
@@ -162,9 +443,23 @@ pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
     if kind == "content_block_start" {
         let .Some(b) = v.get_view("content_block") else { return }
         let what = pi.tool.text_at(b, "type")
-        if what == "text" { f.begin(pi.stream.Kind.Text); f.grow(pi.stream.Kind.Text, pi.tool.text_at(b, "text")) }
-        else if what == "thinking" { f.begin(pi.stream.Kind.Thinking) }
-        else if what == "tool_use" { f.call(slot, pi.tool.text_at(b, "id"), pi.tool.text_at(b, "name")) }
+        if what == "fallback" {
+            if f.r.blocks.len() > 0 { f.refuse("Anthropic performed an unsupported mid-output model fallback") }
+        } else if what == "text" {
+            f.begin(pi.stream.Kind.Text)
+            f.grow(pi.stream.Kind.Text, pi.tool.text_at(b, "text"))
+        } else if what == "thinking" {
+            f.begin(pi.stream.Kind.Thinking)
+            f.grow(pi.stream.Kind.Thinking, pi.tool.text_at(b, "thinking"))
+            f.sign(pi.tool.text_at(b, "signature"))
+        } else if what == "redacted_thinking" {
+            f.begin(pi.stream.Kind.Thinking)
+            f.grow(pi.stream.Kind.Thinking, "[Reasoning redacted]")
+            f.sign("${pi.message.REDACTED}${pi.tool.text_at(b, "data")}")
+        } else if what == "tool_use" {
+            let name = pi.tool.text_at(b, "name")
+            f.call(slot, pi.tool.text_at(b, "id"), own_name(name, f.names))
+        }
         return
     }
     if kind == "content_block_delta" {
@@ -177,17 +472,21 @@ pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
         return
     }
     if kind == "content_block_stop" {
-        if f.at(slot).is_some() { f.called(slot) } else { f.shut() }
+        if f.at(slot).is_some() { repair_args(mut f, slot); f.called(slot) } else { f.shut() }
         return
     }
     if kind == "message_delta" {
-        if v.get_view("usage") is .Some(u) { take_usage(mut f.r.usage, u) }
+        take_transformations(mut f, v)
+        if v.get_view("usage") is .Some(u) {
+            take_usage(mut f.r.usage, u)
+            if u.get_view("cost") is .Some(c) {
+                let dollars = c.as_f64() ?? 0.0
+                if dollars > 0.0 { f.r.usage.billed = .Some((dollars * 1000000000.0 + 0.5).to_u64()) }
+            }
+        }
         if v.get_view("delta") is .Some(d) {
             let why = pi.tool.text_at(d, "stop_reason")
-            if why == "tool_use" { f.r.stop = pi.message.Stop.ToolUse }
-            else if why == "max_tokens" { f.r.stop = pi.message.Stop.Length }
-            else if why == "refusal" { f.refuse("The model refused to answer.") }
-            else if !why.is_empty() { f.r.stop = pi.message.Stop.Stop }
+            if !why.is_empty() { stopped(mut f, why, d) }
         }
         return
     }
@@ -196,4 +495,28 @@ pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
         if v.get_view("error") is .Some(e) { text = "${pi.tool.text_at(e, "type")}: ${pi.tool.text_at(e, "message")}" }
         f.refuse(text)
     }
+}
+
+/// The reply's cost, at the rates of the fallback model when one answered.
+pub fn price(m: pi.model.Model, mut r: pi.message.Reply) {
+    let billed = m.clone()
+    let c = pi.compat.of(m)
+    if c.set.get_view("allowedFallbackModels") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { break }
+            if pi.tool.text_at(x, "model") != r.response_model || pi.tool.text_at(x, "provider") != m.provider { continue }
+            let .Some(c) = x.get_view("cost") else { continue }
+            billed.input = rate(c, "input")
+            billed.output = rate(c, "output")
+            billed.cache_read = rate(c, "cacheRead")
+            billed.cache_write = rate(c, "cacheWrite")
+        }
+    }
+    if !openrouter(m) { r.usage.billed = .None }
+    billed.price(mut r.usage)
+}
+
+fn rate(c: std.json.Value, key: str) -> u64 {
+    let .Some(x) = c.get_view(key) else { return 0 }
+    ((x.as_f64() ?? 0.0) * 1000.0 + 0.5).to_u64()
 }
