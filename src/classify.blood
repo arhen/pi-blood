@@ -98,30 +98,82 @@ fn with_configured(dir: str, kind: str, provider: str, mut list: Vec<pi.model.Mo
             if !base.is_empty() { list[i].base = base.clone() }
             list[i].key = key.clone()
             list[i].headers = headers.clone()
+            if kind == "classifier" { list[i].compat = system_fields(list[i].compat, field(p, "compat")) }
         }
         for x in items(field(p, "models")) {
             let id = pi.tool.text_at(x, "id")
             if pi.tool.text_at(x, "type") != kind || id.is_empty() { continue }
             let at = list.find_index({ m => m.provider == name && m.id == id })
-            let m = if at is .Some(k) { list[k].clone() } else { pi.model.Model { provider: name.clone(), id: id.clone(), name: id.clone(), api: "", base: base.clone(), context: 0, max_output: 0, key: key.clone(), headers: headers.clone() } }
-            if !pi.tool.text_at(x, "name").is_empty() { m.name = pi.tool.text_at(x, "name") }
+            let m = if at is .Some(k) { list[k].clone() } else {
+                pi.model.Model { provider: name.clone(), id: id.clone(), name: id.clone(), api: "", base: base.clone(), context: 0, max_output: 0, key: key.clone(), headers: headers.clone(), compat: if kind == "classifier" { system_fields("", field(p, "compat")) } else { "" } }
+            }
             if !pi.tool.text_at(x, "api").is_empty() { m.api = pi.tool.text_at(x, "api") }
             if !pi.tool.text_at(x, "baseUrl").is_empty() { m.base = pi.tool.text_at(x, "baseUrl") }
-            if x.get_view("input") is .Some(_) { m.flags = if pi.tool.strings_at(x, "input").contains("image") { "i" } else { "" } }
-            m.context = pi.tool.count_at(x, "contextWindow", m.context)
-            if x.get_view("cost") is .Some(_) {
-                let cost = field(x, "cost")
-                m.input = nano(cost, "input") / 1000000
-                m.output = nano(cost, "output") / 1000000
-                m.cache_read = nano(cost, "cacheRead") / 1000000
-                m.cache_write = nano(cost, "cacheWrite") / 1000000
-            }
-            for compat in [field(p, "compat"), field(x, "compat")] { if is_object(compat) { m.compat = compat.encode() } }
-            let apis: str = if kind == "image" { IMAGE_APIS } else { CLASSIFIER_APIS }
-            if !apis.split(" ").contains(m.api) || m.base.is_empty() { continue }
+            set_fields(mut m, kind, x)
+            if m.api.is_empty() || m.base.is_empty() || chat(m) { continue }
             match at { .Some(k) => list[k] = move m, .None => list.push(move m) }
         }
+        for (id, x) in members(field(p, "${kind}ModelOverrides")) {
+            for i in 0..list.len() {
+                if list[i].provider != name || list[i].id != id { continue }
+                let m = list[i].clone()
+                set_fields(mut m, kind, x)
+                list[i] = move m
+            }
+        }
     }
+}
+
+/// The fields a `models` entry and a `modelOverrides` entry of a media model share; what `x` does not say stays.
+fn set_fields(mut m: pi.model.Model, kind: str, x: std.json.Value) {
+    if !pi.tool.text_at(x, "name").is_empty() { m.name = pi.tool.text_at(x, "name") }
+    if x.get_view("input") is .Some(_) { m.flags = if pi.tool.strings_at(x, "input").contains("image") { "i" } else { "" } }
+    m.context = pi.tool.count_at(x, "contextWindow", m.context)
+    if x.get_view("inputLimits") is .Some(_) { m.limits = pi.tool.raw_at(x, "inputLimits") }
+    if x.get_view("cost") is .Some(_) {
+        let cost = field(x, "cost")
+        m.input = nano(cost, "input") / 1000000
+        m.output = nano(cost, "output") / 1000000
+        m.cache_read = nano(cost, "cacheRead") / 1000000
+        m.cache_write = nano(cost, "cacheWrite") / 1000000
+    }
+    for (header, value) in members(field(x, "headers")) {
+        m.headers.retain({ h => std.text.lower(h.0) != std.text.lower(header) })
+        m.headers.push((header.clone(), value.as_str() ?? ""))
+    }
+    if kind == "classifier" { m.compat = system_fields(m.compat, field(x, "compat")) }
+    else if is_object(field(x, "compat")) { m.compat = field(x, "compat").encode() }
+}
+
+/// `compat` with the two fields of `over` that System One reads; the rest is for chat APIs.
+fn system_fields(compat: str, over: std.json.Value) -> str {
+    let out: Vec<str> = []
+    let given: Vec<str> = []
+    for key in ["imageInput", "sendImageOptInHeader"] {
+        if over.get_view(key) is .Some(x) { out.push("${pi.tool.quoted(key)}:${x.encode()}"); given.push(key.clone()) }
+    }
+    if given.len() == 0 { return compat.clone() }
+    for (key, value) in members(std.json.Value.parse(compat) ?? std.json.Value.Null) { if !given.contains(key) { out.push("${pi.tool.quoted(key)}:${value.encode()}") } }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// What is wrong with a `models` entry of `provider` as its type and api stand, or "". `api` is what it
+/// would be called with: its own, else for a chat model the provider's.
+pub fn entry_problem(provider: str, x: std.json.Value, api: str) -> str {
+    let id = pi.tool.text_at(x, "id")
+    let written = pi.tool.text_at(x, "type")
+    let kind = if written.is_empty() { "chat" } else { written }
+    let own = pi.tool.text_at(x, "api")
+    let used = if kind != "chat" { own.clone() } else { api.clone() }
+    if kind != "chat" && used.is_empty() && !models(kind, provider).any({ m => m.id == id }) {
+        return "Provider $provider, model $id: no \"api\" specified. Set it on the $kind model."
+    }
+    for (other, apis) in [("classifier", CLASSIFIER_APIS), ("image", IMAGE_APIS), ("chat", CHAT_APIS)] {
+        if other == kind || !apis.split(" ").contains(used) { continue }
+        let fix = if other == "chat" { "Remove \"type\" or set it to \"chat\"." } else { "Set \"type\": \"$other\"." }
+        return "Provider $provider, model $id: \"$used\" is ${if other == "image" { "an image" } else { "a $other" }} API. $fix"
+    }
+    ""
 }
 
 /// `models`, with the list of the Radius account in place of the built-in Radius entries once it is known.
@@ -130,6 +182,9 @@ pub fn listed(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Mo
     if r.listed_radius && (provider.is_empty() || provider == "radius") {
         out.retain({ m => m.provider != "radius" })
         for m in pi.radius.media(r.dir, kind) { out.push(m.clone()) }
+    }
+    if kind == "classifier" && (provider.is_empty() || provider == pi.llama.ID) {
+        if pi.llama.configured(r.dir) is .Some(server) { for m in pi.llama.classifiers(pi.llama.cached(r.dir, server.url)) { out.push(m.clone()) } }
     }
     with_configured(r.dir, kind, provider, mut out)
     out
@@ -179,6 +234,11 @@ pub fn prepare(r: pi.model.Registry, m: pi.model.Model, images: bool, context: s
     if !images && items(field(context, "images")).len() > 0 && !m.has("i") {
         out.stop = pi.message.Stop.Error
         out.error = "Model ${m.provider}/${m.id} does not accept image input"
+        return .Err(out)
+    }
+    if !images && !chat(m) && !CLASSIFIER_APIS.split(" ").contains(m.api) {
+        out.stop = pi.message.Stop.Error
+        out.error = "Provider ${m.provider} has no classifier implementation for \"${m.api}\""
         return .Err(out)
     }
     let full = authorized(r, m, o)

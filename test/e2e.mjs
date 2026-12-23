@@ -62,6 +62,8 @@ const shapes = {
 const model = createServer((req, res) => {
 	let body = "";
 	req.on("data", (d) => (body += d)).on("end", async () => {
+		// A session asks for newer model lists beside its first request.
+		if (req.method === "GET") return res.writeHead(404).end();
 		const sent = JSON.parse(body);
 		// Effort markers of models with mid-conversation effort are not part of the conversation.
 		const all = sent.messages;

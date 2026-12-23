@@ -458,7 +458,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         }
     }
     if u.sel is .Some(s) {
-        let (lines, row, col) = s.render(u.style.theme, u.cols, u.rows)
+        let (lines, row, col) = s.render(u.style.theme, u.cols, u.rows, u.keys)
         let at = out.len() + row
         for l in lines { out.push(l.clone()) }
         return (out, at, col, true)
@@ -999,7 +999,7 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     f.name = a.name.clone()
     f.totals = pi.footer.totals(a.session)
     f.used = if f.totals.unmeasured { .None } else { .Some(pi.compact.size(a.messages)) }
-    f.window = a.model.context
+    f.window = a.limits_model().context
     f.auto = a.auto_compact
     f.model = a.model.id.clone()
     f.provider = a.model.provider.clone()
@@ -1008,6 +1008,7 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     let oauth = false
     for (id, kind) in pi.login.list(a.models.dir) { if id == a.model.provider && kind == "oauth" { oauth = true } }
     f.billing = pi.footer.billing(a.model.provider, oauth)
+    if !a.credit_label().is_empty() { f.billing = a.credit_label() }
     u.facts = f
     u.levels = levels(a.model)
     u.offers.clear()
@@ -1105,6 +1106,66 @@ fn Ui.hidden_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> n
     if what is .Submit { text } { .Some(text.clone()) } else { .None }
 }
 
+/// A line the user types, or `.None` when backed out of.
+fn Ui.typed_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> needs { pi.Crew } {
+    let (what, _) = u.ask(mut p, pi.selector.Selector { title: title.clone(), rows: [], secret: true, shown: true })
+    if what is .Submit { text } { .Some(text) } else { .None }
+}
+
+/// `/llama`: the server's models, to load, unload or download. Returns the command that does it, or "".
+fn Ui.llama_menu(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) -> str needs { pi.World, std.tasks.Tasks } {
+    let server = pi.llama.configured(a.models.dir) ?? { u.note("Configure llama.cpp with /login llama.cpp", "warning"); return "" }
+    let entries: Vec<pi.llama.Entry> = []
+    loop {
+        match pi.llama.list(server) {
+            .Ok(found) => { entries = found.clone(); break }
+            .Err(why) => if u.choose(mut p, "llama.cpp unavailable: $why", plain_rows(["Retry", "Close"])) != .Some(0) { return "" }
+        }
+    }
+    let order = pi.llama.ordered(entries)
+    let rows: Vec<pi.selector.Row> = []
+    for i in order { rows.push(pi.selector.Row { label: pi.ansi.clean(entries[i].id), detail: pi.llama.description(entries, entries[i]) }) }
+    rows.push(pi.selector.Row { label: "Download model…", detail: "Hugging Face owner/repository[:quant]" })
+    let k = u.choose(mut p, "llama.cpp models · ${server.url}", move rows) ?? return ""
+    if k >= order.len() { return u.llama_download(mut p) }
+    let m = entries[order[k]].clone()
+    if pi.llama.loaded(m) { return if u.choose(mut p, "Unload model? ${m.id}", plain_rows(["Yes", "No"])) == .Some(0) { "/llama unload ${m.id}" } else { "" } }
+    if m.status != "unloaded" { u.note("${pi.ansi.clean(m.id)} is ${m.status}", "warning"); return "" }
+    let others = entries.count({ x => x.id != m.id && pi.llama.loaded(x) })
+    if others == 0 { return "/llama load ${m.id}" }
+    let choice = u.choose(mut p, "$others model${if others == 1 { " is" } else { "s are" }} loaded", plain_rows(["Unload all and load", "Keep loaded and load", "Cancel"])) ?? return ""
+    match choice { 0 => "/llama load ${m.id} --unload-others", 1 => "/llama load ${m.id}", _ => "" }
+}
+
+fn Ui.llama_download(mut u: Ui, mut p: std.sys.Poller) -> str needs { pi.World, std.tasks.Tasks } {
+    let query = u.typed_line(mut p, "Model name or owner/repository[:quant]") ?? return ""
+    let (repository, quantization) = pi.llama.model_ref(query.trim())
+    if !repository.contains("/") || repository.contains(" ") {
+        let found = match pi.llama.search(query.trim()) { .Ok(x) => x.clone(), .Err(why) => { u.note(why, "error"); return "" } }
+        let rows: Vec<pi.selector.Row> = []
+        for (id, downloads) in found { rows.push(pi.selector.Row { label: pi.ansi.clean(id), detail: "$downloads downloads" }) }
+        let k = u.choose(mut p, "Download model", move rows) ?? return ""
+        repository = found[k].0.clone()
+    }
+    let details = match pi.llama.details(repository) { .Ok(x) => x.clone(), .Err(why) => { u.note(why, "error"); return "" } }
+    if !details.gated.is_empty() {
+        let approval = if details.gated == "manual" { "Manual approval is required" } else { "Accept the access terms" }
+        if u.choose(mut p, "$approval at https://huggingface.co/${details.id} and give the llama.cpp server HF_TOKEN", plain_rows(["Continue", "Back"])) != .Some(0) { return "" }
+    }
+    if quantization.is_empty() && !details.quantizations.is_empty() {
+        let rows: Vec<pi.selector.Row> = []
+        for (name, bytes) in details.quantizations {
+            let about: Vec<str> = []
+            if bytes > 0 { about.push(pi.llama.size(bytes)) }
+            if name == "Q4_K_M" { about.push("recommended") }
+            rows.push(pi.selector.Row { label: name.clone(), detail: std.text.join(about, " · ") })
+        }
+        let k = u.choose(mut p, "Select quantization of ${details.id}", move rows) ?? return ""
+        quantization = details.quantizations[k].0.clone()
+    }
+    "/llama download ${details.id}${if quantization.is_empty() { "" } else { ":$quantization" }}"
+}
+
 /// The choosers of `/login` without a method. Returns the command that signs in, or "" when done here.
 fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given: str) -> str needs { pi.World, std.tasks.Tasks } {
     let id = given.clone()
@@ -1118,12 +1179,12 @@ fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given:
         if n < 4 { id = first[n].clone() } else {
             let names = pi.login.others(a.models)
             let rows: Vec<pi.selector.Row> = []
-            for name in names { rows.push(pi.login.row(a.models, name, "api_key", pi.login.label(name))) }
+            for name in names { rows.push(pi.login.row(a.models, name, "api_key", pi.login.label_in(a.models, name))) }
             let k = u.choose(mut p, "Provider", move rows) ?? return ""
             id = names[k].clone()
         }
     }
-    let ways = pi.login.choices(id)
+    let ways = pi.login.choices_in(a.models.dir, id)
     let method = "api_key"
     if ways.len() > 1 {
         let rows: Vec<pi.selector.Row> = []
@@ -1137,6 +1198,16 @@ fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given:
         method = ways[k].1.clone()
     }
     if method != "api_key" { return "/login $id $method" }
+    if id == pi.llama.ID {
+        let url = u.typed_line(mut p, "llama.cpp server URL (empty for ${pi.llama.DEFAULT_URL})") ?? return ""
+        let key = u.hidden_line(mut p, "API key (optional)") ?? return ""
+        let problem = pi.llama.login(a.models.dir, url, key)
+        if !problem.is_empty() { u.note(problem, "error"); return "" }
+        pi.commands.refresh(mut a)
+        u.account(a)
+        u.note("Saved the llama.cpp server", "muted")
+        return ""
+    }
     let key = u.hidden_line(mut p, "API key for $id") ?? return ""
     if key.is_empty() { return "" }
     let problem = pi.login.save_key(a.models.dir, id, key)
@@ -1384,28 +1455,37 @@ fn Ui.resume_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, start
 }
 
 fn Ui.model_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, filter: str) needs { pi.World, std.tasks.Tasks } {
-    let own: Vec<pi.model.Model> = []
-    let rows: Vec<pi.selector.Row> = []
-    for m in pi.commands.model_choices(mut a) {
-        own.push(m.clone())
-        rows.push(pi.selector.Row { label: "${m.provider}/${m.id}", detail: pi.model_search.distinct_name(m.id, m.name), search: pi.model_search.selector_text(m.provider, m.id, m.name), current: m.provider == a.model.provider && m.id == a.model.id })
-    }
-    let s = pi.selector.Selector.new("Model", move rows)
-    s.savable = true
-    s.filter = filter.clone()
-    if !filter.is_empty() { s.at = 0 }
-    let (what, _) = u.ask(mut p, move s)
-    let at: u64 = 0
-    let keep = false
-    match what {
-        .Chosen { at: i } => at = i,
-        .Saved { at: i } => { at = i; keep = true }
-        _ => return,
-    }
-    u.use_model(mut a, own[at])
+    let own = pi.commands.model_choices(mut a)
+    let scope = if a.scope.len() > 0 { pi.commands.cycle_choices(a) } else { [] }
+    let set = current_settings(a)
+    let chooser = pi.selector.Selector.new("Model", [])
+    chooser.picker = .Some(pi.model_picker.models(own, scope, "${a.model.provider}/${a.model.id}", "${set.provider}/${set.model}", filter))
+    let (what, back) = u.ask(mut p, move chooser)
+    let keep = what is .Saved { .. }
+    if !keep && !(what is .Chosen { .. }) { return }
+    let picker = (back.picker.clone()) ?? return
+    let id = picker.selected() ?? return
+    let m = picker.model(id) ?? return
+    u.use_model(mut a, m)
     if keep {
-        u.save(a, ["defaultProvider"], pi.tool.quoted(own[at].provider))
-        u.save(a, ["defaultModel"], pi.tool.quoted(own[at].id))
+        let wrong = pi.model_picker.save_default(mut a, m)
+        if !wrong.is_empty() { u.note(wrong, "error") }
+    }
+}
+
+/// `/scoped-models`: which models Ctrl+P goes through, for this session or, saved, for good.
+fn Ui.scoped_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    let picker = pi.model_picker.of_scope(a, pi.commands.model_choices(mut a))
+    loop {
+        let chooser = pi.selector.Selector.new("Model Configuration", [])
+        chooser.picker = .Some(picker.clone())
+        let (what, back) = u.ask(mut p, move chooser)
+        if back.picker is .Some(now) { picker = now.clone() }
+        let save = what is .Saved { .. }
+        let wrong = picker.apply(mut a, save)
+        if !wrong.is_empty() { u.note(wrong, "error") }
+        if !save { break }
+        u.note("Model selection saved to settings", "muted")
     }
 }
 
@@ -1479,6 +1559,7 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     }
     if line == "/thinking" { u.thinking_menu(mut a, mut p); return true }
     if line == "/model" { u.model_menu(mut a, mut p, ""); return true }
+    if line == "/scoped-models" { u.scoped_menu(mut a, mut p); return true }
     if line.starts_with("/model ") && pi.commands.find_model(a, line[7..].trim()) is .None { u.model_menu(mut a, mut p, line[7..].trim()); return true }
     if line == "/settings" { u.settings_menu(mut a, mut p); return true }
     if line == "/trust" { u.ask_trust(mut a, mut p); return true }
@@ -1741,6 +1822,9 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         if line == "/quit" || line == "/exit" { break }
         if line == "/login" || (line.starts_with("/login ") && !line[7..].trim().contains(" ")) {
             line = u.login_menu(mut a, mut p, if line.len() > 7 { line[7..].trim() } else { "" })
+        }
+        if line == "/llama" {
+            line = u.llama_menu(a, mut p)
         }
         if line == "/logout" {
             let names: Vec<str> = []

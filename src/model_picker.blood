@@ -1,0 +1,303 @@
+namespace pi.model_picker
+
+// The `/model` and `/scoped-models` choosers, after upstream's `model-selector.ts` and `scoped-models-selector.ts`.
+
+const ROWS: u64 = 10;
+/// Half a word-boundary match per rank step: a lower rank wins among near equals, a better match still wins.
+const RANK_PENALTY: f64 = 5.0;
+
+pub struct Picker {
+    /// `/scoped-models`, which turns models on and off and orders them, instead of choosing one.
+    scoping: bool = false,
+    /// The models that can be used.
+    all: Vec<pi.model.Model>,
+    /// The session's scope, in its order.
+    scope: Vec<pi.model.Model> = [],
+    /// `/model` shows the scope; Tab changes it.
+    scoped_tab: bool = false,
+    /// `provider/id` of the model in use and of the saved default.
+    current: str = "",
+    default: str = "",
+    /// The ids turned on, in order, and `.None` for every model.
+    enabled: Option<Vec<str>> = Option.None,
+    filter: str = "",
+    at: u64 = 0,
+    dirty: bool = false,
+    changed: bool = false,
+}
+
+@derive(Eq, Show)
+pub enum Done { No, Chosen, Saved, Cancel }
+
+fn id_of(m: pi.model.Model) -> str { "${m.provider}/${m.id}" }
+
+/// `/model`: the current model first, then the default, then by provider.
+pub fn models(all: Vec<pi.model.Model>, scope: Vec<pi.model.Model>, current: str, default: str, search: str) -> Picker {
+    let keyed: Vec<(str, u64)> = []
+    for i in 0..all.len() {
+        let id = id_of(all[i])
+        let first = if id == current { "0" } else if id == default { "1" } else { "2" }
+        keyed.push(("$first\t${all[i].provider}\t${1000000 + i}", i))
+    }
+    keyed.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) })
+    let sorted: Vec<pi.model.Model> = []
+    for (_, i) in keyed { sorted.push(all[i].clone()) }
+    let p = Picker { all: sorted, scope: scope.clone(), scoped_tab: scope.len() > 0, current: current.clone(), default: default.clone(), filter: search.clone() }
+    if search.is_empty() { p.home() }
+    p
+}
+
+pub fn scoped(all: Vec<pi.model.Model>, enabled: Option<Vec<str>>) -> Picker {
+    Picker { scoping: true, all: all.clone(), enabled: enabled.clone() }
+}
+
+/// The models of the tab shown.
+fn Picker.listed(p: Picker) -> Vec<pi.model.Model> { if p.scoped_tab { p.scope.clone() } else { p.all.clone() } }
+
+fn Picker.home(mut p: Picker) {
+    let list = p.listed()
+    p.at = 0
+    for i in 0..list.len() { if id_of(list[i]) == p.current { p.at = i } }
+}
+
+pub fn Picker.on(p: Picker, id: str) -> bool {
+    if p.enabled is .Some(ids) { ids.contains(id) } else { true }
+}
+
+/// The ids of the rows: what is on first in `/scoped-models`, then the search's order.
+pub fn Picker.ids(p: Picker) -> Vec<str> {
+    let ids: Vec<str> = []
+    if p.scoping {
+        if p.enabled is .Some(on) { ids.append_cloned(on) }
+        for m in p.all { if !ids.contains(id_of(m)) { ids.push(id_of(m)) } }
+    } else { for m in p.listed() { ids.push(id_of(m)) } }
+    if p.filter.trim().is_empty() { return ids }
+    let texts: Vec<str> = []
+    let penalties: Vec<f64> = []
+    for id in ids {
+        let .Some(m) = p.model(id) else { texts.push(id.clone()); penalties.push(0.0); continue }
+        let base = if p.scoping { pi.model_search.search_text(m.provider, m.id, m.name) } else { pi.model_search.selector_text(m.provider, m.id, m.name) }
+        texts.push("$base${if m.label.is_empty() { "" } else { " ${m.label}" }}${if !p.scoping && id == p.default { " default" } else { "" }}")
+        penalties.push(m.rank.to_f64() * RANK_PENALTY)
+    }
+    let out: Vec<str> = []
+    for i in pi.fuzzy.filter(texts, p.filter, penalties) { out.push(ids[i].clone()) }
+    // "def" finds the default model first.
+    let typed = std.text.lower(p.filter.trim())
+    if !p.scoping && "default".starts_with(typed) && ids.contains(p.default) { out.retain({ x => x != p.default }); let _ = try out.insert(0, p.default.clone()) }
+    out
+}
+
+pub fn Picker.model(p: Picker, id: str) -> Option<pi.model.Model> {
+    for m in p.scope { if p.scoped_tab && id_of(m) == id { return .Some(m.clone()) } }
+    for m in p.all { if id_of(m) == id { return .Some(m.clone()) } }
+    .None
+}
+
+pub fn Picker.selected(p: Picker) -> Option<str> {
+    let ids = p.ids()
+    if p.at >= ids.len() { return .None }
+    .Some(ids[p.at].clone())
+}
+
+/// `.None` (every model) once the list names every model there is.
+fn whole(p: Picker, move ids: Vec<str>) -> Option<Vec<str>> {
+    let every = ids.len() == p.all.len() && p.all.all({ m => ids.contains(id_of(m)) })
+    if every { .None } else { .Some(ids) }
+}
+
+/// Turns `targets` on or off.
+fn Picker.turn(mut p: Picker, targets: Vec<str>, on: bool) {
+    p.dirty = true
+    p.changed = true
+    let ids: Vec<str> = []
+    if p.enabled is .Some(now) { ids.append_cloned(now) }
+    else if on { return } else { for m in p.all { ids.push(id_of(m)) } }
+    if on { for t in targets { if !ids.contains(t) { ids.push(t.clone()) } } }
+    else { ids.retain({ x => !targets.contains(x) }) }
+    p.enabled = if on { whole(p, move ids) } else { .Some(move ids) }
+}
+
+/// Moves the selected model in the order of the enabled ones.
+fn Picker.shift(mut p: Picker, up: bool) {
+    let id = p.selected() ?? return
+    let .Some(ids) = p.enabled.clone() else { return }
+    let at = ids.find_index({ x => x == id }) ?? return
+    if (up && at == 0) || (!up && at + 1 >= ids.len()) { return }
+    let to = if up { at - 1 } else { at + 1 }
+    let next: Vec<str> = []
+    for i in 0..ids.len() { next.push(ids[if i == at { to } else if i == to { at } else { i }].clone()) }
+    p.enabled = .Some(next)
+    p.dirty = true
+    p.changed = true
+    p.at = if up { p.at - 1 } else { p.at + 1 }
+}
+
+fn drop_last(s: str) -> str {
+    let at: u64 = 0
+    let last: u64 = 0
+    while at < s.len() { last = at; at = std.text.next_grapheme(s, at) }
+    s[0..last].clone()
+}
+
+fn printable(data: str) -> str {
+    if data.starts_with("\x1b[200~") { return std.text.replace(std.text.replace(data, "\x1b[200~", ""), "\x1b[201~", "") }
+    pi.keys.printable(data) ?? (if !data.is_empty() && data.byte(0) >= 32 && data.byte(0) != 127 { data.clone() } else { "" })
+}
+
+/// Takes one terminal sequence.
+pub fn Picker.input(mut p: Picker, data: str, keys: pi.keybindings.Bindings) -> Done {
+    let n = p.ids().len()
+    if keys.matches(data, "tui.select.up") { if n > 0 { p.at = if p.at == 0 { n - 1 } else { p.at - 1 } }; return Done.No }
+    if keys.matches(data, "tui.select.down") { if n > 0 { p.at = if p.at + 1 >= n { 0 } else { p.at + 1 } }; return Done.No }
+    if keys.matches(data, "tui.select.pageUp") { p.at = if p.at > ROWS { p.at - ROWS } else { 0 }; return Done.No }
+    if keys.matches(data, "tui.select.pageDown") { if n > 0 { p.at = std.num.min<u64>(n - 1, p.at + ROWS) }; return Done.No }
+    if !p.scoping {
+        if keys.matches(data, "tui.input.tab") {
+            if p.scope.len() > 0 {
+                p.scoped_tab = !p.scoped_tab
+                p.home()
+                if !p.filter.is_empty() { p.at = 0 }
+            }
+            return Done.No
+        }
+        if keys.matches(data, "tui.select.confirm") { return if p.selected().is_some() { Done.Chosen } else { Done.No } }
+        if keys.matches(data, "tui.select.cancel") { return Done.Cancel }
+        if keys.matches(data, "app.models.save") { return if p.selected().is_some() { Done.Saved } else { Done.No } }
+    } else {
+        if keys.matches(data, "app.models.reorderUp") { p.shift(true); return Done.No }
+        if keys.matches(data, "app.models.reorderDown") { p.shift(false); return Done.No }
+        if keys.matches(data, "tui.select.confirm") {
+            if p.selected() is .Some(id) { p.turn([id.clone()], p.enabled.is_some() && !p.on(id)) }
+            return Done.No
+        }
+        let all_on = keys.matches(data, "app.models.enableAll")
+        if all_on || keys.matches(data, "app.models.clearAll") {
+            let targets: Vec<str> = []
+            if !p.filter.is_empty() { targets = p.ids() }
+            else if all_on { for m in p.all { targets.push(id_of(m)) } }
+            else if p.enabled is .Some(now) { targets.append_cloned(now) }
+            else { for m in p.all { targets.push(id_of(m)) } }
+            p.turn(targets, all_on)
+            return Done.No
+        }
+        if keys.matches(data, "app.models.toggleProvider") {
+            let id = p.selected() ?? return Done.No
+            let m = p.model(id) ?? return Done.No
+            let targets: Vec<str> = []
+            for x in p.all { if x.provider == m.provider { targets.push(id_of(x)) } }
+            p.turn(targets.clone(), !targets.all({ t => p.on(t) }))
+            return Done.No
+        }
+        if keys.matches(data, "app.models.save") { p.dirty = false; return Done.Saved }
+        if pi.keys.matches(data, "ctrl+c", keys.mode) && !p.filter.is_empty() { p.filter = ""; p.at = 0; return Done.No }
+        if keys.matches(data, "tui.select.cancel") { return Done.Cancel }
+    }
+    let typed = printable(data)
+    if keys.matches(data, "tui.editor.deleteCharBackward") {
+        if !p.filter.is_empty() { p.filter = drop_last(p.filter); if !p.filter.is_empty() { p.at = 0 } }
+    } else if !typed.is_empty() { p.filter.push(typed); p.at = 0 }
+    let left = p.ids().len()
+    if p.at >= left { p.at = if left > 0 { left - 1 } else { 0 } }
+    Done.No
+}
+
+fn hint(keys: pi.keybindings.Bindings, id: str) -> str { std.text.join(keys.keys(id), "/") }
+
+fn row(p: Picker, t: pi.theme.Theme, id: str, at: bool) -> str {
+    let cursor = if at { t.fg("accent", "→ ") } else { "  " }
+    let found = p.model(id)
+    let marked = if p.scoping { found.is_some() && p.on(id) } else { id == p.current }
+    let mark = if marked { t.fg("accent", "✓ ") } else { "  " }
+    let m = found ?? return "$cursor$mark\x1b[9m${pi.ansi.clean(id)}\x1b[29m ${t.fg("muted", "[unavailable]")}"
+    let shown = pi.ansi.clean(m.id)
+    let name = pi.model_search.distinct_name(m.id, m.name)
+    let more = "${if name.is_empty() { "" } else { t.fg("muted", " (${pi.ansi.clean(name)})") }}${if m.label.is_empty() { "" } else { t.fg("muted", " · ${pi.ansi.clean(m.label)}") }}"
+    let standard = if !p.scoping && id == p.default { t.fg("muted", " · default") } else { "" }
+    "$cursor$mark${if at { t.fg("accent", shown) } else { shown }}$more ${t.fg("muted", "[${m.provider}]")}$standard"
+}
+
+/// The lines to draw, and the row and column of the cursor in them.
+pub fn Picker.render(p: Picker, t: pi.theme.Theme, keys: pi.keybindings.Bindings, cols: u64) -> (Vec<str>, u64, u64) {
+    let out: Vec<str> = []
+    if p.scoping {
+        out.push(t.fg("accent", "${pi.ansi.BOLD}Model Configuration\x1b[22m"))
+        out.push(t.fg("muted", "Session-only. ${hint(keys, "app.models.save")} to save to settings."))
+    } else if p.scope.len() > 0 {
+        out.push("${t.fg("muted", "Scope: ")}${t.fg(if p.scoped_tab { "muted" } else { "accent" }, "all")}${t.fg("muted", " | ")}${t.fg(if p.scoped_tab { "accent" } else { "muted" }, "scoped")}")
+        out.push(t.fg("muted", "${hint(keys, "tui.input.tab")} scope (all/scoped)"))
+    } else {
+        out.push(t.fg("warning", "Only showing models from configured providers. Use /login to add providers."))
+    }
+    let typed = "/ ${p.filter}"
+    let line = out.len()
+    out.push(typed.clone())
+    let ids = p.ids()
+    let from = if ids.len() <= ROWS { 0 } else { std.num.min<u64>(if p.at > ROWS / 2 { p.at - ROWS / 2 } else { 0 }, ids.len() - ROWS) }
+    for i in from..std.num.min<u64>(ids.len(), from + ROWS) { out.push(row(p, t, ids[i], i == p.at)) }
+    if from > 0 || from + ROWS < ids.len() { out.push(t.fg("muted", "  (${p.at + 1}/${ids.len()})")) }
+    if ids.len() == 0 { out.push(t.fg("muted", "  No matching models")) }
+    else if p.selected() is .Some(id) { out.push(t.fg("muted", if p.model(id) is .Some(m) { "  Model Name: ${pi.ansi.clean(m.name)}" } else { "  Model unavailable" })) }
+    if p.scoping {
+        let count = if p.enabled is .Some(on) {
+            let known = on.clone()
+            known.retain({ id => p.model(id).is_some() })
+            "${known.len()}/${p.all.len()} enabled${if on.len() > known.len() { " · ${on.len() - known.len()} unavailable" } else { "" }}"
+        } else { "all enabled" }
+        out.push("${t.fg("dim", "  ${hint(keys, "tui.select.confirm")} toggle · ${hint(keys, "app.models.enableAll")} all · ${hint(keys, "app.models.clearAll")} clear · ${hint(keys, "app.models.toggleProvider")} provider · ${hint(keys, "app.models.reorderUp")}/${hint(keys, "app.models.reorderDown")} reorder · ${hint(keys, "app.models.save")} save · $count")}${if p.dirty { t.fg("warning", " (unsaved)") } else { "" }}")
+    } else {
+        out.push(t.fg("dim", "  ${hint(keys, "tui.select.confirm")} to select · ${hint(keys, "app.models.save")} to set as default · ${hint(keys, "tui.select.cancel")} to cancel"))
+    }
+    let fitted: Vec<str> = []
+    for l in out { fitted.push(pi.ansi.fit(l, cols - 1)) }
+    (fitted, line, std.num.min<u64>(cols - 1, pi.ansi.width(typed)))
+}
+
+/// Saves `m` as the default. A scope that would leave it out takes it in; without a scope none is made.
+pub fn save_default(mut a: pi.agent.Agent, m: pi.model.Model) -> str needs { pi.World, std.tasks.Tasks } {
+    let file = "${a.host.dir}/settings.json"
+    let problem = pi.settings.put(file, ["defaultProvider"], pi.tool.quoted(m.provider))
+    if !problem.is_empty() { return problem }
+    let id = id_of(m)
+    if a.scope.len() > 0 && !enabled_of(a.scope, pi.commands.model_choices(mut a)).contains(id) {
+        a.scope.push(id.clone())
+        let saved = pi.settings.Settings.load(a.host.dir).enabled_models()
+        if saved.len() > 0 && !saved.contains(id) {
+            saved.push(id.clone())
+            let wrong = pi.settings.put(file, ["enabledModels"], quoted(saved))
+            if !wrong.is_empty() { return wrong }
+        }
+    }
+    pi.settings.put(file, ["defaultModel"], pi.tool.quoted(m.id))
+}
+
+fn quoted(ids: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for id in ids { out.push(pi.tool.quoted(id)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The ids a scope's patterns name, in their order. A pattern that names no model stays, to be shown and removed.
+pub fn enabled_of(patterns: Vec<str>, all: Vec<pi.model.Model>) -> Vec<str> {
+    let out: Vec<str> = []
+    for pattern in patterns {
+        let found = pi.resolve.scope([pattern.clone()], all).models
+        if found.len() == 0 && !out.contains(pattern) { out.push(pattern.clone()) }
+        for s in found { if !out.contains(id_of(s.model)) { out.push(id_of(s.model)) } }
+    }
+    out
+}
+
+/// The `/scoped-models` chooser over the session's scope.
+pub fn of_scope(a: pi.agent.Agent, all: Vec<pi.model.Model>) -> Picker {
+    scoped(all, if a.scope.len() == 0 { Option<Vec<str>>.None } else { .Some(enabled_of(a.scope, all)) })
+}
+
+/// Puts what `p` turned on into the session, and with `save` into the settings.
+pub fn Picker.apply(p: Picker, mut a: pi.agent.Agent, save: bool) -> str needs { pi.World, std.tasks.Tasks } {
+    let ids = (p.enabled.clone()) ?? []
+    // Untouched patterns keep their thinking levels and globs.
+    if p.changed || save { a.scope = ids.clone() }
+    if !save { return "" }
+    pi.settings.put("${a.host.dir}/settings.json", ["enabledModels"], if p.enabled.is_none() { "" } else { quoted(ids) })
+}
