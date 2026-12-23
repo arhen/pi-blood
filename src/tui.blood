@@ -86,7 +86,13 @@ struct Ui {
     dirty: bool = true,
     /// The sign-in address shown by the running job.
     sign_url: str = "",
+    device: Option<Device> = .None,
+    /// The program that opens pages, or "" for `$$BROWSER` and then the system's.
+    browser: str = "",
 }
+
+/// A device code sign-in that waits. Enter opens its page and copies the code, once.
+struct Device { url: str, code: str, note: str = "" }
 
 enum Act {
     None,
@@ -247,10 +253,54 @@ fn Ui.show_progress(mut u: Ui, on: bool) needs { pi.Crew } {
 fn write(sequence: str) needs { pi.Crew } { if !sequence.is_empty() { let _ = try std.sys.Stdio.write_out(sequence) } }
 
 
+/// A page address as it is safe to print: control characters percent-encoded, which keeps a web address whole.
+fn printed(url: str) -> str {
+    if !url.starts_with("https://") && !url.starts_with("http://") { return pi.ansi.clean(url) }
+    let out = ""
+    let at: u64 = 0
+    while at < url.len() {
+        let d = std.text.decode_char(url, at)
+        let n = d.c.to_u64()
+        if n < 32 || n == 127 {
+            let hex = "0123456789ABCDEF"
+            out.push("%${hex[n / 16..n / 16 + 1]}${hex[n % 16..n % 16 + 1]}")
+        } else { out.push(url[at..at + d.len]) }
+        at += d.len
+    }
+    out
+}
+
+fn Ui.device_lines(u: Ui, d: Device, mut out: Vec<str>) {
+    let width = u.cols - 1
+    for l in move pi.ansi.wrap(printed(d.url), width, 0) { out.push(u.paint("accent", l)) }
+    out.push(pi.ansi.fit(u.paint("warning", "Enter code: ${pi.ansi.clean(d.code)}"), width))
+    let hint = if d.note.is_empty() { "(${std.text.join(u.keys.keys("tui.select.confirm"), "/")} to open browser and copy code)" } else { d.note.clone() }
+    out.push(pi.ansi.fit(u.paint("dim", hint), width))
+}
+
+fn Ui.confirm_device(mut u: Ui) needs { pi.Crew, std.tasks.Tasks } {
+    let d = (u.device.clone()) ?? return
+    let note = "Browser open requested"
+    if u.clipboard.clone() is .Some(machine) {
+        let done = pi.clipboard.copy(machine, d.code)
+        if !done.osc.is_empty() { let _ = try std.sys.Stdio.write_out(done.osc) }
+        note = if done.error.is_empty() { "Code copied to clipboard" } else { "Copy code manually" }
+    }
+    pi.oauth.open_page(d.url, u.browser)
+    u.device = .Some(Device { url: d.url.clone(), code: d.code.clone(), note })
+    u.dirty = true
+}
+
 fn Ui.notice(mut u: Ui, text: str) {
+    if pi.login.device_asked(text) is .Some(d) {
+        u.sign_url = ""
+        u.device = .Some(Device { url: d.0.clone(), code: d.1.clone() })
+        return
+    }
     u.note(text, "warning")
     if !text.contains("sign in") && !text.contains("Sign in") { return }
     let at = text.find("http") ?? return
+    u.device = .None
     u.sign_url = text[at..].clone().split("\n")[0].clone()
     u.note("${std.text.join(u.keys.keys("app.message.copy"), "/")} to copy", "muted")
 }
@@ -445,6 +495,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         for i in 1..lines.len() { rest.push(lines[i].clone()) }
         tail(rest, room, mut out)
     }
+    if u.device is .Some(d) { u.device_lines(d, mut out) }
     if u.busy {
         let secs = (std.sys.Clock.now() - u.began) / 1000000000
         let spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -592,11 +643,17 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         return if u.ext.press(k) is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
     }
     if !u.sign_url.is_empty() && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-url" } }
+    if u.device is .Some(d) && keys.matches(data, "tui.select.confirm") && u.editor.text().is_empty() {
+        if !d.note.is_empty() { return Act.None }
+        u.device = .Some(Device { url: d.url.clone(), code: d.code.clone(), note: "Copying code..." })
+        return Act.Command { line: "/confirm-device" }
+    }
     for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
     let now = std.sys.Clock.now()
     let empty = u.editor.text().is_empty()
     if keys.matches(data, "app.interrupt") && !u.editor.showing_menu() {
-        if u.busy { return Act.Abort }
+        // A stopped sign-in opens and copies nothing.
+        if u.busy { u.device = .None; return Act.Abort }
         if empty && now - u.escaped < TWICE { u.escaped = 0; return Act.Command { line: "/tree" } }
         u.escaped = now
         return Act.None
@@ -809,7 +866,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
                 while steer.try_recv() is .Ok(_) {}
                 let _ = pi.agent.empty_queues(queues)
                 u.dequeue()
-            } else if line == "/copy-url" { u.copy_sign_url() },
+            } else if line == "/copy-url" { u.copy_sign_url() } else if line == "/confirm-device" { u.confirm_device() },
             _ => (),
         }
     }
@@ -922,6 +979,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     done.ext.open = .None
     done.busy = false
     done.sign_url = ""
+    done.device = .None
     done.dirty = true
     done.tools.clear()
     if starting { done.hold_early() }
@@ -1569,6 +1627,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     if u.clipboard.clone() is .Some(m) { u.keys.windows = pi.keybindings.windows_defaults(m.os, m.wsl()) }
     let broken = pi.keybindings.load_error(file, bound)
     u.style.home = a.host.home.clone()
+    u.browser = pi.oauth.browser_program("")
     u.style.docs = "${a.host.dir}/docs"
     if u.keys.keys("app.tools.expand").len() > 0 { u.style.expand_key = u.keys.keys("app.tools.expand")[0].clone() }
     u.account(a)
