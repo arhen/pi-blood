@@ -1,0 +1,256 @@
+namespace pi.parity.anthropic_strict_fallback
+
+const GRAMMAR: str = "The compiled grammar is too large, which would cause performance issues. Simplify your tool schemas or reduce the number of strict tools.";
+
+const DONE: str = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\nevent: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"STOP\"},\"usage\":{\"output_tokens\":1}}\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+
+fn done(stop: str) -> (u16, str) { (200u16, std.text.replace(DONE, "STOP", stop)) }
+
+fn refusal(status: u16, kind: str, message: str) -> (u16, str) {
+    (status, "{\"type\":\"error\",\"error\":{\"type\":\"$kind\",\"message\":${pi.tool.quoted(message)}}}")
+}
+
+fn rejected() -> (u16, str) { refusal(400, "invalid_request_error", GRAMMAR) }
+
+fn tool(name: str, sampling: str) -> pi.tool.Def {
+    pi.tool.Def { name: name.clone(), about: "Look up a value", schema: "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"},\"optional\":{\"type\":\"number\"}},\"required\":[\"value\"]}", sampling: sampling.clone() }
+}
+
+fn model(base: str) -> pi.model.Model {
+    pi.model.Model { provider: "anthropic", id: "claude-haiku-4-5", name: "Test Claude", api: "anthropic-messages", base: base.clone(), max_output: 100, compat: "{\"supportsStrictTools\":true}" }
+}
+
+struct Run { replies: Vec<pi.message.Reply>, bodies: Vec<std.json.Value>, retry: bool }
+
+/// Sends `asks` in turn to a server that gives `answers`, one per request. `stopped` cancels before the first.
+fn run(asks: Vec<(Vec<pi.tool.Def>, bool)>, answers: Vec<(u16, str)>) -> Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    let replies: Vec<pi.message.Reply> = []
+    let retry = false
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let seen: Vec<pi.parity.ai_mock.Seen> = []
+    scope {
+        let server = fork { pi.parity.login.serve(listener, answers) }
+        for (tools, loose) in asks {
+            let q = pi.aag.hello("off")
+            q.tools = tools.clone()
+            q.cache = "long"
+            q.loose_strict = loose
+            let (reply, again) = pi.provider.stream(model(base), q, "test-key", io)
+            retry = again
+            replies.push(reply.clone())
+        }
+        seen = std.tasks.Task.join_ok(move server)
+    }
+    let bodies: Vec<std.json.Value> = []
+    for s in seen { bodies.push(std.json.Value.parse(s.body) ?? std.json.Value.Null) }
+    Run { replies, bodies, retry }
+}
+
+fn strict(body: std.json.Value) -> str {
+    let out: Vec<str> = []
+    for i in 0..pi.aag.at(body, "tools").len() { out.push(if pi.aag.at(body, "tools.$i.strict").as_bool() == .Some(true) { "strict" } else { "plain" }) }
+    std.text.join(out, ",")
+}
+
+fn said(r: pi.message.Reply) -> str { "${r.stop.name()} ${r.diagnostics.len()}" }
+
+fn one() -> Vec<(Vec<pi.tool.Def>, bool)> { [([tool("lookup", "prefer")], false)] }
+
+test "retries a refused strict tool set with original non-strict schemas and preserves required tools" {
+    provide { pi.World } {
+        for (message, reason) in [
+            (GRAMMAR, "strict_tool_limits_exceeded"),
+            ("Too many strict tools (32). The maximum number of strict tools supported is 20. Try reducing the number of tools marked as strict.", "strict_tool_limits_exceeded"),
+            ("Schemas contains too many parameters with union types (480 parameters with type arrays or anyOf). This causes exponential compilation cost. Reduce the number of nullable or union-typed parameters (limit: 16 parameters with unions).", "strict_tool_limits_exceeded"),
+            ("tools.create_ticket.input_schema: property 'x-order' at '#/properties/title' is not supported, because it is not a JSON Schema keyword. Remove it. Text for the model can go in 'description'.", "strict_tool_schema_unsupported"),
+        ] {
+            let got = run([([tool("preferred", "prefer"), tool("required", "require"), tool("ordinary", "")], false)], [refusal(400, "invalid_request_error", message), done("end_turn")])?
+            assert got.bodies.len() == 2 && got.replies[0].stop == pi.message.Stop.Stop
+            let first = got.bodies[0].clone()
+            let second = got.bodies[1].clone()
+            assert strict(first) == "strict,strict,plain" && strict(second) == "plain,strict,plain"
+            assert pi.aag.eq(pi.aag.at(first, "tools.0.input_schema.required"), "[\"value\",\"optional\"]")
+            assert pi.aag.eq(pi.aag.at(first, "tools.0.input_schema.properties.optional.anyOf"), "[{\"type\":\"number\"},{\"type\":\"null\"}]")
+            assert pi.aag.eq(pi.aag.at(second, "tools.0.input_schema"), "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"},\"optional\":{\"type\":\"number\"}},\"required\":[\"value\"]}")
+            assert pi.aag.at(second, "tools.1").encode() == pi.aag.at(first, "tools.1").encode()
+            assert pi.aag.at(second, "tools.2").encode() == pi.aag.at(first, "tools.2").encode()
+            assert pi.aag.eq(pi.aag.at(second, "tools.2.cache_control"), "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}")
+            assert pi.aag.at(first, "stream").as_bool() == .Some(true) && pi.aag.at(second, "stream").as_bool() == .Some(true)
+            assert got.replies[0].diagnostics.len() == 1 && got.replies[0].diagnostics[0].contains("anthropic_strict_tools_fallback") && got.replies[0].diagnostics[0].contains(reason)
+        }
+    }
+}
+
+test "does not retry a required, ordinary or locally unsupported prefer tool set" {
+    provide { pi.World } {
+        let unsupported = pi.tool.Def { name: "lookup", about: "Look up a value", schema: "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"number\",\"minimum\":1}},\"required\":[\"value\"]}", sampling: "prefer" }
+        let sets: Vec<Vec<pi.tool.Def>> = [[tool("lookup", "require")], [tool("lookup", "")], [unsupported]]
+        for tools in sets {
+            let asks: Vec<(Vec<pi.tool.Def>, bool)> = [(tools.clone(), false)]
+            let got = run(asks, [rejected()])?
+            assert got.bodies.len() == 1 && got.replies[0].stop == pi.message.Stop.Error && got.replies[0].error.contains(GRAMMAR)
+        }
+    }
+}
+
+test "does not downgrade on an unrelated 400, a wrong error type or a wrong HTTP status" {
+    provide { pi.World } {
+        for answer in [refusal(400, "invalid_request_error", "Invalid tool schema"), refusal(400, "authentication_error", GRAMMAR), refusal(500, "invalid_request_error", GRAMMAR)] {
+            let got = run(one(), [answer.clone()])?
+            assert got.bodies.len() == 1 && said(got.replies[0]) == "error 0"
+        }
+    }
+}
+
+test "surfaces a second rejection rather than retrying again" {
+    provide { pi.World } {
+        let got = run([([tool("lookup", "prefer"), tool("required", "require")], false)], [rejected(), refusal(400, "invalid_request_error", "Required grammar is still too large")])?
+        assert got.replies[0].stop == pi.message.Stop.Error && got.replies[0].error.contains("Required grammar is still too large")
+        assert got.bodies.len() == 2 && strict(got.bodies[1]) == "plain,strict"
+    }
+}
+
+test "does not retry an SSE error after response headers" {
+    provide { pi.World } {
+        let got = run(one(), [(200u16, "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"$GRAMMAR\"}}\n\n")])?
+        assert got.bodies.len() == 1 && said(got.replies[0]) == "error 0"
+    }
+}
+
+test "does not disable strict sampling on later requests without a session" {
+    provide { pi.World } {
+        let got = run([([tool("lookup", "prefer")], false), ([tool("lookup", "prefer")], false)], [rejected(), done("end_turn"), done("end_turn")])?
+        let sent: Vec<str> = []
+        for b in got.bodies { sent.push(strict(b)) }
+        assert std.text.join(sent, " ") == "strict plain strict"
+    }
+}
+
+test "fails retryably on schema_enforcement_failed and marks the preferred strict tools for the next request" {
+    provide { pi.World } {
+        let both: Vec<pi.tool.Def> = [tool("lookup", "prefer"), tool("required", "require")]
+        let got = run([(both.clone(), false), (both.clone(), true)], [done("schema_enforcement_failed"), done("end_turn")])?
+        assert said(got.replies[0]) == "error 1" && got.replies[0].error.contains("schema_enforcement_failed") && pi.retry.retryable(got.replies[0].error)
+        assert got.replies[0].diagnostics[0].contains("schema_enforcement_failed") && got.replies[1].stop == pi.message.Stop.Stop
+        assert strict(got.bodies[0]) == "strict,strict" && strict(got.bodies[1]) == "plain,strict"
+    }
+}
+
+test "keeps required strict tools strict when no preferred tool can be downgraded" {
+    provide { pi.World } {
+        let only: Vec<pi.tool.Def> = [tool("required", "require")]
+        let got = run([(only.clone(), false), (only.clone(), false)], [done("schema_enforcement_failed"), done("end_turn")])?
+        assert said(got.replies[0]) == "error 0" && pi.retry.retryable(got.replies[0].error)
+        assert strict(got.bodies[0]) == "strict" && strict(got.bodies[1]) == "strict"
+    }
+}
+
+test "preserves prefer through pi-messages so the gateway's Anthropic adapter can fall back" {
+    let q = pi.aag.hello("off")
+    q.tools = [tool("lookup", "prefer")]
+    let gateway = pi.model.Model { provider: "radius", id: "claude-haiku-4-5", name: "Test Claude", api: "pi-messages", base: "https://radius.example/v1" }
+    let v = pi.aag.json(pi.pi_messages.body(gateway, q))
+    assert pi.aag.eq(pi.aag.at(v, "context.messages.0.toolsAdded.0.constrainedSampling"), "{\"type\":\"json_schema\",\"strict\":\"prefer\"}")
+}
+
+/// A server that answers the first request with a refusal after the user pressed stop.
+fn stopping(listener: std.os.Fd, stop: std.tasks.CancelSource) needs { pi.Crew, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + 8000000000
+    while std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let _ = pi.parity.ai_mock.read_request(fd)
+        stop.cancel()
+        let (_, body) = rejected()
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 400 X\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n$body")
+        return
+    }
+}
+
+test "honors cancellation before the fallback attempt" {
+    provide { pi.World } {
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        scope {
+            let server = fork { stopping(listener, stop) }
+            let q = pi.aag.hello("off")
+            q.tools = [tool("lookup", "prefer")]
+            let (reply, _) = pi.provider.stream(model(base), q, "test-key", io)
+            std.tasks.Task.join_ok(move server)
+            assert reply.stop == pi.message.Stop.Aborted
+            // A second request would still be waiting to be accepted.
+            let another = try std.sys.Net.accept_nonblocking(listener)
+            let asked = another is .Ok(_)
+            if move another is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+            assert !asked
+        }
+    }
+}
+
+/// Which strictness each request of these turns of agents had; a new session starts before turn `fresh`.
+fn turns(prompts: u64, fresh: u64, answers: Vec<(u16, str)>) -> (str, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    let registry = pi.model.Registry.load(dir)
+    registry.override_key = "test-key"
+    let host = pi.host.Host.new(dir, dir, dir)
+    host.no_builtin = true
+    host.defs = [tool("lookup", "prefer"), tool("required", "require")]
+    let agent = pi.agent.Agent.new(move host, registry, model(base), "off", pi.session.Session.new("", "/project", "one", ""))
+    defer agent.close()
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let steer = std.sync.Channel.new<str>(1)
+    defer steer.release()
+    let seen: Vec<pi.parity.ai_mock.Seen> = []
+    scope {
+        let server = fork { pi.parity.login.serve(listener, answers) }
+        for i in 0..prompts {
+            if i == fresh { agent.session = pi.session.Session.new("", "/project", "two", "") }
+            agent.run("Hello", [], io, steer)
+        }
+        seen = std.tasks.Task.join_ok(move server)
+    }
+    let sent: Vec<str> = []
+    for s in seen { sent.push(strict(std.json.Value.parse(s.body) ?? std.json.Value.Null)) }
+    let last = ""
+    if agent.messages.len() > 0 { if agent.messages[agent.messages.len() - 1] is .Assistant { reply } { last = reply.error.clone() } }
+    (std.text.join(sent, " "), last)
+}
+
+test "sends preferred tools non-strict right away on later requests of a rejected session" {
+    provide { pi.World } {
+        let (sent, _) = turns(3, 2, [rejected(), done("end_turn"), done("end_turn"), done("end_turn")])?
+        assert sent == "strict,strict plain,strict plain,strict strict,strict"
+    }
+}
+
+test "tries strict sampling again after the session's resources are cleaned up" {
+    provide { pi.World } {
+        let (sent, _) = turns(2, 1, [rejected(), done("end_turn"), done("end_turn")])?
+        assert sent == "strict,strict plain,strict strict,strict"
+    }
+}
+
+test "surfaces a rejection of a remembered session's required tools without retrying" {
+    provide { pi.World } {
+        let (sent, error) = turns(2, 9, [rejected(), done("end_turn"), rejected()])?
+        assert sent == "strict,strict plain,strict plain,strict" && error.contains(GRAMMAR)
+    }
+}
