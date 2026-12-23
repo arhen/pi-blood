@@ -20,6 +20,6 @@ for b in $(git branch --list 'subagents/*' --format '%(refname:short)' --sort=co
 done
 [ "$(git rev-parse HEAD)" = "$before" ] && { echo "nothing new"; exit 0; }
 blood test 2>&1 | grep -E -A3 'fail cases|^ok|listed=' | cut -c1-330 | head -40
-blood build pi.main -o ./pi | tail -1
+built=$(blood build pi.main -o ./pi 2>&1) && tail -1 <<<"$built" || { echo "BUILD FAILS"; head -12 <<<"$built" | cut -c1-220; exit 1; }
 node test/e2e.mjs | grep -v '^ok'; echo "e2e ${PIPESTATUS[0]}"
 node parity/ledger.mjs check; echo "ledger $?"
