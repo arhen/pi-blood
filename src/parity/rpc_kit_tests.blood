@@ -1,0 +1,107 @@
+/// Speaks RPC with `pi.rpc.run`: each step waits for a line that holds its first text, then sends its second.
+namespace pi.parity.rpc_kit
+
+pub struct Talk {
+    turns: Vec<pi.parity.ai_mock.Turn> = [],
+    steps: Vec<(str, str)> = [],
+    /// The input ends once a line holds this.
+    until: str = "",
+    settings: str = "{\"retry\":{\"baseDelayMs\":1}}",
+    session: str = "",
+    /// Keep the session in a file of the test's directory.
+    saved: bool = false,
+    keyless: bool = false,
+}
+
+pub struct Heard { lines: Vec<str>, requests: Vec<str>, file: str }
+
+fn drive(out: std.sync.Channel<str>, input: std.sync.Channel<str>, steps: Vec<(str, str)>, until: str) -> Vec<str> needs { pi.Crew } {
+    let all: Vec<str> = []
+    let from: u64 = 0
+    let next: u64 = 0
+    let deadline = std.sys.Clock.now() + 20000000000
+    loop {
+        while next < steps.len() {
+            let (want, send) = steps[next]
+            if !want.is_empty() {
+                while from < all.len() && !all[from].contains(want) { from += 1 }
+                if from == all.len() { break }
+                from += 1
+            }
+            let _ = input.try_send(send.clone())
+            next += 1
+        }
+        if next == steps.len() {
+            while from < all.len() && !all[from].contains(until) { from += 1 }
+            if from < all.len() { break }
+        }
+        if std.sys.Clock.now() > deadline { break }
+        if out.try_recv() is .Ok(line) { all.push(line.clone()) } else { std.sys.Clock.sleep(std.time.millis(1)) }
+    }
+    std.sync.Channel.close(input)
+    all
+}
+
+pub fn talk(t: Talk) -> Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener)?
+    let dir = "/tmp/pi-rpc-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let m = pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages")
+    m.base = "http://127.0.0.1:$port"
+    m.context = 200000
+    m.max_output = 100
+    if t.keyless { m.base = "https://example.invalid" }
+    let models = pi.model.Registry.load(dir)
+    if !t.keyless { models.override_key = "test-key" }
+    let session = pi.session.Session.parse(t.session) ?? pi.session.Session.new(if t.saved { "$dir/sessions" } else { "" }, dir, "", "")
+    let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), models, m, "off", session)
+    defer agent.close()
+    agent.host.reload(false, false)
+    agent.replay()
+    agent.configure(pi.settings.Settings.memory(t.settings))
+    agent.sessions = if t.saved { "$dir/sessions" } else { "" }
+    let input = std.sync.Channel.new<str>(0)
+    let out = std.sync.Channel.new<str>(0)
+    let steer = std.sync.Channel.new<str>(0)
+    let done = std.sync.Atomic.new(false)
+    let (seen, lines) = scope {
+        let server = fork { pi.parity.loop_kit.served(listener, t.turns, [], steer, done) }
+        let client = fork { drive(out, input, t.steps, t.until) }
+        pi.rpc.run(mut agent, input, out)
+        done.store(true, std.sync.Ordering.Release)
+        (std.tasks.Task.join_ok(move server), std.tasks.Task.join_ok(move client))
+    }
+    while out.try_recv() is .Ok(line) { lines.push(line.clone()) }
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move out)
+    std.sync.Channel.release(move steer)
+    let file = if agent.session.path.is_empty() { "" } else { std.sys.Fs.read_text(agent.session.path) ?? "" }
+    Heard { lines, requests: seen, file }
+}
+
+/// The response to the command with this id.
+pub fn reply(h: Heard, id: str) -> std.json.Value {
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == "response" && pi.tool.text_at(v, "id") == id { return v.clone() }
+    }
+    std.json.Value.Null
+}
+
+pub fn data(h: Heard, id: str) -> std.json.Value { reply(h, id).get_view("data").map({ move v => v.to_owned() }) ?? std.json.Value.Null }
+
+pub fn at(h: Heard, id: str, name: str) -> str { pi.tool.raw_at(data(h, id), name) }
+
+pub fn count(h: Heard, type_: str) -> u64 {
+    let n: u64 = 0
+    for line in h.lines { if pi.tool.text_at(std.json.Value.parse(line) ?? std.json.Value.Null, "type") == type_ { n += 1 } }
+    n
+}
+
+pub fn prompt(id: str, text: str) -> str { "{\"id\":\"$id\",\"type\":\"prompt\",\"message\":\"$text\"}" }
+
+pub fn command(id: str, type_: str) -> str { "{\"id\":\"$id\",\"type\":\"$type_\"}" }
