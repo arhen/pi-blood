@@ -107,7 +107,8 @@ You are in your own git worktree. Before anything else:
   rest, so never call `~/.blood/bin/blood` directly. While you wait for a slot, nothing else is lost: batch your edits,
   use `blood check` and `blood test -k <your files>` while working, and the full test, build and e2e only before a commit.
 - When `.blood` passes 1 GB, `rm -rf .blood/store-main` in your worktree; it is only the build cache.
-- Commits are signed through the user's agent. If signing fails, stop and tell the orchestrator; never turn signing off.
+- Commits are signed through the user's agent. If signing is refused, keep working and retry
+  the commit every few minutes; tell the orchestrator after 30 minutes. Never turn signing off.
 - Do not add dependencies.
 - The machine is shared: no `blood test` in a loop, one build at a time.
 
