@@ -9,6 +9,9 @@ const MAX_ROUNDS: u64 = 16;
 const MAX_LOG: u64 = 5242880;
 const MAX_ERROR_BODY: u64 = 8192;
 const MAX_RESUMES: u64 = 3;
+// How long a GET stream may be silent before it counts as read, and how long it may take to open.
+const QUIET_MS: u64 = 100;
+const QUIET_HEADERS_MS: u64 = 2000;
 // A server that already rejected `initialize` must not hold up that error for long.
 const DISCOVER_MS: u64 = 10000;
 
@@ -29,6 +32,8 @@ pub struct Config {
     timeout_ms: u64 = 60000,
     auth_provider: str = "",
     stateless: bool = false,
+    /// Whether the GET stream of an HTTP server is read.
+    open_stream: bool = true,
     enabled: bool = true,
     reach: pi.tool.Reach = pi.tool.Reach.Codemode,
     tool_reach: Vec<(str, pi.tool.Reach)> = [],
@@ -105,6 +110,11 @@ pub linear struct Server {
     /// pi's own directory: sign-in tokens and `mcp.log`.
     dir: str,
     bearer: str,
+    /// The GET stream: the last event id seen, and whether the server has none.
+    notify_id: str,
+    notify_off: bool,
+    /// How long a stdio server has to exit once its input is closed.
+    close_ms: u64,
     /// The `initialize` request of a connection that was started and not finished.
     pending: Option<u64>,
     started: u64,
@@ -262,7 +272,7 @@ pub fn Server.new(move config: Config, cwd: str, dir: str) -> Server {
     Server {
         config, state: State.Idle, error: "", instructions: "", caps: "", server_name: "", server_version: "",
         resources: false, kids: Vec.new_linear<std.sys.IoChild>(), inbox: std.bytes.Bytes.new(), dropping: false, progressed: 0, errors: "",
-        session: "", version: "", next_id: 1, replies: Map.new<u64, str>(), asked: Map.new<u64, Sent>(),
+        session: "", version: "", notify_id: "", notify_off: false, close_ms: 2000, next_id: 1, replies: Map.new<u64, str>(), asked: Map.new<u64, Sent>(),
         bindings: [], excluded: [], stale: false, listen: 0, challenge: "", listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "", pending: .None, started: 0, max_message: MAX_MESSAGE,
     }
 }
@@ -275,7 +285,7 @@ pub fn Server.stop(mut s: Server) needs { pi.World, std.tasks.Tasks } {
         let k = s.kids.pop_linear() ?? break
         k.close_stdin()
         // Time to exit on its own, then the whole process group goes, children it left behind too.
-        let _ = try k.wait_within(2000000000)
+        let _ = try k.wait_within(s.close_ms * 1000000)
         std.sys.IoChild.abort(move k)
     }
     if !s.session.is_empty() {
@@ -288,6 +298,8 @@ pub fn Server.stop(mut s: Server) needs { pi.World, std.tasks.Tasks } {
     s.replies.clear()
     s.asked.clear()
     s.pending = .None
+    s.notify_id = ""
+    s.notify_off = false
     if s.state == State.Ready { s.state = State.Idle }
 }
 
@@ -504,9 +516,12 @@ fn Server.post(mut s: Server, body: str, id: u64, extra: Vec<(str, str)>, stop: 
     let renewed = try pi.oauth.refresh(cl, s.bearer, pi.oauth.challenge_of(s.challenge))
     if renewed is .Ok(_) {
         s.bearer = pi.oauth.bearer(cl)
+        // Cancelled while the token was refreshed: the server must not run it now.
+        if stop is .Some(t) && t.is_cancelled() { fail Failure { text: "MCP request aborted" } }
         let second = try s.post_once(body, id, extra, stop)
         let .Err(again) = second else { return }
-        if again.status != 401 { fail again.clone() }
+        let more = again.status == 403 && s.challenge.contains("insufficient_scope")
+        if again.status != 401 && !more { fail again.clone() }
     }
     s.state = State.SignIn
     fail Failure { text: "MCP server \"${s.config.name}\" requires sign-in. Run /mcp to sign in.", status: 401 }
@@ -717,7 +732,35 @@ fn Server.pump(mut s: Server, ns: u64) -> bool needs { pi.World, std.tasks.Tasks
 
 /// Takes in notifications that are already there.
 pub fn Server.poll(mut s: Server) needs { pi.World, std.tasks.Tasks } {
-    if s.state == State.Ready && !s.kids.is_empty_linear() { let _ = s.pump(1000000) }
+    if s.state != State.Ready { return }
+    if !s.kids.is_empty_linear() { let _ = s.pump(1000000) } else { s.drain_stream() }
+}
+
+/// Reads what an HTTP server pushed on its GET stream. A fork cannot hold a TLS stream open, so it is
+/// opened when asked, read until it is quiet for a moment, and resumed by event id the next time.
+fn Server.drain_stream(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    if s.config.url.is_empty() || s.version == STATELESS || s.notify_off || !s.config.open_stream { return }
+    let req = head(s, http.ClientRequest.get(s.config.url)) ?? return
+    if !s.notify_id.is_empty() { req = http.ClientRequest.with_header(move req, "last-event-id", s.notify_id) ?? return }
+    req = req.with_timeout(http.ClientTimeout { headers_ms: std.num.min<u64>(s.config.timeout_ms, QUIET_HEADERS_MS), total_ms: 1000, idle_ms: QUIET_MS })
+    let opened = try http.HttpStream.open(req, policy(s.config.url))
+    let .Ok(r) = opened else { return }
+    defer http.HttpStream.close(move r)
+    if !r.is_ok() { s.notify_off = r.status() < 500; return }
+    let events = Events {}
+    loop {
+        let next = try { r.next_chunk()? } catch { _ => break }
+        let .Some(chunk) = next else { break }
+        let fed = try events.feed(chunk)
+        let .Ok(list) = fed else { break }
+        for ev in list {
+            if ev.data.is_empty() { continue }
+            let answer = s.take(ev.data)
+            let none: Vec<(str, str)> = []
+            if !answer.is_empty() { let _ = try s.post(answer, 0, none, .None) }
+        }
+    }
+    if !events.last_id.is_empty() { s.notify_id = events.last_id.clone() }
 }
 
 /// The reply to request `id`, as the server sent it.
@@ -1055,7 +1098,7 @@ pub fn Server.starting(s: Server) -> bool {
 
 /// Finishes a started connection, waiting until `deadline` (a monotonic time, 0 for not at all, the
 /// largest for as long as the server's own timeout). False when the server has not answered by then.
-pub fn Server.join(mut s: Server, deadline: u64, home: str) -> bool needs { pi.World, std.tasks.Tasks } fails { Failure } {
+pub fn Server.join(mut s: Server, deadline: u64, home: str, stop: std.tasks.CancelToken) -> bool needs { pi.World, std.tasks.Tasks } fails { Failure } {
     let .Some(id) = s.pending else { return true }
     let now = std.sys.Clock.now()
     let limit = s.config.timeout_ms
@@ -1072,7 +1115,7 @@ pub fn Server.join(mut s: Server, deadline: u64, home: str) -> bool needs { pi.W
             s.config.timeout_ms = std.num.min<u64>(limit, (deadline - now) / 1000000 + 1)
         }
     }
-    let done = try s.finish(id, home)
+    let done = try s.finish_until(id, home, stop)
     let capped = s.config.timeout_ms < limit
     s.config.timeout_ms = limit
     s.pending = .None
@@ -1087,6 +1130,13 @@ pub fn Server.join(mut s: Server, deadline: u64, home: str) -> bool needs { pi.W
 }
 
 pub fn Server.finish(mut s: Server, id: u64, home: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    s.finish_until(id, home, never.token())?
+}
+
+/// [[Server.finish]] that `stop` ends while it waits to try again.
+pub fn Server.finish_until(mut s: Server, id: u64, home: str, stop: std.tasks.CancelToken) needs { pi.World, std.tasks.Tasks } fails { Failure } {
     if s.config.url.is_empty() {
         s.attempt(id, home)?
         s.ready()?
@@ -1099,7 +1149,11 @@ pub fn Server.finish(mut s: Server, id: u64, home: str) needs { pi.World, std.ta
         let tried = try { let n = s.open()?; s.attempt(n, home)? }
         let .Err(e) = tried else { break }
         if tries == delays.len() || !transient(e) { fail e.clone() }
-        std.sys.Clock.sleep(std.time.millis(delays[tries].to_i64()))
+        let until = std.sys.Clock.now() + delays[tries] * 1000000
+        while std.sys.Clock.now() < until {
+            if stop.is_cancelled() { fail e.clone() }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
         tries += 1
         s.stop()
     }
@@ -1108,6 +1162,7 @@ pub fn Server.finish(mut s: Server, id: u64, home: str) needs { pi.World, std.ta
 
 fn Server.ready(mut s: Server) needs { pi.World, std.tasks.Tasks } fails { Failure } {
     s.state = State.Ready
+    s.drain_stream()
     // Stateless servers report tool changes only on a subscription.
     // ponytail: stdio only; an HTTP stream would need a reader of its own.
     let caps = std.json.Value.parse(s.caps) ?? return
