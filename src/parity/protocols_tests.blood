@@ -1,0 +1,188 @@
+namespace pi.parity.protocols
+
+fn status(state: str, app: str, kind: str, message: str) -> str { pi.protocols.status(pi.protocols.Status { state: state.clone(), app: app.clone(), kind: kind.clone(), message: message.clone() }) }
+
+fn message_of(sequence: str) -> str {
+    let at = sequence.find(":msg=") ?? return ""
+    let bytes = std.enc.base64_decode_vec(sequence[at + 5..sequence.len() - 2], std.enc.Base64.Standard) ?? return ""
+    std.text.from_utf8_lossy(bytes)
+}
+
+test "encodes state, app, kind, and a base64 message" {
+    assert status("blocked", "pi", "permission", "Allow bash?") == "\x1b]7501;state=blocked:app=pi:kind=permission:msg=${std.enc.base64_str("Allow bash?", std.enc.Base64.Standard)}\x1b\\"
+    assert status("clear", "", "", "") == "\x1b]7501;state=clear\x1b\\"
+}
+
+test "omits kind outside blocked, invalid app names, and empty messages" {
+    assert status("working", "my app", "auth", " \n ") == "\x1b]7501;state=working\x1b\\"
+    assert status("idle", "a".repeat(32), "", "").contains(":app=${"a".repeat(32)}\x1b")
+    assert !status("idle", "a".repeat(33), "", "").contains("app=")
+}
+
+test "replaces control characters, which make terminals discard the report" {
+    assert message_of(status("error", "", "", "first\nsecond\x1b[31m\u{9b}third\t")) == "first second [31m third"
+}
+
+test "cuts long messages at a UTF-8 boundary within the spec limits" {
+    let sequence = status("working", "pi", "", "é".repeat(2000))
+    let message = message_of(sequence)
+    assert message == "é".repeat(1024)
+    assert message.len() <= 2048
+    assert sequence.len() <= 4096
+}
+
+test "accepts the query echo with either terminator and future pairs" {
+    assert pi.protocols.is_status_reply("\x1b]7501;?\x1b\\")
+    assert pi.protocols.is_status_reply("\x1b]7501;?\x07")
+    assert pi.protocols.is_status_reply("\x1b]7501;?version=2\x1b\\")
+    assert !pi.protocols.is_status_reply("\x1b]7501;state=idle\x1b\\")
+    assert !pi.protocols.is_status_reply("\x1b]11;rgb:0000/0000/0000\x07")
+}
+
+const WORKING: str = "\x1b]7501;state=working:app=pi\x1b\\";
+
+fn working() -> pi.protocols.Status { pi.protocols.Status { state: "working", app: "pi" } }
+
+/// What reading `input` writes back and leaves over.
+fn feed(mut r: pi.protocols.Reporter, input: str) -> (str, str) {
+    let buf = std.bytes.Bytes.new()
+    buf.push_str(input)
+    let out = ""
+    while r.take(mut buf) is .Some(write) { out.push(write) }
+    (out, std.text.from_utf8_lossy(buf.view_of()))
+}
+
+test "reports the latest status once the terminal answers the query before DA" {
+    let r = pi.protocols.Reporter {}
+    assert r.start("").contains(pi.protocols.QUERY)
+    assert r.set(working()) == ""
+    assert feed(mut r, "\x1b]7501;?\x1b\\") == (WORKING, "")
+    assert feed(mut r, "\x1b[?62;4;52c") == ("", "")
+    assert r.set(pi.protocols.Status { state: "done" }) == "\x1b]7501;state=done\x1b\\"
+}
+
+test "reports nothing when DA arrives first and swallows late replies" {
+    let r = pi.protocols.Reporter {}
+    let _ = r.start("")
+    assert feed(mut r, "\x1b[?62;4;52c") == ("", "")
+    assert r.answered() == ""
+    assert r.set(working()) == ""
+}
+
+test "skips the query when PI_PROGRAM_STATUS is set" {
+    let on = pi.protocols.Reporter {}
+    assert on.start("1") == ""
+    assert on.set(working()) == WORKING
+    let off = pi.protocols.Reporter {}
+    assert off.start("0") == ""
+    assert off.set(working()) == ""
+}
+
+test "does not let a DA reply from before a restart end the new query" {
+    let r = pi.protocols.Reporter {}
+    let _ = r.start("")
+    let _ = r.set(working())
+    let _ = r.stop()
+    let _ = r.start("")
+    assert feed(mut r, "\x1b[?62;4;52c\x1b]7501;?\x1b\\\x1b[?62;4;52c") == (WORKING, "")
+}
+
+test "clears the status on stop and reports it again after restart" {
+    let r = pi.protocols.Reporter {}
+    let _ = r.start("")
+    let _ = r.set(working())
+    let _ = feed(mut r, "\x1b]7501;?\x1b\\")
+    assert r.stop() == "\x1b]7501;state=clear\x1b\\"
+    assert r.set(working()) == ""
+    let _ = r.start("")
+    assert feed(mut r, "\x1b]7501;?\x1b\\") == (WORKING, "")
+}
+
+// ---- title, escape timeout ----
+
+test "replaces control characters so the title cannot end the OSC sequence" {
+    assert pi.protocols.title("pi - work\x07\x1b]52;c;Zm9v\x07\u{9b}2J - repo") == "\x1b]0;pi - work ]52;c;Zm9v 2J - repo\x07"
+}
+
+test "uses PI_TUI_ESC_TIMEOUT when configured" {
+    assert pi.protocols.escape_timeout("80", false) == 80
+    assert pi.protocols.escape_timeout("80", true) == 80
+}
+
+test "ignores invalid PI_TUI_ESC_TIMEOUT values" {
+    for v in ["abc", "0", "-5", ""] { assert pi.protocols.escape_timeout(v, false) == 10 }
+}
+
+test "defaults to 100ms over SSH" { assert pi.protocols.escape_timeout("", true) == 100 }
+test "defaults to 10ms otherwise" { assert pi.protocols.escape_timeout("", false) == 10 }
+
+// ---- colors ----
+
+fn direct(r: f64, g: f64, b: f64) -> pi.color.Color { pi.color.Color.Direct { rgb: pi.color.Rgb { r, g, b } } }
+
+fn parsed(value: str) -> pi.color.Color {
+    match pi.color.parse(value) { .Ok(c) => c, .Err(_) => pi.color.Color.Indexed { index: 999 } }
+}
+
+fn refused(value: str) -> str {
+    match pi.color.parse(value) { .Ok(_) => "", .Err(e) => e }
+}
+
+test "parses hex and OKLCH colors and rejects everything else" {
+    assert parsed("#abc") == direct(170.0, 187.0, 204.0)
+    assert parsed("oklch(62% 0.1 200)") == pi.color.Color.Oklch { l: 0.62, c: 0.1, h: 200.0 }
+    assert refused("").contains("Invalid color value")
+    assert refused("red").contains("Invalid color value")
+}
+
+test "gamut-maps OKLCH to sRGB, including the lightness limits" {
+    assert pi.color.to_rgb(pi.color.Color.Oklch { l: 0.627955, c: 0.257683, h: 29.2339 }) == pi.color.Rgb { r: 255.0, g: 0.0, b: 0.0 }
+    assert pi.color.to_rgb(pi.color.Color.Oklch { l: 1.0, c: 0.3, h: 150.0 }) == pi.color.Rgb { r: 255.0, g: 255.0, b: 255.0 }
+    assert pi.color.to_rgb(pi.color.Color.Oklch { l: 0.0, c: 0.3, h: 150.0 }) == pi.color.Rgb { r: 0.0, g: 0.0, b: 0.0 }
+}
+
+test "parses OKHSL colors and round-trips them" {
+    assert parsed("okhsl(29.23 100% 56.8%)") == direct(255.0, 0.0, 0.0)
+    assert parsed("OKHSL(250deg 60% 55%)") == pi.color.Color.Direct { rgb: pi.color.okhsl(250.0, 0.6, 0.55) }
+    assert refused("okhsl(250 160% 55%)").contains("s must be between 0 and 1")
+    for hex in ["#4f8eb3", "#20242a", "#f8f9fa"] {
+        let hsl = pi.color.to_okhsl(pi.color.to_rgb(parsed(hex)))
+        assert pi.color.hex(pi.color.Color.Direct { rgb: pi.color.okhsl(hsl.h, hsl.s, hsl.l) }) == hex
+    }
+}
+
+// ---- ansi-utils ----
+
+fn stripped(s: str) -> str { pi.ansi.clean(s) }
+
+fn byte_text(code: u64) -> str {
+    let s = ""
+    std.text.push_scalar(mut s, code.to_u32())
+    s
+}
+
+test "strips RIS without leaking the final byte" { assert stripped("\x1bcdone") == "done" }
+
+test "strips single-byte ESC sequences without leaking final bytes" {
+    for code in 103..110 { assert stripped("\x1b${byte_text(code)}ok") == "ok" }
+    for code in 114..117 { assert stripped("\x1b${byte_text(code)}ok") == "ok" }
+}
+
+test "strips common ANSI sequences used in tool output" {
+    assert stripped("a\x1b[31mred\x1b[0m\x1b]8;;https://example.com\x07link\x1b]8;;\x07z") == "aredlinkz"
+}
+
+test "strips private-parameter CSI sequences with their parameters" {
+    assert stripped("\x1b[<35;59;1Mstep 1") == "step 1"
+    assert stripped("a\x1b[<0;10;20mb") == "ab"
+    assert stripped("a\x1b[>0;276;0cb") == "ab"
+    assert stripped("a\x1b[>cb") == "ab"
+    assert stripped("a\x1b[=5hb") == "ab"
+    assert stripped("a\u{9b}<35;59;1Mb") == "ab"
+}
+
+test "keeps digits after bare ESC keypad-mode sequences" {
+    assert stripped("\x1b[?1h\x1b=123 tests passed") == "123 tests passed"
+    assert stripped("\x1b[?1l\x1b>42 files") == "42 files"
+    assert stripped("\x1b<10 items") == "10 items"
+}

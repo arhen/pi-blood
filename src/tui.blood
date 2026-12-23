@@ -54,13 +54,15 @@ struct Ui {
     sel: Option<pi.selector.Selector> = Option.None,
     armed: u64 = 0,
     escaped: u64 = 0,
+    caps: pi.term_image.Caps = pi.term_image.Caps {},
+    /// Which terminal takes program status reports, and what it was told last.
+    program: pi.protocols.Reporter = pi.protocols.Reporter {},
+    title: str = "",
     ext: pi.ext_ui.Screen = pi.ext_ui.Screen {},
     /// Keys extensions bound.
     shortcuts: Vec<str> = [],
     cwd: str = "",
     report: pi.program.Reporter = pi.program.Reporter {},
-    /// Whether the terminal takes program status reports.
-    reports: bool = false,
     background: str = "",
     dirty: bool = true,
 }
@@ -113,6 +115,15 @@ fn Ui.draws(u: Ui, item: Item) -> Vec<str> {
     }
 }
 
+/// Draws the image where the terminal can, else says what it is.
+fn Ui.picture(mut u: Ui, mime: str, data: str) needs { pi.Crew } {
+    let view = pi.term_image.View { id: pi.term_image.image_id(std.sys.Clock.now()) }
+    let drawn = pi.term_image.lines(data, mime, .None, view, u.caps, u.style.width) { d =>
+        if pi.images.convert_png(d, mime) is .Some(png) { .Some(png.data.clone()) } else { .None }
+    }
+    for l in move drawn { u.add(Item.Line { text: l.clone() }) }
+}
+
 fn Ui.add(mut u: Ui, move item: Item) {
     for l in move u.draws(item) { u.say(l) }
     u.log.push(move item)
@@ -153,9 +164,11 @@ fn Ui.finished(mut u: Ui, t: Tool, text: str, failed: bool, ms: u64) {
 }
 
 fn Ui.tell(mut u: Ui, sequence: Option<str>) needs { pi.Crew } {
-    if !u.reports { return }
-    if sequence is .Some(s) { let _ = try std.sys.Stdio.write_out(s) }
+    if sequence is .Some(s) { write(u.program.send(s)) }
 }
+
+/// Writes what the terminal should learn outside the drawn region.
+fn write(sequence: str) needs { pi.Crew } { if !sequence.is_empty() { let _ = try std.sys.Stdio.write_out(sequence) } }
 
 /// Shows one agent event.
 fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
@@ -218,11 +231,16 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         let t = u.tools[k].clone()
         let _ = try u.tools.remove(k)
         let text = ""
+        let pictures: Vec<pi.tool.Image> = []
         if v.get_view("result") is .Some(r) {
-            if r.get_view("content") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(b) { text.push(if pi.tool.text_at(b, "type") == "image" { "\n[image]" } else { pi.tool.text_at(b, "text") }) } } }
+            if r.get_view("content") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(b) {
+                if pi.tool.text_at(b, "type") == "image" { pictures.push(pi.tool.Image { mime: pi.tool.text_at(b, "mimeType"), data: pi.tool.text_at(b, "data") }) }
+                else { text.push(pi.tool.text_at(b, "text")) }
+            } } }
         }
         let drawn = pi.tool.text_at(v, "shown")
         u.finished(t, if drawn.is_empty() { text } else { drawn }, pi.tool.flag_at(v, "isError", false), pi.tool.count_at(v, "durationMs", 0))
+        for p in pictures { u.picture(p.mime, p.data) }
         return
     }
     if kind == "auto_retry_start" { u.status = "Retrying in ${pi.tool.count_at(v, "delayMs", 0) / 1000}s (${pi.tool.count_at(v, "attempt", 0)}/${pi.tool.count_at(v, "maxAttempts", 0)})"; return }
@@ -372,13 +390,8 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
 
 /// A message the terminal sends about itself, not something typed.
 fn Ui.reply_of_terminal(mut u: Ui, data: str) -> bool needs { pi.Crew } {
-    if data.starts_with("\x1b]7501;?") {
-        u.reports = true
-        u.report.last = ""
-        let status = u.report.report()
-        u.tell(status)
-        return true
-    }
+    if data.starts_with("\x1b[?") && data.ends_with("c") { u.program.attributes(); return true }
+    if pi.protocols.is_status_reply(data) { write(u.program.answered()); return true }
     if data.starts_with("\x1b]11;") { u.background = data[5..].clone(); return true }
     data.starts_with("\x1b]") || (data.starts_with("\x1b[?") && (data.ends_with("c") || data.ends_with("u")))
 }
@@ -751,11 +764,13 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     u.shortcuts.clear()
     for (key, _) in pi.ext.bound(a.host.ext.shortcuts, a.host.ext.keys).0 { u.shortcuts.push(key.clone()) }
     u.report.name = a.name.clone()
+    let here = "pi-blood - ${if a.name.is_empty() { "" } else { "${a.name} - " }}${pi.context.leaf(a.host.cwd)}"
+    if here != u.title { u.title = here.clone(); write(pi.protocols.title(here)) }
     u.dirty = true
 }
 
 /// Shows a stored conversation.
-fn Ui.replay(mut u: Ui, a: pi.agent.Agent) {
+fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
     let calls: Vec<pi.tool.Call> = []
     for m in a.messages {
         match m {
@@ -768,9 +783,10 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) {
                 u.add(Item.Reply { reply: reply.clone() })
                 u.say("")
             }
-            .Result { call, text, failed, .. } => {
+            .Result { call, text, images, failed, .. } => {
                 let k = calls.find_index({ c => c.id == call }) ?? continue
                 u.finished(Tool { id: call.clone(), name: calls[k].name.clone(), args: calls[k].args.clone() }, text, failed, 0)
+                for p in images { u.picture(p.mime, p.data) }
             }
         }
     }
@@ -1272,18 +1288,24 @@ fn Ui.announce(mut u: Ui, a: pi.agent.Agent, mut back: pi.program.Resume, flags:
 pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move tty)
+    pi.screen.guard()
     let mode = std.sys.Tty.raw_mode(tty)?
-    std.sys.Stdio.write_out("$ENTER_SCREEN\x1b]7501;?\x1b\\\x1b]11;?\x07\x1b[c")?
+    std.sys.Stdio.write_out("$ENTER_SCREEN\x1b]11;?\x07")?
     let p = poller()?
     let u = blank()
     u.cwd = a.host.cwd.clone()
+    u.caps = pi.term_image.current()
+    let ssh = !(std.sys.Env.var("SSH_CONNECTION") ?? "").is_empty() || !(std.sys.Env.var("SSH_TTY") ?? "").is_empty()
+    u.input.escape_ms = pi.protocols.escape_timeout(std.sys.Env.var("PI_TUI_ESC_TIMEOUT") ?? "", ssh)
+    // The status query ends in a device attributes query, so it goes last.
+    let asked = u.program.start(std.sys.Env.var("PI_PROGRAM_STATUS") ?? "")
+    write(if asked.contains(pi.protocols.QUERY) { asked } else { "$asked\x1b[c" })
     u.clipboard = .Some(pi.clipboard.Machine.current())
     let file = "${a.host.dir}/keybindings.json"
     let bound = std.sys.Fs.read_text(file) ?? "{}"
     u.keys = pi.keybindings.Bindings.parse(bound)
     if u.clipboard.clone() is .Some(m) { u.keys.windows = pi.keybindings.windows_defaults(m.os, m.wsl()) }
     let broken = pi.keybindings.load_error(file, bound)
-    u.reports = (std.sys.Env.var("PI_PROGRAM_STATUS") ?? "") == "1"
     u.account(a)
     u.refresh(a)
     // The terminal's answers arrive before the first key.
@@ -1292,6 +1314,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.use_theme(a.host.dir, set.theme_setting() ?? pi.theme.SYSTEM)
     u.style.pad = set.output_pad()
     u.style.hide_thinking = set.hide_thinking()
+    u.style.links = u.caps.hyperlinks
     u.draw()
     u.add(Item.Line { text: "${pi.ansi.BOLD}${u.paint("accent", "pi-blood")}\x1b[22m ${u.paint("muted", "${pi.VERSION} · /help shows commands and keys")}" })
     for f in a.res.files { u.note("Read ${f.0}", "muted") }
@@ -1349,7 +1372,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
                 .Suspend => {
                     std.sys.Stdio.write_out("\r\n$LEAVE_SCREEN")?
                     std.sys.Tty.restore(tty, mode)?
-                    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTSTP)
+                    pi.screen.stop_group()
                     mode = std.sys.Tty.raw_mode(tty)?
                     std.sys.Stdio.write_out(ENTER_SCREEN)?
                     if !back.token.is_empty() { if back.again(pi.app.program_resume(resume_of(a), flags, a.host.cwd), seconds()) is .Some(s) { std.sys.Stdio.write_out(s)? } }
@@ -1418,9 +1441,10 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.draw()
     let out = "\r\n\r\n$LEAVE_SCREEN"
     if !back.token.is_empty() { if back.clear(seconds()) is .Some(s) { out.push(s) } }
-    if u.reports { out.push(pi.program.status_report(pi.program.Status { state: "clear" })) }
+    out.push(u.program.stop())
     if pi.app.resume_command(resume_of(a), true) is .Some(command) { out.push("To resume this session: $command\r\n") }
     std.sys.Stdio.write_out(out)?
     std.sys.Tty.restore(tty, mode)?
+    pi.screen.release()
     0
 }
