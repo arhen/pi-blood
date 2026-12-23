@@ -9,6 +9,7 @@ const LOOKUPS: str = "api searchTools describeTool describeNamespace";
 
 pub const ABOUT: str = "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script. The sandbox is plain JavaScript without Node or browser APIs (no `process`, `require`, `fs`, `fetch` or timers): reach files, commands and the network through tools.
 Before first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: \"what you want to do\", namespace? }` to search. Ask for everything you need in one call.
+`models` runs classifier and image models with the configured credentials: `models.getModelsOfType(type, provider?)`, `getAvailableOfType(type, provider?)` and `getModelOfType(type, provider, id)` for type \"chat\", \"classifier\" or \"image\"; `models.classify(model, { state, images?, questions })` and `models.generateImages(model, { input }, { aspectRatio?, size? })`. A provider failure does not throw: check `stopReason` and `errorMessage`.
 Also: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`.";
 
 @derive(Show, Eq)
@@ -83,7 +84,7 @@ pub struct Called { id: u64, name: str, status: str }
 
 /// What one script did. `value` is JSON text, "" when it returned nothing. `writes` lists its `store()` calls
 /// as `[[key, json] | [key]]`.
-pub struct Report { value: str = "", failure: Failure = Failure {}, items: Vec<Item> = [], writes: str = "[]", calls: Vec<Called> = [] }
+pub struct Report { value: str = "", failure: Failure = Failure {}, items: Vec<Item> = [], writes: str = "[]", calls: Vec<Called> = [], images_made: u64 = 0 }
 
 /// One script in its own VM. `next` gives what it waits for and `answer` resumes it; call `close` once.
 pub struct Script {
@@ -301,6 +302,7 @@ fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_n
     }
     for a in asks {
         if !a.global { continue }
+        if pi.codemode_models.NAMES.split(" ").contains(a.name) { out.push(h.model_call(a)); continue }
         let args = std.json.Value.parse(a.args) ?? std.json.Value.Null
         let reply = if LOOKUPS.split(" ").contains(a.name) {
             pi.discovery.answer(cat, a.name, args)
@@ -310,6 +312,19 @@ fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_n
         out.push(if reply.error.is_empty() { Answer { id: a.id, value: reply.value.clone() } } else { Answer { id: a.id, ok: false, value: reply.error.clone() } })
     }
     out
+}
+
+/// A `models.*` call. Calls run one at a time: a request cannot run in a fork.
+fn pi.host.Host.model_call(mut h: pi.host.Host, a: Ask) -> Answer needs { pi.World, std.tasks.Tasks } {
+    let stop = h.stop.share()
+    defer std.tasks.CancelSource.close(move stop)
+    match pi.codemode_models.call(h.dir, h.session, a.name, a.args, stop, mut h.label_tokens) {
+        .Ok(done) => {
+            if done.ran is .Some(ran) { h.ran.push(ran.clone()) }
+            Answer { id: a.id, value: done.value.clone() }
+        }
+        .Err(why) => Answer { id: a.id, ok: false, value: why.clone() }
+    }
 }
 
 /// Ends the script when the user stops the run, also inside a loop that never calls out.
@@ -330,6 +345,7 @@ fn execute(mut h: pi.host.Host, src: Source) -> Report needs { pi.World, std.tas
     }
     let lookups = LOOKUPS.split(" ")
     for name in lookups { setup.globals.push(Global { name: name.clone() }) }
+    for name in pi.codemode_models.NAMES.split(" ") { setup.globals.push(Global { name: name.clone() }) }
     let stop = h.stop.share()
     defer std.tasks.CancelSource.close(move stop)
     let done = std.sync.WaitFlag.new()
@@ -356,7 +372,14 @@ fn execute(mut h: pi.host.Host, src: Source) -> Report needs { pi.World, std.tas
     if stop.is_cancelled() && !s.report.failure.kind.is_empty() {
         s.report.failure = Failure { kind: "aborted", message: "Execution aborted" }
     }
-    std.mem.replace(mut s.report, Report {})
+    let report = std.mem.replace(mut s.report, Report {})
+    for ran in h.ran {
+        report.calls.push(Called { id: 0, name: ran.name.clone(), status: ran.status.clone() })
+        report.images_made += ran.images
+        if !ran.usage_json.is_empty() { h.spent.push((ran.provider.clone(), ran.model.clone(), ran.usage_json.clone(), ran.usage)) }
+    }
+    h.ran.clear()
+    report
 }
 
 // ---- the result ----
@@ -459,6 +482,9 @@ pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World,
         }
     }
     let items = layout(r.items)
+    if r.images_made > 0 && !items.any({ i => i.kind == "image" }) {
+        items.push(Item { kind: "text", text: "Note: models.generateImages() returned ${r.images_made} image${if r.images_made == 1 { "" } else { "s" }} that the script did not show. Show each image block of result.output with image(block)." })
+    }
     if !ok { items.push(Item { kind: "text", text: failure_text(r.failure, r.calls) }) }
     let texts: Vec<str> = []
     for i in items { if i.kind == "text" { texts.push(i.text.clone()) } }
