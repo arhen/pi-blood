@@ -19,3 +19,92 @@ test "decodes multi-byte characters split across chunks and invalid UTF-8 like B
         assert pi.tools.read(path).text == "a\u{e9}\u{20ac}\u{1f600}\n\u{1f600}b\u{10348}\na\u{fffd}\n\u{fffd}\n\u{fffd}\u{fffd}\u{fffd}\u{fffd}\n\u{fffd}\u{fffd}\u{fffd}"
     }
 }
+
+const NAME: str = "file.txt"
+
+fn repeat(count: u64, make: |u64| -> str) -> str {
+    let out: Vec<str> = []
+    for i in 0..count { out.push(make(i)) }
+    std.text.join(out, "\n")
+}
+
+/// Upstream's `referenceRead`, its inputs' algorithm before it streamed: the text, and with `!` an error.
+fn reference(text: str, offset: Option<u64>, limit: Option<u64>) -> str {
+    let all = text.split("\n")
+    let asked = offset ?? 0
+    let start = if asked == 0 { 0 } else { asked - 1 }
+    if start >= all.len() { return "!Offset $asked is beyond end of file (${all.len()} lines total)" }
+    let end = if limit is .Some(n) { std.num.min<u64>(start + n, all.len()) } else { all.len() }
+    let picked: Vec<str> = []
+    for i in start..end { picked.push(all[i].clone()) }
+    let selected = std.text.join(picked, "\n")
+    let cut = pi.truncate.head(selected)
+    let first = start + 1
+    if cut.first_too_long { return "[Line $first is ${pi.truncate.size(all[start].len())}, exceeds 50.0KB limit. Use bash: sed -n '${first}p' $NAME | head -c 51200]" }
+    let out = selected[0..cut.end].clone()
+    if cut.truncated() {
+        let last = first + cut.lines - 1
+        let why = if cut.by == pi.truncate.Limit.Lines { "" } else { " (50.0KB limit)" }
+        out.push("\n\n[Showing lines $first-$last of ${all.len()}$why. Use offset=${last + 1} to continue.]")
+    } else if limit is .Some(_) { if end < all.len() { out.push("\n\n[${all.len() - end} more lines in file. Use offset=${end + 1} to continue.]") } }
+    out
+}
+
+fn outcome(path: str, offset: Option<u64>, limit: Option<u64>) -> str needs { pi.World, std.tasks.Tasks } {
+    let got = pi.tools.read(path, offset ?? 0, limit, NAME)
+    if got.failed { "!${got.text}" } else { got.text.clone() }
+}
+
+fn text_cases() -> Vec<str> {
+    let fifty = "${repeat(512, { _ => "y".repeat(99) })}y"
+    [
+        "", "alpha\nbeta\ngamma", "alpha\nbeta\n", "alpha\r\nbeta\r\n\r\ngamma\r\n", "\u{feff}\u{e9}\u{20ac}\u{1f600}\n\u{f1}\u{10348}\u{5b57}\n\u{1f600}\u{1f600}\u{1f600}",
+        repeat(2001, { i => "line $i" }), "${repeat(2001, { i => "line $i" })}\n\nmore", "${"\u{e9}".repeat(25601)}\nsecond", "a\nb\n${"z".repeat(61440)}\nc",
+        "$fifty\n", "$fifty\n\nmore", repeat(700, { i => "$i ${"\u{20ac}\u{1f600}".repeat(13)}" }),
+    ]
+}
+
+test "gives the same output as the whole-file algorithm" {
+    provide { pi.World } {
+        let path = "/tmp/pi-read-${pi.random_hex(8)}"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        for text in text_cases() {
+            std.sys.Fs.write_atomic(path, text.clone())?
+            let total = text.split("\n").len()
+            let offsets: Vec<Option<u64>> = [.None, .Some(2), .Some(3), .Some(total), .Some(total + 1)]
+            let limits: Vec<Option<u64>> = [.None, .Some(0), .Some(1), .Some(total)]
+            for offset in offsets {
+                for limit in limits { assert outcome(path, offset, limit) == reference(text, offset, limit) }
+            }
+        }
+    }
+}
+
+test "keeps details key order, which session files serialize" {
+    provide { pi.World } {
+        let path = file([])?
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let text = repeat(2001, { i => "line $i" })
+        std.sys.Fs.write_atomic(path, text)?
+        let details = pi.tools.read(path, 1).details
+        let at: u64 = 0
+        for key in ["content", "truncated", "truncatedBy", "totalLines", "totalBytes", "outputLines", "outputBytes", "lastLinePartial", "firstLineExceedsLimit", "maxLines", "maxBytes"] {
+            let found = details.find("\"$key\":") ?? 0
+            assert found > at
+            at = found
+        }
+    }
+}
+
+test "reads local files through the default stream" {
+    provide { pi.World } {
+        let path = file([])?
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let text = repeat(3000, { i => "$i ${"w".repeat(i % 40)}" })
+        std.sys.Fs.write_atomic(path, text.clone())?
+        assert outcome(path, .None, .None) == reference(text, .None, .None)
+        assert outcome(path, .Some(1500), .Some(10)) == reference(text, .Some(1500), .Some(10))
+        let dir = pi.tools.read("/tmp")
+        assert dir.failed && dir.text.contains("EISDIR")
+    }
+}
