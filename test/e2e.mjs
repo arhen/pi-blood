@@ -2,7 +2,7 @@
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
@@ -93,8 +93,16 @@ function setup(files = {}) {
 	}
 	return { home, cwd, dir: join(home, ".pi-blood") };
 }
+// No pi may outlive the tests, however they end.
+const running = new Set();
+process.on("exit", () => { for (const child of running) child.kill("SIGKILL"); });
 function start(at, args, env = {}) {
-	return spawn(pi, args, { cwd: at.cwd, env: { PATH: process.env.PATH, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, BROWSER: "/usr/bin/true", PI_CATALOG_URL: base, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn(pi, args, { cwd: at.cwd, env: { PATH: process.env.PATH, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, BROWSER: "/usr/bin/true", PI_CATALOG_URL: base, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+	running.add(child);
+	child.on("close", () => running.delete(child));
+	// A program that is done before it reads its input closes the pipe first.
+	child.stdin.on("error", () => {});
+	return child;
 }
 async function run(at, args, { input = "", env } = {}) {
 	const child = start(at, args, env);
@@ -515,6 +523,53 @@ export default function (pi) {
 			assert.doesNotMatch(s, /To resume this session/);
 			assert.equal(readFileSync(join(at.cwd, "said"), "utf8"), "bye\n");
 			if (running) await gone(at);
+		}
+	},
+	async "rpc: the end of input cancels dialogs, refuses new ones and leaves"() {
+		const ask = `export default function (pi) {
+  const note = async (text) => pi.exec("echo " + text + " >> said");
+  pi.on("session_start", async (e, ctx) => { if (await pi.env("ASK_AT") === "start") await note("start " + await ctx.ui.confirm("Start?")); });
+  pi.on("session_shutdown", async (e, ctx) => { if (await pi.env("ASK_AT") === "end") await note("end " + await ctx.ui.confirm("Really?")); });
+  pi.registerCommand("ask", { handler: async (a, ctx) => { await note("first " + await ctx.ui.confirm("Sure?")); await note("second " + await ctx.ui.input("More?")); } });
+}`;
+		const ran = "first false\nsecond undefined\n";
+		for (const [env, prompt, said] of [[{}, "/ask", ran], [{ ASK_AT: "start" }, "/ask", "start false\n" + ran], [{ ASK_AT: "end" }, "/ask", ran + "end false\n"]]) {
+			const at = setup({ ".pi-blood/extensions/ask.js": ask });
+			const began = Date.now();
+			const got = await run(at, ["--mode", "rpc", ...M], { input: JSON.stringify({ id: 1, type: "prompt", message: prompt }) + "\n", env });
+			assert.ok(Date.now() - began < 3000, `took ${Date.now() - began} ms`);
+			assert.equal(got.code, 0);
+			assert.equal(readFileSync(join(at.cwd, "said"), "utf8"), said);
+		}
+		// Work that does not end by itself is stopped.
+		const at = setup();
+		plays({ calls: [["bash", { command: "sleep 30" }]] });
+		const began = Date.now();
+		await run(at, ["--mode", "rpc", ...M], { input: '{"type":"prompt","message":"go"}\n' });
+		assert.ok(Date.now() - began < 5000, `took ${Date.now() - began} ms`);
+	},
+	async "terminal: a lost terminal ends pi while a dialog is open"() {
+		const at = setup({ ".pi-blood/extensions/ask.js": `export default (pi) => pi.registerCommand("ask", { handler: async (a, ctx) => { await ctx.ui.confirm("Sure?"); await ctx.ui.confirm("Again?"); } });` });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "/ask\\r", "@0.5", "lose"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		// The hangup that comes with it starts the shutdown, so no crash record.
+		assert.match(s, /--- left (129|0)/);
+	},
+	async "rpc: a file or /dev/null as input is read to its end"() {
+		const at = setup({ "commands.jsonl": '{"id":1,"type":"get_state"}\n' });
+		for (const [path, answered] of [["/dev/null", false], [join(at.home, "commands.jsonl"), true]]) {
+			const input = openSync(path, "r");
+			const child = spawn(pi, ["--mode", "rpc", "--no-session", ...M], { cwd: at.cwd, env: { HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, PI_CATALOG_URL: base }, stdio: [input, "pipe", "pipe"] });
+			running.add(child);
+			let out = "";
+			child.stdout.on("data", (d) => (out += d));
+			const timer = setTimeout(() => child.kill("SIGKILL"), 3000);
+			assert.equal(await new Promise((ok) => child.on("close", ok)), 0, path);
+			clearTimeout(timer);
+			closeSync(input);
+			assert.equal(out.includes('"command":"get_state","success":true'), answered, out);
 		}
 	},
 };

@@ -81,6 +81,8 @@ struct Ui {
     shortcuts: Vec<str> = [],
     cwd: str = "",
     report: pi.program.Reporter = pi.program.Reporter {},
+    /// The terminal stopped giving input.
+    gone: bool = false,
     dirty: bool = true,
     /// The sign-in address shown by the running job.
     sign_url: str = "",
@@ -188,6 +190,11 @@ fn Ui.finished(mut u: Ui, t: Tool, text: str, failed: bool, ms: u64, details: st
         return
     }
     u.add(Item.Tool { name: t.name.clone(), args: t.args.clone(), shown: t.shown.clone(), text: text.clone(), failed, ms })
+}
+
+fn Ui.waiting(mut u: Ui) needs { pi.Crew } {
+    let next = if u.ext.blocked() is .Some(dialog) { u.report.block(dialog) } else { u.report.unblock("extension-dialog") }
+    u.tell(next)
 }
 
 fn Ui.tell(mut u: Ui, sequence: Option<str>) needs { pi.Crew } {
@@ -337,6 +344,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if kind == "extension_notice" { u.notice(pi.tool.text_at(v, "text")) }
     if kind == "extension_ui_request" {
         let (text, escape) = u.ext.take(v)
+        u.waiting()
         if !text.is_empty() { u.editor.set_text(text) }
         if !escape.is_empty() { u.ready.push(escape) }
         u.facts.statuses.clear()
@@ -546,7 +554,9 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         return if what is .None { Act.None } else { Act.Picked { what } }
     }
     if u.ext.open.is_some() {
-        return if u.ext.input(data, keys) is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
+        let answer = u.ext.input(data, keys)
+        u.waiting()
+        return if answer is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
     }
     if !u.sign_url.is_empty() && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-url" } }
     for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
@@ -716,7 +726,7 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
         if n > 0 {
             // Token 1 is [[pi.shutdown.ring]].
             if found.any({ e => e.token.raw == 1 }) { return Act.Quit }
-            if (std.sys.Stdio.read_in(mut u.raw) ?? 0) == 0 { return Act.Quit }
+            if (std.sys.Stdio.read_in(mut u.raw) ?? 0) == 0 { u.gone = true; return Act.Quit }
             let text = whole(mut u.raw)
             for x in move u.input.feed(text, later) { u.queue.push(x) }
         }
@@ -756,6 +766,12 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
         while events.try_recv() is .Ok(line) { u.event(line) }
         if !on { break }
         if pi.shutdown.signalled(ending) != 0 { quit.store(true, std.sync.Ordering.Release); stop.cancel() }
+        // Leaving, or the terminal is gone: questions are over, and a lost terminal must not be polled again and again.
+        if quit.load(std.sync.Ordering.Acquire) {
+            let _ = answers.try_send(pi.ext.GONE.clone())
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
         // Some terminals drop the indicator unless it is repeated.
         if u.progressed > 0 && std.sys.Clock.now() - u.progressed >= 1000000000 { u.show_progress(true) }
         u.draw()
@@ -853,6 +869,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     let done = back.pop() ?? blank()
     done.show_progress(false)
     done.ext.open = .None
+    done.waiting()
     done.busy = false
     done.sign_url = ""
     done.dirty = true
@@ -1667,6 +1684,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         a.host.notes.clear()
         if left { break }
     }
+    if u.gone { pi.shutdown.lost(a.host.dir, a.ending, a.session.path, a.host.cwd) }
     let signalled = a.signalled() != 0
     for step in pi.shutdown.steps(signalled) {
         match step {
@@ -1695,5 +1713,5 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         }
     }
     pi.screen.release()
-    0
+    if u.gone { 129 } else { 0 }
 }

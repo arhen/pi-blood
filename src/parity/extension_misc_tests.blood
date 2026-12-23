@@ -91,3 +91,83 @@ test "emits one agent_settled event after automatic retry finishes" {
         assert pi.parity.ext_kit.notices(r).split("\n") == ["agent_end", "agent_end", "agent_settled:true"]
     }
 }
+
+fn asked(mut screen: pi.ext_ui.Screen, request: str) -> (str, str) {
+    let _ = screen.take(std.json.Value.parse("{\"type\":\"extension_ui_request\",\"id\":\"ui-1\",$request}") ?? std.json.Value.Null)
+    let .Some(got) = screen.blocked() else { return ("", "") }
+    (got.1.kind.clone(), got.1.message.clone())
+}
+
+test "reports the first line of a multi-line selector title as the blocked message" {
+    let screen = pi.ext_ui.Screen {}
+    assert asked(mut screen, "\"method\":\"select\",\"title\":\"Trust project folder?\\n/work/project\\n\\nDetails\",\"options\":[\"Trust\"]") == ("question", "Trust project folder?")
+    assert (screen.press(pi.keys.Key.Enter) ?? "").contains("\"value\":\"Trust\"")
+    assert screen.blocked().is_none()
+}
+
+test "reports the kind passed with blockedKind" {
+    let screen = pi.ext_ui.Screen {}
+    assert asked(mut screen, "\"method\":\"select\",\"title\":\"Deploy to production?\",\"options\":[\"Deploy\",\"Cancel\"],\"blockedKind\":\"permission\"") == ("permission", "Deploy to production?")
+    assert (screen.press(pi.keys.Key.Enter) ?? "").contains("\"value\":\"Deploy\"")
+}
+
+/// What the handlers of `sources` make of `agent_before_settle`, what they noted, and the errors.
+fn settled(sources: Vec<str>) -> (str, Vec<str>, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+    defer h.close()
+    pi.parity.extensions_input_event.load(mut h, tmp.path(), sources.clone())
+    let got = h.emit("agent_before_settle", r#"{"type":"agent_before_settle","outcome":"completed"}"#).encode()
+    (got, h.ext.notices.clone(), std.text.join(h.ext.errors, "\n"))
+}
+
+test "chains shared draft proposals and preserves omitted result fields" {
+    provide { pi.World } {
+        let first = r#"export default function (pi) { pi.on("agent_before_settle", (event) => {
+            pi.notify(event.entries.length + " " + event.continue + " " + event.context.contextEntries.length);
+            event.entries.push({ type: "custom", customType: "first", data: 1 });
+            return { continue: true };
+        }); }"#
+        let second = r#"export default function (pi) { pi.on("agent_before_settle", (event) => {
+            pi.notify(event.entries.length + " " + event.continue + " " + event.context.contextEntries.length);
+            return { entries: [] };
+        }); }"#
+        let (got, noted, _) = settled([first, second])?
+        assert noted[0] == "0 false 0" && noted[1] == "1 true 1"
+        assert got == r#"{"entries":[],"continue":true}"#
+    }
+}
+
+test "reports invalid boundary previews and lets later handlers repair the proposal" {
+    provide { pi.World } {
+        let first = r#"export default function (pi) { pi.on("agent_before_settle", () => ({ entries: [{ type: "context_edit", targetId: "missing", replacement: null }] })); }"#
+        let second = r#"export default function (pi) { pi.on("agent_before_settle", (event) => { pi.notify("second " + event.entries.length); return { entries: [] }; }); }"#
+        let (got, noted, errors) = settled([first, second])?
+        assert noted.any({ n => n == "second 1" })
+        assert errors.contains("\"error\":\"Invalid boundary entries: Entry missing not found\"")
+        assert got == r#"{"entries":[],"continue":false}"#
+    }
+}
+
+test "keeps shared mutations made before a handler throws" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) { pi.on("agent_before_settle", (event) => { event.entries.push({ type: "custom", customType: "kept" }); throw new Error("boundary failed"); }); }"#
+        let (got, _, errors) = settled([ext])?
+        assert got == r#"{"entries":[{"type":"custom","customType":"kept"}],"continue":false}"#
+        assert errors.split("\n").len() == 1 && errors.contains("\"error\":\"boundary failed\"")
+    }
+}
+
+test "a custom message from agent_before_settle gets one more request before the run settles" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            let asked = false;
+            pi.on("agent_before_settle", () => { if (asked) return; asked = true; return { entries: [{ type: "custom_message", customType: "more", content: "one more thing", display: true }], continue: true }; });
+        }"#
+        let r = pi.parity.ext_kit.play([ext], [pi.parity.ext_kit.reply("first"), pi.parity.ext_kit.reply("second")], ["go"])?
+        assert r.seen.len() == 2 && r.seen[1].body.contains("one more thing")
+        assert pi.parity.ext_kit.of(r, "agent_settled").len() == 1
+        assert r.entries.any({ e => e.contains("\"customType\":\"more\"") })
+    }
+}

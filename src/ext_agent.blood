@@ -93,6 +93,43 @@ pub fn Agent.input(mut a: Agent, mut text: str, mut images: Vec<pi.tool.Image>, 
     true
 }
 
+/// The last say before a run settles: handlers append entries and may ask for one more request. True when it is to be
+/// made.
+pub fn Agent.before_settle(mut a: Agent, outcome: str, io: Io) -> bool needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears("agent_before_settle") { return false }
+    let v = a.ask_extensions("agent_before_settle", "{\"type\":\"agent_before_settle\",\"outcome\":\"$outcome\"}")
+    let edited = false
+    if v.get_view("entries") is .Some(list) {
+        for i in 0..list.len() {
+            let .Some(found) = list.at_view(i) else { break }
+            let e = found.to_owned()
+            let kind = pi.tool.text_at(e, "type")
+            if kind == "custom_message" { a.custom_message(e.encode(), io) }
+            else if kind == "custom" {
+                let data = pi.tool.raw_at(e, "data")
+                let _ = a.session.add("custom", "\"customType\":${pi.tool.quoted(pi.tool.text_at(e, "customType"))}${if data.is_empty() { "" } else { ",\"data\":$data" }}")
+            } else if kind == "context_edit" {
+                let replacement = pi.tool.raw_at(e, "replacement")
+                let _ = a.session.edit(pi.tool.text_at(e, "targetId"), if replacement == "null" { "" } else { replacement })
+                edited = true
+            } else if kind == "compaction" {
+                let _ = a.session.add_compaction(pi.tool.text_at(e, "summary"), pi.tool.text_at(e, "firstKeptEntryId"), pi.tool.count_at(e, "tokensBefore", 0), "")
+                edited = true
+            }
+        }
+    }
+    if edited { a.replay() }
+    a.flush(io)
+    if !pi.tool.flag_at(v, "continue", false) || outcome == "aborted" { return false }
+    let runnable = a.messages.len() > 0 && !(a.messages[a.messages.len() - 1] is .Assistant { .. })
+    if !runnable {
+        let why = "agent_before_settle requested continuation without runnable model context"
+        io.emit("{\"type\":\"extension_error\",\"extensionPath\":\"<boundary>\",\"event\":\"agent_before_settle\",\"error\":${pi.tool.quoted(why)}}")
+        notice(io, why)
+    }
+    runnable
+}
+
 /// Lets handlers change the system prompt of this run, and returns the messages they add to it.
 pub fn Agent.before_start(mut a: Agent, prompt: str, images: Vec<pi.tool.Image>, mut system: str, kind: str = "user") -> Vec<str> needs { pi.World, std.tasks.Tasks } {
     let added: Vec<str> = []
@@ -307,6 +344,14 @@ pub fn Agent.started(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     quiet.close()
 }
 
+fn cut_off(over: std.sync.Atomic<bool>, stop: std.tasks.CancelSource) needs { pi.Crew } {
+    let until = std.sys.Clock.now() + 5000000000
+    while !over.load(std.sync.Ordering.Acquire) {
+        if std.sys.Clock.now() >= until { stop.cancel(); return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
 /// The exit status a signal asked for, 0 while none arrived.
 pub fn Agent.signalled(a: Agent) -> u64 { pi.shutdown.signalled(a.ending) }
 
@@ -314,7 +359,18 @@ pub fn Agent.signalled(a: Agent) -> u64 { pi.shutdown.signalled(a.ending) }
 /// also when the run before them was stopped.
 pub fn Agent.shutdown_event(mut a: Agent, reason: str) needs { pi.World, std.tasks.Tasks } {
     if reason == "quit" { std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, std.tasks.CancelSource.new())) }
-    let _ = a.ask_extensions("session_shutdown", "{\"type\":\"session_shutdown\",\"reason\":\"$reason\"}")
+    if a.signalled() != 0 { a.host.ext.closed = true }
+    let over = std.sync.Atomic.new(false)
+    let stop = a.host.stop.share()
+    // With nobody left to wait for it, cleanup that hangs is cut off.
+    let bounded = a.host.ext.closed
+    scope {
+        let timer = fork { if bounded { cut_off(over, stop) } }
+        let _ = a.ask_extensions("session_shutdown", "{\"type\":\"session_shutdown\",\"reason\":\"$reason\"}")
+        over.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move timer)
+    }
+    std.tasks.CancelSource.close(move stop)
     if reason == "quit" { a.host.ext.hears.retain({ e => e != "session_shutdown" }) }
 }
 
