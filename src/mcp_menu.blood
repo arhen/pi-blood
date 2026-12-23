@@ -1,0 +1,143 @@
+namespace pi.mcp_menu
+
+// The menus of `/mcp`: the servers, one server, its tools and its exposure.
+
+/// Rows a list shows, and so what a page key moves.
+pub const VISIBLE: u64 = 12;
+
+const EXPOSURES: str = "codemode|called from codemode scripts, which find them with api()\ndeferred|not declared until tool_search loads them, then called directly; no codemode needed\ndirect|declared to the model like built-in tools";
+
+pub fn screen(title: str, details: str, move rows: Vec<pi.selector.Row>) -> pi.selector.Selector {
+    let s = pi.selector.Selector.new(title, move rows)
+    s.details = details.clone()
+    s.page = VISIBLE
+    s
+}
+
+fn row(value: str, label: str, detail: str) -> pi.selector.Row {
+    pi.selector.Row { label: label.clone(), detail: detail.clone(), value: value.clone() }
+}
+
+fn first_line(text: str) -> str { text[0..text.find("\n") ?? text.len()].clone() }
+
+fn exposure(r: pi.tool.Reach) -> str {
+    match r { .Direct => "direct", .Codemode => "codemode", .Deferred => "deferred", .Hidden => "hidden" }
+}
+
+fn state(s: pi.mcp.Server, with_error: bool) -> str {
+    if !s.config.enabled { return "disabled" }
+    match s.state {
+        .SignIn => "needs sign-in",
+        .Failed => if with_error { "failed: ${first_line(s.error)}" } else { "failed" },
+        .Ready => {
+            let n = s.listed.len()
+            "connected · $n tool${if n == 1 { "" } else { "s" }}${if s.resources { " · resources" } else { "" }}"
+        }
+        .Idle => if s.starting() { "connecting…" } else { "disconnected" }
+    }
+}
+
+/// Servers that need the user first.
+fn rank(s: pi.mcp.Server) -> u64 {
+    if !s.config.enabled { return 5 }
+    match s.state { .SignIn => 0, .Failed => 1, .Idle => 2, .Ready => 4 }
+}
+
+fn scope_of(c: pi.mcp.Config) -> str {
+    if !c.override_file.is_empty() { return "global, project override" }
+    if c.project { "project" } else { "global" }
+}
+
+pub fn servers(h: pi.host.Host) -> pi.selector.Selector {
+    let order: Vec<(u64, str, u64)> = []
+    for i in 0..h.servers.len_linear() { order.push((rank(h.servers[i]), h.servers[i].config.name.clone(), i)) }
+    order.sort_by({ (a: (u64, str, u64), b: (u64, str, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let rows: Vec<pi.selector.Row> = []
+    for (_, name, i) in order {
+        let s = h.servers[i]
+        rows.push(row(name, name, "${state(s, true)} · ${exposure(s.config.reach)} · ${scope_of(s.config)}"))
+    }
+    let empty = if rows.len() == 0 { "No MCP servers configured. Add them to ${h.dir}/mcp.json or .pi-blood/mcp.json." } else { "" }
+    let problems = std.text.join(h.mcp_problems, "\n")
+    screen("MCP servers", if problems.is_empty() { empty } else if empty.is_empty() { problems } else { "$problems\n$empty" }, move rows)
+}
+
+fn find(h: pi.host.Host, name: str) -> Option<u64> {
+    for i in 0..h.servers.len_linear() { if h.servers[i].config.name == name { return .Some(i) } }
+    .None
+}
+
+/// What can be done with a server now. A row's value is the `/mcp` action.
+pub fn server(h: pi.host.Host, name: str) -> pi.selector.Selector needs { pi.World, std.tasks.Tasks } {
+    let .Some(k) = find(h, name) else { return screen(name, "This server is no longer configured.", []) }
+    let s = h.servers[k]
+    let c = s.config.clone()
+    let saved = if !c.override_file.is_empty() { "saved to the project mcp.json" }
+        else if c.project { "saved to the project mcp.json" } else { "saved to the global mcp.json" }
+    // A global server without an override can be turned on or off for the trusted project alone.
+    let local = !c.project && c.override_file.is_empty() && h.trusted
+    let rows: Vec<pi.selector.Row> = []
+    if !c.enabled {
+        rows.push(row("enable", "Enable", saved))
+        if local { rows.push(row("enable project", "Enable in this project", "saved to the project mcp.json")) }
+    } else {
+        if s.state == pi.mcp.State.SignIn { rows.push(row("login", "Sign in", "opens the browser")) }
+        if s.state == pi.mcp.State.Ready { rows.push(row("tools", "Tools", "${s.listed.len()} offered")) }
+        rows.push(row("reconnect", "Reconnect", ""))
+        if s.state == pi.mcp.State.Ready && pi.mcp.signs_in(c) && !pi.oauth.stored_token(h.dir, c.name, c.url).is_empty() {
+            rows.push(row("logout", "Sign out", "deletes the stored credentials"))
+        }
+        rows.push(row("exposure", "Exposure", exposure(c.reach)))
+        rows.push(row("disable", "Disable", saved))
+        if local { rows.push(row("disable project", "Disable in this project", "saved to the project mcp.json")) }
+    }
+    let lines: Vec<str> = [if c.url.is_empty() {
+        let words: Vec<str> = [c.command.clone()]
+        for a in c.args { words.push(a.clone()) }
+        std.text.join(words, " ")
+    } else { c.url.clone() }, "${if c.project { "project" } else { "global" }}: ${c.file}"]
+    if !c.override_file.is_empty() { lines.push("project override: ${c.override_file}") }
+    lines.push("State: ${state(s, false)}")
+    if s.state != pi.mcp.State.Ready && !s.error.is_empty() { lines.push(s.error.clone()) }
+    screen("MCP server $name", std.text.join(lines, "\n"), move rows)
+}
+
+pub fn tools(h: pi.host.Host, name: str) -> pi.selector.Selector {
+    let rows: Vec<pi.selector.Row> = []
+    let .Some(k) = find(h, name) else { return screen(name, "This server is no longer configured.", move rows) }
+    let s = h.servers[k]
+    let whole = exposure(s.config.reach)
+    for t in s.listed {
+        let own = exposure(pi.mcp.reach_of(s.config, t))
+        let about = ""
+        for d in h.defs { if d.server == name && d.remote == t { about = first_line(d.about) } }
+        rows.push(row(t, t, if own == whole { about } else { "[$own] $about" }))
+    }
+    let how = "unreachable"
+    for line in EXPOSURES.split("\n") { if line.starts_with("$whole|") { how = line[whole.len() + 1..].clone() } }
+    let note = if s.config.tool_reach.len() > 0 { "\nSome tools override it with toolExposure." } else { "" }
+    let empty = if rows.len() == 0 { "\nThe server offers no tools." } else { "" }
+    screen("Tools of $name", "Exposure $whole: $how$note$empty", move rows)
+}
+
+pub fn exposures(h: pi.host.Host, name: str) -> pi.selector.Selector {
+    let rows: Vec<pi.selector.Row> = []
+    let .Some(k) = find(h, name) else { return screen(name, "This server is no longer configured.", move rows) }
+    let c = h.servers[k].config
+    for line in EXPOSURES.split("\n") {
+        let value = line[0..line.find("|") ?? line.len()].clone()
+        let r = row(value, value, line[value.len() + 1..].clone())
+        r.current = value == exposure(c.reach)
+        rows.push(move r)
+    }
+    screen("Exposure of $name", "Saved to ${if c.override_file.is_empty() { c.file } else { c.override_file }}.", move rows)
+}
+
+/// The sign-in screen: it shows the address once known and reads a pasted redirect address.
+pub fn sign_in_screen(name: str) -> pi.selector.Selector {
+    pi.selector.Selector { title: "Sign in to $name", rows: [], status: true, typing: true, details: "Contacting the authorization server…" }
+}
+
+pub fn sign_in_details(url: str) -> str {
+    "Approve access in your browser. If it did not open, visit:\n$url\n\nIf the browser runs on another machine, paste the URL it was redirected to:"
+}
