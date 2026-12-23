@@ -1,5 +1,5 @@
 """Drives ./pi in a pseudo-terminal and prints the screen after each step. Usage: tui.py <base-url> <home> <step>...
-A step is text to type (escapes like \\r allowed), @seconds to wait, or ? to print the screen now."""
+A step is text to type (escapes like \\r allowed), @seconds to wait, kill:TERM to signal pi, or ? to print the screen now."""
 import os, pty, select, sys, time, struct, fcntl, termios
 base, home, steps = sys.argv[1], sys.argv[2], sys.argv[3:]
 ROWS, COLS = 30, 90
@@ -57,6 +57,7 @@ pump(0.6)
 for s in steps:
     if s.startswith("@"): pump(float(s[1:])); continue
     if s == "?": print(screen()); continue
+    if s.startswith("kill:"): os.kill(pid, getattr(__import__("signal"), "SIG" + s[5:])); pump(1.0); continue
     os.write(fd, s.encode().decode("unicode_escape").encode("latin1") if "\\" in s else s.encode())
     pump(0.15)
 print(screen())

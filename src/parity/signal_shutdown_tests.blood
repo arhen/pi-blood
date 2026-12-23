@@ -1,0 +1,69 @@
+/// How a session ends on SIGTERM and SIGHUP; `test/e2e.mjs` signals the built program.
+namespace pi.parity.signal_shutdown
+
+const COUNT: str = r#"export default function (pi) { pi.on("session_shutdown", () => pi.notify("shutdown")); }"#;
+
+test "signal-triggered shutdown emits session_shutdown before terminal writes" {
+    assert pi.shutdown.steps(true)[0] == pi.shutdown.Step.Dispose
+    assert pi.shutdown.steps(true)[1] == pi.shutdown.Step.Restore
+}
+
+test "interactive quit stops the TUI before emitting session_shutdown" {
+    assert pi.shutdown.steps(false)[0] == pi.shutdown.Step.Restore
+    assert pi.shutdown.steps(false)[1] == pi.shutdown.Step.Dispose
+}
+
+test "interactive quit prints a resume hint for persisted sessions" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let file = "${tmp.path()}/session.jsonl"
+        std.sys.Fs.write_atomic(file, "\n")?
+        let steps = pi.shutdown.steps(false)
+        assert steps.len() == 3 && steps[2] == pi.shutdown.Step.Hint
+        let hint = pi.app.resume_command(pi.app.Resume { file, id: "test-session", session_dir: tmp.path().clone(), custom_dir: "", cwd: tmp.path().clone(), dir: tmp.path().clone(), default_dir: tmp.path().clone() }, true) ?? ""
+        assert hint.ends_with("--session test-session")
+    }
+}
+
+test "signal-triggered shutdown does not print a resume hint" {
+    for s in pi.shutdown.steps(true) { assert s != pi.shutdown.Step.Hint }
+}
+
+test "re-entrant shutdown is a no-op" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        std.sys.Fs.make_dir_all("${tmp.path()}/extensions")?
+        std.sys.Fs.write_atomic("${tmp.path()}/extensions/count.js", COUNT)?
+        let model = pi.model.Model { provider: "anthropic", id: "claude-test", name: "claude-test", api: "anthropic-messages", base: "http://127.0.0.1:1", flags: "r" }
+        let agent = pi.agent.Agent.new(move pi.host.Host.new(tmp.path(), tmp.path(), tmp.path()), pi.model.Registry.load(tmp.path()), model, "off", pi.session.Session.new("", tmp.path(), "", ""))
+        defer agent.close()
+        agent.reload()
+        agent.shutdown_event("quit")
+        agent.shutdown_event("quit")
+        assert agent.host.ext.notices.len() == 1
+    }
+}
+
+test "keeps signal handlers registered while signal-triggered cleanup is pending" {
+    provide { pi.World } {
+        let code = std.sync.Shared.new_atomic<u64>(0)
+        let done = std.sync.Atomic.new(false)
+        let ready = std.sync.Atomic.new(false)
+        scope {
+            let watcher = fork { pi.shutdown.watch(code, done, false, ready) }
+            while !ready.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(1)) }
+            let me = std.sys.Process.pid().to_i32()
+            assert pi.tools.Posix.kill(me, 15) == 0
+            while pi.shutdown.signalled(code) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            // The cleanup is still running: a signal sent again neither ends the process nor starts over.
+            assert pi.tools.Posix.kill(me, 1) == 0
+            std.sys.Clock.sleep(std.time.millis(100))
+            assert pi.shutdown.signalled(code) == 143
+            done.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move watcher)
+        }
+        std.sync.Shared.release_atomic(move code)
+    }
+}

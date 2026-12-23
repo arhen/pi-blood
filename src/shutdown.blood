@@ -1,0 +1,54 @@
+/// How a session ends: on request, or because SIGTERM or SIGHUP asked for it.
+namespace pi.shutdown
+
+@derive(std.Eq, Copy)
+pub enum Step { Dispose, Restore, Hint }
+
+/// The order of the last three things. A signal must reach the extensions before anything writes to a terminal that
+/// may be gone, and prints no hint. A quit leaves the screen first, so cleanup cannot repaint the last frame.
+pub fn steps(signalled: bool) -> Vec<Step> {
+    if signalled { [Step.Dispose, Step.Restore] } else { [Step.Restore, Step.Dispose, Step.Hint] }
+}
+
+/// While the watcher is open, SIGTERM and SIGHUP no longer end the process.
+fn listen() -> Option<std.sys.SignalWatcher> needs { std.sys.Signals } {
+    let got = try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Hup])
+    match move got { .Ok(w) => .Some(move w), .Err(_) => .None }
+}
+
+/// Until `done`, puts the exit status of the first SIGTERM or SIGHUP in `code`, and keeps them from ending the
+/// process. With `force`, a second one ends it at once; without it, the cleanup that runs is waited for. `ready` turns
+/// true once the signals are watched.
+pub fn watch(code: std.sync.Shared<std.sync.Atomic<u64>>, done: std.sync.Atomic<bool>, force: bool, ready: std.sync.Atomic<bool>) needs { pi.Crew, std.sys.Signals, std.os.Libc } {
+    let got = listen()
+    ready.store(true, std.sync.Ordering.Release)
+    let .Some(w) = move got else { return }
+    while !done.load(std.sync.Ordering.Acquire) {
+        let next = try std.sys.Signals.wait(w, .Some(20000000))
+        let .Ok(.Some(s)) = next else { continue }
+        let status: u64 = if s == std.sys.Signal.Hup { 129 } else { 143 }
+        if signalled(code) != 0 {
+            if force { std.os.exit(status.to_u8()) }
+        } else { code.with({ c => c.store(status, std.sync.Ordering.Release) }) }
+    }
+    let _ = try std.sys.SignalWatcher.close(move w)
+}
+
+/// The exit status a signal asks for, 0 while none arrived.
+pub fn signalled(code: std.sync.Shared<std.sync.Atomic<u64>>) -> u64 { code.with({ c => c.load(std.sync.Ordering.Acquire) }) }
+
+/// Cancels `stop` once `code` holds a signal, for a run that nothing else watches.
+pub fn cancel_on(code: std.sync.Shared<std.sync.Atomic<u64>>, done: std.sync.Atomic<bool>, stop: std.tasks.CancelSource) needs { pi.Crew } {
+    while !done.load(std.sync.Ordering.Acquire) {
+        if signalled(code) != 0 { stop.cancel() }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Wakes the screen's poller once `code` holds a signal, so that whatever waits for a key lets go.
+pub fn ring(code: std.sync.Shared<std.sync.Atomic<u64>>, done: std.sync.Atomic<bool>, bell: std.sys.Waker) needs { pi.Crew } {
+    while !done.load(std.sync.Ordering.Acquire) {
+        if signalled(code) != 0 { bell.wake() }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}

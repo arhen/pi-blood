@@ -482,6 +482,38 @@ export default function (pi) {
 		assert.match(s, /got Bo/);
 		assert.match(s, /--- exited 0/);
 	},
+	// Upstream ends what runs when it is told to stop: interactive-mode, print-mode and rpc-mode signal handlers.
+	async "SIGTERM and SIGHUP end running commands and tell the extensions"() {
+		const note = `export default (pi) => pi.on("session_shutdown", async () => { await pi.exec("echo bye >> said"); });`;
+		const command = "sleep 30 & echo $! > pid; wait";
+		const until = async (done) => { for (let i = 0; i < 600 && !done(); i++) await new Promise((ok) => setTimeout(ok, 25)); assert.ok(done()); };
+		const gone = (at) => until(() => { try { process.kill(Number(readFileSync(join(at.cwd, "pid"), "utf8")), 0); return false; } catch { return true; } });
+		for (const [signal, code, args, input] of [["SIGTERM", 143, ["-p", ...M, "go"], ""], ["SIGHUP", 129, ["--mode", "rpc", ...M], '{"type":"prompt","message":"go"}\n']]) {
+			const at = setup({ ".pi-blood/extensions/note.js": note });
+			plays({ calls: [["bash", { command }]] }, { text: "never asked for" });
+			const child = start(at, args);
+			if (input) child.stdin.write(input); else child.stdin.end();
+			child.stdout.resume();
+			await until(() => existsSync(join(at.cwd, "pid")) && readFileSync(join(at.cwd, "pid"), "utf8").trim());
+			const ended = new Promise((ok) => child.on("close", ok));
+			child.kill(signal);
+			assert.equal(await ended, code);
+			await gone(at);
+			assert.equal(readFileSync(join(at.cwd, "said"), "utf8"), "bye\n");
+			assert.equal(seen.length, 1);
+		}
+		for (const [steps, running] of [[["!sleep 30 & echo $! > pid; wait\\r", "@1"], true], [["/help\\r"], false]]) {
+			const at = setup({ ".pi-blood/extensions/note.js": note });
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps, "kill:TERM"], { env: { ...process.env, PI: pi } });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			assert.match(s, /--- exited 0/);
+			assert.doesNotMatch(s, /To resume this session/);
+			assert.equal(readFileSync(join(at.cwd, "said"), "utf8"), "bye\n");
+			if (running) await gone(at);
+		}
+	},
 };
 
 let failed = 0;
