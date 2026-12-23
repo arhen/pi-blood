@@ -1,0 +1,42 @@
+#!/bin/bash
+# Started by land.sh, one at a time. Works in .git/integrate until no request waits.
+root=$HOME/Code/personal/pi-blood q=/tmp/pi-blood-land w=$HOME/Code/personal/pi-blood/.git/integrate
+export PATH=$root/parity/bin:$HOME/.blood/bin:$PATH BROWSER=/usr/bin/true BLOOD_SLOTS=3
+[ -d "$w" ] || { git -C "$root" worktree prune; git -C "$root" worktree add -q --detach "$w" main; }
+[ -d "$w/.blood" ] || cp -cR "$root/.blood" "$w/.blood"
+cd "$w" || exit 1
+fresh() { git merge --abort 2>/dev/null; git checkout -q --detach main && git reset -q --hard main; }
+passes() { # prints why not
+	local t b e
+	t=$(blood test 2>&1); tail -1 <<<"$t" | grep -q '^ok ' || { tail -1 <<<"$t"; grep -E -A5 'fail cases|timeout cases|refused' <<<"$t" | cut -c1-400 | head -60; return 1; }
+	b=$(blood build pi.main -o ./pi 2>&1) || { echo "does not build"; head -20 <<<"$b" | cut -c1-250; return 1; }
+	e=$(node test/e2e.mjs) || { echo "e2e fails"; grep -v '^ok' <<<"$e" | head -40; return 1; }
+	e=$(node parity/ledger.mjs check) || { echo "the ledger is wrong"; grep '^false' <<<"$e"; return 1; }
+}
+land() { # lanes; sets $in to those merged
+	fresh; in=()
+	for l in "$@"; do
+		local prev; prev=$(git rev-parse HEAD)
+		if ! git merge -q --no-ff -m "Land $l" "$(cat $q/$l.now)"; then
+			echo "conflict with main or a lane that lands now, in: $(git diff --name-only --diff-filter=U | tr '\n' ' '). Run land.sh again." >$q/$l.result; git merge --abort; continue
+		fi >/dev/null 2>&1
+		blood check 2>&1 | tail -1 | grep -q '^ok' || { echo "does not check together with main or a lane that lands now. Run land.sh again." >$q/$l.result; git reset -q --hard "$prev"; continue; }
+		in+=("$l")
+	done
+	[ ${#in[@]} -gt 0 ] || return 0
+	why=$(passes) || return 1
+	until [ -z "$(git -C "$root" status --porcelain --untracked-files=no)" ]; do sleep 10; done
+	git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" || return 2
+	cp pi "$root/pi"
+	for l in "${in[@]}"; do echo "landed in $(git log -1 --format=%h)" >$q/$l.result; done
+	echo "$(date +%T) landed ${in[*]} as $(git log -1 --format=%h)"
+}
+while :; do
+	lanes=(); for f in $q/*.ask; do [ -e "$f" ] || continue; l=$(basename "$f" .ask); mv "$f" $q/$l.now; lanes+=("$l"); done
+	[ ${#lanes[@]} -gt 0 ] || exit 0
+	land "${lanes[@]}"; r=$?
+	if [ $r = 1 ] && [ ${#in[@]} = 1 ]; then echo "$why" >$q/${in[0]}.result; echo "$(date +%T) ${in[0]} fails"
+	elif [ $r != 0 ]; then
+		for l in "${in[@]}"; do land "$l"; case $? in 1) echo "$why" >$q/$l.result; echo "$(date +%T) $l fails";; 2) mv $q/$l.now $q/$l.ask;; esac; done
+	fi
+done
