@@ -1,0 +1,192 @@
+/// Upstream's `coding-agent/test/radius.test.ts`.
+namespace pi.parity.radius
+
+/// A `/v1/config` answer of the gateway at `base` with these models.
+fn config(base: str, ids: Vec<str>, default: str) -> str {
+    let models: Vec<str> = []
+    for id in ids { models.push("{\"id\":\"$id\",\"name\":\"$id\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100}") }
+    "{\"baseUrl\":\"$base/v1\",\"models\":[${std.text.join(models, ",")}],\"defaultModel\":\"$default\"}"
+}
+
+fn signed_in(dir: str, id: str, more: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = pi.login.save(dir, id, "{\"type\":\"oauth\",\"access\":\"access-token\",\"refresh\":\"refresh-token\",\"expires\":99999999999999$more}")
+}
+
+fn find(r: pi.model.Registry, provider: str, id: str) -> str {
+    for m in r.all() { if m.provider == provider && m.id == id { return "${m.api} ${m.base}" } }
+    ""
+}
+
+fn custom(dir: str, id: str, base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/models.json", std.bytes.of_str("{\"providers\":{\"$id\":{\"name\":\"Radius (dev)\",\"baseUrl\":\"$base\",\"oauth\":\"radius\"}}}"))?
+}
+
+/// Loads the models while a gateway on a local port answers once with `ids`. `custom_id` names a gateway of
+/// models.json instead of the built-in one.
+fn loaded(dir: str, custom_id: str, ids: Vec<str>) -> (pi.model.Registry, str, Vec<pi.parity.ai_mock.Seen>) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    if custom_id.is_empty() { pi.parity.login.point(base) } else { custom(dir, custom_id, base)? }
+    let replies: Vec<(u16, str)> = [(200u16, config(base, ids, "recommended"))]
+    scope {
+        let server = fork { pi.parity.login.serve(listener, replies) }
+        let models = pi.model.Registry.load(dir)
+        (models, base.clone(), std.tasks.Task.join_ok(move server))
+    }
+}
+
+test "does not restore the catalog of a credential from before the gateway was recorded; the network refresh fetches it" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            signed_in(dir, "radius", ",\"baseUrl\":\"https://radius.example.com/v1\"")
+            std.sys.Env.Test.set("PI_RADIUS_GATEWAY", "http://127.0.0.1:9")
+            let offline = pi.model.Registry.offline(dir)
+            assert find(offline, "radius", "auto") == "" && offline.configured("radius") && pi.providers.display_name("radius") == "Radius"
+            let (models, base, _) = loaded(dir, "", ["auto"])?
+            assert find(models, "radius", "auto") == "pi-messages $base/v1"
+        }
+    }
+}
+
+test "fetches and stores the catalog for configured Radius auth" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            signed_in(dir, "radius", "")
+            let (models, _, seen) = loaded(dir, "", ["auto"])?
+            assert !find(models, "radius", "auto").is_empty()
+            assert seen.len() == 1 && seen[0].head.starts_with("GET /v1/config ") && std.text.lower(seen[0].head).contains("authorization: bearer access-token")
+            assert std.sys.Fs.read_text("$dir/radius-models.json")?.contains("\"auto\"")
+        }
+    }
+}
+
+test "does not refresh catalogs over the network by default" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            signed_in(dir, "radius", "")
+            std.sys.Fs.write("$dir/radius-models.json", std.bytes.of_str("{\"source\":\"http://127.0.0.1:9\",\"checkedAt\":${pi.now_ms()},\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"auto\",\"name\":\"Auto\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{},\"contextWindow\":1000,\"maxTokens\":100}]}"))?
+            std.sys.Env.Test.set("PI_RADIUS_GATEWAY", "http://127.0.0.1:9")
+            // Nothing listens there, so a request would be a problem.
+            let models = pi.model.Registry.load(dir)
+            assert !find(models, "radius", "auto").is_empty() && models.problems.len() == 0
+        }
+    }
+}
+
+test "does not fetch or make Radius models available without configured auth" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PI_RADIUS_GATEWAY", "http://127.0.0.1:9")
+            let models = pi.model.Registry.load(dir)
+            assert models.problems.len() == 0 && !models.available().any({ m => m.provider == "radius" })
+        }
+    }
+}
+
+fn answered(model: str, provider: str, status: u16, pool: str) -> pi.message.Reply {
+    pi.message.Reply { api: "pi-messages", provider: provider.clone(), model: model.clone(), responses: [(status, [("x-radius-credit-pool", pool.clone())].to_vec())].to_vec() }
+}
+
+test "warns once per switch from membership to PAYG on the same Radius model" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.offline(dir), pi.model.Model { provider: "radius", id: "auto", name: "auto", api: "pi-messages", base: "" }, "off", pi.session.Session.new("", dir, "", ""))
+        defer a.close()
+        for (model, provider, status, pool) in [("auto", "radius", 200u16, "payg"), ("auto", "radius", 200u16, "plan"), ("another-model", "radius", 200u16, "payg"), ("auto", "radius", 200u16, "payg"), ("auto", "radius", 200u16, "plan"), ("auto", "radius-dev", 200u16, "payg"), ("auto", "radius", 200u16, "plan"), ("auto", "radius", 502u16, "payg")] {
+            a.billed(answered(model, provider, status, pool))
+        }
+        assert a.host.notes.len() == 0 && a.credit_label() == "(sub)"
+        a.billed(answered("auto", "radius", 200, "payg"))
+        assert a.host.notes.len() == 1 && a.host.notes[0] == "Your Radius membership credits have been used up. This model is now using pay-as-you-go credits."
+        assert a.credit_label() == "(payg)"
+        a.billed(answered("auto", "radius", 200, "payg"))
+        assert a.host.notes.len() == 1
+        a.billed(answered("auto", "radius", 200, "plan"))
+        a.billed(answered("auto", "radius", 200, "payg"))
+        assert a.host.notes.len() == 2
+    }
+}
+
+test "supports custom Radius gateways from models.json" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            signed_in(dir, "radius-dev", "")
+            let (models, base, seen) = loaded(dir, "radius-dev", ["auto"])?
+            assert seen.len() == 1 && find(models, "radius-dev", "auto") == "pi-messages $base/v1"
+            assert pi.radius.custom(dir)[0].1 == "Radius (dev)"
+            assert pi.login.choices_in(dir, "radius-dev")[0] == ("radius-dev", "browser", "Sign in with browser (recommended)")
+            let auto = pi.model.Model { provider: "radius-dev", id: "auto", name: "auto", api: "pi-messages", base: "$base/v1" }
+            assert models.key(auto) == "access-token"
+            let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), models, auto, "off", pi.session.Session.new("", dir, "", ""))
+            defer a.close()
+            a.billed(answered("auto", "radius-dev", 200, "payg"))
+            assert a.credit_label() == "(payg)"
+            a.model.provider = "radius"
+            assert a.credit_label() == ""
+        }
+    }
+}
+
+/// The model a start picks at a custom gateway, after a session that used `previous`.
+fn picked(previous: str) -> (str, str) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    signed_in(dir, "radius-dev", "")
+    let ids: Vec<str> = ["first", "recommended", "previous"]
+    let (models, _, _) = loaded(dir, "radius-dev", ids)?
+    let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), models, pi.model.Model { provider: "radius-dev", id: "first", name: "first", api: "pi-messages", base: "" }, "off", pi.session.Session.new("", dir, "", ""))
+    defer a.close()
+    let _ = a.session.add_model("radius-dev", previous)
+    let said = pi.commands.restore_model(mut a)
+    (a.model.id.clone(), said)
+}
+
+/// The model picked at a first start at a custom gateway.
+fn first_start() -> str needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+            let tmp = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir = tmp.path()
+            signed_in(dir, "radius-dev", "")
+            let (listener, base) = pi.parity.login.open()?
+            defer std.sys.Net.close_quiet(move listener)
+            custom(dir, "radius-dev", base)?
+            let answer = config(base, ["first", "recommended"], "recommended")
+            let replies: Vec<(u16, str)> = [(200u16, answer.clone()), (200u16, answer.clone())]
+            scope {
+                let server = fork { pi.parity.login.serve(listener, replies) }
+                let start = pi.model.Registry.load(dir).first()
+                let _ = std.tasks.Task.join_ok(move server)
+                if start is .Some(m) { "${m.provider}/${m.id}" } else { "" }
+            }
+}
+
+test "discovers a custom gateway before selecting $expected (previous: $previous)" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            assert first_start()? == "radius-dev/recommended"
+            let (kept, said) = picked("previous")?
+            assert kept == "previous" && said == ""
+            let (fallback, why) = picked("gone")?
+            assert fallback == "first" && why == "Could not restore model radius-dev/gone. Using radius-dev/first"
+        }
+    }
+}
+

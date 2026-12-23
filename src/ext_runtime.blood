@@ -4,10 +4,11 @@ namespace pi.ext
 const RUNTIME: str = r#"(function (send, info) {
 	"use strict";
 	const post = (...message) => send(JSON.stringify(message));
+	const routers = new Map();
 	const tools = new Map(), handlers = new Map(), pending = new Map(), flags = new Map(), bus = new Map(), servers = new Map();
 	// Names that differ only in - and _ share a namespace.
 	const spaceOf = (name) => String(name).replace(/-/g, "_");
-	const messageRenderers = new Map(), entryRenderers = new Map(), toolRenderers = [];
+	const messageRenderers = new Map(), entryRenderers = new Map(), toolRenderers = [], markdownTransformers = [];
 	let commands = [], shortcuts = [];
 	let next = 1;
 	// Registrations of a file that fails to load never reach the host.
@@ -154,6 +155,13 @@ const RUNTIME: str = r#"(function (send, info) {
 		},
 		registerMessageRenderer(type, renderer) { if (!messageRenderers.has(type)) messageRenderers.set(type, renderer); },
 		registerEntryRenderer(type, renderer) { if (!entryRenderers.has(type)) entryRenderers.set(type, renderer); tell("entry_renderer", type); },
+		registerMarkdownTransformer(transformer, options) {
+			need(typeof transformer === "function", "registerMarkdownTransformer needs a function");
+			const types = new Set(options?.messageTypes ?? ["user", "assistant", "assistant-thinking"]);
+			const at = markdownTransformers.findIndex((t) => t.file === file);
+			if (at < 0) { markdownTransformers.push({ file, transformer, types }); tell("markdown"); }
+			else markdownTransformers[at] = { file, transformer, types };
+		},
 		registerToolRenderer(resolver) {
 			need(typeof resolver === "function", "registerToolRenderer needs a function");
 			toolRenderers.push({ file, resolver });
@@ -230,6 +238,17 @@ const RUNTIME: str = r#"(function (send, info) {
 			action("provider", { name, config });
 		},
 		unregisterProvider: (name) => action("provider", { name }),
+		registerVirtualModel: (model) => {
+			need(typeof model?.route === "function", "registerVirtualModel needs a route function");
+			const { route, provider, id, name, thinkingLevels, contextWindow, maxTokens, input } = model;
+			need(String(provider ?? "").trim() && String(id ?? "").trim(), "Virtual model provider and id must not be empty.");
+			routers.set(provider + "/" + id, route);
+			action("virtual", { provider, id, name, thinkingLevels, contextWindow, maxTokens, input });
+		},
+		unregisterVirtualModel: (provider, id) => {
+			routers.delete(provider + "/" + id);
+			action("virtual", { provider, id, gone: true });
+		},
 		registerMcpServer: (name, config) => {
 			for (const [other, owner] of servers) {
 				if (owner !== file && spaceOf(other) === spaceOf(name)) throw new Error(other === name ? "MCP server \"" + name + "\" is already registered by extension " + owner : "MCP server \"" + name + "\" conflicts with registered server \"" + other + "\"");
@@ -295,7 +314,7 @@ const RUNTIME: str = r#"(function (send, info) {
 					// Structured content that is not replaced along with the content may no longer match it.
 					if (got.structuredContent === undefined) { delete event.structuredContent; delete changed.structuredContent; }
 				}
-				for (const key of ["details", "structuredContent", "isError", "usage"]) if (got[key] !== undefined) take(key, got[key]);
+				for (const key of ["details", "structuredContent", "isError", "usage", "terminate"]) if (got[key] !== undefined) take(key, got[key]);
 			});
 			return changed;
 		},
@@ -320,12 +339,14 @@ const RUNTIME: str = r#"(function (send, info) {
 			const messages = [];
 			let changed;
 			state.systemPrompt = event.systemPrompt;
+			event.systemPromptOptions = { sections: {} };
 			Object.defineProperty(event, "systemPrompt", { get: () => state.systemPrompt, enumerable: true });
 			await dispatch("before_agent_start", event, ctx, (got) => {
 				if (got.message) messages.push(got.message);
 				if (got.systemPrompt !== undefined) state.systemPrompt = changed = got.systemPrompt;
 			});
-			return { systemPrompt: changed, messages };
+			const { sections } = event.systemPromptOptions;
+			return { systemPrompt: changed, messages, ...Object.keys(sections).length ? { sections } : {} };
 		},
 		async context(event, ctx) {
 			const before = JSON.stringify(event.messages);
@@ -381,12 +402,32 @@ const RUNTIME: str = r#"(function (send, info) {
 		: tools.get(name)?.tool;
 
 	const run = {
+		async markdown(messageType, { text, width }) {
+			const context = { messageType, isStreaming: false, availableWidth: width };
+			return markdownTransformers.reduce((markdown, { transformer, types }) => {
+				if (!types.has(messageType)) return markdown;
+				try {
+					const next = transformer(markdown, context);
+					return typeof next === "string" ? next : markdown;
+				} catch { return markdown; }
+			}, text);
+		},
 		async draw(kind, { name, value }) {
 			const render = renderers(name)?.[kind === "call" ? "renderCall" : "renderResult"];
 			const lines = await render?.(value, { expanded: false, keyText, keyHint, toolName: name });
 			return lines === undefined || lines === null ? "" : [lines].flat().join("\n");
 		},
 		async tool(name, args) { return tools.get(name).tool.execute(args, context()); },
+		async route(name, request) {
+			const route = routers.get(name);
+			need(route, "Virtual model " + name + " is not registered.");
+			const found = (model) => modelRegistry.find(model.provider, model.id) ?? model;
+			request.model = found(request.model);
+			for (const side of [request.previous, request.failed]) if (side) side.model = found(side);
+			const state = request.state;
+			const got = await route(request, context());
+			return { model: { provider: got?.model?.provider, id: got?.model?.id }, thinkingLevel: got?.thinkingLevel, state: got?.state === state ? undefined : got?.state };
+		},
 		async command(name, args) { return invocations().find((c) => c.invocation === name).command.handler(args, commandContext()); },
 		async shortcut(key) { await shortcuts.findLast((s) => s.key === key)?.shortcut.handler(context()); },
 		async event(name, event) {

@@ -1,0 +1,617 @@
+namespace pi.llama
+
+// The llama.cpp router: its catalog, the models it makes and the requests that manage them, after upstream's
+// `extensions/llama`.
+
+pub const ID: str = "llama.cpp";
+pub const DEFAULT_URL: str = "http://127.0.0.1:9931";
+
+/// The server's address without `/v1`, a query or trailing slashes.
+pub fn normalize(value: str) -> Result<str, str> {
+    let url = value.trim()
+    if !url.starts_with("http://") && !url.starts_with("https://") { return .Err("Server URL must use http or https") }
+    for mark in ["#", "?"] { if (try url.find(mark)) is .Ok(at) { url = url[0..at].clone() } }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    if url.ends_with("/v1") { url = url[0..url.len() - 3].clone() }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    .Ok(url)
+}
+
+/// An entry of `GET /models`.
+pub struct Entry {
+    id: str,
+    status: str,
+    args: Vec<str> = [],
+    failed: bool = false,
+    exit_code: Option<u64> = Option.None,
+    inputs: Vec<str> = [],
+    outputs: Vec<str> = [],
+    source: str = "",
+    /// The trained context the router reports for unloaded models.
+    context_length: u64 = 0,
+    n_ctx: u64 = 0,
+    n_ctx_train: u64 = 0,
+    /// Bytes downloaded and in all.
+    done: u64 = 0,
+    total: u64 = 0,
+}
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    let found = v.get_view(key) ?? return std.json.Value.Null
+    found.to_owned()
+}
+
+fn values(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if Option.Some(v.clone()) is .Some(.Object { keys, values }) { for i in 0..values.len() { out.push(values[i].clone()) } }
+    out
+}
+
+/// Bytes done and in all of a download's per-file progress.
+pub fn progress_of(data: std.json.Value) -> (u64, u64) {
+    let nested = at(data, "progress")
+    let files = if nested.is_object() { nested } else { data.clone() }
+    let done: u64 = 0
+    let total: u64 = 0
+    for x in values(files) {
+        if x.get_view("done").is_none() || x.get_view("total").is_none() { continue }
+        done += pi.tool.count_at(x, "done", 0)
+        total += pi.tool.count_at(x, "total", 0)
+    }
+    (done, total)
+}
+
+pub fn entry(v: std.json.Value) -> Option<Entry> {
+    let id = pi.tool.text_at(v, "id")
+    let status = at(v, "status")
+    let value = pi.tool.text_at(status, "value")
+    if id.is_empty() || value.is_empty() { return .None }
+    let architecture = at(v, "architecture")
+    let meta = at(v, "meta")
+    let (done, total) = progress_of(at(status, "progress"))
+    .Some(Entry {
+        id, status: value, args: pi.tool.strings_at(status, "args"), failed: pi.tool.flag_at(status, "failed", false),
+        exit_code: at(status, "exit_code").as_u64(), inputs: pi.tool.strings_at(architecture, "input_modalities"),
+        outputs: pi.tool.strings_at(architecture, "output_modalities"), source: pi.tool.text_at(v, "source"),
+        context_length: pi.tool.count_at(v, "context_length", 0), n_ctx: pi.tool.count_at(meta, "n_ctx", 0),
+        n_ctx_train: pi.tool.count_at(meta, "n_ctx_train", 0), done, total,
+    })
+}
+
+pub fn parse(payload: std.json.Value) -> Result<Vec<Entry>, str> {
+    let data = at(payload, "data")
+    if !data.is_array() { return .Err("llama.cpp returned an invalid model catalog") }
+    let out: Vec<Entry> = []
+    for i in 0..data.len() {
+        let x = data.at_view(i) ?? break
+        out.push(entry(x.to_owned()) ?? return .Err("Server is not running in llama.cpp router mode"))
+    }
+    .Ok(out)
+}
+
+// ---- kinds ----
+
+/// The repositories the presets load with `flag`, as (preset, lowercase `owner/name[:tag]`).
+fn repos(catalog: Vec<Entry>, flag: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for m in catalog {
+        if m.source != "preset" { continue }
+        for i in 0..m.args.len() { if m.args[i] == flag && i + 1 < m.args.len() { out.push((m.id.clone(), std.text.lower(m.args[i + 1]))) } }
+    }
+    out
+}
+
+/// A preset naming no tag lets llama.cpp pick the quantization, so every cached tag of the repository counts.
+fn of_repo(id: str, repo: str) -> bool {
+    let lower = std.text.lower(id)
+    if repo.contains(":") { lower == repo } else { lower.starts_with("$repo:") }
+}
+
+/// (rank, label) of `m`: presets and own files first, then cache entries, then the presets' second entries.
+pub fn kind(catalog: Vec<Entry>, m: Entry) -> (u64, str) {
+    match m.source {
+        "preset" => (0, "preset")
+        "models_dir" => (0, "models-dir")
+        "cache" => {
+            for (preset, repo) in repos(catalog, "--hf-repo") { if of_repo(m.id, repo) { return (2, "hf cache · same repo as $preset") } }
+            for (preset, repo) in repos(catalog, "--hf-repo-draft") { if of_repo(m.id, repo) { return (3, "hf cache · draft for $preset") } }
+            (1, "hf cache")
+        }
+        _ => (0, "")
+    }
+}
+
+/// Loaded, or idle-slept by llama.cpp: the next request wakes it.
+pub fn loaded(m: Entry) -> bool { m.status == "loaded" || m.status == "sleeping" }
+
+/// The order of `/model` and `/llama`: loaded first, then by rank, then by id. Positions into `catalog`.
+pub fn ordered(catalog: Vec<Entry>) -> Vec<u64> {
+    let keys: Vec<(str, u64)> = []
+    for i in 0..catalog.len() {
+        let m = catalog[i].clone()
+        keys.push(("${if loaded(m) { "0" } else { "1" }}${kind(catalog, m).0}${std.text.lower(m.id)}", i))
+    }
+    keys.sort_by({ (a: (str, u64), b: (str, u64)) -> Ordering => a.0.cmp(b.0) })
+    let out: Vec<u64> = []
+    for (_, i) in keys { out.push(i) }
+    out
+}
+
+// ---- models ----
+
+fn configured_context(m: Entry) -> u64 {
+    for i in 0..m.args.len() {
+        if i + 1 >= m.args.len() || !"--ctx-size -c -ctx".split(" ").contains(m.args[i]) { continue }
+        let n = std.num.parse_u64(m.args[i + 1]) ?? 0
+        if n > 0 { return n }
+    }
+    0
+}
+
+pub fn context_of(m: Entry, cached: u64) -> u64 {
+    let trained = if m.n_ctx_train > 0 { m.n_ctx_train } else { m.context_length }
+    for n in [m.n_ctx, configured_context(m), cached, trained] { if n > 0 { return n } }
+    128000
+}
+
+/// How a model thinks: the `compat` members that ask for it, "" for a model that does not.
+pub fn thinking(props: std.json.Value) -> str {
+    let levels = pi.tool.strings_at(at(props, "chat_template_caps"), "reasoning_effort_levels")
+    let efforts = "minimal low medium high xhigh max".split(" ")
+    if efforts.any({ l => levels.contains(l) }) {
+        let map: Vec<str> = []
+        // A template without "none" leaves off unmapped, so that it can still be chosen.
+        if levels.contains("none") { map.push("\"off\":\"none\"") }
+        for l in efforts { map.push("\"$l\":${if levels.contains(l) { "\"$l\"" } else { "null" }}") }
+        return "\"thinkingFormat\":\"chat-template\",\"chatTemplateKwargs\":{\"enable_thinking\":{\"$$var\":\"thinking.enabled\"},\"reasoning_effort\":{\"$$var\":\"thinking.effort\"}},\"thinkingLevelMap\":{${std.text.join(map, ",")}}"
+    }
+    if pi.tool.text_at(props, "chat_template").contains("enable_thinking") {
+        return "\"thinkingFormat\":\"qwen-chat-template\",\"thinkingLevelMap\":{\"off\":\"off\",\"minimal\":null,\"low\":null,\"medium\":\"medium\",\"high\":null,\"xhigh\":null}"
+    }
+    ""
+}
+
+fn selectable(m: Entry, autoload: bool) -> bool { loaded(m) || (autoload && m.status == "unloaded" && !m.failed) }
+
+/// Decision models answer natively; llama.cpp 0.6.0 and later name them in the catalog.
+fn decides(m: Entry) -> bool { m.outputs.contains("decisions") }
+
+/// The router's catalog with what a refresh learned beside it.
+pub struct Catalog {
+    url: str,
+    entries: Vec<Entry>,
+    autoload: bool = false,
+    /// By id: [[thinking]] and the context window seen while the model ran.
+    thought: Vec<(str, str)> = [],
+    windows: Vec<(str, u64)> = [],
+}
+
+fn looked<V: Clone>(list: Vec<(str, V)>, id: str) -> Option<V> {
+    for (name, v) in list { if name == id { return .Some(v.clone()) } }
+    .None
+}
+
+fn base(provider_url: str, m: Entry, rank: u64, label: str, context: u64) -> pi.model.Model {
+    pi.model.Model {
+        provider: ID, id: m.id.clone(), name: m.id.clone(), api: "openai-completions", base: provider_url.clone(),
+        context, rank, label: label.clone(),
+    }
+}
+
+/// The chat models a request can go to now.
+pub fn chat(c: Catalog) -> Vec<pi.model.Model> {
+    let out: Vec<pi.model.Model> = []
+    for i in ordered(c.entries) {
+        let m = c.entries[i].clone()
+        if !selectable(m, c.autoload) || (decides(m) && !m.outputs.contains("text")) { continue }
+        let (rank, label) = kind(c.entries, m)
+        let context = context_of(m, looked(c.windows, m.id) ?? 0)
+        let model = base("${c.url}/v1", m, rank, label, context)
+        model.max_output = context
+        let thought = looked(c.thought, m.id) ?? ""
+        model.compat = "{\"supportsStore\":false,\"supportsUsageInStreaming\":true,\"supportsStrictMode\":false,\"maxTokensField\":\"max_tokens\",\"supportsReasoningEffort\":false${if thought.is_empty() { "" } else { "," }}$thought}"
+        pi.models_config.refit(mut model)
+        model.flags = "${if thought.is_empty() { "" } else { "r" }}${if m.inputs.contains("image") { "i" } else { "" }}${model.flags.replace("r", "").replace("i", "")}"
+        out.push(move model)
+    }
+    out
+}
+
+/// The same models as classifiers: decision models on llama.cpp's System One endpoint, the others read from
+/// their label probabilities, without images.
+pub fn classifiers(c: Catalog) -> Vec<pi.model.Model> {
+    let out: Vec<pi.model.Model> = []
+    for i in ordered(c.entries) {
+        let m = c.entries[i].clone()
+        if !selectable(m, c.autoload) { continue }
+        let (rank, label) = kind(c.entries, m)
+        let model = base(if decides(m) { "${c.url}/v1" } else { c.url.clone() }, m, rank, label, context_of(m, looked(c.windows, m.id) ?? 0))
+        model.api = if decides(m) { "typesafe-system-one" } else { "llama-cpp-classify" }
+        model.max_output = 0
+        if decides(m) && m.inputs.contains("image") {
+            model.flags = "i"
+            model.compat = "{\"imageInput\":\"images\",\"sendImageOptInHeader\":false}"
+        }
+        out.push(move model)
+    }
+    out
+}
+
+// ---- the server ----
+
+pub struct Server { url: str, key: str }
+
+fn policy() -> http.StreamConfig { http.StreamConfig { allow_http: true, allow_private_ips: true } }
+
+/// Sends `body` ("" for a GET). Errors name the server and the cause.
+pub fn request(s: Server, path: str, body: str) -> Result<std.json.Value, str> needs { pi.World, std.tasks.Tasks } {
+    let url = "${s.url}$path"
+    let why = ""
+    let got: Option<(u16, str)> = try {
+        let r = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body.clone()) }
+        if !s.key.is_empty() { r = r.with_bearer(s.key)? }
+        let open = http.HttpStream.open(r.with_timeout(http.ClientTimeout { headers_ms: 15000, total_ms: 15000, idle_ms: 15000 }), policy())?
+        defer http.HttpStream.close(move open)
+        Option.Some((open.status(), open.read_all_text()?))
+    } catch {
+        http.ClientError.Request { method, url, kind } => { why = http.ClientError.Request { method, url, kind }.describe(); Option.None }
+        http.ClientError.Response { method, url, status, headers, body, kind } => { why = http.ClientError.Response { method, url, status, headers, body, kind }.describe(); Option.None }
+        _ => { why = "the request could not be made"; Option.None }
+    }
+    let (status, text) = got ?? return .Err("Could not reach llama.cpp server at ${s.url}: $why")
+    let payload = std.json.Value.parse(text) ?? std.json.Value.Null
+    if status >= 300 {
+        let said = pi.tool.text_at(at(payload, "error"), "message")
+        return .Err(if said.is_empty() { "llama.cpp returned HTTP $status" } else { pi.ansi.clean(said) })
+    }
+    .Ok(payload)
+}
+
+pub fn list(s: Server, reload: bool = false) -> Result<Vec<Entry>, str> needs { pi.World, std.tasks.Tasks } {
+    match request(s, if reload { "/models?reload=1" } else { "/models" }, "") {
+        .Ok(payload) => parse(payload)
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+fn encoded(text: str) -> str { pi.oauth.form([("model", text.clone())]) }
+
+pub fn props(s: Server, model: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    let query = if model.is_empty() { "" } else { "?${encoded(model)}&autoload=false" }
+    match request(s, "/props$query", "") { .Ok(v) => v.clone(), .Err(_) => std.json.Value.Null }
+}
+
+fn named(model: str) -> str { "{\"model\":${pi.tool.quoted(model)}}" }
+
+fn post(s: Server, path: str, model: str) -> str needs { pi.World, std.tasks.Tasks } {
+    match request(s, path, named(model)) { .Ok(_) => "", .Err(why) => why.clone() }
+}
+
+pub fn unload(s: Server, model: str) -> str needs { pi.World, std.tasks.Tasks } { post(s, "/models/unload", model) }
+
+fn pause(ms: i64, stop: std.tasks.CancelSource) -> bool needs { pi.Crew } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    !stop.is_cancelled()
+}
+
+/// Unloads and waits until the router says so.
+pub fn unload_and_wait(s: Server, model: str, stop: std.tasks.CancelSource) -> str needs { pi.World, std.tasks.Tasks } {
+    let why = unload(s, model)
+    if !why.is_empty() { return why }
+    while true {
+        let found = match list(s) { .Ok(x) => x.clone(), .Err(e) => return e.clone() }
+        if !found.any({ m => m.id == model && m.status != "unloaded" }) { return "" }
+        if !pause(100, stop) { return "Cancelled" }
+    }
+    ""
+}
+
+/// Loads and waits, telling `tell` what goes on. Returns "" or what went wrong.
+pub fn load_and_wait(s: Server, model: str, stop: std.tasks.CancelSource, tell: str -> ()) -> str needs { pi.World, std.tasks.Tasks } {
+    let why = post(s, "/models/load", model)
+    if !why.is_empty() { return why }
+    tell("Loading model")
+    while true {
+        if stop.is_cancelled() { return "Cancelled" }
+        let found = match list(s) { .Ok(x) => x.clone(), .Err(e) => return e.clone() }
+        if found.find_index({ m => m.id == model }) is .Some(i) {
+            if found[i].status == "loaded" { return "" }
+            if found[i].failed { return if found[i].exit_code is .Some(code) { "Model exited with code $code" } else { "Model failed to load" } }
+        }
+        if !pause(250, stop) { return "Cancelled" }
+    }
+    ""
+}
+
+/// `bytes` in the largest unit that keeps it at least 1.
+pub fn size(bytes: u64) -> str {
+    if bytes < 1024 { return "$bytes B" }
+    let units = ["KiB", "MiB", "GiB", "TiB"]
+    let value = bytes.to_f64() / 1024.0
+    let unit: u64 = 0
+    while unit + 1 < 4 && value >= 1024.0 { value /= 1024.0; unit += 1 }
+    let hundredths = (value * if value >= 10.0 { 10.0 } else { 100.0 } + 0.5).to_u64()
+    if value >= 10.0 { "${hundredths / 10}.${hundredths % 10} ${units[unit]}" }
+    else { "${hundredths / 100}.${"${100 + hundredths % 100}"[1..3]} ${units[unit]}" }
+}
+
+/// Downloads and waits, telling `tell` how far it is.
+pub fn download_and_wait(s: Server, model: str, stop: std.tasks.CancelSource, tell: str -> ()) -> str needs { pi.World, std.tasks.Tasks } {
+    let why = post(s, "/models", model)
+    if !why.is_empty() { return why }
+    tell("Downloading model")
+    let seen = false
+    let polls: u64 = 0
+    let shown = ""
+    while true {
+        if stop.is_cancelled() { return "Cancelled" }
+        let found = match list(s) { .Ok(x) => x.clone(), .Err(e) => return e.clone() }
+        polls += 1
+        if found.find_index({ m => m.id == model }) is .Some(i) {
+            let m = found[i].clone()
+            if m.failed { return "Download failed" }
+            if m.status == "downloading" {
+                seen = true
+                let line = if m.total > 0 { "Downloading model ${m.done * 100 / m.total}% (${size(m.done)} / ${size(m.total)})" } else { "" }
+                if !line.is_empty() && line != shown { tell(line); shown = line }
+            } else if seen || polls >= 2 {
+                let _ = list(s, true)
+                return ""
+            }
+        } else if seen { return "Download failed" }
+        if !pause(500, stop) { return "Cancelled" }
+    }
+    ""
+}
+
+// ---- configuration and cache ----
+
+/// The server to use, `.None` while llama.cpp is not set up: the address of the stored credential, else
+/// `LLAMA_BASE_URL`; the stored key, else `LLAMA_API_KEY`.
+pub fn configured(dir: str) -> Option<Server> needs { pi.World, std.tasks.Tasks } {
+    let stored = pi.login.stored(dir, ID) ?? std.json.Value.Null
+    let url = pi.tool.text_at(at(stored, "env"), "LLAMA_BASE_URL")
+    if url.trim().is_empty() { url = std.sys.Env.var("LLAMA_BASE_URL") ?? "" }
+    if url.trim().is_empty() { return .None }
+    let found = normalize(url)
+    let .Ok(server) = found else { return .None }
+    let key = pi.tool.text_at(stored, "key")
+    .Some(Server { url: server.clone(), key: if key.is_empty() { std.sys.Env.var("LLAMA_API_KEY") ?? "" } else { pi.resolve_value(key) } })
+}
+
+fn cache_of(dir: str) -> str { "$dir/llama-models.json" }
+
+/// The catalog as last refreshed from this server.
+pub fn cached(dir: str, url: str) -> Catalog needs { pi.World, std.tasks.Tasks } {
+    let out = Catalog { url: url.clone(), entries: [] }
+    let text = std.sys.Fs.read_text(cache_of(dir)) ?? return out
+    let v = std.json.Value.parse(text) ?? return out
+    if pi.tool.text_at(v, "source") != url { return out }
+    let raw = at(v, "data")
+    for i in 0..raw.len() { if raw.at_view(i) is .Some(x) { if entry(x.to_owned()) is .Some(e) { out.entries.push(e.clone()) } } }
+    out.autoload = pi.tool.flag_at(v, "autoload", false)
+    if Option.Some(at(v, "thinking")) is .Some(.Object { keys, values }) { for i in 0..values.len() { out.thought.push((keys[i].clone(), values[i].as_str() ?? "")) } }
+    if Option.Some(at(v, "windows")) is .Some(.Object { keys, values }) { for i in 0..values.len() { out.windows.push((keys[i].clone(), values[i].as_u64() ?? 0)) } }
+    out
+}
+
+/// Asks the server for its models and keeps them. Loaded and sleeping models report their chat template
+/// without loading anything; unloaded ones keep what was found while they ran. Returns "" or what went wrong.
+pub fn refresh(dir: str, s: Server) -> str needs { pi.World, std.tasks.Tasks } {
+    let payload = match request(s, "/models", "") { .Ok(v) => v.clone(), .Err(why) => return why.clone() }
+    let entries = match parse(payload) { .Ok(x) => x.clone(), .Err(why) => return why.clone() }
+    let before = cached(dir, s.url)
+    let autoload = entries.any({ m => m.status == "unloaded" }) && pi.tool.flag_at(props(s, ""), "models_autoload", false)
+    let thought: Vec<str> = []
+    let windows: Vec<str> = []
+    for m in entries {
+        let found = looked(before.thought, m.id) ?? ""
+        if selectable(m, autoload) && loaded(m) && (!decides(m) || m.outputs.contains("text")) { found = thinking(props(s, m.id)) }
+        if !found.is_empty() { thought.push("${pi.tool.quoted(m.id)}:${pi.tool.quoted(found)}") }
+        let window = if m.n_ctx > 0 || configured_context(m) > 0 { context_of(m, 0) } else { looked(before.windows, m.id) ?? 0 }
+        if window > 0 { windows.push("${pi.tool.quoted(m.id)}:$window") }
+    }
+    pi.settings.put(cache_of(dir), [], "{\"source\":${pi.tool.quoted(s.url)},\"autoload\":$autoload,\"data\":${at(payload, "data").encode()},\"thinking\":{${std.text.join(thought, ",")}},\"windows\":{${std.text.join(windows, ",")}}}")
+}
+
+// ---- Hugging Face ----
+
+fn hub() -> str needs { std.sys.Env } { std.sys.Env.var_non_empty("PI_HUGGING_FACE_URL") ?? "https://huggingface.co" }
+
+/// `HF_TOKEN`, else the token file of the Hugging Face tools.
+pub fn token() -> str needs { pi.World, std.tasks.Tasks } {
+    let given = (std.sys.Env.var("HF_TOKEN") ?? "").trim()
+    if !given.is_empty() { return given }
+    let paths: Vec<str> = []
+    if std.sys.Env.var_non_empty("HF_TOKEN_PATH") is .Some(p) { paths.push(p.clone()) }
+    if std.sys.Env.var_non_empty("HF_HOME") is .Some(p) { paths.push("$p/token") }
+    if std.sys.Env.var_non_empty("XDG_CACHE_HOME") is .Some(p) { paths.push("$p/huggingface/token") }
+    paths.push("${std.sys.Env.var("HOME") ?? ""}/.cache/huggingface/token")
+    for path in paths {
+        let text = (std.sys.Fs.read_text(path) ?? "").trim()
+        if !text.is_empty() { return text }
+    }
+    ""
+}
+
+fn ask(path: str) -> Result<std.json.Value, str> needs { pi.World, std.tasks.Tasks } {
+    let got: Option<(u16, str, str)> = try {
+        let r = http.ClientRequest.get("${hub()}$path")
+        let key = token()
+        if !key.is_empty() { r = r.with_bearer(key)? }
+        let open = http.HttpStream.open(r.with_timeout(http.ClientTimeout { headers_ms: 15000, total_ms: 15000, idle_ms: 15000 }), pi.mcp.policy(hub()))?
+        defer http.HttpStream.close(move open)
+        let wait = open.header("retry-after") ?? ""
+        (open.status(), wait, open.read_all_text()?)
+    }
+    let (status, wait, text) = got ?? return .Err("Could not reach Hugging Face")
+    let payload = std.json.Value.parse(text) ?? std.json.Value.Null
+    if status == 429 { return .Err(if wait.is_empty() { "Hugging Face rate limit reached" } else { "Hugging Face rate limit reached; retry in ${wait}s" }) }
+    if status >= 300 {
+        let said = pi.tool.text_at(payload, "error")
+        return .Err(if said.is_empty() { "Hugging Face returned HTTP $status" } else { pi.ansi.clean(said) })
+    }
+    .Ok(payload)
+}
+
+/// GGUF repositories matching `query`, most downloaded first, as (id, downloads).
+pub fn search(query: str) -> Result<Vec<(str, u64)>, str> needs { pi.World, std.tasks.Tasks } {
+    let asked = pi.oauth.form([("search", query.clone()), ("filter", "gguf"), ("sort", "downloads"), ("direction", "-1"), ("limit", "20")])
+    let payload = match ask("/api/models?$asked") { .Ok(v) => v.clone(), .Err(why) => return .Err(why.clone()) }
+    if !payload.is_array() { return .Err("Hugging Face returned invalid search results") }
+    let out: Vec<(str, u64)> = []
+    for i in 0..payload.len() {
+        let x = payload.at_view(i) ?? break
+        let id = pi.tool.text_at(x.to_owned(), "id")
+        if !id.is_empty() { out.push((id, pi.tool.count_at(x.to_owned(), "downloads", 0))) }
+    }
+    .Ok(out)
+}
+
+pub struct Details {
+    id: str,
+    /// "auto", "manual" or "".
+    gated: str,
+    /// (name, bytes; 0 when a part has no size), the recommended one first, then by size.
+    quantizations: Vec<(str, u64)>,
+}
+
+/// The quantization a GGUF file name ends with, such as `Q4_K_M` or `BF16`.
+pub fn quantization(file: str) -> str {
+    let name = file.split("/")
+    let stem = name[name.len() - 1].clone()
+    if !std.text.lower(stem).ends_with(".gguf") || std.text.lower(stem).starts_with("mmproj") { return "" }
+    stem = stem[0..stem.len() - 5].clone()
+    // `-00001-of-00002` marks a part.
+    if stem.len() > 15 && stem[stem.len() - 9..stem.len() - 5] == "-of-" && digits_only(stem[stem.len() - 5..].clone()) { stem = stem[0..stem.len() - 15].clone() }
+    let upper = std.text.upper(stem)
+    let at: u64 = 0
+    for i in 0..upper.len() {
+        let c = upper.byte(i)
+        if c != '-' && c != '.' && c != '_' && i > 0 { continue }
+        let rest = upper[if i == 0 && c != '-' && c != '.' && c != '_' { 0 } else { i + 1 }..].clone()
+        if is_quantization(rest) { return rest }
+        at = i
+    }
+    ""
+}
+
+fn digits_only(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+fn is_quantization(s: str) -> bool {
+    let body = if s.starts_with("UD-") { s[3..].clone() } else { s.clone() }
+    if body == "BF16" || body == "F16" || body == "F32" { return true }
+    let digits: u64 = if body.starts_with("IQ") { 2 } else if body.starts_with("Q") { 1 } else if body.starts_with("MXFP") { 4 } else { 0 }
+    if digits == 0 || body.len() <= digits { return false }
+    let d = body.byte(digits)
+    if d < '0' || d > '9' { return false }
+    let rest = body[digits + 1..].clone()
+    if rest.is_empty() { return body.starts_with("MXFP") }
+    if !rest.starts_with("_") { return false }
+    rest[1..].clone().split("_").all({ part => !part.is_empty() && !part.contains("-") && !part.contains(".") })
+}
+
+pub fn details(id: str) -> Result<Details, str> needs { pi.World, std.tasks.Tasks } {
+    let payload = match ask("/api/models/${std.text.replace(id, " ", "%20")}?blobs=true") { .Ok(v) => v.clone(), .Err(why) => return .Err(why.clone()) }
+    if !payload.is_object() { return .Err("Hugging Face returned invalid model details") }
+    let found: Vec<(str, u64, bool)> = []
+    let files = at(payload, "siblings")
+    for i in 0..files.len() {
+        let x = files.at_view(i) ?? break
+        let x = x.to_owned()
+        let name = quantization(pi.tool.text_at(x, "rfilename"))
+        if name.is_empty() { continue }
+        let known = x.get_view("size").is_some()
+        let bytes = pi.tool.count_at(x, "size", 0)
+        if found.find_index({ f => f.0 == name }) is .Some(k) { found[k] = (name, found[k].1 + bytes, found[k].2 && known) }
+        else { found.push((name, bytes, known)) }
+    }
+    let keyed: Vec<(str, str, u64)> = []
+    for (name, bytes, known) in found {
+        let order = if name == "Q4_K_M" { "0" } else { "1${1000000000000000 + if known { bytes } else { 999999999999999 }}" }
+        keyed.push(("$order$name", name.clone(), if known { bytes } else { 0 }))
+    }
+    keyed.sort_by({ (a: (str, str, u64), b: (str, str, u64)) -> Ordering => a.0.cmp(b.0) })
+    let out: Vec<(str, u64)> = []
+    for (_, name, bytes) in keyed { out.push((name.clone(), bytes)) }
+    let shown = pi.tool.text_at(payload, "id")
+    let gated = pi.tool.text_at(payload, "gated")
+    .Ok(Details { id: if shown.is_empty() { id.clone() } else { shown }, gated: if gated == "auto" || gated == "manual" { gated } else { "" }, quantizations: out })
+}
+
+// ---- `/login llama.cpp` and `/llama` ----
+
+/// Checks the server answers and stores its address and optional key. `url` "" takes `LLAMA_BASE_URL` or the
+/// default port. Returns "" or what went wrong.
+pub fn login(dir: str, url: str, key: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let given = if !url.trim().is_empty() { url.trim() } else { std.sys.Env.var_non_empty("LLAMA_BASE_URL") ?? DEFAULT_URL.clone() }
+    let server = match normalize(given) { .Ok(x) => x.clone(), .Err(why) => return why.clone() }
+    if list(Server { url: server.clone(), key: key.clone() }) is .Err(why) { return why.clone() }
+    let secret = if key.is_empty() { "" } else { "\"key\":${pi.tool.quoted(key)}," }
+    pi.login.save(dir, ID, "{\"type\":\"api_key\",$secret\"env\":{\"LLAMA_BASE_URL\":${pi.tool.quoted(server)}}}")
+}
+
+fn context_label(m: Entry) -> str {
+    let n = if m.n_ctx > 0 { m.n_ctx } else if m.n_ctx_train > 0 { m.n_ctx_train } else { configured_context(m) }
+    if n == 0 { "" } else if n >= 1000 { "${(n + 500) / 1000}k" } else { "$n" }
+}
+
+/// What `/llama` says beside a model: its kind, its state and, while it runs, its context.
+pub fn description(catalog: Vec<Entry>, m: Entry) -> str {
+    let out: Vec<str> = []
+    let label = kind(catalog, m).1
+    if !label.is_empty() { out.push(label) }
+    if loaded(m) { out.push("loaded") } else if m.status != "unloaded" { out.push(m.status.clone()) }
+    let context = if loaded(m) { context_label(m) } else { "" }
+    if !context.is_empty() { out.push("$context context") }
+    std.text.join(out, " · ")
+}
+
+/// `owner/name[:quantization]` in two, the quantization "" when none is written.
+pub fn model_ref(value: str) -> (str, str) {
+    let slash = value.find("/") ?? 0
+    let colon = value.find_from(":", slash + 1) ?? value.len()
+    (value[0..colon].clone(), if colon < value.len() { value[colon + 1..].clone() } else { "" })
+}
+
+/// `/llama load|unload|download <model>`; `unload_others` unloads what else is loaded first and brings it back
+/// if the load fails or is stopped. Returns (what to say, whether it failed).
+pub fn command(dir: str, args: str, stop: std.tasks.CancelSource, tell: str -> ()) -> (str, bool) needs { pi.World, std.tasks.Tasks } {
+    let server = configured(dir) ?? return ("Configure llama.cpp with /login $ID", true)
+    let words = args.split(" ")
+    let verb = words[0].clone()
+    let model = if words.len() > 1 { words[1].clone() } else { "" }
+    let replace = words.len() > 2 && words[2] == "--unload-others"
+    if model.is_empty() || !"load unload download".split(" ").contains(verb) {
+        let entries = match list(server) { .Ok(x) => x.clone(), .Err(why) => return (why.clone(), true) }
+        let lines: Vec<str> = []
+        for i in ordered(entries) { lines.push("${pi.ansi.clean(entries[i].id)}  ${description(entries, entries[i])}") }
+        return ("${server.url}\n${std.text.join(lines, "\n")}", false)
+    }
+    let others: Vec<str> = []
+    if verb == "load" && replace {
+        let entries = match list(server) { .Ok(x) => x.clone(), .Err(why) => return (why.clone(), true) }
+        for m in entries { if m.id != model && loaded(m) { others.push(m.id.clone()) } }
+        for id in others { let why = unload_and_wait(server, id, stop); if !why.is_empty() { return (why, true) } }
+    }
+    let why = if verb == "load" { load_and_wait(server, model, stop, tell) }
+        else if verb == "unload" { unload_and_wait(server, model, stop) }
+        else { download_and_wait(server, model, stop, tell) }
+    if !why.is_empty() {
+        // Stopping a load or a download ends it on the server too.
+        if stop.is_cancelled() && verb != "unload" { let _ = unload(server, model) }
+        if !others.is_empty() {
+            tell("Restoring previously loaded models")
+            let calm = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move calm)
+            for id in others { let _ = load_and_wait(server, id, calm, tell) }
+        }
+        let _ = refresh(dir, server)
+        return (why, true)
+    }
+    let _ = refresh(dir, server)
+    (match verb { "load" => "Loaded $model", "unload" => "Unloaded $model", _ => "Downloaded $model" }, false)
+}

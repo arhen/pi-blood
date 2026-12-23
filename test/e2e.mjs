@@ -62,6 +62,8 @@ const shapes = {
 const model = createServer((req, res) => {
 	let body = "";
 	req.on("data", (d) => (body += d)).on("end", async () => {
+		// A session asks for newer model lists beside its first request.
+		if (req.method === "GET") return res.writeHead(404).end();
 		const sent = JSON.parse(body);
 		// Effort markers of models with mid-conversation effort are not part of the conversation.
 		const all = sent.messages;
@@ -484,6 +486,18 @@ export default function (pi) {
 		assert.match(s, /→ alpha/);
 		assert.match(s, /picked beta true/);
 		assert.match(s, /got Bo/);
+		assert.match(s, /--- exited 0/);
+	},
+	async "terminal: an extension transforms the Markdown that is shown"() {
+		const at = setup({ ".pi-blood/extensions/md.js": `export default (pi) => pi.registerMarkdownTransformer((text) => text.replaceAll("plain", "SHOWN"));` });
+		plays({ text: "a plain **answer**" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "plain question\\r", "@1.0", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /SHOWN question/);
+		assert.match(s, /a SHOWN .*answer/);
 		assert.match(s, /--- exited 0/);
 	},
 };

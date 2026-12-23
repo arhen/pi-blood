@@ -1,0 +1,241 @@
+namespace pi.parity.interactive_tui
+
+/// A screen as the program builds it, with `clipboard` programs from `dir`.
+fn program(mut u: pi.tui.Ui, dir: str, settings: str = "{}") needs { pi.World, std.tasks.Tasks } {
+    u.clipboard = .Some(pi.clipboard.Machine { os: "darwin", env: Map.new<str, str>(), path: dir.clone() })
+    u.fallback = .Some((40, 8))
+    u.cols = 40
+    u.rows = 8
+    u.style.width = 40
+    let set = pi.settings.Settings.memory(settings)
+    u.go_full(set)
+}
+
+/// Stand-in clipboard programs: what is copied goes to `$dir/copied`.
+fn clipboard() -> str needs { pi.World, std.tasks.Tasks } {
+    let dir = "/tmp/pi-tui-mode-${pi.random_hex(8)}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    for (name, body) in [("pbcopy", "/bin/cat > '$dir/copied'"), ("pbpaste", "printf 'clipboard text'")] {
+        let _ = try std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str("#!/bin/sh\n$body\n").view_of())
+        let cmd = std.sys.command("/bin/chmod")
+        cmd.args = ["+x", "$dir/$name"]
+        let _ = try std.sys.run_bytes(cmd, 1000)
+    }
+    dir
+}
+
+fn copied(dir: str) -> str needs { pi.Crew } { std.sys.Fs.read_text("$dir/copied") ?? "" }
+
+fn clean(dir: str) needs { pi.Crew } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+/// Draws the conversation `lines` over an empty editor and returns the terminal that shows it.
+fn frame(mut u: pi.tui.Ui, mut t: pi.parity.vterm.Term, lines: Vec<str>) needs { pi.Crew } {
+    t.write(u.full.frame(lines, [], ["editor"], 0, 0, false, u.full.s.now))
+}
+
+fn send(mut u: pi.tui.Ui, mut t: pi.parity.vterm.Term, data: str) needs { pi.Crew } {
+    let _ = u.screen_input(data)
+    frame(mut u, mut t, [])
+}
+
+fn drag(mut u: pi.tui.Ui, mut t: pi.parity.vterm.Term) needs { pi.Crew } {
+    send(mut u, mut t, "\x1b[<0;1;1M")
+    send(mut u, mut t, "\x1b[<32;4;2M")
+    send(mut u, mut t, "\x1b[<0;4;2m")
+}
+
+fn shows(t: pi.parity.vterm.Term, what: str) -> bool {
+    for l in t.viewport() { if l.contains(what) { return true } }
+    false
+}
+
+fn greek() -> Vec<str> { ["alpha", "beta", "gamma", "delta"] }
+
+fn numbered(n: u64) -> Vec<str> { pi.parity.vterm.numbered(n).split("\n") }
+
+test "selects the alternate-screen renderer only when requested" {
+    provide { pi.World } {
+        let u = pi.tui.blank()
+        assert !u.enter().contains("\x1b[?1049h")
+        let _ = u.leave()
+        u.go_full(pi.settings.Settings.memory("{}"))
+        assert u.enter().contains("\x1b[?1049h")
+        assert pi.settings.Settings.memory("{}").tui_mode() == "fullscreen"
+        assert pi.settings.Settings.memory(r#"{"tuiMode":"regular"}"#).tui_mode() == "regular"
+    }
+}
+
+test "shows the configured jump-to-bottom shortcut while scrolled up" {
+    provide { pi.World } {
+        let u = pi.tui.blank()
+        u.keys = pi.keybindings.Bindings.new([("tui.altScreen.bottom", ["ctrl+j"])])
+        program(mut u, "/nowhere")
+        u.full.s.resize(50, 5)
+        let t = pi.parity.vterm.Term.new(50, 5)
+        t.write(u.enter())
+        frame(mut u, mut t, numbered(8))
+        send(mut u, mut t, "\x1b[<64;1;1M")
+        assert t.viewport()[3].contains("↓ Jump to latest message · Ctrl+J")
+    }
+}
+
+test "replaces the renderer and restores the previous screen for resume-hint exits" {
+    provide { pi.World } {
+        let u = pi.tui.blank()
+        u.editor.set_text("draft")
+        u.add(pi.tui.Item.Line { text: "content" })
+        u.wipe = false
+        u.switch_mode(pi.settings.Settings.memory("{}"), "fullscreen")
+        assert u.full.on && u.editor.text() == "draft"
+        // Everything is drawn again in the new renderer.
+        assert u.wipe && u.ready == ["content"]
+        u.full.clear()
+        let _ = u.full.frame(u.ready, [], [], 0, 0, false, 0)
+        let out = u.leave(true)
+        assert out.contains("\x1b[?1049l") && !out.contains("content")
+        assert u.full.on
+    }
+}
+
+test "prints one full transcript for each launch and resumes fullscreen with the edited prompt" {
+    provide { pi.World } {
+        let u = pi.tui.blank()
+        program(mut u, "/nowhere")
+        u.full.s.resize(60, 10)
+        let messages: Vec<str> = []
+        for i in 0..30 { messages.push("message $i") }
+        let t = pi.parity.vterm.Term.new(60, 10)
+        t.write(u.enter())
+        frame(mut u, mut t, messages)
+        for prompt in ["first edit", "second edit"] {
+            t.write(u.leave(false))
+            let rows: Vec<str> = []
+            for l in t.buffer() { if l.starts_with("message ") { rows.push(pi.ansi.trim_end(l)) } }
+            assert rows == messages
+            t = pi.parity.vterm.Term.new(60, 10)
+            t.write(u.enter())
+            t.write(u.full.frame([], [], [prompt.clone()], 0, 0, false, 0))
+            assert shows(t, prompt)
+            assert t.alternate && t.scrollback.len() == 0
+        }
+    }
+}
+
+test "feeds clipboard text to the focused component as a bracketed paste" {
+    provide { pi.World } {
+        let dir = clipboard()
+        let u = pi.tui.blank()
+        program(mut u, dir)
+        u.dirty = false
+        u.paste_click()
+        assert u.editor.expanded_text() == "clipboard text"
+        assert u.dirty
+        clean(dir)
+    }
+}
+
+test "copies an active fullscreen selection when copy-on-select is disabled" {
+    provide { pi.World } {
+        let dir = clipboard()
+        let u = pi.tui.blank()
+        program(mut u, dir, r#"{"fullscreenCopyOnSelect":false}"#)
+        u.full.s.resize(40, 5)
+        let t = pi.parity.vterm.Term.new(40, 5)
+        t.write(u.enter())
+        frame(mut u, mut t, greek())
+        drag(mut u, mut t)
+        assert copied(dir).is_empty()
+        u.copy_answer(.Some("assistant response"), true)
+        frame(mut u, mut t, [])
+        assert copied(dir) == "alpha\nbeta"
+        assert u.passing.is_empty() && u.log.len() == 0
+        assert shows(t, "Copied!")
+        clean(dir)
+    }
+}
+
+test "copies the last assistant message with an active fullscreen selection when copy-on-select is enabled" {
+    provide { pi.World } {
+        let dir = clipboard()
+        let u = pi.tui.blank()
+        program(mut u, dir)
+        u.full.s.resize(40, 5)
+        let t = pi.parity.vterm.Term.new(40, 5)
+        t.write(u.enter())
+        frame(mut u, mut t, greek())
+        drag(mut u, mut t)
+        u.copy_answer(.Some("assistant response"), true)
+        frame(mut u, mut t, [])
+        assert copied(dir) == "assistant response"
+        assert u.passing.is_empty() && u.log.len() == 0
+        assert shows(t, "Copied!")
+        clean(dir)
+    }
+}
+
+test "flashes Copied! for the copy shortcut in fullscreen mode" {
+    provide { pi.World } {
+        let dir = clipboard()
+        let u = pi.tui.blank()
+        program(mut u, dir)
+        let t = pi.parity.vterm.Term.new(40, 8)
+        t.write(u.enter())
+        frame(mut u, mut t, [])
+        u.copy_answer(.Some("assistant response"), true)
+        frame(mut u, mut t, [])
+        assert copied(dir) == "assistant response"
+        assert u.passing.is_empty() && u.log.len() == 0
+        assert shows(t, "Copied!")
+        clean(dir)
+    }
+}
+
+test "keeps the status-line confirmation for the copy shortcut in regular mode" {
+    provide { pi.World } {
+        let dir = clipboard()
+        let u = pi.tui.blank()
+        u.clipboard = .Some(pi.clipboard.Machine { os: "darwin", env: Map.new<str, str>(), path: dir.clone() })
+        u.copy_answer(.Some("assistant response"), true)
+        assert u.passing == "Copied last agent message to clipboard"
+        assert u.log.len() == 0
+        clean(dir)
+    }
+}
+
+test "drops the fullscreen selection when session entries are re-rendered" {
+    provide { pi.World } {
+        let u = pi.tui.blank()
+        program(mut u, "/nowhere", r#"{"fullscreenCopyOnSelect":false}"#)
+        u.full.s.resize(40, 5)
+        let t = pi.parity.vterm.Term.new(40, 5)
+        t.write(u.enter())
+        frame(mut u, mut t, greek())
+        drag(mut u, mut t)
+        assert u.full.s.has_selection()
+        u.redraw()
+        u.draw()
+        assert !u.full.s.has_selection()
+    }
+}
+
+test "defaults the transcript scrollbar to auto and accepts overrides" {
+    provide { pi.World } {
+        let automatic = pi.tui.blank()
+        program(mut automatic, "/nowhere")
+        let hidden = pi.tui.blank()
+        program(mut hidden, "/nowhere", r#"{"fullscreenScrollbar":"hidden"}"#)
+        assert automatic.full.scrollbar_mode() == "auto"
+        assert hidden.full.scrollbar_mode() == "hidden"
+    }
+}
+
+test "the first frame of the regular mode leaves the shell's screen and scrollback alone" {
+    let f = pi.screen.Full.open_inline(100, 24, false)
+    f.start(0)
+    f.clear()
+    let out = f.frame(["hello"], [], ["editor"], 0, 0, false, 0)
+    assert out.contains("hello") && !out.contains("\x1b[2J") && !out.contains("\x1b[3J")
+    // Once something is drawn, a cleared conversation is drawn afresh.
+    f.clear()
+    assert f.frame(["again"], [], ["editor"], 0, 0, false, 0).contains("\x1b[3J")
+}

@@ -1,0 +1,227 @@
+/// Kitty graphics in the viewport: what an image line says, cropping it, and reusing an upload.
+namespace pi.screen
+
+pub struct Picture { columns: u64 = 0, rows: u64, width_px: u64, height_px: u64, generation: u64 = 0 }
+
+const CACHED: u64 = 16;
+const CACHED_SENT: u64 = 33554432;
+const CACHED_DECODED: u64 = 67108864;
+
+pub fn Screen.register_image(mut s: Screen, id: u64, move p: Picture) {
+    s.generations += 1
+    p.generation = s.generations
+    s.tallest = std.num.max<u64>(s.tallest, p.rows)
+    let _ = s.pictures.remove(id)
+    s.pictures.insert(id, move p)
+}
+
+/// Where the first graphics command starts, its controls and where its payload starts.
+fn command(line: str) -> Option<(u64, str, u64)> {
+    let at = at_of(line, "\x1b_G") ?? return .None
+    let rest = line[at + 3..line.len()].clone()
+    let end = at_of(rest, ";") ?? return .None
+    .Some((at, rest[0..end].clone(), at + 3 + end + 1))
+}
+
+fn control_of(controls: str, key: str) -> Option<u64> {
+    for c in controls.split(",") {
+        if c.starts_with("$key=") { return (try std.num.parse_u64(c[key.len() + 1..c.len()].clone())).ok() }
+    }
+    .None
+}
+
+/// The picture of an image line. A PNG says its own size, so one that nothing registered is learned.
+fn Screen.picture_of(mut s: Screen, line: str) -> Option<(u64, Picture)> {
+    let (_, controls, payload) = command(line) ?? return .None
+    let id = control_of(controls, "i") ?? return .None
+    if s.pictures.get_view(id) is .None {
+        let rows = control_of(controls, "r") ?? return .None
+        let head = line[payload..std.num.min<u64>(line.len(), payload + 32)].clone()
+        let (width_px, height_px) = pi.term_image.dimensions(head) ?? return .None
+        s.register_image(id, Picture { columns: control_of(controls, "c") ?? 0, rows, width_px, height_px })
+    }
+    let .Some(p) = s.pictures.get_view(id) else { return .None }
+    .Some((id, Picture { columns: p.columns, rows: p.rows, width_px: p.width_px, height_px: p.height_px, generation: p.generation }))
+}
+
+/// The rows an image line covers.
+fn Screen.image_rows(mut s: Screen, line: str) -> Option<u64> {
+    let (_, controls, _) = command(line) ?? return .None
+    if control_of(controls, "r") is .Some(r) { return .Some(r) }
+    let id = control_of(controls, "i") ?? return .None
+    let .Some(p) = s.pictures.get_view(id) else { return .None }
+    .Some(p.rows)
+}
+
+/// The line showing `visible` rows of its picture from row `hidden`.
+fn Screen.crop(mut s: Screen, line: str, hidden: u64, visible: u64) -> str {
+    let .Some(found) = s.picture_of(line) else { return line.clone() }
+    let .Some(cmd) = command(line) else { return line.clone() }
+    let p = found.1
+    if hidden >= p.rows || visible == 0 { return line.clone() }
+    let rows = std.num.min<u64>(visible, p.rows - hidden)
+    if hidden == 0 && rows == p.rows { return line.clone() }
+    let from = p.height_px * hidden / p.rows
+    let to = (p.height_px * (hidden + rows) + p.rows - 1) / p.rows
+    let height = std.num.max<u64>(1, std.num.min<u64>(p.height_px, to) - from)
+    let controls: Vec<str> = []
+    for c in cmd.1.split(",") { if !(c.starts_with("y=") || c.starts_with("h=") || c.starts_with("r=")) { controls.push(c.clone()) } }
+    controls.push("y=$from")
+    controls.push("h=$height")
+    controls.push("r=$rows")
+    "${line[0..cmd.0]}\x1b_G${std.text.join(controls, ",")};${line[cmd.2..line.len()]}"
+}
+
+struct Upload { generation: u64, sent: u64, decoded: u64 }
+
+struct Placement { id: u64, upload: Upload, line: str }
+
+/// The line that shows an uploaded picture again without sending it.
+fn Screen.placement(mut s: Screen, line: str) -> Option<Placement> {
+    let (id, p) = s.picture_of(line) ?? return .None
+    let (start, controls, _) = command(line) ?? return .None
+    let at = start
+    let more = controls.split(",").contains("m=1")
+    let end: u64 = 0
+    loop {
+        let rest = line[at + 3..line.len()].clone()
+        end = at + 3 + (at_of(rest, "\x1b\\") ?? return .None) + 2
+        if !more { break }
+        at = end
+        if !line[at..line.len()].starts_with("\x1b_G") { return .None }
+        let body = line[at + 3..line.len()].clone()
+        more = body[0..at_of(body, ";") ?? return .None].clone().split(",").contains("m=1")
+    }
+    let kept: Vec<str> = []
+    for c in controls.split(",") {
+        let key = c[0..at_of(c, "=") ?? c.len()].clone()
+        if " i p c r x y w h X Y z C U P Q H V ".contains(" $key ") { kept.push(c.clone()) }
+    }
+    .Some(Placement {
+        id,
+        upload: Upload { generation: p.generation, sent: end - start, decoded: p.width_px * p.height_px * 4 },
+        line: "${line[0..start]}\x1b_Ga=p,q=2,${std.text.join(kept, ",")}\x1b\\${line[end..line.len()]}",
+    })
+}
+
+/// Swaps the uploads that are already in the terminal for placements, and says what to free.
+fn Screen.reuse_images(mut s: Screen, mut screen: Vec<str>) -> str {
+    let visible: Vec<u64> = []
+    for i in 0..screen.len() {
+        if !screen[i].contains("\x1b_G") { continue }
+        let .Some(found) = s.placement(screen[i]) else { continue }
+        visible.push(found.id)
+        let known = if s.view.uploads.remove(found.id) is .Some(u) { u.generation == found.upload.generation } else { false }
+        if known { screen[i] = found.line.clone() }
+        s.view.uploads.insert(found.id, Upload { generation: found.upload.generation, sent: found.upload.sent, decoded: found.upload.decoded })
+    }
+    let hidden: Vec<u64> = []
+    let count: u64 = 0
+    let sent: u64 = 0
+    let decoded: u64 = 0
+    for id in s.view.uploads.keys_view() {
+        if visible.contains(id) { continue }
+        let .Some(u) = s.view.uploads.get_view(id) else { continue }
+        hidden.push(id)
+        count += 1
+        sent += u.sent
+        decoded += u.decoded
+    }
+    let freed = ""
+    // The least recently shown go first.
+    for id in hidden {
+        if count <= CACHED && sent <= CACHED_SENT && decoded <= CACHED_DECODED { break }
+        let .Some(u) = s.view.uploads.remove(id) else { continue }
+        freed.push(pi.term_image.delete_kitty(id))
+        count -= 1
+        sent -= u.sent
+        decoded -= u.decoded
+    }
+    freed
+}
+
+/// The cells an image line covers, relative to it. `end_col` is huge when the width cannot be read.
+pub struct Extent { first_row: i64, last_row: i64, start_col: i64, end_col: i64 }
+
+const ITERM: str = "\x1b]1337;File=";
+
+/// The digits after `key` in `s`, when `;` or `:` ends them.
+fn cells_after(s: str, key: str) -> Option<u64> {
+    let at = at_of(s, key) ?? return .None
+    let i = at + key.len()
+    let n: u64 = 0
+    let from = i
+    while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { n = n * 10 + (s.byte(i) - '0').to_u64(); i += 1 }
+    if i == from || i >= s.len() || !(s.byte(i) == ';' || s.byte(i) == ':') { return .None }
+    .Some(n)
+}
+
+/// A cursor-up sequence at the end of `before`: where it starts and how far it goes.
+fn up_at_end(before: str) -> Option<(u64, u64)> {
+    if !before.ends_with("A") { return .None }
+    let i = before.len() - 1
+    while i > 0 && before.byte(i - 1) >= '0' && before.byte(i - 1) <= '9' { i -= 1 }
+    if i < 2 || i == before.len() - 1 || !before[0..i].ends_with("\x1b[") { return .None }
+    .Some((i - 2, (try std.num.parse_u64(before[i..before.len() - 1].clone())).ok() ?? 0))
+}
+
+pub fn Screen.image_extent(mut s: Screen, line: str) -> Option<Extent> {
+    if at_of(line, "\x1b_G") is .Some(at) {
+        let cmd = command(line)
+        let columns: Option<u64> = Option.None
+        if cmd is .Some(c) {
+            columns = control_of(c.1, "c")
+            if columns.is_none() {
+                if control_of(c.1, "i") is .Some(id) { if s.pictures.get_view(id) is .Some(p) { columns = .Some(p.columns) } }
+            }
+        }
+        let start = count(pi.ansi.width(line[0..at].clone()))
+        let rows = count(s.image_rows(line) ?? 1)
+        return .Some(Extent { first_row: 0, last_row: rows - 1, start_col: start, end_col: if columns is .Some(n) { start + count(n) } else { HUGE } })
+    }
+    let at = at_of(line, ITERM) ?? return .None
+    let before = line[0..at].clone()
+    let up = up_at_end(before)
+    let start = count(pi.ansi.width(if up is .Some(u) { before[0..u.0].clone() } else { before }))
+    let rest = line[at..line.len()].clone()
+    let columns = cells_after(rest, ";width=")
+    if columns.is_none() { columns = cells_after(rest, "=width=") }
+    let first: i64 = if up is .Some(u) { 0 - count(u.1) } else { 0 }
+    .Some(Extent { first_row: first, last_row: 0, start_col: start, end_col: if columns is .Some(n) { start + count(n) } else { HUGE } })
+}
+
+/// `line` without its graphics commands.
+fn without_images(line: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < line.len() {
+        let rest = line[at..line.len()].clone()
+        let kitty = at_of(rest, "\x1b_G")
+        let iterm = at_of(rest, ITERM)
+        let next = std.num.min<u64>(kitty ?? rest.len(), iterm ?? rest.len())
+        if next == rest.len() { out.push(rest); break }
+        let head = rest[0..next].clone()
+        let tail = rest[next..rest.len()].clone()
+        let is_iterm = iterm == .Some(next)
+        if is_iterm { if up_at_end(head) is .Some(u) { head = head[0..u.0].clone() } }
+        out.push(head)
+        let terminator = if is_iterm { "\x07" } else { "\x1b\\" }
+        let end = at_of(tail, terminator) ?? { out.push(tail); break }
+        at += next + end + terminator.len()
+    }
+    out
+}
+
+/// Terminals draw images over text, so an image that reaches under an overlay is taken out of the frame.
+fn Screen.hide_images(mut s: Screen, mut lines: Vec<str>, under: Rect, start: u64) {
+    if under.h == 0 { return }
+    let from = start - std.num.min<u64>(start, s.tallest + 1)
+    for i in from..lines.len() {
+        if !pi.term_image.is_image_line(lines[i]) { continue }
+        let .Some(e) = s.image_extent(lines[i]) else { continue }
+        let row = count(i) - count(start)
+        if row + e.first_row < under.y + under.h && row + e.last_row >= under.y && e.start_col < under.x + under.w && e.end_col > under.x {
+            lines[i] = without_images(lines[i])
+        }
+    }
+}

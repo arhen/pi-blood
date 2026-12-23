@@ -98,30 +98,82 @@ fn with_configured(dir: str, kind: str, provider: str, mut list: Vec<pi.model.Mo
             if !base.is_empty() { list[i].base = base.clone() }
             list[i].key = key.clone()
             list[i].headers = headers.clone()
+            if kind == "classifier" { list[i].compat = system_fields(list[i].compat, field(p, "compat")) }
         }
         for x in items(field(p, "models")) {
             let id = pi.tool.text_at(x, "id")
             if pi.tool.text_at(x, "type") != kind || id.is_empty() { continue }
             let at = list.find_index({ m => m.provider == name && m.id == id })
-            let m = if at is .Some(k) { list[k].clone() } else { pi.model.Model { provider: name.clone(), id: id.clone(), name: id.clone(), api: "", base: base.clone(), context: 0, max_output: 0, key: key.clone(), headers: headers.clone() } }
-            if !pi.tool.text_at(x, "name").is_empty() { m.name = pi.tool.text_at(x, "name") }
+            let m = if at is .Some(k) { list[k].clone() } else {
+                pi.model.Model { provider: name.clone(), id: id.clone(), name: id.clone(), api: "", base: base.clone(), context: 0, max_output: 0, key: key.clone(), headers: headers.clone(), compat: if kind == "classifier" { system_fields("", field(p, "compat")) } else { "" } }
+            }
             if !pi.tool.text_at(x, "api").is_empty() { m.api = pi.tool.text_at(x, "api") }
             if !pi.tool.text_at(x, "baseUrl").is_empty() { m.base = pi.tool.text_at(x, "baseUrl") }
-            if x.get_view("input") is .Some(_) { m.flags = if pi.tool.strings_at(x, "input").contains("image") { "i" } else { "" } }
-            m.context = pi.tool.count_at(x, "contextWindow", m.context)
-            if x.get_view("cost") is .Some(_) {
-                let cost = field(x, "cost")
-                m.input = nano(cost, "input") / 1000000
-                m.output = nano(cost, "output") / 1000000
-                m.cache_read = nano(cost, "cacheRead") / 1000000
-                m.cache_write = nano(cost, "cacheWrite") / 1000000
-            }
-            for compat in [field(p, "compat"), field(x, "compat")] { if is_object(compat) { m.compat = compat.encode() } }
-            let apis: str = if kind == "image" { IMAGE_APIS } else { CLASSIFIER_APIS }
-            if !apis.split(" ").contains(m.api) || m.base.is_empty() { continue }
+            set_fields(mut m, kind, x)
+            if m.api.is_empty() || m.base.is_empty() || chat(m) { continue }
             match at { .Some(k) => list[k] = move m, .None => list.push(move m) }
         }
+        for (id, x) in members(field(p, "${kind}ModelOverrides")) {
+            for i in 0..list.len() {
+                if list[i].provider != name || list[i].id != id { continue }
+                let m = list[i].clone()
+                set_fields(mut m, kind, x)
+                list[i] = move m
+            }
+        }
     }
+}
+
+/// The fields a `models` entry and a `modelOverrides` entry of a media model share; what `x` does not say stays.
+fn set_fields(mut m: pi.model.Model, kind: str, x: std.json.Value) {
+    if !pi.tool.text_at(x, "name").is_empty() { m.name = pi.tool.text_at(x, "name") }
+    if x.get_view("input") is .Some(_) { m.flags = if pi.tool.strings_at(x, "input").contains("image") { "i" } else { "" } }
+    m.context = pi.tool.count_at(x, "contextWindow", m.context)
+    if x.get_view("inputLimits") is .Some(_) { m.limits = pi.tool.raw_at(x, "inputLimits") }
+    if x.get_view("cost") is .Some(_) {
+        let cost = field(x, "cost")
+        m.input = nano(cost, "input") / 1000000
+        m.output = nano(cost, "output") / 1000000
+        m.cache_read = nano(cost, "cacheRead") / 1000000
+        m.cache_write = nano(cost, "cacheWrite") / 1000000
+    }
+    for (header, value) in members(field(x, "headers")) {
+        m.headers.retain({ h => std.text.lower(h.0) != std.text.lower(header) })
+        m.headers.push((header.clone(), value.as_str() ?? ""))
+    }
+    if kind == "classifier" { m.compat = system_fields(m.compat, field(x, "compat")) }
+    else if is_object(field(x, "compat")) { m.compat = field(x, "compat").encode() }
+}
+
+/// `compat` with the two fields of `over` that System One reads; the rest is for chat APIs.
+fn system_fields(compat: str, over: std.json.Value) -> str {
+    let out: Vec<str> = []
+    let given: Vec<str> = []
+    for key in ["imageInput", "sendImageOptInHeader"] {
+        if over.get_view(key) is .Some(x) { out.push("${pi.tool.quoted(key)}:${x.encode()}"); given.push(key.clone()) }
+    }
+    if given.len() == 0 { return compat.clone() }
+    for (key, value) in members(std.json.Value.parse(compat) ?? std.json.Value.Null) { if !given.contains(key) { out.push("${pi.tool.quoted(key)}:${value.encode()}") } }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// What is wrong with a `models` entry of `provider` as its type and api stand, or "". `api` is what it
+/// would be called with: its own, else for a chat model the provider's.
+pub fn entry_problem(provider: str, x: std.json.Value, api: str) -> str {
+    let id = pi.tool.text_at(x, "id")
+    let written = pi.tool.text_at(x, "type")
+    let kind = if written.is_empty() { "chat" } else { written }
+    let own = pi.tool.text_at(x, "api")
+    let used = if kind != "chat" { own.clone() } else { api.clone() }
+    if kind != "chat" && used.is_empty() && !models(kind, provider).any({ m => m.id == id }) {
+        return "Provider $provider, model $id: no \"api\" specified. Set it on the $kind model."
+    }
+    for (other, apis) in [("classifier", CLASSIFIER_APIS), ("image", IMAGE_APIS), ("chat", CHAT_APIS)] {
+        if other == kind || !apis.split(" ").contains(used) { continue }
+        let fix = if other == "chat" { "Remove \"type\" or set it to \"chat\"." } else { "Set \"type\": \"$other\"." }
+        return "Provider $provider, model $id: \"$used\" is ${if other == "image" { "an image" } else { "a $other" }} API. $fix"
+    }
+    ""
 }
 
 /// `models`, with the list of the Radius account in place of the built-in Radius entries once it is known.
@@ -130,6 +182,9 @@ pub fn listed(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Mo
     if r.listed_radius && (provider.is_empty() || provider == "radius") {
         out.retain({ m => m.provider != "radius" })
         for m in pi.radius.media(r.dir, kind) { out.push(m.clone()) }
+    }
+    if kind == "classifier" && (provider.is_empty() || provider == pi.llama.ID) {
+        if pi.llama.configured(r.dir) is .Some(server) { for m in pi.llama.classifiers(pi.llama.cached(r.dir, server.url)) { out.push(m.clone()) } }
     }
     with_configured(r.dir, kind, provider, mut out)
     out
@@ -162,24 +217,63 @@ fn chat(m: pi.model.Model) -> bool { CHAT_APIS.split(" ").contains(m.api) }
 
 /// `classify` with the key configured for `m`'s provider.
 pub fn classify_configured(r: pi.model.Registry, m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.World, std.tasks.Tasks } {
-    // Upstream's model registry refuses images for a text-only classifier before the API sees them.
-    if items(field(context, "images")).len() > 0 && !m.has("i") {
-        return Outcome { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), stop: pi.message.Stop.Error, error: "Model ${m.provider}/${m.id} does not accept image input", at_ms: pi.now_ms() }
-    }
-    classify(m, context, authorized(r, m, o), io)
+    match prepare(r, m, false, context, o, io) { .Ok(ready) => ready.run(io), .Err(out) => out.clone() }
 }
 
 pub fn images_configured(r: pi.model.Registry, m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.World, std.tasks.Tasks } {
-    let full = authorized(r, m, o)
-    if !full.api_key.is_empty() || io.stop.is_cancelled() { return generate_images(m, context, full, io) }
-    let known = listed(r, "image", m.provider).len() > 0 || listed(r, "classifier", m.provider).len() > 0
-    let why = if known { "Provider ${m.provider} is not configured" } else { "Unknown provider: ${m.provider}" }
+    match prepare(r, m, true, context, o, io) { .Ok(ready) => ready.run(io), .Err(out) => out.clone() }
+}
+
+/// A call with its key and headers found, so that all that is left is the network.
+pub struct Ready { model: pi.model.Model, images: bool, context: std.json.Value, options: Options }
+
+/// `.Err` is the outcome of a call that must not reach the network.
+pub fn prepare(r: pi.model.Registry, m: pi.model.Model, images: bool, context: std.json.Value, o: Options, io: pi.agent.Io) -> Result<Ready, Outcome> needs { pi.World, std.tasks.Tasks } {
     let out = Outcome { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() }
-    failed(mut out, why, io)
+    // Upstream's model registry refuses images for a text-only classifier before the API sees them.
+    if !images && items(field(context, "images")).len() > 0 && !m.has("i") {
+        out.stop = pi.message.Stop.Error
+        out.error = "Model ${m.provider}/${m.id} does not accept image input"
+        return .Err(out)
+    }
+    if !images && !chat(m) && !CLASSIFIER_APIS.split(" ").contains(m.api) {
+        out.stop = pi.message.Stop.Error
+        out.error = "Provider ${m.provider} has no classifier implementation for \"${m.api}\""
+        return .Err(out)
+    }
+    let full = authorized(r, m, o)
+    if images && full.api_key.is_empty() && !io.stop.is_cancelled() {
+        let known = listed(r, "image", m.provider).len() > 0 || listed(r, "classifier", m.provider).len() > 0
+        failed(mut out, if known { "Provider ${m.provider} is not configured" } else { "Unknown provider: ${m.provider}" }, io)
+        return .Err(out)
+    }
+    .Ok(Ready { model: resolved(m), images, context: context.clone(), options: full })
+}
+
+/// `m` with the values of its headers looked up.
+fn resolved(m: pi.model.Model) -> pi.model.Model needs { pi.World, std.tasks.Tasks } {
+    let full = m.clone()
+    let headers: Vec<(str, str)> = []
+    for (name, raw) in m.headers { headers.push((name.clone(), pi.resolve_value(raw))) }
+    full.headers = headers
+    full
+}
+
+pub fn Ready.run(c: Ready, io: pi.agent.Io) -> Outcome needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
+    if c.images { draw(c.model, c.context, c.options, io) } else { decide(c.model, c.context, c.options, io) }
+}
+
+/// `run` for a fork, which cannot use its parent's TLS service.
+pub fn Ready.run_apart(c: Ready, stop: std.tasks.CancelSource) -> Outcome needs { pi.Crew, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let out = provide { http.DnsLookup, http.tls.Live } { c.run(io) }
+    io.close()
     out
 }
 
-pub fn classify(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.World, std.tasks.Tasks } {
+pub fn classify(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.World, std.tasks.Tasks } { decide(resolved(m), context, o, io) }
+
+fn decide(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
     let out = Outcome { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() }
     let done = match m.api {
         "pi-decision" => pi_decision(m, context, o, io, mut out)
@@ -195,7 +289,7 @@ pub fn classify(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.a
     out
 }
 
-fn llama_cpp(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+fn llama_cpp(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
     let known: Map<str, str> = Map.new<str, str>()
     for (key, token) in o.label_tokens { known.insert(key.clone(), token.clone()) }
     let answers = pi.classify.llama.classify(m, context, o, io, mut known, mut out)
@@ -273,7 +367,7 @@ fn unit(label: str, v: std.json.Value, what: str) -> Result<str, str> {
 
 // ---- pi-decision ----
 
-fn pi_decision(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+fn pi_decision(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
     let label = "Pi Decision"
     let images = images_of(label, m, context)?
     let sent: Vec<(str, str)> = [("state", field(context, "state").encode())]
@@ -338,7 +432,7 @@ fn image_form(m: pi.model.Model) -> (str, bool) {
     (if own.is_empty() { form.clone() } else { own }, pi.tool.flag_at(compat, "sendImageOptInHeader", opt_in))
 }
 
-fn system_one(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+fn system_one(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
     let label = "System One API"
     let questions: Vec<(str, str)> = []
     for (id, question) in members(field(context, "questions")) {
@@ -455,7 +549,7 @@ fn decisions_question(id: str, question: std.json.Value) -> str {
     object([("type", q("predicate")), ("name", q(id)), ("instructions", q(full))])
 }
 
-fn openai_decisions(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+fn openai_decisions(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
     let label = "OpenAI Decisions"
     if items(field(context, "images")).len() > 0 && !m.has("i") { return .Err("Model ${m.provider}/${m.id} does not accept image input") }
     let state = field(context, "state").encode()
@@ -505,7 +599,9 @@ fn openai_decisions(m: pi.model.Model, context: std.json.Value, o: Options, io: 
 
 // ---- images ----
 
-pub fn generate_images(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.World, std.tasks.Tasks } {
+pub fn generate_images(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.World, std.tasks.Tasks } { draw(resolved(m), context, o, io) }
+
+fn draw(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io) -> Outcome needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
     let out = Outcome { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() }
     match pi_image(m, context, o, io, mut out) {
         .Ok(made) => out.output = made.clone()
@@ -514,7 +610,7 @@ pub fn generate_images(m: pi.model.Model, context: std.json.Value, o: Options, i
     out
 }
 
-fn pi_image(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<Vec<Output>, str> needs { pi.World, std.tasks.Tasks } {
+fn pi_image(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<Vec<Output>, str> needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
     let label = "Pi Image"
     if m.api != "pi-image" { return .Err(if chat(m) { "${m.provider}/${m.id} is not an image model" } else { "Unsupported image API: ${m.api}" }) }
     let input = field(context, "input")
@@ -622,7 +718,7 @@ fn url(m: pi.model.Model, path: str) -> str {
 struct Got { status: u16, headers: Vec<(str, str)>, body: str }
 
 /// One attempt. `.Err` is a failure without a whole answer, after `attempts` got the status if one arrived.
-fn attempt(label: str, target: str, headers: Vec<(str, str)>, body: str, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<Got, str> needs { pi.World, std.tasks.Tasks } {
+fn attempt(label: str, target: str, headers: Vec<(str, str)>, body: str, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<Got, str> needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
     let began = std.sys.Clock.now()
     let plain = target.starts_with("http://")
     let token = io.stop.token()
@@ -679,12 +775,12 @@ fn delay(headers: Vec<(str, str)>, index: u64) -> u64 {
 }
 
 /// Posts one JSON request with bearer auth and provider retries, and returns the parsed answer.
-fn post(label: str, target: str, m: pi.model.Model, body: str, o: Options, io: pi.agent.Io, final: u16, mut out: Outcome) -> Result<std.json.Value, str> needs { pi.World, std.tasks.Tasks } {
+fn post(label: str, target: str, m: pi.model.Model, body: str, o: Options, io: pi.agent.Io, final: u16, mut out: Outcome) -> Result<std.json.Value, str> needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
     // A local llama-server takes requests without a key.
     if o.api_key.is_empty() && m.api != "llama-cpp-classify" { return .Err("No API key for provider: ${m.provider}") }
     let headers: Vec<(str, str)> = []
     if !o.api_key.is_empty() { headers.push(("authorization", "Bearer ${o.api_key}")) }
-    for (name, raw) in m.headers { pi.provider.put_header(mut headers, name, pi.resolve_value(raw)) }
+    for (name, value) in m.headers { pi.provider.put_header(mut headers, name, value) }
     for (name, value) in o.headers { pi.provider.put_header(mut headers, name, value) }
     let index: u64 = 0
     loop {
