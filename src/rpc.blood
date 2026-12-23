@@ -19,14 +19,22 @@ fn state(a: pi.agent.Agent, busy: bool, compacting: bool, pending: u64) -> str {
 }
 
 fn messages(a: pi.agent.Agent) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_str("{\"messages\":[")
+    let out: Vec<str> = []
     for i in 0..a.messages.len() {
-        if i > 0 { out.push_byte(',') }
-        a.messages[i].put(mut out)
+        let one = std.bytes.Bytes.new()
+        a.messages[i].put(mut one)
+        // What the user ran is a message of its own role to a client, though the model reads it as the user's.
+        let ran = if a.messages[i] is .User { .. } && i < a.ids.len() { ran_by_user(a, a.ids[i]) } else { "" }
+        out.push(if ran.is_empty() { one.to_str() ?? "{}" } else { ran })
     }
-    out.push_str("]}")
-    out.to_str() ?? "{}"
+    "{\"messages\":[${std.text.join(out, ",")}]}"
+}
+
+fn ran_by_user(a: pi.agent.Agent, id: str) -> str {
+    let at = a.session.at(id) ?? return ""
+    let entry = std.json.Value.parse(a.session.entries[at].raw) ?? return ""
+    let m = entry.get_view("message") ?? return ""
+    if pi.tool.text_at(m, "role") == "bashExecution" { m.encode() } else { "" }
 }
 
 fn listed(all: Vec<str>) -> str {
@@ -111,7 +119,7 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
         let provider = pi.tool.text_at(v, "provider")
         for m in a.models.all() {
             if m.id == name && m.provider == provider && !a.models.key(m).is_empty() {
-                a.set_model(m)
+                a.switch_model(m)
                 return yes(id, kind, model_json(m))
             }
         }
@@ -124,8 +132,7 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
             if all.len() < 2 { return yes(id, kind, "null") }
             let at: u64 = 0
             for i in 0..all.len() { if all[i].id == a.model.id && all[i].provider == a.model.provider { at = i } }
-            a.set_model(all[(at + 1) % all.len()])
-            a.set_thinking(a.thinking.clone())
+            a.switch_model(all[(at + 1) % all.len()])
             return yes(id, kind, "{\"model\":${model_json(a.model)},\"thinkingLevel\":\"${a.thinking}\",\"isScoped\":false}")
         }
         let out: Vec<str> = []
@@ -157,9 +164,11 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
         let text = pi.tool.text_at(v, "message")
         let images = images_of(v)
         if is_command(a, text) { return no(id, kind, unqueueable(text)) }
-        if a.input(mut text, mut images, if kind == "steer" { "steer" } else { "followUp" }) { a.enqueue(kind == "follow_up", pi.agent.Queued { text, images }) }
+        let taken = a.input(mut text, mut images, if kind == "steer" { "steer" } else { "followUp" })
+        if taken { a.enqueue(kind == "follow_up", pi.agent.Queued { text, images }) }
+        a.flush(io)
         io.emit(a.queue_event())
-        return yes(id, kind, "{\"disposition\":\"queued\"}")
+        return yes(id, kind, "{\"disposition\":\"${if taken { "queued" } else { "handled" }}\"}")
     }
     if kind == "clear_queue" {
         let taken = a.clear_queue()
@@ -299,12 +308,15 @@ fn during(a: pi.agent.Agent, compacting: bool) -> Calm {
 }
 
 /// Answers commands that arrive while the agent works. Anything that changes the session goes to `later`.
-fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, out: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: Calm, move queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, starting: bool = false) needs { pi.Crew, std.tasks.Tasks } {
+fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, out: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: Calm, move queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, starting: bool = false, early: Vec<str> = []) needs { pi.Crew, std.tasks.Tasks } {
     defer std.sync.Shared.release_mutex(move queues)
-    while busy.load(std.sync.Ordering.Acquire) {
-        let next = input.try_recv()
-        if !(next is .Ok(_)) { std.sys.Clock.sleep(std.time.millis(5)); continue }
-        let .Ok(line) = next else { continue }
+    // Lines that arrived before this work began are answered as if they arrived during it.
+    let ahead = early.clone()
+    while busy.load(std.sync.Ordering.Acquire) || !ahead.is_empty() {
+        let line = if ahead.is_empty() {
+            let next = input.try_recv()
+            if next is .Ok(l) { l.clone() } else { std.sys.Clock.sleep(std.time.millis(5)); continue }
+        } else { ahead.remove(0) ?? continue }
         if line.is_empty() { continue }
         let v = std.json.Value.parse(line) ?? { let _ = out.try_send(no("", "parse", "Failed to parse command")); continue }
         let kind = pi.tool.text_at(v, "type")
@@ -372,11 +384,13 @@ enum Work { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: s
 fn shell(mut a: pi.agent.Agent, id: str, command: str, excluded: bool, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
     let o = a.user_bash(command, excluded) ?? a.host.run_shell(command, 0, io.stop)
     a.flush(io)
-    if o.failed && o.structured.is_empty() { return no(id, "bash", o.text) }
+    // An aborted command is a result, not a failure to run one.
+    let aborted = o.text.ends_with("Command aborted")
+    if o.failed && o.structured.is_empty() && !aborted { return no(id, "bash", o.text) }
     a.record_bash(command, o, excluded)
     let r = std.json.Value.parse(o.structured) ?? std.json.Value.Null
     let code = pi.tool.count_at(r, "exit_code", 0)
-    let output = if o.text == "(no output)" { "" } else { o.text.clone() }
+    let output = if o.text == "(no output)" { "" } else { pi.agent.without_abort_note(o.text) }
     yes(id, "bash", "{\"output\":${pi.tool.quoted(output)},\"exitCode\":$code,\"cancelled\":${flag(o.text.ends_with("Command aborted"))},\"truncated\":false}")
 }
 
@@ -389,12 +403,19 @@ fn perform(mut a: pi.agent.Agent, id: str, kind: str, work: Work, io: pi.agent.I
                 io.emit("{\"type\":\"command_result\",\"text\":${pi.tool.quoted(o.text)},\"isError\":${flag(o.failed)}}")
                 return
             }
+            let said = a.res.expand(text)
+            let pictures = images.clone()
+            if !a.input(mut said, mut pictures, "") {
+                io.emit(yes(id, kind, "{\"disposition\":\"handled\"}"))
+                a.flush(io)
+                return
+            }
             if a.models.key(a.model).is_empty() && !a.model.base.starts_with("http://") {
                 io.emit(no(id, kind, "No API key found for ${a.model.provider}. Use /login to add one."))
                 return
             }
             io.emit(yes(id, kind, "{\"disposition\":\"started\"}"))
-            a.run(text.clone(), images.clone(), io, steer)
+            a.run(move said, move pictures, io, steer, true)
         }
         .Compact { focus } => {
             let before = a.session.entries.len()
@@ -444,6 +465,8 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
     std.sync.Shared.release_mutex(move waiting)
     std.sync.Sink.release(move first)
     std.sync.Channel.release(move none)
+    // What a `session_start` handler said as the user is the first prompt.
+    while a.host.ext.say.len() > 0 { held.push("{\"type\":\"prompt\",\"message\":${pi.tool.quoted(a.host.ext.say.remove(0) ?? break)}}") }
     while later.try_recv() is .Ok(s) { held.push(s) }
     loop {
         if a.host.ext.quit { break }
@@ -463,8 +486,9 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         let run_io = pi.agent.Io.queued(out, stop)
         let queues = a.queues()
         let mine = a.host.post.share()
+        let early = std.mem.replace(mut held, [])
         scope {
-            let watch = fork { attend(mine, steer, stop, input, later, out, busy, calm, queues.share()) }
+            let watch = fork { attend(mine, steer, stop, input, later, out, busy, calm, queues.share(), false, early) }
             perform(mut a, id, kind, work, run_io, steer)
             busy.store(false, std.sync.Ordering.Release)
             std.tasks.Task.join_ok(move watch)
