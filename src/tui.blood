@@ -58,6 +58,7 @@ struct Ui {
     levels: Vec<str> = [],
     models: Vec<str> = [],
     sel: Option<pi.selector.Selector> = Option.None,
+    resume: Option<pi.session_picker.Picker> = Option.None,
     armed: u64 = 0,
     escaped: u64 = 0,
     ext: pi.ext_ui.Screen = pi.ext_ui.Screen {},
@@ -86,6 +87,7 @@ enum Act {
     Cycle { by: i64 },
     Command { line: str },
     Picked { what: pi.selector.Picked },
+    Resume { event: pi.session_picker.Event },
     Answer { line: str },
     Shortcut { key: str },
 }
@@ -353,6 +355,16 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         for q in u.queued { out.push(pi.ansi.fit(u.paint("dim", "  next: ${first_line(q)}"), u.cols - 1)) }
         for q in u.follow { out.push(pi.ansi.fit(u.paint("dim", "  later: ${first_line(q)}"), u.cols - 1)) }
     }
+    if u.resume.is_some() {
+        let k = u.resume.take()
+        if k is .Some(shown) {
+            let (lines, row, col) = shown.render(u.style.theme, u.cols - 1, pi.now_ms())
+            let at = out.len() + row
+            for l in lines { out.push(l.clone()) }
+            u.resume = .Some(move shown)
+            return (out, at, col, false)
+        }
+    }
     if u.sel is .Some(s) {
         let (lines, row, col) = s.render(u.style.theme, u.cols, u.rows)
         let at = out.len() + row
@@ -433,6 +445,12 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if u.reply_of_terminal(data) || pi.keys.is_release(data) { return Act.None }
     u.dirty = true
     let keys = u.keys.clone()
+    if u.resume.is_some() {
+        let k = u.resume.take() ?? return Act.None
+        let event = k.input(data, pi.now_ms())
+        u.resume = .Some(move k)
+        return if event is .None { Act.None } else { Act.Resume { event } }
+    }
     if u.sel.is_some() {
         let s = u.sel.take() ?? return Act.None
         let what = s.input(data, keys)
@@ -1073,38 +1091,36 @@ fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
 
 // ---- sessions ----
 
-fn found_sessions(a: pi.agent.Agent, everywhere: bool) -> Vec<pi.session.Found> needs { pi.World, std.tasks.Tasks } {
-    if !everywhere || a.all_sessions == a.sessions { return pi.session.list(a.sessions, "") }
-    let out: Vec<pi.session.Found> = []
+/// The session files of one scope, the latest changed first.
+fn scope_files(a: pi.agent.Agent, everywhere: bool) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    if !everywhere || a.all_sessions == a.sessions { return pi.session.files_of(a.sessions) }
+    let out: Vec<str> = []
     let dirs = std.sys.Fs.list(a.all_sessions) ?? return out
-    for d in dirs { for f in move pi.session.list("${a.all_sessions}/${d.name}", "") { out.push(move f) } }
-    out.sort_by({ (x: pi.session.Found, y: pi.session.Found) -> Ordering => y.modified.cmp(x.modified) })
+    for d in dirs { for f in pi.session.files_of("${a.all_sessions}/${d.name}") { out.push(f.clone()) } }
     out
 }
 
-fn ago(then: u64, now: u64) -> str {
-    let s = if now > then { (now - then) / 1000 } else { 0 }
-    if s < 60 { "now" } else if s < 3600 { "${s / 60}m" } else if s < 86400 { "${s / 3600}h" } else { "${s / 86400}d" }
+/// A scope being read a part at a time, so that keys still work in a large one.
+struct Loading {
+    all: bool,
+    files: Vec<str>,
+    next: u64 = 0,
+    found: Vec<pi.session.Found> = [],
 }
 
-fn session_rows(found: Vec<pi.session.Found>, current: str, everywhere: bool) -> Vec<pi.selector.Row> needs { pi.Crew } {
-    let now = pi.now_ms()
-    let out: Vec<pi.selector.Row> = []
-    for f in found {
-        let label = if f.name.is_empty() { first_line(f.first) } else { f.name.clone() }
-        let place = if everywhere { "${f.cwd}  " } else { "" }
-        out.push(pi.selector.Row { label, detail: "$place${f.count} msg  ${ago(f.modified, now)}", search: "${f.name} ${f.id} ${f.cwd} ${f.all}", current: f.path == current })
-    }
-    out
-}
+/// Files read between two frames.
+const BATCH: u64 = 40;
 
-/// Deletes a session file, into the trash where the system has one.
-fn remove_session(path: str) -> bool needs { pi.World, std.tasks.Tasks } {
+/// Deletes a session file, into the trash where the system has one. `(into the trash, why it failed)`.
+fn remove_session(path: str) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
     let cmd = std.sys.command("trash")
     cmd.args = [path.clone()]
-    let _ = try std.sys.Process.run_status(cmd)
-    if !(std.sys.Fs.exists(path) ?? true) { return true }
-    (try std.sys.Fs.remove(path)) is .Ok(_)
+    let ran = try std.sys.Process.run_status(cmd)
+    if !(std.sys.Fs.exists(path) ?? true) { return (true, "") }
+    let _ = ran
+    let removed = try std.sys.Fs.remove(path)
+    if removed is .Err(e) { return (false, "${e}") }
+    (false, "")
 }
 
 /// Switches to a stored session, asking what to do when its directory is gone.
@@ -1134,35 +1150,51 @@ fn Ui.open_session(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, path
     if !lost.is_empty() { u.note("Warning: $lost", "warning") }
 }
 
-fn Ui.resume_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
-    let everywhere = false
-    let filter = ""
-    let note = ""
+/// The `/resume` list; `--resume` shows it at the start, without renaming.
+fn Ui.resume_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, startup: bool = false) needs { pi.World, std.tasks.Tasks } {
+    u.resume = .Some(pi.session_picker.Picker.new(a.session.path, a.host.home, u.keys, !startup))
+    let loads: Vec<Loading> = [Loading { all: false, files: scope_files(a, false) }]
     loop {
-        let found = found_sessions(a, everywhere)
-        if found.len() == 0 && !everywhere && found_sessions(a, true).len() == 0 { u.note("No saved sessions", "muted"); return }
-        let s = pi.selector.Selector.new(if everywhere { "Resume a session (all directories)" } else { "Resume a session (this directory)" }, session_rows(found, a.session.path, everywhere))
-        s.sessions = true
-        s.at = 0
-        s.filter = filter.clone()
-        s.note = note.clone()
-        note = ""
-        let (what, back) = u.ask(mut p, move s)
-        filter = back.filter.clone()
-        match what {
-            .Chosen { at } => { u.open_session(mut a, mut p, found[at].path); return }
-            .Scope => everywhere = !everywhere,
-            .Rename { at, name } => if !name.is_empty() {
-                if found[at].path == a.session.path { let _ = a.session.set_name(name); a.name = a.session.name(); u.refresh(a) }
-                else if pi.session.Session.open(found[at].path) is .Some(other) { let o = other.clone(); let _ = o.set_name(name) }
-            },
-            .Delete { at } => {
-                if found[at].path == a.session.path { note = "Cannot delete the currently active session" }
-                else if !remove_session(found[at].path) { note = "Failed to delete the session" }
+        if loads.len() > 0 {
+            let job = loads.remove(0) ?? break
+            let to = std.num.min<u64>(job.files.len(), job.next + BATCH)
+            for i in job.next..to { if pi.session.info(job.files[i]) is .Some(f) { job.found.push(f.clone()) } }
+            job.next = to
+            let found = job.found.clone()
+            found.sort_by({ (x: pi.session.Found, y: pi.session.Found) -> Ordering => y.modified.cmp(x.modified) })
+            let more = to < job.files.len()
+            let k = u.resume.take() ?? break
+            k.loaded(job.all, move found, more, to, job.files.len())
+            u.resume = .Some(move k)
+            u.dirty = true
+            if more { loads.push(move job) }
+        }
+        if u.resume is .Some(k) && !k.status.is_empty() { u.dirty = true }
+        u.draw()
+        let act = u.step(mut p, if loads.len() > 0 { 0 } else { 500 })
+        if act is .Quit { break }
+        let .Resume { event } = act else { continue }
+        match event {
+            .Chosen { path } => { u.resume = .None; u.open_session(mut a, mut p, path); break }
+            .Load { all } => loads.push(Loading { all, files: scope_files(a, all) }),
+            .Delete { path } => {
+                let (trashed, why) = remove_session(path)
+                let k = u.resume.take() ?? break
+                if k.deleted(path, trashed, why, pi.now_ms()) is .Load { all } { loads = [Loading { all, files: scope_files(a, all) }] }
+                u.resume = .Some(move k)
             }
-            _ => return,
+            .Rename { path, name } => {
+                if path == a.session.path { let _ = a.session.set_name(name); a.name = a.session.name(); u.refresh(a) }
+                else if pi.session.Session.open(path) is .Some(other) { let o = other.clone(); let _ = o.set_name(name) }
+                let k = u.resume.take() ?? break
+                if k.renamed() is .Load { all } { loads = [Loading { all, files: scope_files(a, all) }] }
+                u.resume = .Some(move k)
+            }
+            _ => break,
         }
     }
+    u.resume = .None
+    u.dirty = true
 }
 
 fn Ui.model_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, filter: str) needs { pi.World, std.tasks.Tasks } {
@@ -1407,7 +1439,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u = move greeted
     let back = pi.program.Resume { token: std.sys.Env.var("OSC7577_TOKEN") ?? "", pid: std.sys.Process.pid().to_u64() }
     let flags = pi.app.resume_flags(std.os.args())
-    if resume { u.resume_menu(mut a, mut p) } else if a.messages.len() > 0 { u.replay(a) }
+    if resume { u.resume_menu(mut a, mut p, true) } else if a.messages.len() > 0 { u.replay(a) }
     let waiting = prompts.clone()
     let first = images.clone()
     loop {
