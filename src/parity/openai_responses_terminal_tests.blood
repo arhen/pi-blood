@@ -1,0 +1,185 @@
+namespace pi.parity.openai_responses_terminal
+
+fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+fn count(json: str, path: str) -> u64 { pi.parity.openai_support.count(json, path) }
+fn builtin(p: str, id: str) -> pi.model.Model { pi.parity.openai_support.builtin(p, id) }
+fn header(list: Vec<(str, str)>, name: str) -> str { pi.parity.openai_support.header(list, name) }
+fn hi() -> pi.provider.Ask { pi.parity.openai_support.hi() }
+fn ask(ms: Vec<pi.message.Message>) -> pi.provider.Ask { pi.parity.openai_support.ask(ms) }
+fn msg(t: str) -> pi.message.Message { pi.parity.openai_support.user(t) }
+fn result(id: str, name: str, out: str) -> pi.message.Message { pi.parity.openai_support.result(id, name, out) }
+fn call(id: str, name: str, args: str) -> pi.message.Block { pi.parity.openai_support.call(id, name, args) }
+fn text(t: str) -> pi.message.Block { pi.parity.openai_support.text(t) }
+
+fn run(events: Vec<str>) -> pi.stream.Fold { pi.parity.openai_responses_support.run(events) }
+fn added(i: u64, item: str) -> str { pi.parity.openai_responses_support.added(i, item) }
+fn finished(i: u64, item: str) -> str { pi.parity.openai_responses_support.finished(i, item) }
+fn completed(r: str) -> str { pi.parity.openai_responses_support.completed(r) }
+
+fn early() -> Vec<str> {
+    [
+        r#"{"type":"response.created","response":{"id":"resp_early_eof"}}"#,
+        added(0, r#"{"type":"reasoning","id":"rs_early_eof","summary":[]}"#),
+        r#"{"type":"response.reasoning_text.delta","output_index":0,"item_id":"rs_early_eof","delta":"partial reasoning before the stream ends"}"#,
+    ]
+}
+
+test "rejects streams that end before a terminal response event" {
+    let f = run(early())
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.error == "OpenAI Responses stream ended before a terminal response event"
+}
+
+test "emits an error final result when the wrapper stream ends before a terminal response event" {
+    let f = pi.parity.openai_responses_support.blank(pi.parity.openai_responses_support.mini())
+    assert f.r.stop == pi.message.Stop.Pending
+    pi.parity.openai_responses_support.feed(mut f, early())
+    pi.responses.finish(mut f)
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.error == "OpenAI Responses stream ended before a terminal response event"
+}
+
+test "rejects completed streams whose tool call never received output_item.done" {
+    let f = run([
+        added(0, r#"{"type":"function_call","id":"fc_1","call_id":"call_1","name":"bash","arguments":""}"#),
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"item_id":"fc_1","delta":"{\"command\":\"rm -rf /tmp/build"}"#,
+        completed(r#"{"id":"resp_unfinished","status":"completed"}"#),
+    ])
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.error == "OpenAI Responses stream completed with an unfinished tool call: bash (call_1|fc_1)"
+}
+
+fn item(n: str, args: str) -> str { "{\"type\":\"function_call\",\"id\":\"fc_$n\",\"call_id\":\"call_$n\",\"name\":\"bash\",\"arguments\":$args}" }
+
+test "rejects parallel tool calls without output_index instead of running mixed-up calls" {
+    let added_a = "{\"type\":\"response.output_item.added\",\"item\":${item("a", "\"\"")}}"
+    let added_b = "{\"type\":\"response.output_item.added\",\"item\":${item("b", "\"\"")}}"
+    let done_a = "{\"type\":\"response.output_item.done\",\"item\":${item("a", r#""{\"command\":\"echo a\"}""#)}}"
+    let done_b = "{\"type\":\"response.output_item.done\",\"item\":${item("b", r#""{\"command\":\"echo b\"}""#)}}"
+    let f = run([
+        added_a, r#"{"type":"response.function_call_arguments.delta","item_id":"fc_a","delta":"{\"command\":\"echo a\"}"}"#,
+        added_b, r#"{"type":"response.function_call_arguments.delta","item_id":"fc_b","delta":"{\"command\":\"echo b\"}"}"#,
+        done_a, done_b, completed(r#"{"id":"resp_no_output_index","status":"completed"}"#),
+    ])
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.error == "OpenAI Responses stream completed with an unfinished tool call: bash (call_a|fc_a)"
+}
+
+fn phased(first: str, second: str, last: str) -> (str, str, str) {
+    let f = pi.parity.openai_responses_support.blank(pi.parity.openai_responses_support.mini())
+    pi.parity.openai_responses_support.feed(mut f, [added(0, "{\"type\":\"message\",\"id\":\"msg_phase\",\"content\":[],\"phase\":\"$first\"}")])
+    let at_start = f.r.stop.name()
+    pi.parity.openai_responses_support.feed(mut f, [finished(0, "{\"type\":\"message\",\"id\":\"msg_phase\",\"content\":[{\"type\":\"output_text\",\"text\":\"answer\"}],\"phase\":\"$second\"}")])
+    let at_end = f.r.stop.name()
+    pi.parity.openai_responses_support.feed(mut f, [last.clone()])
+    pi.responses.finish(mut f)
+    (at_start, at_end, f.r.stop.name())
+}
+
+const DONE: str = r#"{"type":"response.completed","response":{"id":"resp_phase","status":"completed"}}"#;
+
+test "tracks message phases $$phases" {
+    let table: Vec<(str, str, str, str)> = [("commentary", "commentary", "pending", "pending"), ("final_answer", "final_answer", "stop", "stop"), ("commentary", "final_answer", "pending", "stop")]
+    for (first, second, a, b) in table {
+        let got = phased(first, second, DONE)
+        assert got.0 == a
+        assert got.1 == b
+        assert got.2 == "stop"
+    }
+}
+
+test "replaces a provisional final-answer stop with an incomplete terminal reason" {
+    let got = phased("final_answer", "final_answer", r#"{"type":"response.incomplete","response":{"id":"resp_phase","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}"#)
+    assert got.0 == "stop"
+    assert got.1 == "stop"
+    assert got.2 == "length"
+}
+
+test "finalizes completed terminal events as stop" {
+    let f = run([completed(r#"{"id":"resp_completed","status":"completed","usage":{"input_tokens":20,"output_tokens":7,"total_tokens":27,"input_tokens_details":{"cached_tokens":2,"cache_write_tokens":3}}}"#)])
+    assert f.r.response_id == "resp_completed"
+    assert f.r.stop == pi.message.Stop.Stop
+    assert f.r.raw_stop == "completed"
+    let u = f.r.usage
+    assert u.input == 15 && u.output == 7 && u.cache_read == 2 && u.cache_write == 3 && u.total() == 27
+}
+
+fn incomplete(reason: str) -> pi.stream.Fold {
+    run(["{\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_incomplete\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"$reason\"},\"usage\":{\"input_tokens\":30,\"output_tokens\":12,\"total_tokens\":42,\"input_tokens_details\":{\"cached_tokens\":5}}}}"])
+}
+
+test "finalizes incomplete terminal events as length stops" {
+    let f = incomplete("max_output_tokens")
+    assert f.r.response_id == "resp_incomplete"
+    assert f.r.stop == pi.message.Stop.Length
+    assert f.r.raw_stop == "incomplete.max_output_tokens"
+    let u = f.r.usage
+    assert u.input == 25 && u.output == 12 && u.cache_read == 5 && u.total() == 42
+}
+
+fn refused(reason: str) -> bool {
+    let f = incomplete(reason)
+    f.r.stop == pi.message.Stop.Error && f.r.raw_stop == "incomplete.$reason" && f.r.error == "Response incomplete: $reason"
+}
+
+test "finalizes content-filtered incomplete responses as non-retryable errors" { assert refused("content_filter") }
+
+test "preserves unknown provider incomplete reasons as non-retryable errors" { assert refused("max_time_limit") }
+
+test "rejects failed terminal events with the provider error" {
+    let f = run([r#"{"type":"response.failed","response":{"id":"resp_failed","status":"failed","error":{"code":"server_error","message":"boom"}}}"#])
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.error == "server_error: boom"
+    assert f.r.raw_stop == "failed"
+}
+
+fn edited(arguments: str) -> pi.stream.Fold {
+    let quoted = pi.tool.quoted(arguments)
+    let item = "{\"type\":\"function_call\",\"id\":\"fc_test\",\"call_id\":\"call_test\",\"name\":\"edit\",\"arguments\":$quoted}"
+    run([
+        added(0, r#"{"type":"function_call","id":"fc_test","call_id":"call_test","name":"edit","arguments":""}"#),
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"path\":\"README.md\""}"#,
+        r#"{"type":"response.function_call_arguments.delta","output_index":0,"delta":",\"content\":\"updated\"}"}"#,
+        "{\"type\":\"response.function_call_arguments.done\",\"output_index\":0,\"arguments\":$quoted}",
+        finished(0, item), completed(r#"{"id":"resp_test","status":"completed"}"#),
+    ])
+}
+
+test "removes partialJson from persisted tool-call blocks at output_item.done" {
+    let args = r#"{"path":"README.md","content":"updated"}"#
+    let f = edited(args)
+    assert f.r.blocks.len() == 1
+    let calls = f.r.calls()
+    assert calls.len() == 1 && calls[0].args == args
+    let ends: u64 = 0
+    for e in f.events { if at(e, "type") == "\"toolcall_end\"" { ends += 1; assert at(e, "toolCall.arguments") == args } }
+    assert ends == 1
+}
+
+fn failed(error: str) -> pi.stream.Fold { run(["{\"type\":\"response.failed\",\"response\":{\"id\":\"resp_failed\",\"status\":\"failed\",\"error\":$error}}"]) }
+
+test "omits an absent error message" {
+    let f = run([
+        added(0, r#"{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":""}"#),
+        finished(0, r#"{"type":"function_call","id":"fc_1","call_id":"call_1","name":"lookup","arguments":"{}"}"#),
+        completed(r#"{"id":"resp_test","status":"completed"}"#),
+    ])
+    let out = std.bytes.Bytes.new()
+    f.r.put(mut out)
+    assert at(out.to_str() ?? "", "errorMessage") == ""
+}
+
+const LIMIT: str = r#"{"code":"subscription_sharing_usage_limit_exceeded","message":"Usage limit reached."}"#;
+
+test "links to ChatGPT usage when the request is rejected" {
+    let said = pi.provider.http_failure(429, "{\"error\":$LIMIT}")
+    assert said.contains("subscription_sharing_usage_limit_exceeded")
+    assert said.contains("Check your ChatGPT usage: https://chatgpt.com/settings/usage")
+}
+
+test "links to ChatGPT usage when the stream fails" {
+    let f = failed(LIMIT)
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.error.contains("subscription_sharing_usage_limit_exceeded: Usage limit reached.")
+    assert f.r.error.contains("Check your ChatGPT usage: https://chatgpt.com/settings/usage")
+}
