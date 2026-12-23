@@ -1,0 +1,138 @@
+namespace pi.parity.openai_support
+
+fn builtin(provider: str, id: str) -> pi.model.Model {
+    pi.model.builtin(provider, id) ?? pi.model.Model { provider: "missing", id: id.clone(), name: "", api: "", base: "" }
+}
+
+/// The catalog entry moved to Chat Completions, without its compat, as upstream's tests build it.
+fn as_completions(provider: str, id: str) -> pi.model.Model {
+    let m = builtin(provider, id)
+    m.api = "openai-completions"
+    m.compat = ""
+    m
+}
+
+fn gpt4o() -> pi.model.Model { as_completions("openai", "gpt-4o-mini") }
+
+fn local(id: str, compat: str) -> pi.model.Model {
+    pi.model.Model {
+        provider: "local-vllm", id: id.clone(), name: id.clone(), api: "openai-completions", base: "http://localhost:8000/v1",
+        flags: "r", context: 128000, max_output: 8192, compat: compat.clone(),
+    }
+}
+
+fn user(text: str) -> pi.message.Message { pi.message.Message.User { text: text.clone(), images: [], at_ms: 0 } }
+
+fn text(t: str) -> pi.message.Block { pi.message.Block.Text { text: t.clone() } }
+fn thinking(t: str, signature: str) -> pi.message.Block { pi.message.Block.Thinking { text: t.clone(), signature: signature.clone() } }
+fn call(id: str, name: str, args: str) -> pi.message.Block { pi.message.Block.Call { id: id.clone(), name: name.clone(), args: args.clone() } }
+
+fn said(m: pi.model.Model, blocks: Vec<pi.message.Block>) -> pi.message.Message {
+    let reply = pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), blocks: blocks.clone(), stop: pi.message.Stop.Stop }
+    if reply.calls().len() > 0 { reply.stop = pi.message.Stop.ToolUse }
+    pi.message.Message.Assistant { reply }
+}
+
+fn result(id: str, name: str, output: str) -> pi.message.Message {
+    pi.message.Message.Result { call: id.clone(), tool: name.clone(), text: output.clone(), images: [], failed: false, at_ms: 0 }
+}
+
+fn tool(name: str, about: str, schema: str) -> pi.tool.Def { pi.tool.Def { name: name.clone(), about: about.clone(), schema: schema.clone() } }
+
+fn ping() -> pi.tool.Def {
+    tool("ping", "Ping tool", r#"{"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"]}"#)
+}
+
+fn ask(messages: Vec<pi.message.Message>) -> pi.provider.Ask {
+    pi.provider.Ask { system: "", tools: [], messages: messages.clone(), max_tokens: 0 }
+}
+
+fn hi() -> pi.provider.Ask { ask([user("Hi")]) }
+
+fn thought(level: str) -> pi.provider.Ask {
+    let q = hi()
+    q.thinking = level.clone()
+    q
+}
+
+/// The raw JSON at a dotted path ("messages.0.role"), "" when there is none.
+fn at(json: str, path: str) -> str {
+    let v = std.json.Value.parse(json) ?? return "not JSON"
+    for step in path.split(".") {
+        let next = std.json.Value.Null
+        if v.is_array() {
+            let i = std.num.parse_u64(step) ?? return ""
+            let .Some(x) = v.at_view(i) else { return "" }
+            next = x.to_owned()
+        } else {
+            let .Some(x) = v.get_view(step) else { return "" }
+            next = x.to_owned()
+        }
+        v = next
+    }
+    v.encode()
+}
+
+fn count(json: str, path: str) -> u64 {
+    let v = std.json.Value.parse(at(json, path)) ?? return 0
+    v.len()
+}
+
+/// The request body for `q`.
+fn payload(m: pi.model.Model, q: pi.provider.Ask) -> str { pi.openai.body(m, q) }
+
+/// The first message of `role` in a request body, as JSON.
+fn first_of(body: str, role: str) -> str {
+    for i in 0..count(body, "messages") {
+        if at(body, "messages.$i.role") == "\"$role\"" { return at(body, "messages.$i") }
+    }
+    ""
+}
+
+fn roles(body: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..count(body, "messages") {
+        let role = at(body, "messages.$i.role")
+        out.push(role[1..role.len() - 1].clone())
+    }
+    std.text.join(out, " ")
+}
+
+fn blank(m: pi.model.Model) -> pi.stream.Fold {
+    let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone() } }
+    f.chat.openrouter = m.provider == "openrouter" || m.base.contains("openrouter.ai")
+    f
+}
+
+/// Folds Chat Completions chunks and ends the stream.
+fn run(m: pi.model.Model, chunks: Vec<str>) -> pi.stream.Fold {
+    let f = blank(m)
+    for c in chunks {
+        if (try pi.openai.fold(mut f, c)) is .Err(_) { f.refuse("bad chunk") }
+    }
+    pi.openai.finish(mut f, m)
+    f
+}
+
+fn delta(d: str) -> str { "{\"choices\":[{\"delta\":$d,\"finish_reason\":null}]}" }
+fn done(why: str) -> str { "{\"choices\":[{\"delta\":{},\"finish_reason\":\"$why\"}]}" }
+
+/// A reply's content as session JSON.
+fn content(f: pi.stream.Fold) -> str {
+    let out = std.bytes.Bytes.new()
+    f.r.put(mut out)
+    at(out.to_str() ?? "", "content")
+}
+
+/// How often each event type occurs.
+fn events(f: pi.stream.Fold, kind: str) -> u64 {
+    let n: u64 = 0
+    for e in f.events { if e.starts_with("{\"type\":\"$kind\"") { n += 1 } }
+    n
+}
+
+fn header(list: Vec<(str, str)>, name: str) -> str {
+    let want = std.text.lower(name)
+    for (k, v) in list { if std.text.lower(k) == want { return v.clone() } }
+    ""
+}
