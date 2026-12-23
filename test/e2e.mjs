@@ -44,7 +44,7 @@ const shapes = {
 	google(r) {
 		const parts = [];
 		if (r.text) parts.push({ text: r.text });
-		for (const [name, args] of r.calls ?? []) parts.push({ functionCall: { name, args }, thoughtSignature: "SIG" });
+		for (const [name, args] of r.calls ?? []) parts.push({ functionCall: { name, args }, thoughtSignature: "SIGN" });
 		return sse([{ candidates: [{ content: { parts } }] }, { candidates: [{ finishReason: "STOP" }], usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5 } }]);
 	},
 };
@@ -134,7 +134,7 @@ const tests = {
 			assert.ok(sent.includes("out\\n"), sent);
 			if (api === "openai-responses") assert.ok(sent.includes('"encrypted_content":"ENC"') && sent.includes('"call_id":"call0"'));
 			if (api === "openai-completions") assert.ok(sent.includes('"tool_call_id":"c0"') && sent.includes('"reasoning_content":"deep"') && seen[1].headers.authorization === "Bearer secret");
-			if (api === "google-generative-ai") assert.ok(sent.includes('"thoughtSignature":"SIG"') && sent.includes('"functionResponse"') && seen[1].headers["x-goog-api-key"] === "secret");
+			if (api === "google-generative-ai") assert.ok(sent.includes('"thoughtSignature":"SIGN"') && sent.includes('"functionResponse"') && seen[1].headers["x-goog-api-key"] === "secret");
 		}
 	},
 	async "overload is retried and a bad request is not"() {
@@ -208,16 +208,16 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 			chmodSync(join(at.home, "browser.sh"), 0o755);
 			const env = { BROWSER: join(at.home, "browser.sh") };
 			await run(at, ["mcp", "add", "team", "--url", `http://127.0.0.1:${auth.address().port}/mcp`]);
-			assert.match((await run(at, ["mcp", "list"])).out, /needs a sign-in/);
+			assert.match((await run(at, ["mcp", "list"])).out, /needs sign-in/);
 			const r = await run(at, ["mcp", "login", "team"], { env });
-			assert.equal(r.out, "Signed in to team\n", r.err);
+			assert.equal(r.out, 'Signed in to MCP server "team" (1 tools).\n', r.err);
 			assert.equal(statSync(join(at.dir, "mcp-auth.json")).mode & 0o777, 0o600);
-			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tools/);
+			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tool /);
 			good = "expired-now";
-			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tools/);
+			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tool /);
 			assert.deepEqual(grants, ["authorization_code", "refresh_token"]);
 			await run(at, ["mcp", "logout", "team"]);
-			assert.match((await run(at, ["mcp", "list"])).out, /needs a sign-in/);
+			assert.match((await run(at, ["mcp", "list"])).out, /needs sign-in/);
 		} finally { auth.closeAllConnections(); auth.close(); }
 	},
 	async "mcp: exposure, bad servers and the command line"() {

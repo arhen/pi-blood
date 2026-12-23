@@ -14,6 +14,9 @@ const DISCOVER_MS: u64 = 10000;
 pub struct Config {
     name: str,
     file: str = "",
+    project: bool = false,
+    /// The project file that changes this global server, or "".
+    override_file: str = "",
     command: str = "",
     args: Vec<str> = [],
     env: Vec<(str, str)> = [],
@@ -31,6 +34,9 @@ pub struct Config {
     client_secret: str = "",
     client_name: str = "",
     callback_port: u16 = 0,
+    callback_url: str = "",
+    /// "auto" (or ""), "dcr" or "cimd".
+    registration: str = "",
     scope: str = "",
     metadata_url: str = "",
 }
@@ -81,6 +87,12 @@ pub linear struct Server {
     excluded: Vec<str>,
     /// Set when the server says its tools changed.
     stale: bool,
+    /// The open `subscriptions/listen` request, 0 without one.
+    listen: u64,
+    /// The names of the tools it listed, hidden ones too.
+    listed: Vec<str>,
+    /// What the server sent that is not a message.
+    problems: Vec<str>,
     cwd: str,
     /// pi's own directory: sign-in tokens and `mcp.log`.
     dir: str,
@@ -105,80 +117,6 @@ fn valid_name(name: str) -> bool {
         if !ok { return false }
     }
     true
-}
-
-pub struct Loaded { servers: Vec<Config>, problems: Vec<str>, auto_codemode: bool = true }
-
-fn put_reach(mut c: Config, v: std.json.Value) -> str {
-    c.enabled = pi.tool.flag_at(v, "enabled", c.enabled)
-    let given = pi.tool.text_at(v, "exposure")
-    if !given.is_empty() {
-        let .Some(r) = pi.tool.Reach.parse(given) else { return "unknown exposure \"$given\"" }
-        c.reach = r
-    }
-    if v.get_view("toolExposure") is .Some(_) { c.tool_reach.clear() }
-    for (pattern, name) in pairs_at(v, "toolExposure") {
-        let .Some(r) = pi.tool.Reach.parse(name) else { return "unknown exposure \"$name\"" }
-        c.tool_reach.push((pattern.clone(), r))
-    }
-    ""
-}
-
-/// Adds the servers of one `mcp.json` to `into`. A later file replaces entries of the same name; an
-/// entry naming neither a command nor a url only adjusts how an earlier one is exposed.
-pub fn load(text: str, file: str, mut into: Loaded) {
-    let v = std.json.Value.parse(text) ?? { into.problems.push("$file is not valid JSON"); return }
-    into.auto_codemode = pi.tool.flag_at(v, "autoEnableCodemode", into.auto_codemode)
-    let .Some(.Object { keys, values }) = v.get_view("mcpServers") else { return }
-    for i in 0..values.len() {
-        let name = keys[i].clone()
-        let s = values[i]
-        if !valid_name(name) {
-            into.problems.push("$file: server name \"$name\" may only use letters, digits, _ and -")
-            continue
-        }
-        let same = std.text.replace(name, "-", "_")
-        let at = into.servers.find_index({ c => std.text.replace(c.name, "-", "_") == same })
-        let command = pi.tool.text_at(s, "command")
-        let url = pi.tool.text_at(s, "url")
-        let kind = pi.tool.text_at(s, "type")
-        if command.is_empty() && url.is_empty() && kind.is_empty() {
-            let .Some(k) = at else { into.problems.push("$file: $name needs a command or a url"); continue }
-            let problem = put_reach(mut into.servers[k], s)
-            if !problem.is_empty() { into.problems.push("$file: $name: $problem") }
-            continue
-        }
-        let c = Config {
-            name: name.clone(), file: file.clone(), command, url,
-            args: pi.tool.strings_at(s, "args"), env: pairs_at(s, "env"), headers: pairs_at(s, "headers"),
-            cwd: pi.tool.text_at(s, "cwd"), about: pi.tool.text_at(s, "description"),
-            timeout_ms: std.num.max<u64>(1, pi.tool.count_at(s, "timeout", 60)) * 1000,
-            stateless: pi.tool.text_at(s, "protocol") == STATELESS,
-        }
-        if s.get_view("oauth") is .Some(o) {
-            c.client_id = pi.tool.text_at(o, "clientId")
-            c.client_secret = pi.tool.text_at(o, "clientSecret")
-            c.client_name = pi.tool.text_at(o, "clientName")
-            c.callback_port = std.num.min<u64>(pi.tool.count_at(o, "callbackPort", 0), 65535).to_u16()
-            c.scope = pi.tool.text_at(o, "scope")
-            c.metadata_url = pi.tool.text_at(o, "authServerMetadataUrl")
-        }
-        if s.get_view("auth") is .Some(a) { c.auth_provider = pi.tool.text_at(a, "provider") }
-        let problem = put_reach(mut c, s)
-        if kind == "sse" { problem = "the sse transport is not supported; try the server's streamable HTTP url" }
-        else if !kind.is_empty() && kind != "stdio" && kind != "http" && kind != "streamable-http" { problem = "unknown type \"$kind\"" }
-        else if kind == "stdio" && c.command.is_empty() { problem = "stdio needs a command" }
-        else if (kind == "http" || kind == "streamable-http") && c.url.is_empty() { problem = "http needs a url" }
-        else if c.command.is_empty() == c.url.is_empty() { problem = "give either a command or a url" }
-        if !problem.is_empty() { into.problems.push("$file: $name: $problem"); continue }
-        match at {
-            .Some(k) => {
-                if into.servers[k].file == c.file { into.problems.push("$file: $name is configured twice"); continue }
-                into.servers[k] = move c
-            }
-            .None => into.servers.push(move c),
-        }
-    }
 }
 
 /// `pattern` may use `*` for any run of characters.
@@ -243,12 +181,14 @@ pub fn Server.new(move config: Config, cwd: str, dir: str) -> Server {
         config, state: State.Idle, error: "", instructions: "", caps: "", server_name: "", server_version: "",
         resources: false, kids: Vec.new_linear<std.sys.IoChild>(), inbox: std.bytes.Bytes.new(), errors: "",
         session: "", version: "", next_id: 1, replies: Map.new<u64, str>(), asked: Map.new<u64, Sent>(),
-        bindings: [], excluded: [], stale: false, cwd: cwd.clone(), dir: dir.clone(), bearer: "",
+        bindings: [], excluded: [], stale: false, listen: 0, listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "",
     }
 }
 
 /// Ends the process or the HTTP session and forgets everything about the connection.
 pub fn Server.stop(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    if s.listen > 0 { let _ = try s.tell("notifications/cancelled", "{\"requestId\":${s.listen}}") }
+    s.listen = 0
     while s.kids.len_linear() > 0 {
         let k = s.kids.pop_linear() ?? break
         k.close_stdin()
@@ -384,18 +324,25 @@ pub fn append_log(path: str, line: str) needs { pi.World, std.tasks.Tasks } {
 
 /// Handles one message from the server: files replies, and answers what a server may ask.
 fn Server.take(mut s: Server, text: str) -> str needs { pi.World, std.tasks.Tasks } {
-    let v = std.json.Value.parse(text) ?? return ""
+    let v = std.json.Value.parse(text) ?? {
+        if !text.trim().is_empty() && s.problems.len() < 20 { s.problems.push("not a JSON-RPC message: ${text[0..text.floor_char_boundary(std.num.min<u64>(text.len(), 200))]}") }
+        return ""
+    }
     let method = pi.tool.text_at(v, "method")
     let id = pi.tool.raw_at(v, "id")
     if method.is_empty() {
         // Some servers echo the id as a string.
         let bare = if id.starts_with("\"") { id[1..id.len() - 1].clone() } else { id }
         let n = std.num.parse_u64(bare) ?? return ""
+        if n == s.listen { s.listen = 0 }
         s.replies.insert(n, text.clone())
         return ""
     }
     if id.is_empty() {
         if method == "notifications/tools/list_changed" { s.stale = true }
+        if method == "notifications/cancelled" && v.get_view("params") is .Some(p) {
+            if s.listen > 0 && pi.tool.raw_at(p, "requestId") == "${s.listen}" { s.listen = 0 }
+        }
         if method == "notifications/message" && !s.dir.is_empty() {
             append_log("${s.dir}/mcp.log", log_line(s.config.name, pi.tool.raw_at(v, "params"), pi.stamp()))
         }
@@ -406,7 +353,7 @@ fn Server.take(mut s: Server, text: str) -> str needs { pi.World, std.tasks.Task
 }
 
 /// Whether pi signs in itself, rather than sending a configured credential.
-fn signs_in(c: Config) -> bool {
+pub fn signs_in(c: Config) -> bool {
     if !c.auth_provider.is_empty() { return false }
     for (name, _) in c.headers { if std.text.lower(name) == "authorization" { return false } }
     !c.url.is_empty()
@@ -927,7 +874,7 @@ fn Server.ready(mut s: Server) needs { pi.World, std.tasks.Tasks } fails { Failu
     let caps = std.json.Value.parse(s.caps) ?? return
     let .Some(tools) = caps.get_view("tools") else { return }
     if s.version == STATELESS && s.config.url.is_empty() && pi.tool.flag_at(tools, "listChanged", false) {
-        let _ = s.send("subscriptions/listen", "{\"notifications\":{\"toolsListChanged\":true}}")?
+        s.listen = s.send("subscriptions/listen", "{\"notifications\":{\"toolsListChanged\":true}}")?
     }
 }
 
@@ -949,6 +896,7 @@ pub fn Server.tools(mut s: Server, taken: Vec<pi.tool.Def>) -> Vec<pi.tool.Def> 
     let used = taken.clone()
     s.stale = false
     s.excluded.clear()
+    s.listed.clear()
     // Servers without the tools capability need not answer `tools/list`.
     if !s.offers_tools() { return found }
     let listed = s.list("tools/list", "tools")?
@@ -962,6 +910,7 @@ pub fn Server.tools(mut s: Server, taken: Vec<pi.tool.Def>) -> Vec<pi.tool.Def> 
             if !b.problem.is_empty() { s.excluded.push("Excluded MCP tool \"$remote\": ${b.problem}"); continue }
             if b.list.len() > 0 { s.bindings.push((remote.clone(), b.list.clone())) }
         }
+        if !remote.is_empty() { s.listed.push(remote.clone()) }
         if remote.is_empty() || reach == pi.tool.Reach.Hidden { continue }
         let about = pi.tool.text_at(t, "description")
         if about.is_empty() { about = "MCP tool $remote from server ${s.config.name}" }

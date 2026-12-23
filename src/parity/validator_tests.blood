@@ -1,0 +1,183 @@
+namespace pi.parity.validator
+
+// upstream packages/schema/test/validator.test.ts. An error is written `path|keyword|message`.
+
+fn errors(schema: str, value: str, want: Vec<str>) {
+    let got = pi.schema.faults(schema, value)
+    if got != want { dbg("$value: ${std.text.join(got, "; ")}") }
+    assert got == want
+}
+
+fn valid(schema: str, value: str) -> bool { pi.schema.accepts(schema, value) }
+
+const READ: str = r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer","minimum":1}},"required":["path"],"additionalProperties":false}"#;
+const BLOCK: str = r#"{"anyOf":[{"type":"object","properties":{"kind":{"const":"text"},"text":{"type":"string"}},"required":["kind","text"],"additionalProperties":false},{"type":"object","properties":{"kind":{"const":"image"},"width":{"type":"integer","minimum":0}},"required":["kind","width"],"additionalProperties":false}]}"#;
+
+test "validator reports a missing field and an unknown field at the field" {
+    errors(READ, r#"{"offset":0,"extra":true}"#, ["/path|required|missing", "/offset|minimum|expected >= 1", "/extra|additionalProperties|unknown field"])
+}
+
+test "validator is empty for a valid value" { errors(READ, r#"{"path":"a.ts"}"#, []) }
+
+test "validator reports the branch a tagged union's tag selects" {
+    let schema = "{\"type\":\"array\",\"items\":$BLOCK}"
+    errors(schema, r#"[{"kind":"text","text":"a"},{"kind":"image","width":-1}]"#, ["/1/width|minimum|expected >= 0"])
+    errors(schema, r#"[{"kind":"video"}]"#, ["/0/kind|anyOf|expected one of [\"text\",\"image\"]"])
+}
+
+test "validator escapes ~ and / in paths as JSON Pointer does" {
+    errors(r#"{"type":"object","properties":{"a/b~c":{"type":"string"}}}"#, r#"{"a/b~c":1}"#, ["/a~1b~0c|type|expected string, got integer"])
+}
+
+test "validator follows $$ref into the referenced schema" {
+    let schema = r##"{"$defs":{"name":{"type":"string","minLength":2}},"type":"object","properties":{"name":{"$ref":"#/$defs/name"}}}"##
+    errors(schema, r#"{"name":"a"}"#, ["/name|minLength|expected at least 2 characters"])
+    assert valid(schema, r#"{"name":"ab"}"#)
+}
+
+test "validator checks properties named like Object.prototype members as own properties" {
+    let schema = r#"{"type":"object","properties":{"constructor":{"type":"string"},"toString":{"type":"number"}},"required":["constructor"]}"#
+    assert !valid(schema, "{}")
+    assert valid(schema, r#"{"constructor":"a"}"#)
+    assert !valid(schema, r#"{"constructor":"a","toString":"b"}"#)
+}
+
+test "validator does not accept every value for a type named like an Object.prototype member" {
+    assert !valid(r#"{"type":"constructor"}"#, "1")
+}
+
+test "validator checks formats" {
+    let schema = r#"{"type":"string","format":"email"}"#
+    assert !valid(schema, r#""not an email""#)
+    assert valid(schema, r#""a@example.com""#)
+}
+
+test "validator compiles TypeBox schemas as they are" {
+    let schema = r#"{"type":"object","required":["name","tags"],"properties":{"name":{"type":"string"},"tags":{"type":"array","items":{"type":"string"}}}}"#
+    assert valid(schema, r#"{"name":"a","tags":[]}"#)
+    errors(schema, r#"{"name":"a","tags":[1]}"#, ["/tags/0|type|expected string, got integer"])
+}
+
+test "validator compiles deep-frozen schemas" {
+    let open = BLOCK[0..BLOCK.len() - 1].clone()
+    let schema = "$open,\"$$defs\":{\"s\":{\"type\":\"string\",\"pattern\":\"^a\"}}}"
+    assert valid(schema, r#"{"kind":"text","text":"x"}"#)
+    assert pi.schema.faults(schema, r#"{"kind":"image","width":-1}"#).len() == 1
+}
+
+test "validator compiles a recursive schema" {
+    let tree = r##"{"type":"object","properties":{"value":{"type":"number"},"children":{"type":"array","items":{"$ref":"#"}}},"required":["value"]}"##
+    assert valid(tree, r#"{"value":1,"children":[{"value":2,"children":[{"value":3}]}]}"#)
+    errors(tree, r#"{"value":1,"children":[{"value":2,"children":[{}]}]}"#, ["/children/0/children/0/value|required|missing"])
+}
+
+test "validator applies a relative root $$id once when resolving local references" {
+    let schema = r##"{"$id":"schemas/tool.json","type":"object","properties":{"count":{"$ref":"#/$defs/count"}},"required":["count"],"$defs":{"count":{"type":"integer"}}}"##
+    assert valid(schema, r#"{"count":2}"#)
+    errors(schema, r#"{"count":"a"}"#, ["/count|type|expected integer, got string"])
+    assert pi.schema.coerced(schema, r#"{"count":"2"}"#) == r#"{"count":2}"#
+}
+
+test "validator applies a relative root $$id once in schemas with unevaluated keywords" {
+    let props = r##"{"$id":"schemas/tool.json","type":"object","properties":{"count":{"$ref":"#/$defs/count"}},"$defs":{"count":{"type":"integer"}},"unevaluatedProperties":false}"##
+    assert valid(props, r#"{"count":2}"#)
+    errors(props, r#"{"count":2,"extra":1}"#, ["/extra|unevaluatedProperties|unknown field"])
+    let items = r##"{"$id":"schemas/list.json","type":"array","prefixItems":[{"$ref":"#/$defs/count"}],"$defs":{"count":{"type":"integer"}},"unevaluatedItems":false}"##
+    assert valid(items, "[2]")
+    assert !valid(items, "[2,3]")
+}
+
+test "validator explains errors under nested resources with a relative $$id" {
+    let cloned = r##"{"$id":"https://example.com/root.json","allOf":[{"$ref":"#/$defs/child"}],"$defs":{"child":{"$id":"schemas/tool.json","$ref":"#/$defs/props","unevaluatedProperties":false,"$defs":{"props":{"properties":{"count":{"type":"integer"}}}}}}}"##
+    errors(cloned, r#"{"count":2,"extra":1}"#, ["/extra|unevaluatedProperties|unknown field"])
+    let branch = r##"{"$id":"https://example.com/root.json","anyOf":[{"$id":"a/b.json","$ref":"#/$defs/n","$defs":{"n":{"type":"integer"}}},{"type":"boolean"}]}"##
+    errors(branch, "{}", ["|type|expected integer, got object"])
+}
+
+test "validator throws for a malformed schema" {
+    let got = pi.schema.check("t", r#"{"properties":{"a":1}}"#, "{}")
+    assert !got.ok
+    assert got.text.contains("must be an object or a boolean")
+}
+
+const DANGLING: str = r##"{"type":"object","properties":{"t":{"$ref":"#/definitions/Missing"}}}"##;
+
+test "validator rejects only values at the place of an unresolved reference" {
+    let external = r#"{"type":"object","properties":{"t":{"$ref":"https://example.com/schemas/t.json"}}}"#
+    let schemas: Vec<str> = [DANGLING, external]
+    for schema in schemas {
+        assert valid(schema, "{}")
+        assert !valid(schema, r#"{"t":1}"#)
+    }
+    errors(DANGLING, r#"{"t":1}"#, ["/t|$$ref|unresolved reference #/definitions/Missing"])
+}
+
+test "validator leaves values at an unresolved reference uncoerced" {
+    assert pi.schema.coerced(DANGLING, r#"{"t":"1"}"#) == r#"{"t":"1"}"#
+    errors(DANGLING, r#"{"t":"1"}"#, ["/t|$$ref|unresolved reference #/definitions/Missing"])
+}
+
+test "validator rejects a TypeBox Ref without its definition" {
+    errors(r#"{"type":"object","required":["a"],"properties":{"a":{"$ref":"A"}}}"#, r#"{"a":{"x":"1"}}"#, ["/a|$$ref|unresolved reference A"])
+}
+
+test "validator finds properties in any order" {
+    let schema = r#"{"type":"object","properties":{"a":{"const":1},"b":{"type":"string"},"c":{"type":"integer","minimum":0}},"required":["a","c"],"additionalProperties":false}"#
+    assert valid(schema, r#"{"a":1,"b":"x","c":0}"#)
+    assert valid(schema, r#"{"c":0,"b":"x","a":1}"#)
+    assert valid(schema, r#"{"b":"x","c":0,"a":1}"#)
+    assert !valid(schema, r#"{"a":1,"c":0,"a2":1}"#)
+    assert !valid(schema, r#"{"c":-1,"a":1}"#)
+    assert !valid(schema, r#"{"c":0,"b":1,"a":1}"#)
+    assert !valid(schema, r#"{"c":0,"b":"x"}"#)
+}
+
+test "validator lists at most 20 enum values" {
+    let values: Vec<str> = []
+    for i in 0..5000 { values.push("\"v$i\"") }
+    let schema = "{\"type\":\"object\",\"properties\":{\"e\":{\"type\":\"string\",\"enum\":[${std.text.join(values, ",")}]}}}"
+    assert valid(schema, r#"{"e":"v4999"}"#)
+    let got = pi.schema.faults(schema, r#"{"e":"v5000"}"#)
+    let shown = std.text.join(values, ",")
+    let first = shown.find(",\"v20\"")?
+    assert got[0] == "/e|enum|expected one of [${shown[0..first]}, ... and 4980 more]"
+    errors(r#"{"enum":["a","b"]}"#, r#""c""#, ["|enum|expected one of [\"a\",\"b\"]"])
+}
+
+test "validator accepts a 10,000-value enum" {
+    let values: Vec<str> = []
+    for i in 0..10000 { values.push("\"member$i\"") }
+    assert valid("{\"enum\":[${std.text.join(values, ",")}]}", "\"member9999\"")
+}
+
+test "validator describes contains bounds in words" {
+    let cases: Vec<(str, str)> = [
+        (r#""contains":{"type":"number"}"#, "expected at least 1 matching item"),
+        (r#""contains":{"type":"number"},"minContains":2"#, "expected at least 2 matching items"),
+        (r#""contains":{"type":"string"},"maxContains":0,"minContains":0"#, "expected at most 0 matching items"),
+        (r#""contains":{"type":"number"},"minContains":1,"maxContains":3"#, "expected between 1 and 3 matching items"),
+    ]
+    for (keywords, message) in cases {
+        errors("{\"type\":\"array\",$keywords}", r#"["a"]"#, ["|contains|$message"])
+    }
+}
+
+test "validator blames a oneOf failure on the branch that declares most of the object's properties" {
+    let filter = r##"{"type":"object","properties":{"where":{"$ref":"#/$defs/F"}},"$defs":{"F":{"oneOf":[{"type":"object","properties":{"field":{"type":"string"},"eq":{"type":"string"}},"required":["field","eq"],"additionalProperties":false},{"type":"object","properties":{"and":{"type":"array","items":{"$ref":"#/$defs/F"}}},"required":["and"],"additionalProperties":false}]}}}"##
+    errors(filter, r#"{"where":{"and":[{"field":"a","eq":1,"x":2}]}}"#, ["/where/and/0/eq|type|expected string, got integer", "/where/and/0/x|additionalProperties|unknown field"])
+}
+
+test "validator explains one object reached through the same reference at two paths" {
+    let schema = r##"{"type":"object","properties":{"a":{"$ref":"#/$defs/P"},"b":{"$ref":"#/$defs/P"}},"$defs":{"P":{"type":"object","properties":{"n":{"type":"integer"}}}}}"##
+    errors(schema, r#"{"a":{"n":"x"},"b":{"n":"x"}}"#, ["/a/n|type|expected integer, got string", "/b/n|type|expected integer, got string"])
+}
+
+test "validator checks url and json-pointer-uri-fragment" {
+    let url = r#"{"type":"string","format":"url"}"#
+    assert valid(url, r#""https://example.com/a?b=1""#)
+    assert !valid(url, r#""not a url""#)
+    let fragment = r#"{"type":"string","format":"json-pointer-uri-fragment"}"#
+    assert valid(fragment, r##""#/a/b~1c""##)
+    assert !valid(fragment, r##""#/a b""##)
+    assert !valid(fragment, r#""/a""#)
+}

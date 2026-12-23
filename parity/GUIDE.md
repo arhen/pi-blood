@@ -38,6 +38,13 @@ Where pi-blood differs on purpose, test the pi-blood form of the same behavior: 
 `~/.pi/agent`, `.pi-blood/` instead of `.pi/`, plain JavaScript extensions with the API in `src/docs.blood`
 instead of TypeScript ones. `durable` and `chord` are out of scope.
 
+## Differential checks
+
+Where the behavior is a pure function (parsing, matching, wrapping, coercion), a random comparison with the real
+upstream finds what copied cases miss. `bench/schema-fuzz.mjs` is the model: a Node script runs the installed upstream
+on random input and writes a TSV; a Blood test named by an environment variable compares. Add one when it is cheap.
+The installed build is `~/.pi/agent/install/releases/1.11.0/node_modules/@earendil-works/`, read-only.
+
 ## Working in the repository
 
 You are in your own git worktree. Before anything else:
@@ -73,5 +80,6 @@ Docs: `blood guide language|ownership|effects|std|concurrency|testing|traps`, `b
   `match try f() {` does not parse. Enum errors need every variant named, or `e =>`.
 - A closure with typed parameters needs a return type: `{ (a: T, b: T) -> Ordering => ... }`; otherwise `{ a => ... }`.
 - `for x in move list` owns the items. Array literals are not `Vec`: annotate `let v: Vec<str> = ["a"]`.
+- `a ?? false && b` means `a ?? (false && b)`. Always write `(a ?? false) && b`; the same goes for `==`, `<`, `+`.
 - Match arms end with a newline, or `,` when the arm is one expression followed by another arm on a new line.
 - Linear values (`Host`, `Agent`, `Io`, `Channel`, `CancelSource`) must be closed: use `defer`.

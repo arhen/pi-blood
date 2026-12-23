@@ -1,0 +1,122 @@
+namespace pi.parity.openai_raw_stop
+
+fn o(m: pi.model.Model, q: pi.provider.Ask) -> str { pi.parity.openai_support.payload(m, q) }
+fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+fn builtin(p: str, id: str) -> pi.model.Model { pi.parity.openai_support.builtin(p, id) }
+fn gpt4o() -> pi.model.Model { pi.parity.openai_support.gpt4o() }
+fn hi() -> pi.provider.Ask { pi.parity.openai_support.hi() }
+fn thought(level: str) -> pi.provider.Ask { pi.parity.openai_support.thought(level) }
+fn run(m: pi.model.Model, chunks: Vec<str>) -> pi.stream.Fold { pi.parity.openai_support.run(m, chunks) }
+fn done(why: str) -> str { pi.parity.openai_support.done(why) }
+fn delta(d: str) -> str { pi.parity.openai_support.delta(d) }
+fn content(f: pi.stream.Fold) -> str { pi.parity.openai_support.content(f) }
+fn msg(t: str) -> pi.message.Message { pi.parity.openai_support.user(t) }
+fn said(m: pi.model.Model, blocks: Vec<pi.message.Block>) -> pi.message.Message { pi.parity.openai_support.said(m, blocks) }
+fn call(id: str, name: str, args: str) -> pi.message.Block { pi.parity.openai_support.call(id, name, args) }
+fn thinking(t: str, s: str) -> pi.message.Block { pi.parity.openai_support.thinking(t, s) }
+fn text(t: str) -> pi.message.Block { pi.parity.openai_support.text(t) }
+fn result(id: str, name: str, out: str) -> pi.message.Message { pi.parity.openai_support.result(id, name, out) }
+fn ask(ms: Vec<pi.message.Message>) -> pi.provider.Ask { pi.parity.openai_support.ask(ms) }
+fn first_of(p: str, role: str) -> str { pi.parity.openai_support.first_of(p, role) }
+
+fn test_model() -> pi.model.Model {
+    pi.model.Model { provider: "openai", id: "test-model", name: "Test Model", api: "openai-completions", base: "https://api.openai.com/v1", context: 128000, max_output: 4096 }
+}
+
+fn router() -> pi.model.Model {
+    let m = test_model()
+    m.id = "google/gemini-4-neon"
+    m.provider = "openrouter"
+    m.base = "https://openrouter.ai/api/v1"
+    m
+}
+
+fn end(why: str, native: str) -> str {
+    let extra = if native.is_empty() { "" } else { ",\"native_finish_reason\":\"$native\"" }
+    "{\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"$why\"$extra}]}"
+}
+
+fn retried(f: pi.stream.Fold) -> bool { pi.retry.retryable(f.r.error) }
+
+test "preserves raw finish reasons for successful stops" {
+    let f = run(test_model(), [end("stop", "")])
+    assert f.r.stop == pi.message.Stop.Stop
+    assert f.r.raw_stop == "stop"
+    assert f.r.error == ""
+}
+
+test "preserves raw finish reasons for provider error stops" {
+    let f = run(test_model(), [end("content_filter", "")])
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.raw_stop == "content_filter"
+    assert f.r.error == "Provider finish_reason: content_filter"
+    assert !retried(f)
+}
+
+test "retries a stream that ends with finish_reason error" {
+    let f = run(test_model(), [end("error", "")])
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.raw_stop == "error"
+    assert f.r.error == "Provider finish_reason: error"
+    assert retried(f)
+}
+
+test "records a native reason hidden behind a successful finish_reason without changing a turn with text" {
+    let f = run(router(), [delta(r#"{"content":"Done."}"#), end("stop", "MALFORMED_RESPONSE")])
+    assert f.r.stop == pi.message.Stop.Stop
+    assert f.r.raw_stop == "stop.MALFORMED_RESPONSE"
+    assert f.r.error == ""
+}
+
+test "retries a stop after reasoning only when the native reason is MALFORMED_RESPONSE" {
+    let f = run(router(), [delta(r#"{"reasoning":"Let me think."}"#), end("stop", "MALFORMED_RESPONSE")])
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.raw_stop == "stop.MALFORMED_RESPONSE"
+    assert f.r.error == "OpenRouter returned an empty response (native_finish_reason: MALFORMED_RESPONSE)"
+    assert retried(f)
+}
+
+test "matches MALFORMED_RESPONSE case-insensitively on whitespace-only stops" {
+    let f = run(router(), [delta(r#"{"content":"  "}"#), end("stop", "malformed_response")])
+    assert f.r.stop == pi.message.Stop.Error
+    assert retried(f)
+}
+
+test "keeps an empty stop with native_finish_reason %s as stop" {
+    for native in ["end_turn", "OTHER", "SAFETY"] {
+        let f = run(router(), [end("stop", native)])
+        assert f.r.stop == pi.message.Stop.Stop
+        assert f.r.raw_stop == "stop.$native"
+        assert f.r.error == ""
+    }
+}
+
+test "records the native reason of a tool call" {
+    let f = run(router(), [delta(r#"{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"read","arguments":"{}"}}]}"#), end("tool_calls", "STOP")])
+    assert f.r.stop == pi.message.Stop.ToolUse
+    assert f.r.raw_stop == "tool_calls.STOP"
+}
+
+const APPENDED: str = "Provider finish_reason: error (native_finish_reason: MALFORMED_FUNCTION_CALL)";
+
+test "adds the native reason to an error message and keeps it retryable" {
+    let f = run(router(), [end("error", "MALFORMED_FUNCTION_CALL")])
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.raw_stop == "error.MALFORMED_FUNCTION_CALL"
+    assert f.r.error == APPENDED
+    assert retried(f)
+}
+
+test "keeps the native reason when a trailing chunk repeats finish_reason without it" {
+    let f = run(router(), [end("error", "MALFORMED_FUNCTION_CALL"), end("error", "")])
+    assert f.r.raw_stop == "error.MALFORMED_FUNCTION_CALL"
+    assert f.r.error == APPENDED
+}
+
+test "does not repeat a native reason equal to finish_reason" {
+    assert run(router(), [end("stop", "stop")]).r.raw_stop == "stop"
+}
+
+test "ignores native_finish_reason from providers other than OpenRouter" {
+    assert run(test_model(), [end("stop", "MALFORMED_RESPONSE")]).r.raw_stop == "stop"
+}
