@@ -71,19 +71,26 @@ fn put_header(mut list: Vec<(str, str)>, name: str, value: str) {
 /// The headers of a request, later ones winning: auth, the model's own (`own`, resolved), session affinity, the caller's.
 pub fn headers(m: pi.model.Model, q: Ask, key: str, own: Vec<(str, str)>) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
+    if m.api == "anthropic-messages" {
+        let configured = m.clone()
+        configured.headers = own.clone()
+        for (name, value) in pi.anthropic.headers(configured, q, pi.anthropic.options(m, key), key) {
+            match value {
+                .Some(v) => put_header(mut out, name, v)
+                .None => { let gone = std.text.lower(name); out.retain({ h => std.text.lower(h.0) != gone }) }
+            }
+        }
+        return out
+    }
+    if m.api.starts_with("google-") { put_header(mut out, "user-agent", "pi-blood/${pi.VERSION}") }
     if !key.is_empty() {
         if m.provider == "cloudflare-ai-gateway" { put_header(mut out, "cf-aig-authorization", "Bearer $key") }
-        else if m.api == "anthropic-messages" && m.provider != "github-copilot" {
-            if key.contains("sk-ant-oat") {
-                put_header(mut out, "authorization", "Bearer $key")
-                put_header(mut out, "anthropic-beta", "oauth-2025-04-20")
-            } else { put_header(mut out, "x-api-key", key) }
-        } else if m.api == "google-generative-ai" { put_header(mut out, "x-goog-api-key", key) }
+        else if key.starts_with("Bearer ") { put_header(mut out, "authorization", key) }
+        else if m.api.starts_with("google-") { put_header(mut out, "x-goog-api-key", key) }
         else { put_header(mut out, "authorization", "Bearer $key") }
     }
-    if m.api == "anthropic-messages" { put_header(mut out, "anthropic-version", "2023-06-01") }
     for (name, value) in own { put_header(mut out, name, value) }
-    if m.api == "openai-completions" || m.api == "anthropic-messages" { for (name, value) in pi.openai.affinity(m, q) { put_header(mut out, name, value) } }
+    if m.api == "openai-completions" { for (name, value) in pi.openai.affinity(m, q) { put_header(mut out, name, value) } }
     for (name, value) in q.headers { put_header(mut out, name, value) }
     out
 }
@@ -94,15 +101,23 @@ fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> ne
     let a = prepare(q)
     let own: Vec<(str, str)> = []
     for (name, raw) in m.headers { own.push((name.clone(), pi.resolve_value(raw))) }
-    let (url, body) = if m.api == "anthropic-messages" { ("$base/v1/messages", pi.anthropic.body(m, a)) }
+    let (url, body) = if m.api == "anthropic-messages" { ("$base/v1/messages", pi.anthropic.body_with(m, a, pi.anthropic.options(m, key))) }
         else if m.api == "openai-responses" { ("$base/responses", pi.responses.body(m, a)) }
         else if m.api == "google-generative-ai" { ("$base/models/${m.id}:streamGenerateContent?alt=sse", pi.google.body(m, a)) }
+        else if m.api == "google-vertex" { (vertex_url(m, key), pi.google.body(m, a)) }
         else { ("$base/chat/completions", pi.openai.body(m, a)) }
     try {
         let r = http.ClientRequest.post(url).with_json_body(body).with_header("accept", "text/event-stream")?
         for (name, value) in headers(m, a, key, own) { r = r.with_header(name, value)? }
         .Some(r.with_timeout(http.ClientTimeout { headers_ms: 600000, total_ms: 0, idle_ms: 300000 }))
     } catch { _ => Option.None }
+}
+
+fn vertex_url(m: pi.model.Model, key: str) -> str needs { std.sys.Env } {
+    match pi.vertex.url(m, if key.starts_with("Bearer ") { "" } else { key }, pi.vertex.env_setup()) {
+        .Ok(url) => url.clone()
+        .Err(_) => ""
+    }
 }
 
 fn error_text(raw: str) -> str {
@@ -120,7 +135,27 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() } }
     let chat = m.api == "openai-completions"
     f.chat.openrouter = m.provider == "openrouter" || m.base.contains("openrouter.ai")
-    let .Some(req) = request(m, q, key) else { f.refuse("The API key or a configured header contains characters a header cannot hold."); return (f.r.clone(), false) }
+    if m.api == "anthropic-messages" {
+        let why = pi.anthropic.refusal(m, q)
+        if !why.is_empty() { f.refuse(why); return (f.r.clone(), false) }
+        f.r.level = pi.anthropic.reply_effort(m, q)
+        for d in q.tools { f.names.push(d.name.clone()) }
+    }
+    if m.api.starts_with("google-") {
+        let why = pi.google.refusal(m, q)
+        if !why.is_empty() { f.refuse(why); return (f.r.clone(), false) }
+    }
+    let auth = key.clone()
+    if m.api == "google-vertex" {
+        if pi.vertex.url(m, key, pi.vertex.env_setup()) is .Err(why) { f.refuse(why.clone()); return (f.r.clone(), false) }
+        if pi.vertex.api_key(key).is_empty() {
+            match pi.vertex.access_token() {
+                .Ok(token) => auth = "Bearer $token"
+                .Err(why) => { f.refuse(why.clone()); return (f.r.clone(), false) }
+            }
+        }
+    }
+    let .Some(req) = request(m, q, auth) else { f.refuse("The API key or a configured header contains characters a header cannot hold."); return (f.r.clone(), false) }
     let token = io.stop.token()
     let stopped = false
     // Only the user can configure a cleartext provider, so it is one they run themselves.
@@ -135,14 +170,16 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
             let parser = http.SseParser.new()
             loop {
                 let .Some(ev) = s.next_sse_with_cancel(mut parser, token)? else { break }
-                if m.api == "anthropic-messages" { pi.anthropic.fold(mut f, ev.data)? }
+                if m.api == "anthropic-messages" { pi.anthropic.feed(mut f, ev.event, ev.data)? }
                 else if m.api == "openai-responses" { pi.responses.fold(mut f, ev.data)? }
-                else if m.api == "google-generative-ai" { pi.google.fold(mut f, ev.data)? }
+                else if m.api.starts_with("google-") { pi.google.fold(mut f, ev.data)? }
                 else { pi.openai.fold(mut f, ev.data)? }
                 for e in f.events { io.update(f.r.usage, e) }
                 f.events.clear()
                 if io.stop.is_cancelled() { stopped = true; break }
             }
+            if m.api == "anthropic-messages" { pi.anthropic.finish(mut f) }
+            if m.api.starts_with("google-") && !stopped { pi.google.finish(mut f) }
             if chat && !stopped { pi.openai.finish(mut f, m) } else { f.settle() }
             for e in f.events { io.update(f.r.usage, e) }
             if f.r.stop == pi.message.Stop.Pending { f.refuse("The stream ended before a terminal response event.") }
@@ -158,6 +195,6 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         f.r.stop = pi.message.Stop.Aborted
         f.r.error = "Request was aborted"
     }
-    m.price(mut f.r.usage)
+    if m.api == "anthropic-messages" { pi.anthropic.price(m, mut f.r) } else { m.price(mut f.r.usage) }
     (f.r.clone(), f.r.stop == pi.message.Stop.Error && pi.retry.retryable(f.r.error))
 }
