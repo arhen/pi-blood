@@ -308,11 +308,11 @@ test "holds the first prompt for servers with direct tools" {
 
 test "exposes codemode-only MCP tools through codemode and hides them from the model" {
     provide { pi.World } {
-        let (h, d) = start(Setup { on: "\"tools/call\":[{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"structuredContent\":{\"hits\":[\"a\"]}}},{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"structuredContent\":{\"hits\":[\"b\"]}}},{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"server exploded\"}],\"isError\":true}},{\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}]}}]" }, all(), all())
+        let (h, d) = start(Setup { on: "\"tools/call\":[{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"structuredContent\":{\"hits\":[\"mcp guide\",\"mcp faq\"]}}},{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"structuredContent\":{\"hits\":[\"pi guide\",\"pi faq\"]}}},{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"server exploded\"}],\"isError\":true}},{\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}]}}]" }, all(), all())
         defer h.close()
         let r = script(mut h, "const [a, b] = await Promise.allSettled([tools.mcp__docs__search({ query: 'mcp' }), tools.mcp__docs__search({ query: 'pi' })]);\nconst failure = await tools.mcp__docs__fail({});\nconst shot = await tools.mcp__docs__shot({});\nimage(shot.content[0]);\nreturn { hits: [...a.value.structuredContent.hits, ...b.value.structuredContent.hits], failed: failure.isError, failure: failure.content[0].text, found: ALL_TOOLS.filter((tool) => tool.name.includes('search')).map((tool) => tool.name) };")
-        assert !r.failed && r.images.len() == 1 && r.images[0].data == "iVBORw0KGgo="
-        assert r.text.contains(r#"{"hits":["a","b"],"failed":true,"failure":"server exploded","found":["mcp__docs__search"]}"#)
+        assert !r.failed && r.images.len() == 1 && r.images[0].data == "iVBORw0KGgo=" && r.text.contains("[Image saved to ")
+        assert r.text.contains(r#"{"hits":["mcp guide","mcp faq","pi guide","pi faq"],"failed":true,"failure":"server exploded","found":["mcp__docs__search"]}"#)
         assert std.text.join(names(h, true), " ").contains("codemode") && remote(h, true) == ""
         assert remote(h, false) == "mcp__docs__search mcp__docs__fail mcp__docs__shot"
         for def in h.defs { if def.name == "codemode" { assert !def.about.contains("mcp__docs") && !def.about.contains("Shared MCP Types:") } }
@@ -420,5 +420,225 @@ test "declares tools tool_search loaded again after /reload" {
         h.reload(true, false)
         h.connect_all()
         assert remote(h, true) == "mcp__docs__search"
+    }
+}
+
+/// A host whose one server answers `initialize` after `delay` ms; a negative `delay` never answers.
+fn slow(name: str, more: str, delay: i64, instructions: str) -> (pi.host.Host, str) needs { pi.World, std.tasks.Tasks } {
+    let d = pi.parity.mcp_fake.dir()
+    let told = if instructions.is_empty() { "" } else { ",\"instructions\":${pi.tool.quoted(instructions)}" }
+    let result = "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"docs\",\"version\":\"1.0.0\"}$told}"
+    let init = if delay < 0 { "{\"silent\":true}" } else { "{\"delay\":$delay,\"result\":$result}" }
+    let called = "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"late guide\"}],\"structuredContent\":{\"hits\":[\"q guide\"]}}}"
+    let script = "{\"log\":${pi.tool.quoted("$d/log")},\"on\":{\"initialize\":[$init],\"tools/list\":[{\"result\":{\"tools\":[${tools()}]}}],\"tools/call\":[$called]}}"
+    let server = "{\"command\":\"node\",\"args\":[${pi.tool.quoted("${pi.here()}/test/fake-mcp.mjs")},${pi.tool.quoted(script)}]$more}"
+    let _ = try std.sys.Fs.write("$d/mcp.json", std.bytes.of_str("{\"mcpServers\":{\"$name\":$server}}"))
+    let h = pi.host.Host.new(d, d, d)
+    h.reload(true, false)
+    (h, d)
+}
+
+fn seconds_since(began: u64) -> u64 needs { pi.World, std.tasks.Tasks } { (std.sys.Clock.now() - began) / 1000000000 }
+
+test "holds the first prompt for servers with direct tools only up to startupWaitMs" {
+    provide { pi.World } {
+        let (h, _) = slow("slow", ",\"exposure\":\"direct\"", -1, "")
+        defer h.close()
+        h.startup_ms = 100
+        let began = std.sys.Clock.now()
+        h.connect(true)
+        h.connect(true)
+        assert seconds_since(began) < 5 && remote(h, true) == ""
+        assert std.text.join(h.notes, "\n") == "MCP servers are still connecting; their tools become available once connected."
+    }
+}
+
+test "does not wait for servers a codemode script does not name" {
+    provide { pi.World } {
+        let (h, _) = slow("slow", "", -1, "")
+        defer h.close()
+        h.connect(true)
+        let began = std.sys.Clock.now()
+        assert returned(script(mut h, "return 1 + 1;")) == "2"
+        assert seconds_since(began) < 5
+    }
+}
+
+test "answers a search across namespaces without waiting for a connecting server, and says so" {
+    provide { pi.World } {
+        let (h, _) = slow("slow", "", -1, "")
+        defer h.close()
+        h.startup_ms = 100
+        h.connect(true)
+        let began = std.sys.Clock.now()
+        let r = script(mut h, "return await api({ query: \"search\" });")
+        assert seconds_since(began) < 5
+        assert r.text.contains("// not searched, still connecting: mcp__slow; look again in a later script, or call a tool by name")
+    }
+}
+
+test "calls a connecting server's tool from a codemode script once it is there" {
+    provide { pi.World } {
+        for name in ["tools.mcp__slow__search", "tools.mcp.slow.search", "tools.mcp__slow.search", "tools.MCP__Slow__Search", "tools.MCP.Slow.Search"] {
+            let (h, d) = slow("slow", "", 100, "")
+            defer h.close()
+            h.connect(true)
+            let r = script(mut h, "return (await $name({ query: \"q\" })).structuredContent;")
+            assert !r.failed && returned(r) == r#"{"hits":["q guide"]}"#
+            assert ran(d) == r#"search:{"query":"q"}"#
+            assert r.nested.len() == 1 && r.nested[0].name == "mcp__slow__search" && r.nested[0].status == "ok"
+        }
+    }
+}
+
+test "fails a script's call to a tool the connecting server does not bring" {
+    provide { pi.World } {
+        let (h, d) = slow("slow", "", 100, "")
+        defer h.close()
+        h.connect(true)
+        let r = script(mut h, "return await tools.mcp__slow__nope({});")
+        assert r.failed && r.text.contains("Tool \"mcp__slow__nope\" is not available: mcp__slow has no such tool. Its tools: mcp__slow__search, mcp__slow__fail, mcp__slow__shot")
+        assert ran(d) == ""
+    }
+}
+
+test "fails a script's call to a server that failed to connect, with why" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let _ = try std.sys.Fs.write("$d/mcp.json", std.bytes.of_str(r#"{"mcpServers":{"slow":{"command":"pi-no-such-program"}}}"#))
+        let h = pi.host.Host.new(d, d, d)
+        defer h.close()
+        h.reload(true, false)
+        h.connect(true)
+        let r = script(mut h, "return await tools.mcp__slow__search({});")
+        assert r.failed && r.text.contains("Tool \"mcp__slow__search\" is not available: mcp__slow failed to connect: could not start pi-no-such-program")
+    }
+}
+
+test "lists a server as connecting before it connects and appends its summary with the next prompt" {
+    provide { pi.World } {
+        let (h, _) = slow("slow", "", 300, "Slow docs.\nMore.")
+        defer h.close()
+        h.connect(true)
+        assert h.section().contains("\n- mcp__slow (connecting: its tools are not listed yet; a call to one by name waits for it)")
+        assert h.mcp_section() == ""
+        std.sys.Clock.sleep(std.time.millis(1500))
+        h.connect(true)
+        assert h.section().contains("\n- mcp__slow: Slow docs.") && !h.section().contains("connecting:")
+    }
+}
+
+test "keeps the codemode description unchanged when the server connects" {
+    provide { pi.World } {
+        let (h, _) = slow("slow", "", 100, "")
+        defer h.close()
+        h.connect(true)
+        let before = h.find("codemode") ?? pi.builtin.tool_search()
+        h.connect_all()
+        assert remote(h, false).contains("mcp__slow__search")
+        assert before.name == "codemode" && (h.find("codemode") ?? pi.builtin.tool_search()).about == before.about
+    }
+}
+
+test "closes a connection that is still initializing before close returns" {
+    provide { pi.World } {
+        let (h, _) = slow("slow", "", -1, "")
+        h.connect(true)
+        let began = std.sys.Clock.now()
+        h.close()
+        assert seconds_since(began) < 10
+    }
+}
+
+test "declares directly exposed MCP tools once a slow server connects" {
+    provide { pi.World } {
+        let (h, _) = slow("slow", ",\"exposure\":\"direct\"", 100, "")
+        defer h.close()
+        h.connect(true)
+        assert remote(h, true) == "mcp__slow__search mcp__slow__fail mcp__slow__shot"
+    }
+}
+
+/// What a session stores for the loads of `h`, replayed.
+fn resumed(h: pi.host.Host) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let s = pi.session.Session.new("", h.cwd, "", "")
+    for name in h.loads { let _ = s.add_custom("tool-load", pi.tool.quoted(name)) }
+    s.context().loaded
+}
+
+test "declares tools tool_search loaded again on resume once their server connects" {
+    provide { pi.World } {
+        let (first, d) = start(Setup { exposure: "deferred" }, all(), all())
+        defer first.close()
+        let _ = call(mut first, "tool_search", r#"{"query":"search the docs","limit":1}"#)
+        let second = pi.host.Host.new(d, d, d)
+        defer second.close()
+        second.reload(true, false)
+        second.restore(resumed(first))
+        second.connect(true)
+        assert remote(second, true) == "mcp__docs__search"
+    }
+}
+
+test "drops and restores loaded tools as the branch changes" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "deferred" }, all(), all())
+        defer h.close()
+        let _ = call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#)
+        let loaded = resumed(h)
+        h.restore([])
+        assert remote(h, true) == ""
+        h.restore(loaded)
+        assert remote(h, true) == "mcp__docs__search"
+    }
+}
+
+test "does not declare unnamed MCP tools restored from the transcript" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "deferred" }, ["read", "codemode"], all())
+        defer h.close()
+        h.restore(["mcp__docs__search"])
+        h.connect_all()
+        assert remote(h, true) == "" && remote(h, false).contains("mcp__docs__search")
+    }
+}
+
+test "treats codemode MCP tools as reachable through an active tool_search" {
+    provide { pi.World } {
+        let (h, d) = start(Setup { top: "\"autoEnableCodemode\":false,", on: "\"tools/call\":[{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"loaded guide\"}]}}]" }, ["tool_search"], all())
+        defer h.close()
+        let _ = call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#)
+        assert call(mut h, "mcp__docs__search", r#"{"query":"loaded"}"#).text == "loaded guide"
+        assert h.notes.len() == 0 && ran(d) == r#"search:{"query":"loaded"}"#
+    }
+}
+
+test "activates tool_search for deferred MCP tools and keeps loaded tools declared on the branch" {
+    provide { pi.World } {
+        let search = r#"{"name":"search","description":"Search the docs.","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}}"#
+        let (h, d) = start(Setup { exposure: "deferred", tools: "$search,$FAIL", on: "\"tools/call\":[{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"loaded guide\\nloaded faq\"}]}}]" }, all(), all())
+        defer h.close()
+        h.connect(true)
+        let loaded = call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#)
+        assert loaded.text == "Loaded 1 tool. They are available from your next call:\n- mcp__docs__search: Search the docs."
+        assert call(mut h, "mcp__docs__search", r#"{"query":"loaded"}"#).text == "loaded guide\nloaded faq"
+        assert ran(d) == r#"search:{"query":"loaded"}"#
+        assert remote(h, true) == "mcp__docs__search" && names(h, true).contains("tool_search")
+        assert (h.find("tool_search") ?? pi.builtin.codemode()).about == pi.builtin.tool_search().about
+        let on_branch = resumed(h)
+        h.restore([])
+        assert remote(h, true) == ""
+        h.restore(on_branch)
+        assert remote(h, true) == "mcp__docs__search"
+    }
+}
+
+test "keeps codemode-only MCP tools callable across tree navigation" {
+    provide { pi.World } {
+        let (h, _) = start(Setup {}, all(), all())
+        defer h.close()
+        h.connect_all()
+        h.restore([])
+        assert names(h, true).contains("codemode") && remote(h, false).contains("mcp__docs__search") && remote(h, true) == ""
     }
 }

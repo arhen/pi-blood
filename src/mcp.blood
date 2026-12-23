@@ -105,6 +105,9 @@ pub linear struct Server {
     /// pi's own directory: sign-in tokens and `mcp.log`.
     dir: str,
     bearer: str,
+    /// The `initialize` request of a connection that was started and not finished.
+    pending: Option<u64>,
+    started: u64,
 }
 
 // ---- configuration ----
@@ -259,7 +262,7 @@ pub fn Server.new(move config: Config, cwd: str, dir: str) -> Server {
         config, state: State.Idle, error: "", instructions: "", caps: "", server_name: "", server_version: "",
         resources: false, kids: Vec.new_linear<std.sys.IoChild>(), inbox: std.bytes.Bytes.new(), dropping: false, progressed: 0, errors: "",
         session: "", version: "", next_id: 1, replies: Map.new<u64, str>(), asked: Map.new<u64, Sent>(),
-        bindings: [], excluded: [], stale: false, listen: 0, challenge: "", listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "",
+        bindings: [], excluded: [], stale: false, listen: 0, challenge: "", listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "", pending: .None, started: 0,
     }
 }
 
@@ -283,6 +286,7 @@ pub fn Server.stop(mut s: Server) needs { pi.World, std.tasks.Tasks } {
     s.inbox.clear()
     s.replies.clear()
     s.asked.clear()
+    s.pending = .None
     if s.state == State.Ready { s.state = State.Idle }
 }
 
@@ -1016,6 +1020,52 @@ fn Server.attempt(mut s: Server, id: u64, home: str) needs { pi.World, std.tasks
     s.stop()
     s.spawn(home)?
     if (try s.discover(std.num.min<u64>(s.config.timeout_ms, DISCOVER_MS))) is .Err(_) { fail e.clone() }
+}
+
+/// Starts connecting unless a connection is already under way.
+pub fn Server.start(mut s: Server, home: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    if s.pending.is_some() { return }
+    let id = s.begin(home)?
+    s.pending = .Some(id)
+    s.started = std.sys.Clock.now()
+}
+
+/// True while the server's process has not answered `initialize`.
+pub fn Server.starting(s: Server) -> bool {
+    s.state == State.Idle && (if s.pending is .Some(id) { id > 0 && !s.replies.contains(id) } else { false })
+}
+
+/// Finishes a started connection, waiting until `deadline` (a monotonic time, 0 for not at all, the
+/// largest for as long as the server's own timeout). False when the server has not answered by then.
+pub fn Server.join(mut s: Server, deadline: u64, home: str) -> bool needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    let .Some(id) = s.pending else { return true }
+    let now = std.sys.Clock.now()
+    let limit = s.config.timeout_ms
+    if deadline != std.u32.MAX_U64 {
+        if id > 0 {
+            loop {
+                let open = s.pump(if deadline > std.sys.Clock.now() { 20000000 } else { 1000000 })
+                if s.replies.contains(id) || !open { break }
+                if std.sys.Clock.now() >= deadline { return false }
+            }
+        } else if !s.config.url.is_empty() {
+            // HTTP requests block, so the wait is their time limit.
+            if deadline <= now { return false }
+            s.config.timeout_ms = std.num.min<u64>(limit, (deadline - now) / 1000000 + 1)
+        }
+    }
+    let done = try s.finish(id, home)
+    let capped = s.config.timeout_ms < limit
+    s.config.timeout_ms = limit
+    s.pending = .None
+    match done {
+        .Ok(_) => true,
+        .Err(e) => {
+            if !(capped && e.timeout) { fail e.clone() }
+            s.stop()
+            false
+        }
+    }
 }
 
 pub fn Server.finish(mut s: Server, id: u64, home: str) needs { pi.World, std.tasks.Tasks } fails { Failure } {
