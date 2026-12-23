@@ -81,6 +81,8 @@ struct Ui {
     cwd: str = "",
     report: pi.program.Reporter = pi.program.Reporter {},
     dirty: bool = true,
+    /// The sign-in address shown by the running job.
+    sign_url: str = "",
 }
 
 enum Act {
@@ -220,6 +222,22 @@ fn Ui.show_progress(mut u: Ui, on: bool) needs { pi.Crew } {
 /// Writes what the terminal should learn outside the drawn region.
 fn write(sequence: str) needs { pi.Crew } { if !sequence.is_empty() { let _ = try std.sys.Stdio.write_out(sequence) } }
 
+
+fn Ui.notice(mut u: Ui, text: str) {
+    u.note(text, "warning")
+    if !text.contains("sign in") && !text.contains("Sign in") { return }
+    let at = text.find("http") ?? return
+    u.sign_url = text[at..].clone().split("\n")[0].clone()
+    u.note("${std.text.join(u.keys.keys("app.message.copy"), "/")} to copy", "muted")
+}
+
+fn Ui.copy_sign_url(mut u: Ui) needs { pi.Crew } {
+    let machine = (u.clipboard.clone()) ?? return
+    let done = pi.clipboard.copy(machine, u.sign_url)
+    if !done.osc.is_empty() { let _ = try std.sys.Stdio.write_out(done.osc) }
+    if done.error.is_empty() { u.note("Copied URL to clipboard", "muted") } else { u.note(done.error, "error") }
+}
+
 /// Shows one agent event.
 fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     // These repeat whole messages that were already shown.
@@ -311,7 +329,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         u.note(if why.is_empty() { "Older messages were summarized." } else { "Compaction failed: $why" }, if why.is_empty() { "muted" } else { "error" })
         return
     }
-    if kind == "extension_notice" { u.note(pi.tool.text_at(v, "text"), "warning") }
+    if kind == "extension_notice" { u.notice(pi.tool.text_at(v, "text")) }
     if kind == "extension_ui_request" {
         let (text, escape) = u.ext.take(v)
         if !text.is_empty() { u.editor.set_text(text) }
@@ -512,6 +530,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         let k = pi.keys.next(mut typed, true) ?? return Act.None
         return if u.ext.press(k) is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
     }
+    if !u.sign_url.is_empty() && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-url" } }
     for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
     let now = std.sys.Clock.now()
     let empty = u.editor.text().is_empty()
@@ -727,7 +746,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
             .Command { line } => if line == "/dequeue" {
                 while steer.try_recv() is .Ok(_) {}
                 u.dequeue()
-            },
+            } else if line == "/copy-url" { u.copy_sign_url() },
             _ => (),
         }
     }
@@ -813,6 +832,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     done.show_progress(false)
     done.ext.open = .None
     done.busy = false
+    done.sign_url = ""
     done.dirty = true
     done.tools.clear()
     if starting { done.hold_early() }
@@ -964,20 +984,30 @@ fn Ui.hidden_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> n
 fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given: str) -> str needs { pi.World, std.tasks.Tasks } {
     let id = given.clone()
     if id.is_empty() {
-        let n = u.choose(mut p, "Sign in to", plain_rows(pi.login.LABELS.split("|"))) ?? return ""
-        if n < 4 { id = pi.login.FIRST.split(" ")[n].clone() } else {
-            let names: Vec<str> = []
-            for m in a.models.all() { if !names.contains(m.provider) && !pi.login.FIRST.split(" ").contains(m.provider) { names.push(m.provider.clone()) } }
-            let k = u.choose(mut p, "Provider", plain_rows(names)) ?? return ""
+        let labels = pi.login.LABELS.split("|")
+        let first = pi.login.FIRST.split(" ")
+        let top: Vec<pi.selector.Row> = []
+        for i in 0..first.len() { top.push(pi.login.row(a.models, first[i], if pi.login.methods(first[i]).len() > 0 { "oauth" } else { "api_key" }, labels[i])) }
+        top.push(row(labels[4]))
+        let n = u.choose(mut p, "Sign in to", move top) ?? return ""
+        if n < 4 { id = first[n].clone() } else {
+            let names = pi.login.others(a.models)
+            let rows: Vec<pi.selector.Row> = []
+            for name in names { rows.push(pi.login.row(a.models, name, "api_key", pi.login.label(name))) }
+            let k = u.choose(mut p, "Provider", move rows) ?? return ""
             id = names[k].clone()
         }
     }
     let ways = pi.login.choices(id)
     let method = "api_key"
     if ways.len() > 1 {
-        let labels: Vec<str> = []
-        for (_, _, label) in ways { labels.push(label.clone()) }
-        let k = u.choose(mut p, "How to sign in to $id", plain_rows(labels)) ?? return ""
+        let rows: Vec<pi.selector.Row> = []
+        for (to, how, label) in ways {
+            let r = pi.login.row(a.models, to, if how == "api_key" { "api_key" } else { "oauth" }, label)
+            if r.detail == "not configured" { r.detail = "" }
+            rows.push(move r)
+        }
+        let k = u.choose(mut p, "How to sign in to $id", move rows) ?? return ""
         id = ways[k].0.clone()
         method = ways[k].1.clone()
     }
@@ -985,8 +1015,21 @@ fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given:
     let key = u.hidden_line(mut p, "API key for $id") ?? return ""
     if key.is_empty() { return "" }
     let problem = pi.login.save_key(a.models.dir, id, key)
-    if problem.is_empty() { pi.commands.refresh(mut a); u.account(a); u.note("Saved the key of $id", "muted") } else { u.note(problem, "error") }
-    ""
+    if !problem.is_empty() { u.note(problem, "error"); return "" }
+    pi.commands.refresh(mut a)
+    u.account(a)
+    u.note("Saved the key of $id", "muted")
+    if id == "radius" && u.offer_radius_mcp(mut p, a.models.dir) { "/reload" } else { "" }
+}
+
+/// Asks, after a Radius sign-in, to use it for the Radius MCP server too.
+fn Ui.offer_radius_mcp(mut u: Ui, mut p: std.sys.Poller, dir: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let plan = pi.auth_login.radius_mcp(dir) ?? return false
+    let k = u.choose(mut p, "Configure the Radius MCP for the best experience within Pi and to add web search?", plain_rows(["Yes", "No"])) ?? return false
+    if k != 0 { return false }
+    let (line, failed) = pi.auth_login.add_radius_mcp(plan)
+    u.note(line, if failed { "error" } else { "muted" })
+    !failed
 }
 
 /// Returns why nothing was copied, or "".
@@ -1554,6 +1597,12 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         u = move after
         if !answer.is_empty() { if job is .Shell { .. } { u.add(Item.Shell { text: answer.clone() }) } else { u.note(answer, "muted") } }
         if job is .Command { .. } { u.account(a) }
+        if line.starts_with("/login radius ") && answer.starts_with("Signed in") && u.offer_radius_mcp(mut p, a.models.dir) {
+            let (reloaded, said, _) = during(mut a, move u, Job.Command { line: "/reload" }, "Reloading")
+            u = move reloaded
+            u.note(said, "muted")
+            u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose))
+        }
         if line == "/reload" { u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose)) }
         if job is .Prompt { .. } && a.messages.len() > 0 {
             if a.messages[a.messages.len() - 1] is .Assistant { reply } { if pi.bug.suggests(reply.stop, reply.error) { u.note(pi.bug.HINT, "muted") } }
