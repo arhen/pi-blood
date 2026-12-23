@@ -1,0 +1,106 @@
+namespace pi.radius
+
+// The account's model list of the Radius gateway, upstream's `providers/radius.ts` and `radius-config.ts`.
+
+/// Upstream's chat model list is cached here, with the gateway that served it.
+fn cache_of(dir: str) -> str { "$dir/radius-models.json" }
+
+const FRESH_MS: u64 = 14400000;
+
+/// The cached list, when this gateway served it: another gateway's addresses must not get this one's token.
+fn cached(dir: str) -> Option<std.json.Value> needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(cache_of(dir)) ?? return .None
+    let v = std.json.Value.parse(text) ?? return .None
+    if pi.tool.text_at(v, "source") != pi.login.radius_gateway() { return .None }
+    .Some(v)
+}
+
+fn price(c: std.json.Value, key: str) -> u64 {
+    let .Some(x) = c.get_view(key) else { return 0 }
+    ((x.as_f64() ?? 0.0) * 1000.0 + 0.5).to_u64()
+}
+
+/// An entry of `/v1/config` as a model; `.None` for one that lacks what a chat model needs.
+fn model(x: std.json.Value, base: str) -> Option<pi.model.Model> {
+    let id = pi.tool.text_at(x, "id")
+    let name = pi.tool.text_at(x, "name")
+    let cost = x.get_view("cost") ?? return .None
+    if id.is_empty() || name.is_empty() || x.get_view("input").is_none() || x.get_view("reasoning").is_none() { return .None }
+    let context = pi.tool.count_at(x, "contextWindow", 0)
+    let most = pi.tool.count_at(x, "maxTokens", 0)
+    if context == 0 || most == 0 { return .None }
+    let flags = if pi.tool.flag_at(x, "reasoning", false) { "r" } else { "" }
+    if pi.tool.strings_at(x, "input").contains("image") { flags.push("i") }
+    let compat = ""
+    let extra: Vec<str> = []
+    if x.get_view("thinkingLevelMap") is .Some(map) {
+        compat = "{\"thinkingLevelMap\":${map.encode()}}"
+        if map.get_view("off") is .Some(off) { if off.is_null() { flags.push("t") } }
+        let levels = map.to_owned()
+        for level in ["xhigh", "max"] { if !pi.tool.text_at(levels.clone(), level).is_empty() { extra.push(level.clone()) } }
+    }
+    .Some(pi.model.Model {
+        provider: "radius", id, name: pi.ansi.clean(name), api: "pi-messages", base: base.clone(), flags, context, max_output: most,
+        input: price(cost.to_owned(), "input"), output: price(cost.to_owned(), "output"), cache_read: price(cost.to_owned(), "cacheRead"), cache_write: price(cost.to_owned(), "cacheWrite"),
+        compat, extra: std.text.join(extra, ","),
+    })
+}
+
+fn read(v: std.json.Value) -> Vec<pi.model.Model> {
+    let out: Vec<pi.model.Model> = []
+    let base = pi.tool.text_at(v, "baseUrl")
+    let .Some(list) = v.get_view("models") else { return out }
+    for i in 0..list.len() {
+        if list.at_view(i) is .Some(x) { if model(x.to_owned(), base) is .Some(m) { out.push(m.clone()) } }
+    }
+    out
+}
+
+/// What replaces the built-in Radius models: the account's list once it is known, nothing at a gateway of
+/// your own before that, and `.None` to keep the built-in ones.
+pub fn listed(dir: str) -> Option<Vec<pi.model.Model>> needs { pi.World, std.tasks.Tasks } {
+    if cached(dir) is .Some(v) { return .Some(read(v)) }
+    if pi.login.radius_gateway() != pi.login.RADIUS { return .Some([]) }
+    .None
+}
+
+/// Whether there is no list of this gateway from the last four hours.
+pub fn stale(dir: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let .Some(v) = cached(dir) else { return true }
+    pi.now_ms() >= pi.tool.count_at(v, "checkedAt", 0) + FRESH_MS
+}
+
+/// The key that signs requests to the gateway: a stored sign-in or key, else `RADIUS_API_KEY`.
+fn key(dir: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let token = match pi.login.token(dir, "radius", "") { .Ok(t) => t.clone(), .Err(why) => return .Err(why.clone()) }
+    if !token.is_empty() { return .Ok(token) }
+    if pi.login.stored(dir, "radius") is .Some(c) {
+        let k = pi.tool.text_at(c, "key")
+        if !k.is_empty() { return .Ok(pi.resolve_value(k)) }
+    }
+    .Ok(std.sys.Env.var("RADIUS_API_KEY") ?? "")
+}
+
+/// Asks the gateway for the account's models and keeps them. Returns "" or what went wrong; without a
+/// credential there is nothing to do.
+pub fn refresh(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let token = match key(dir) { .Ok(t) => t.clone(), .Err(why) => return why.clone() }
+    if token.is_empty() { return "" }
+    let gateway = pi.login.radius_gateway()
+    let url = "$gateway/v1/config"
+    let got: Option<(u16, str)> = try {
+        let req = http.ClientRequest.get(url).with_header("accept", "application/json")?.with_bearer(token)?
+        let s = http.HttpStream.open(req, pi.mcp.policy(url))?
+        defer http.HttpStream.close(move s)
+        (s.status(), s.read_all_text()?)
+    }
+    let .Some((status, text)) = got else { return "Could not load Radius config from $gateway" }
+    if status >= 300 { return "Could not load Radius config from $gateway: $status" }
+    let v = std.json.Value.parse(text) ?? std.json.Value.Null
+    let base = pi.tool.text_at(v, "baseUrl")
+    let list = v.get_view("models")
+    // The token goes to this address, so it may not be a cleartext one somewhere else.
+    if (!base.starts_with("https://") && !(base.starts_with("http://") && pi.mcp.policy(base).allow_http)) || list.is_none() { return "Invalid Radius config from $gateway" }
+    let models = if list is .Some(x) { x.encode() } else { "[]" }
+    pi.settings.put(cache_of(dir), [], "{\"source\":${pi.tool.quoted(gateway)},\"checkedAt\":${pi.now_ms()},\"baseUrl\":${pi.tool.quoted(base)},\"models\":$models}")
+}
