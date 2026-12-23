@@ -1,0 +1,219 @@
+namespace pi.parity.typesafe_system_one
+
+fn model() -> pi.model.Model {
+    pi.model.Model { provider: "typesafe", id: "jev-latest", name: "Jev", api: "typesafe-system-one", base: "https://api.typesafe.ai/v1/", context: 64000 }
+}
+
+fn router() -> pi.model.Model {
+    pi.model.Model { provider: "openrouter", id: "typesafe/jev-1.13", name: "Jev", api: "typesafe-system-one", base: "https://openrouter.ai/api/v1", input: 42 }
+}
+
+fn sees(mut_base: pi.model.Model) -> pi.model.Model {
+    let m = mut_base.clone()
+    m.flags = "i"
+    m
+}
+
+const STATE: str = r#"{"text":"The deployment succeeded, thank you."}"#;
+const QUESTIONS: str = r#"{"category":{"type":"choice","instructions":"Classify the message","criteria":{"success":"Successful","failure":"Failed"}},"satisfaction":{"type":"score","instructions":"Score satisfaction","criteria":["low","neutral","high"]},"approved":{"type":"bool","instructions":"Does the user approve?","criteria":{"true":"Approval","false":"No approval"}}}"#;
+const WIRE: str = r#"{"category":{"type":"choice","choice":"success","probabilities":{"success":0.9,"failure":0.1},"confidence":0.8},"satisfaction":{"type":"score","score":2,"confidence":0.7},"approved":{"type":"noul","noul":0.95}}"#;
+const PNG: str = r#"{"type":"image","data":"cG5n","mimeType":"image/png"}"#;
+const URL_PART: str = r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,cG5n"}}"#;
+
+fn context() -> str { "{\"state\":$STATE,\"questions\":$QUESTIONS}" }
+
+fn pictures(images: str) -> str { "{\"state\":$STATE,\"images\":[$images],\"questions\":$QUESTIONS}" }
+
+fn served(body: str) -> pi.parity.media_mock.Turn { pi.parity.media_mock.Turn { body: body.clone() } }
+
+fn answered(usage: str) -> pi.parity.media_mock.Turn {
+    served(if usage.is_empty() { "{\"answers\":$WIRE}" } else { "{\"id\":\"gen-dec-2\",\"answers\":$WIRE,\"usage\":$usage}" })
+}
+
+fn run(m: pi.model.Model, ctx: str, turn: pi.parity.media_mock.Turn) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    pi.parity.media_mock.run(m, ctx, pi.parity.media_mock.keyed(), [turn.clone()], false)?
+}
+
+fn ran(r: pi.parity.media_mock.Run, o: pi.classify.Outcome) -> bool { o.stop == pi.message.Stop.Stop && r.seen.len() == 1 }
+
+test "maps public bool questions and answers to TypeSafe noul values" {
+    provide { pi.World } {
+        let r = run(model(), context(), answered(""))?
+        assert ran(r, r.out) && r.seen[0].head.starts_with("POST /v1/systemone ")
+        assert pi.parity.media_mock.head(r).contains("authorization: bearer secret")
+        let sent = std.json.Value.parse(r.seen[0].body)?
+        assert pi.tool.text_at(sent, "model") == "jev-latest" && !r.seen[0].body.contains("temperature")
+        assert r.seen[0].body.contains(r#""category":{"type":"choice""#) && r.seen[0].body.contains(r#""satisfaction":{"type":"score""#) && r.seen[0].body.contains(r#""approved":{"type":"noul""#)
+        assert r.out.answers.contains(r#""approved":{"type":"bool","probability":0.95}"#)
+        assert r.out.answers.contains(r#""category":{"type":"choice","choice":"success""#)
+        assert r.out.answers.contains(r#""satisfaction":{"type":"score","score":2,"confidence":0.7}"#)
+        assert r.out.usage.is_none()
+        let priced = model()
+        priced.input = 42
+        let paid = run(priced, context(), answered(r#"{"input_tokens":308,"output_tokens":23}"#))?
+        assert paid.out.usage is .Some(u) && u.input == 308 && u.output == 23 && u.total() == 331 && u.cost() == 12936
+    }
+}
+
+test "posts OpenRouter System One requests to its TypeSafe-compatible endpoint" {
+    provide { pi.World } {
+        let reply = "{\"model\":\"typesafe/jev-1.14-20261014\",\"answers\":$WIRE,\"usage\":{\"input_tokens\":304,\"output_tokens\":20,\"cost\":0.000012768,\"is_byok\":false,\"cost_details\":{\"upstream_inference_cost\":0.000012768,\"upstream_inference_prompt_cost\":0.000012768,\"upstream_inference_completions_cost\":0}},\"id\":\"gen-dec-1795523851-QIfD0w71U1hnQQndirYC\",\"provider\":\"TypeSafe\"}"
+        let r = run(router(), context(), served(reply))?
+        assert ran(r, r.out) && r.seen[0].head.starts_with("POST /openrouter.ai/api/v1/systemone ")
+        assert r.seen[0].body.starts_with("{\"model\":\"typesafe/jev-1.13\",\"state\":$STATE,")
+        assert r.out.answers.contains(r#""approved":{"type":"bool","probability":0.95}"#)
+        assert r.out.response_id == "gen-dec-1795523851-QIfD0w71U1hnQQndirYC"
+        assert r.out.usage is .Some(u) && u.input == 304 && u.output == 20 && u.total() == 324 && u.cost() == 12768 && u.billed.is_some()
+    }
+}
+
+test "trusts OpenRouter's System One cost only with its BYOK accounting, like chat usage" {
+    provide { pi.World } {
+        let billed = run(router(), context(), answered(r#"{"input_tokens":308,"output_tokens":23,"cost":0.00002,"is_byok":false}"#))?
+        let bare = run(router(), context(), answered(r#"{"input_tokens":308,"output_tokens":23,"cost":0.00002}"#))?
+        let byok = run(router(), context(), answered(r#"{"input_tokens":308,"output_tokens":23,"cost":0.000001,"is_byok":true,"cost_details":{"upstream_inference_cost":0.00002,"upstream_inference_prompt_cost":0.00002,"upstream_inference_completions_cost":0}}"#))?
+        let native = run(model(), context(), answered(r#"{"input_tokens":308,"output_tokens":23,"cost":0.00002,"is_byok":false}"#))?
+        assert billed.out.usage is .Some(u) && u.cost() == 20000 && u.billed.is_some() && u.cost_input == 12936
+        assert bare.out.usage is .Some(b) && b.cost() == 12936 && b.billed.is_none()
+        assert byok.out.usage is .Some(k) && k.cost() == 21000 && k.billed.is_some()
+        assert native.out.usage is .Some(n) && n.billed.is_none() && native.out.response_id == "gen-dec-2"
+    }
+}
+
+test "rejects models for other classifier APIs" {
+    provide { pi.World } {
+        let other = model()
+        other.api = "cloudflare-workers-ai-system-one"
+        let r = run(other, context(), answered(""))?
+        assert r.seen.len() == 0 && r.out.stop == pi.message.Stop.Error && r.out.error.contains("Unsupported classifier API: cloudflare-workers-ai-system-one")
+    }
+}
+
+test "rejects image input for text-only models before sending" {
+    provide { pi.World } {
+        let r = run(model(), pictures(r#"{"type":"image","data":"aW1hZ2U=","mimeType":"image/png"}"#), answered(""))?
+        assert r.seen.len() == 0 && r.out.stop == pi.message.Stop.Error && r.out.error == "System One API does not support image input for jev-latest"
+    }
+}
+
+test "sends images to TypeSafe as assets with the opt-in header" {
+    provide { pi.World } {
+        let two = "$PNG,{\"type\":\"image\",\"data\":\"anBlZw==\",\"mimeType\":\"image/jpeg\"}"
+        let r = run(sees(model()), pictures(two), answered(""))?
+        assert ran(r, r.out)
+        assert r.seen[0].body.contains("\"state\":[\"<image-1>\",\"<image-2>\",$STATE]")
+        assert r.seen[0].body.contains(r#""assets":{"<image-1>":{"type":"image","format":"png","data_base64":"cG5n"},"<image-2>":{"type":"image","format":"jpeg","data_base64":"anBlZw=="}}"#)
+        assert pi.parity.media_mock.head(r).contains("typesafe-danger-zone-images: true")
+        let plain = run(sees(model()), context(), answered(""))?
+        assert ran(plain, plain.out) && plain.seen[0].body.contains("\"state\":$STATE,") && !plain.seen[0].body.contains("assets")
+        assert !pi.parity.media_mock.head(plain).contains("typesafe-danger-zone-images")
+    }
+}
+
+test "rejects image formats TypeSafe does not accept before sending" {
+    provide { pi.World } {
+        let r = run(sees(model()), pictures(r#"{"type":"image","data":"d2VicA==","mimeType":"image/webp"}"#), answered(""))?
+        assert r.seen.len() == 0 && r.out.stop == pi.message.Stop.Error && r.out.error == "System One API accepts PNG and JPEG images for jev-latest, got image/webp"
+    }
+}
+
+test "sends images to OpenRouter as image_url parts in the state" {
+    provide { pi.World } {
+        let m = sees(router())
+        m.id = "typesafe/jev-1.14"
+        let r = run(m, pictures(PNG), answered(""))?
+        assert ran(r, r.out)
+        assert r.seen[0].body.starts_with("{\"model\":\"typesafe/jev-1.14\",\"state\":[$URL_PART,$STATE],\"questions\":{")
+        assert !r.seen[0].body.contains("assets") && !r.seen[0].body.contains("\"images\"")
+        assert !pi.parity.media_mock.head(r).contains("typesafe-danger-zone-images")
+    }
+}
+
+test "sends OpenRouter's image form to %s" {
+    provide { pi.World } {
+        for (provider, base, compat) in [
+            ("openrouter", "https://proxy.example.com/v1", ""),
+            ("custom", "https://us.openrouter.ai/api/v1", ""),
+            ("custom", "https://proxy.example.com/v1", r#"{"imageInput":"state-image-urls","sendImageOptInHeader":false}"#),
+        ] {
+            let m = sees(model())
+            m.id = "typesafe/jev-1.14"
+            m.provider = provider.clone()
+            m.base = base.clone()
+            m.compat = compat.clone()
+            let r = run(m, pictures(PNG), answered(""))?
+            assert ran(r, r.out)
+            assert r.seen[0].body.contains("\"state\":[$URL_PART,$STATE]") && !r.seen[0].body.contains("assets")
+            assert !pi.parity.media_mock.head(r).contains("typesafe-danger-zone-images")
+        }
+    }
+}
+
+test "lets compat override detected image settings per field" {
+    provide { pi.World } {
+        let m = sees(model())
+        m.compat = r#"{"sendImageOptInHeader":false}"#
+        let r = run(m, pictures(PNG), answered(""))?
+        assert r.seen.len() == 1 && r.seen[0].body.contains("\"assets\"") && !pi.parity.media_mock.head(r).contains("typesafe-danger-zone-images")
+    }
+}
+
+test "merges headers case-insensitively and supports null suppression" {
+    provide { pi.World } {
+        let m = model()
+        m.headers = [("authorization", "Bearer model"), ("X-Source", "model")]
+        let o = pi.classify.Options { api_key: "secret", headers: [("Authorization", "Bearer request"), ("x-source", "request")] }
+        let first = pi.parity.media_mock.run(m, context(), o, [answered("")], false)?
+        let head = pi.parity.media_mock.head(first)
+        assert head.contains("authorization: bearer request") && head.contains("x-source: request") && std.text.count(head, "authorization:") == 1
+        let none = pi.classify.Options { api_key: "secret", headers: [("Authorization", "")] }
+        let second = pi.parity.media_mock.run(m, context(), none, [answered("")], false)?
+        assert !pi.parity.media_mock.head(second).contains("authorization:")
+    }
+}
+
+test "preserves prototype-sensitive question IDs in answers" {
+    provide { pi.World } {
+        let ctx = r#"{"state":{},"questions":{"__proto__":{"type":"bool","instructions":"Is this true?","criteria":{"true":"Yes","false":"No"}}}}"#
+        let r = run(model(), ctx, served(r#"{"answers":{"__proto__":{"type":"noul","noul":0.75}}}"#))?
+        assert r.out.stop == pi.message.Stop.Stop && r.out.answers == r#"{"__proto__":{"type":"bool","probability":0.75}}"#
+    }
+}
+
+test "reports request timeouts separately from caller cancellation" {
+    provide { pi.World } {
+        let o = pi.classify.Options { api_key: "secret", timeout_ms: 5, max_retries: 0 }
+        let r = pi.parity.media_mock.run(model(), context(), o, [pi.parity.media_mock.Turn { body: "{}", wait_ms: 300 }], false)?
+        assert r.out.stop == pi.message.Stop.Error && r.out.error == "Request timed out after 5ms"
+    }
+}
+
+test "creates a fresh timeout for every retry attempt" {
+    provide { pi.World } {
+        // Together the two attempts take longer than one timeout.
+        let o = pi.classify.Options { api_key: "secret", timeout_ms: 1000, max_retries: 1 }
+        let turns: Vec<pi.parity.media_mock.Turn> = [
+            pi.parity.media_mock.Turn { status: 500, headers: "retry-after-ms: 0\r\n", body: "retry", wait_ms: 600 },
+            pi.parity.media_mock.Turn { body: "{\"answers\":$WIRE}", wait_ms: 600 },
+        ]
+        let r = pi.parity.media_mock.run(model(), context(), o, turns, false)?
+        assert r.out.stop == pi.message.Stop.Stop && r.seen.len() == 2
+    }
+}
+
+test "returns malformed responses as classifier errors" {
+    provide { pi.World } {
+        let r = run(model(), context(), served(r#"{"answers":{},"usage":{"input_tokens":10,"output_tokens":2}}"#))?
+        assert r.out.stop == pi.message.Stop.Error && r.out.answers == "{}" && r.out.error.contains("did not return an answer for category")
+        assert r.out.usage is .Some(u) && u.input == 10 && u.output == 2
+    }
+}
+
+test "ignores malformed usage" {
+    provide { pi.World } {
+        let r = run(model(), context(), answered(r#"{"input_tokens":"many","output_tokens":3}"#))?
+        let bare = run(model(), context(), answered(r#"{"cost":0.1}"#))?
+        assert r.out.stop == pi.message.Stop.Stop && r.out.usage is .Some(u) && u.input == 0 && u.output == 3 && u.total() == 3
+        assert bare.out.stop == pi.message.Stop.Stop && bare.out.usage.is_none()
+    }
+}
