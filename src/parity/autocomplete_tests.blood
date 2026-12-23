@@ -1,0 +1,720 @@
+namespace pi.parity.autocomplete
+
+fn temp() -> str needs { pi.World } {
+    let dir = "/tmp/pi-ac-${std.sys.Clock.wall().ns}-${pi.random_hex(4)}"
+    let _ = try std.sys.Fs.make_dir_all("$dir/cwd")
+    let _ = try std.sys.Fs.make_dir_all("$dir/outside")
+    dir
+}
+
+fn gone(dir: str) needs { pi.World } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+fn dirs(base: str, all: Vec<str>) needs { pi.World } { for d in all { let _ = try std.sys.Fs.make_dir_all("$base/$d") } }
+
+fn files(base: str, all: Vec<str>) needs { pi.World } {
+    for f in all {
+        let path = "$base/$f"
+        let _ = try std.sys.Fs.make_dir_all(std.path.parent_view_in(std.path.host_flavor(), path) ?? "/")
+        let _ = try std.sys.Fs.write(path, std.bytes.of_str("x"))
+    }
+}
+
+fn link(target: str, at: str) needs { pi.World } {
+    let cmd = std.sys.command("/bin/ln")
+    cmd.args = ["-s", target.clone(), at.clone()]
+    let _ = try std.sys.run_bytes(cmd, 5000)
+}
+
+fn none(name: str, rest: str) -> Vec<pi.editor.Item> { [] }
+
+/// Suggestions at byte column `col` of the only line.
+fn at(base: str, line: str, col: u64, force: bool) -> Option<pi.editor.Suggestions> needs { pi.World } {
+    let p = pi.autocomplete.Provider { base: base.clone() }
+    p.suggest([line.clone()], 0, col, force, { (n: str, r: str) -> Vec<pi.editor.Item> => none(n, r) })
+}
+
+fn ask(base: str, line: str, force: bool = false) -> Option<pi.editor.Suggestions> needs { pi.World } { at(base, line, line.len(), force) }
+
+fn values(s: Option<pi.editor.Suggestions>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(found) = s else { return out }
+    for i in found.items { out.push(i.value.clone()) }
+    out
+}
+
+fn prefix(s: Option<pi.editor.Suggestions>) -> str { let .Some(found) = s else { return "(none)" }; found.prefix.clone() }
+
+fn sorted(v: Vec<str>) -> Vec<str> { let out = v.clone(); out.sort(); out }
+
+/// Applies the item with `value` at `col`; returns the line and the column.
+fn applied(line: str, col: u64, s: Option<pi.editor.Suggestions>, value: str) -> (str, u64) {
+    let .Some(found) = s else { return ("(none)", 0) }
+    let i = found.items.find_index({ x => x.value == value }) ?? return ("(missing)", 0)
+    let done = pi.autocomplete.apply([line.clone()], 0, col, found.items[i], found.prefix)
+    (done.lines[0].clone(), done.col)
+}
+
+const PUNCT: str = "，．：；！？（）［］｛｝“”‘’…—。、「」『』《》【】";
+
+fn punct() -> Vec<str> {
+    let out: Vec<str> = []
+    for c in std.text.chars(PUNCT) { let code: u32 = c; out.push(std.text.from_scalar(code)) }
+    out
+}
+
+test "extracts / from 'hey /' when forced" {
+    provide { pi.World } { assert prefix(ask("/tmp", "hey /", true)) == "/" }
+}
+
+test "extracts /A from '/A' when forced" {
+    provide { pi.World } {
+        let found = ask("/tmp", "/A", true)
+        assert found is .None || prefix(found) == "/A"
+    }
+}
+
+test "does not trigger for slash commands" {
+    provide { pi.World } { assert ask("/tmp", "/model", true) is .None }
+}
+
+test "triggers for absolute paths after slash command argument" {
+    provide { pi.World } { assert prefix(ask("/tmp", "/command /", true)) == "/" }
+}
+
+test "returns all files and folders for empty @ query" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        dirs(base, ["src"])
+        files(base, ["README.md"])
+        assert sorted(values(ask(base, "@"))) == ["@README.md", "@src/"]
+    }
+}
+
+test "marks the @ of file search items as their trigger" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["src/main.ts", "@types/global.d.ts"])
+        for (line, value) in [("@mai", "@src/main.ts"), ("@sr", "@src/"), ("@ty", "@@types/")] {
+            let .Some(found) = ask(base, line) else { assert false; return }
+            let i = found.items.find_index({ x => x.value == value }) ?? 99
+            assert found.items[i].trigger == "@"
+        }
+        let .Some(tab) = ask(base, "src/ma", true) else { assert false; return }
+        assert tab.items.len() == 1 && tab.items[0].value == "src/main.ts" && tab.items[0].label == "main.ts" && tab.items[0].trigger.is_empty()
+    }
+}
+
+test "inserts @ paths starting with ! as ./ paths" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        dirs(base, ["!bin"])
+        files(base, ["!date"])
+        assert sorted(values(ask(base, "@!"))) == ["@./!bin/", "@./!date"]
+        assert values(ask(base, "!da", true)) == ["!date"]
+    }
+}
+
+test "recognizes @ after CJK punctuation without consuming the preceding text" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["README.md"])
+        let befores = punct()
+        befores.push("查看，")
+        befores.push("\u{3000}")
+        for before in befores {
+            for force in [false, true] {
+                let line = "$before@REA"
+                let found = ask(base, line, force)
+                assert prefix(found) == "@REA"
+                assert values(found) == ["@README.md"]
+                let (done, col) = applied(line, line.len(), found, "@README.md")
+                assert done == "$before@README.md " && col == done.len()
+            }
+        }
+    }
+}
+
+test "recognizes @ after opening wrappers like ( and backticks" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["README.md"])
+        for before in ["(", "see (", "[", "`", "<", "{"] {
+            let line = "$before@REA"
+            let found = ask(base, line)
+            assert prefix(found) == "@REA"
+            assert applied(line, line.len(), found, "@README.md").0 == "$before@README.md "
+        }
+        assert ask(base, "foo(@REA") is .None
+    }
+}
+
+test "preserves CJK characters and embedded @ in attachment paths" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["文档/说明.md", "文档@备份/说明.md"])
+        for before in ["", "查看，"] {
+            for folder in ["文档", "文档@备份"] {
+                let want = "@$folder/说"
+                let found = ask(base, "$before$want")
+                assert prefix(found) == want
+                assert values(found) == ["@$folder/说明.md"]
+            }
+        }
+    }
+}
+
+test "completes quoted CJK attachments after prose without losing path segments or quotes" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        for separator in [" ", "\u{3000}", "，", "。"] {
+            let folder = "我的${separator}文档"
+            files(base, ["$folder/说明.md", "文档/说明.md"])
+            let line = "查看：@\"$folder/说\"后文"
+            let col = line.len() - "\"后文".len()
+            let found = at(base, line, col, false)
+            assert prefix(found) == "@\"$folder/说"
+            assert values(found) == ["@\"$folder/说明.md\""]
+            let (done, c) = applied(line, col, found, "@\"$folder/说明.md\"")
+            assert done == "查看：@\"$folder/说明.md\" 后文" && c == "查看：@\"$folder/说明.md\" ".len()
+        }
+    }
+}
+
+test "does not interpret email addresses or @ after ASCII or CJK letters as attachment prefixes" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["README.md", "example.com"])
+        for before in ["user", "查看", "あ", "カ", "한", "ㄅ", "𠮷", "か\u{3099}", "禰\u{e0100}", "々", "Ａ"] {
+            for name in ["REA", "example.com"] { assert ask(base, "$before@$name") is .None }
+        }
+    }
+}
+
+test "matches file with extension in query" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["file.txt"])
+        assert values(ask(base, "@file.txt")).contains("@file.txt")
+    }
+}
+
+test "matches regex metacharacters in queries literally" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["pages/[id].tsx", "pages/index.tsx", "pages/(group).ts"])
+        for (line, want) in [("@pages/[", "@pages/[id].tsx"), ("@pages/(", "@pages/(group).ts"), ("@[id", "@pages/[id].tsx")] {
+            assert values(ask(base, line)) == [want.clone()]
+        }
+    }
+}
+
+test "matches leading-hyphen queries literally without treating them as fd flags" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        dirs(base, [".git"])
+        files(base, ["ignored-u.txt", "ignored--no-ignore.txt", "user-test.ts", "src/-config.ts", "-top.ts", "flag-u.ts", "flag--no-ignore.ts"])
+        let _ = try std.sys.Fs.write("$base/.gitignore", std.bytes.of_str("ignored-u.txt\nignored--no-ignore.txt\n"))
+        for (line, want) in [("@-test", "@user-test.ts"), ("@src/-config", "@src/-config.ts"), ("@-top", "@-top.ts"), ("@-u", "@flag-u.ts"),
+            ("@--no-ignore", "@flag--no-ignore.ts")] {
+            assert values(ask(base, line)) == [want.clone()]
+        }
+    }
+}
+
+test "filters are case insensitive" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        dirs(base, ["src"])
+        files(base, ["README.md"])
+        assert values(ask(base, "@re")) == ["@README.md"]
+    }
+}
+
+test "ranks directories before files" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        dirs(base, ["src"])
+        files(base, ["src.txt"])
+        let got = values(ask(base, "@src"))
+        assert got[0] == "@src/" && got.contains("@src.txt")
+    }
+}
+
+test "returns nested file paths" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["src/index.ts"])
+        assert values(ask(base, "@index")).contains("@src/index.ts")
+    }
+}
+
+test "matches deeply nested paths" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["packages/tui/src/autocomplete.ts", "packages/ai/src/autocomplete.ts"])
+        let got = values(ask(base, "@tui/src/auto"))
+        assert got.contains("@packages/tui/src/autocomplete.ts") && !got.contains("@packages/ai/src/autocomplete.ts")
+    }
+}
+
+test "matches directory in middle of path with --full-path" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["src/components/Button.tsx", "src/utils/helpers.ts"])
+        let got = values(ask(base, "@components/"))
+        assert got.contains("@src/components/Button.tsx") && !got.contains("@src/utils/helpers.ts")
+    }
+}
+
+test "scopes fuzzy search to relative directories and searches recursively" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files("$root/outside", ["nested/alpha.ts", "nested/deeper/also-alpha.ts", "nested/deeper/zzz.ts"])
+        let got = values(ask(base, "@../outside/a"))
+        assert got.contains("@../outside/nested/alpha.ts") && got.contains("@../outside/nested/deeper/also-alpha.ts")
+        assert !got.contains("@../outside/nested/deeper/zzz.ts")
+    }
+}
+
+test "ranks shallower same-score @ matches before deeper matches" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        dirs(base, ["scope/aaa/venv/lib/python3.12/site-packages/pkg/core/profile", "scope/projects"])
+        let got = values(ask(base, "@scope/pro"))
+        assert got[0] == "@scope/projects/" && got.contains("@scope/aaa/venv/lib/python3.12/site-packages/pkg/core/profile/")
+    }
+}
+
+test "includes scoped direct children when recursive @ matches are flooded" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        dirs(base, ["scope/projects"])
+        for i in 1..251 { dirs(base, ["scope/a${1000 + i}/venv/lib/python3.12/site-packages/pkg/core/profile"]) }
+        let got = values(ask(base, "@scope/pro"))
+        assert got[0] == "@scope/projects/" && got.find_index({ v => v.contains("/profile/") }) is .Some(_)
+    }
+}
+
+test "quotes paths containing whitespace or CJK punctuation for @ suggestions" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        for separator in [" ", "\u{3000}", "，", "。"] {
+            let folder = "my${separator}folder"
+            files(base, ["$folder/test.txt"])
+            let found = ask(base, "@my")
+            let value = "@\"$folder/\""
+            assert values(found).contains(value)
+            let (done, col) = applied("@my", 3, found, value)
+            let again = at(base, done, col, false)
+            assert prefix(again) == "@\"$folder/"
+            assert values(again).contains("@\"$folder/test.txt\"")
+        }
+    }
+}
+
+test "includes hidden paths but excludes .git" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        dirs(base, [".pi", ".github", ".git"])
+        files(base, [".pi/config.json", ".github/workflows/ci.yml", ".git/config"])
+        let got = values(ask(base, "@"))
+        assert got.contains("@.pi/") && got.contains("@.github/")
+        assert got.find_index({ v => v == "@.git" || v.starts_with("@.git/") }) is .None
+    }
+}
+
+test "follows symlinked directories for fuzzy @ search" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["dir/some_file.txt"])
+        files("$root/outside", ["some_file.txt"])
+        link("../outside", "$base/symlinked_dir")
+        let got = values(ask(base, "@some"))
+        assert got.contains("@dir/some_file.txt") && got.contains("@symlinked_dir/some_file.txt")
+    }
+}
+
+test "returns symlinked directories when matching their name" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files("$root/outside", ["nested/file.txt"])
+        link("../outside", "$base/symlinked_dir")
+        assert values(ask(base, "@symlinked")).contains("@symlinked_dir/")
+    }
+}
+
+test "returns symlinked files without requiring type l" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["original.txt"])
+        link("original.txt", "$base/link.txt")
+        assert values(ask(base, "@link")).contains("@link.txt")
+    }
+}
+
+fn labelled(s: Option<pi.editor.Suggestions>) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(found) = s else { return out }
+    for i in found.items { out.push("${i.label} :: ${i.about}") }
+    out.sort()
+    out
+}
+
+test "returns the same @ suggestions when the cwd path contains the query" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        for base in ["$root/cwd-normal", "$root/cwd-plan-repro"] {
+            files(base, ["packages/coding-agent/examples/extensions/plan-mode/README.md", "packages/tui/docs/plan.md"])
+        }
+        let normal = labelled(ask("$root/cwd-normal", "@plan"))
+        assert labelled(ask("$root/cwd-plan-repro", "@plan")) == normal
+        assert normal.contains("plan-mode/ :: packages/coding-agent/examples/extensions/plan-mode")
+        assert normal.contains("plan.md :: packages/tui/docs/plan.md")
+    }
+}
+
+test "continues autocomplete inside quoted @ paths" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["my folder/test.txt", "my folder/other.txt"])
+        let line = "@\"my folder/\""
+        let got = values(at(base, line, line.len() - 1, false))
+        assert got.contains("@\"my folder/test.txt\"") && got.contains("@\"my folder/other.txt\"")
+    }
+}
+
+test "applies quoted @ completion without duplicating closing quote" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["my folder/test.txt"])
+        let line = "@\"my folder/te\""
+        let found = at(base, line, line.len() - 1, false)
+        assert applied(line, line.len() - 1, found, "@\"my folder/test.txt\"").0 == "@\"my folder/test.txt\" "
+    }
+}
+
+test "quotes @ paths of files directly under /" {
+    // Nothing may be written under "/", so this checks what a file search hit of "/export" inserts.
+    assert pi.autocomplete.completion("/export", true, false) == "@\"/export\""
+}
+
+test "completes Chinese path prefixes after whitespace or CJK punctuation on Tab" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["说明.md", "文档/说明.md"])
+        let cases: Vec<(str, str)> = [("说", "说明.md"), ("文", "文档/"), ("文档/说", "文档/说明.md"), ("./文档/说", "./文档/说明.md"),
+            ("$base/文档/说", "$base/文档/说明.md")]
+        for separator in [" ", "\t", "\u{3000}", "\u{a0}", "，", "：", "；", "。", "！", "？", "（", "「", "《"] {
+            for (want, value) in cases {
+                let before = "查看𠮷$separator"
+                let line = "$before$want 后文"
+                let col = before.len() + want.len()
+                let found = at(base, line, col, true)
+                assert prefix(found) == want
+                assert values(found) == [value.clone()]
+                let (done, c) = applied(line, col, found, value)
+                assert done == "$before$value 后文" && c == before.len() + value.len()
+            }
+        }
+    }
+}
+
+test "treats unquoted separators as boundaries even when a matching literal path exists" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["归档/说明.md"])
+        for separator in [" ", "\u{3000}", "，", "。"] {
+            let folder = "资料${separator}归档"
+            files(base, ["$folder/说明.md"])
+            for marker in ["", "@"] {
+                let found = ask(base, "$marker$folder/说", true)
+                assert prefix(found) == "归档/说"
+                assert values(found) == ["归档/说明.md"]
+            }
+            let quoted = "查看，\"$folder/说\"后文"
+            let col = quoted.len() - "\"后文".len()
+            let found = at(base, quoted, col, true)
+            assert prefix(found) == "\"$folder/说"
+            assert values(found) == ["\"$folder/说明.md\""]
+            assert applied(quoted, col, found, "\"$folder/说明.md\"").0 == "查看，\"$folder/说明.md\"后文"
+            assert ask(base, "查看，\"不存在${separator}归档/说", true) is .None
+        }
+    }
+}
+
+test "handles an empty prefix after whitespace or CJK punctuation consistently" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["说明.md"])
+        for separator in [" ", "\t", "\u{3000}", "，", "。"] {
+            for force in [false, true] {
+                let found = ask(base, "查看$separator", force)
+                assert prefix(found) == ""
+                assert values(found) == ["说明.md"]
+            }
+        }
+        assert ask(base, "") is .None
+    }
+}
+
+test "completes paths after opening wrappers like ( [ { < and backticks" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["src/main.ts"])
+        for wrapper in ["(", "[", "{", "<", "`", "((", "(`"] {
+            for (want, value) in [("src/ma", "src/main.ts"), ("./src/ma", "./src/main.ts")] {
+                let before = "see $wrapper"
+                let line = "$before$want"
+                let found = ask(base, line, true)
+                assert prefix(found) == want
+                assert values(found) == [value.clone()]
+                assert applied(line, line.len(), found, value).0 == "$before$value"
+            }
+        }
+    }
+}
+
+test "completes quoted paths after opening wrappers" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["my dir/main.ts"])
+        let found = ask(base, "see (\"my dir/ma", true)
+        assert prefix(found) == "\"my dir/ma"
+        assert values(found) == ["\"my dir/main.ts\""]
+    }
+}
+
+test "keeps wrappers that are closed inside the path" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["[slug]/page.tsx", "(group)/layout.tsx"])
+        for (want, value) in [("[slug]/pa", "[slug]/page.tsx"), ("(group)/la", "(group)/layout.tsx"), ("./[slug]/pa", "./[slug]/page.tsx")] {
+            let found = ask(base, "see $want", true)
+            assert prefix(found) == want
+            assert values(found) == [value.clone()]
+        }
+    }
+}
+
+test "preserves CJK characters in unprefixed Tab completions" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["文档/说明.md"])
+        let found = ask(base, "文档/说", true)
+        assert prefix(found) == "文档/说"
+        assert values(found) == ["文档/说明.md"]
+    }
+}
+
+test "preserves ./ prefix when completing paths" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["update.sh", "utils.ts"])
+        assert values(ask(base, "./up", true)).contains("./update.sh")
+    }
+}
+
+test "preserves ./ prefix for directory completions" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["src/index.ts"])
+        assert values(ask(base, "./sr", true)).contains("./src/")
+    }
+}
+
+test "quotes paths containing whitespace or CJK punctuation for direct completion" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        for separator in [" ", "\u{3000}", "，", "。"] {
+            let folder = "my${separator}folder"
+            files(base, ["$folder/test.txt"])
+            let found = ask(base, "my", true)
+            let value = "\"$folder/\""
+            assert values(found).contains(value)
+            let (done, col) = applied("my", 2, found, value)
+            let again = at(base, done, col, true)
+            assert prefix(again) == "\"$folder/"
+            assert values(again) == ["\"$folder/test.txt\""]
+        }
+    }
+}
+
+test "keeps quoted directories before files" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        dirs(base, ["z folder", "z，folder"])
+        files(base, ["a.txt"])
+        let .Some(found) = ask(base, "", true) else { assert false; return }
+        let folders: Vec<bool> = []
+        for i in found.items { folders.push(i.label.ends_with("/")) }
+        assert folders == [true, true, false]
+    }
+}
+
+test "continues completion inside quoted paths" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["my folder/test.txt", "my folder/other.txt"])
+        let line = "\"my folder/\""
+        let got = values(at(base, line, line.len() - 1, true))
+        assert got.contains("\"my folder/test.txt\"") && got.contains("\"my folder/other.txt\"")
+    }
+}
+
+test "applies quoted completion without duplicating closing quote" {
+    provide { pi.World } {
+        let root = temp()
+        defer { gone(root) }
+        let base = "$root/cwd"
+        files(base, ["my folder/test.txt"])
+        let line = "\"my folder/te\""
+        let found = at(base, line, line.len() - 1, true)
+        assert applied(line, line.len() - 1, found, "\"my folder/test.txt\"").0 == "\"my folder/test.txt\""
+    }
+}
+
+// ---- command names ----
+
+fn commands(names: Vec<str>) -> pi.autocomplete.Provider {
+    let all: Vec<pi.autocomplete.Command> = []
+    for n in names { all.push(pi.autocomplete.Command { name: n.clone() }) }
+    pi.autocomplete.Provider { base: "/tmp", commands: all }
+}
+
+fn skills() -> pi.autocomplete.Provider { commands(["skill:deep-research", "skill:research-idea", "skill:to-sidecar", "skill:brainstorm", "model"]) }
+
+fn typed(p: pi.autocomplete.Provider, line: str) -> Option<pi.editor.Suggestions> needs { pi.World } {
+    p.suggest([line.clone()], 0, line.len(), false, { (n: str, a: str) -> Vec<pi.editor.Item> => none(n, a) })
+}
+
+test "ranks skill:research-idea first for query 'idea'" {
+    provide { pi.World } {
+        let items = values(typed(skills(), "/idea"))
+        assert items[0] == "skill:research-idea"
+        assert (items.find_index({ x => x == "skill:deep-research" }) ?? 0) > 0
+    }
+}
+
+test "keeps ordinary slash commands matching" {
+    provide { pi.World } { assert values(typed(skills(), "/mod")).contains("model") }
+}
+
+test "completes commands after leading whitespace and preserves it" {
+    provide { pi.World } {
+        let p = commands(["model"])
+        for (line, want) in [(" /", " /model "), ("  /mod", "  /model "), ("\t/mod", "\t/model ")] {
+            let found = typed(p, line)
+            assert prefix(found) == line.trim_start()
+            assert values(found) == ["model"]
+            let (done, col) = applied(line, line.len(), found, "model")
+            assert done == want && col == want.len()
+        }
+    }
+}
+
+test "completes command arguments after leading whitespace" {
+    provide { pi.World } {
+        let p = pi.autocomplete.Provider { base: "/tmp", commands: [pi.autocomplete.Command { name: "model", completes: true }] }
+        let line = "  /model son"
+        let found = p.suggest([line.clone()], 0, line.len(), false, { (n: str, a: str) -> Vec<pi.editor.Item> =>
+            let out: Vec<pi.editor.Item> = []
+            if n == "model" && a == "son" { out.push(pi.editor.Item { value: "sonnet", label: "sonnet" }) }
+            out
+        })
+        assert prefix(found) == "son"
+        assert applied(line, line.len(), found, "sonnet").0 == "  /model sonnet"
+    }
+}
+
+test "keeps explicit skill: queries working" {
+    provide { pi.World } { assert values(typed(skills(), "/skill:side")).contains("skill:to-sidecar") }
+}
+
+test "lists skills while typing the skill prefix" {
+    provide { pi.World } {
+        let got: Vec<str> = []
+        for v in values(typed(skills(), "/skill")) { if v.starts_with("skill:") { got.push(v.clone()) } }
+        assert got == ["skill:deep-research", "skill:research-idea", "skill:to-sidecar", "skill:brainstorm"]
+    }
+}
+
+test "keeps fuzzy skill-prefix shorthand working" {
+    provide { pi.World } { assert values(typed(skills(), "/skbra")).contains("skill:brainstorm") }
+}
