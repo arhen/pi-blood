@@ -4,13 +4,17 @@ const FRAME_MS: i64 = 16;
 /// Two presses of a key within this are a double press, in nanoseconds.
 const TWICE: u64 = 500000000;
 
-struct Tool { id: str, name: str, args: str, shown: str = "", partial: str = "" }
+struct Tool { id: str, name: str, args: str, shown: str = "", partial: str = "", at_ms: u64 = 0 }
+
+/// A call whose arguments are still arriving.
+struct Coming { at: u64, name: str, args: pi.stream_json.Arguments }
 
 /// One finished piece of the screen, kept so that it can be drawn again.
 enum Item {
     User { text: str },
     Reply { reply: pi.message.Reply },
     Tool { name: str, args: str, shown: str, text: str, failed: bool, ms: u64 },
+    Script { args: str, details: str, text: str, failed: bool, ms: u64 },
     Shell { text: str },
     Summary { kind: str, text: str },
     Note { text: str, token: str },
@@ -42,6 +46,7 @@ struct Ui {
     text: str = "",
     thought: str = "",
     tools: Vec<Tool> = [],
+    coming: Vec<Coming> = [],
     status: str = "",
     began: u64 = 0,
     busy: bool = false,
@@ -64,6 +69,8 @@ struct Ui {
     reports: bool = false,
     background: str = "",
     dirty: bool = true,
+    /// The sign-in address shown by the running job.
+    sign_url: str = "",
 }
 
 enum Act {
@@ -107,6 +114,7 @@ fn Ui.draws(u: Ui, item: Item) -> Vec<str> {
         .User { text } => pi.view.user(text, u.style),
         .Reply { reply } => pi.view.assistant(reply, u.style),
         .Tool { name, args, shown, text, failed, ms } => pi.view.tool(name, args, shown, text, failed, ms, u.style),
+        .Script { args, details, text, failed, ms } => pi.codemode_view.block(args, details, text, failed, ms, u.style),
         .Shell { text } => pi.view.shell(text, u.style),
         .Summary { kind, text } => pi.view.summary(kind, text, u.style),
         .Note { text, token } => pi.view.note(text, token, u.style),
@@ -150,13 +158,33 @@ fn Ui.settle(mut u: Ui, all: bool) {
 
 fn first_line(s: str) -> str { let l = s.trim().lines(); if l.len() == 0 { "" } else if l.len() == 1 { l[0].clone() } else { "${l[0]} …" } }
 
-fn Ui.finished(mut u: Ui, t: Tool, text: str, failed: bool, ms: u64) {
+fn Ui.finished(mut u: Ui, t: Tool, text: str, failed: bool, ms: u64, details: str) {
+    // A script's result lists its calls.
+    if t.name == "codemode" && t.shown.is_empty() {
+        u.add(Item.Script { args: t.args.clone(), details: details.clone(), text: text.clone(), failed, ms })
+        return
+    }
     u.add(Item.Tool { name: t.name.clone(), args: t.args.clone(), shown: t.shown.clone(), text: text.clone(), failed, ms })
 }
 
 fn Ui.tell(mut u: Ui, sequence: Option<str>) needs { pi.Crew } {
     if !u.reports { return }
     if sequence is .Some(s) { let _ = try std.sys.Stdio.write_out(s) }
+}
+
+fn Ui.notice(mut u: Ui, text: str) {
+    u.note(text, "warning")
+    if !text.contains("sign in") && !text.contains("Sign in") { return }
+    let at = text.find("http") ?? return
+    u.sign_url = text[at..].clone().split("\n")[0].clone()
+    u.note("${std.text.join(u.keys.keys("app.message.copy"), "/")} to copy", "muted")
+}
+
+fn Ui.copy_sign_url(mut u: Ui) needs { pi.Crew } {
+    let machine = (u.clipboard.clone()) ?? return
+    let done = pi.clipboard.copy(machine, u.sign_url)
+    if !done.osc.is_empty() { let _ = try std.sys.Stdio.write_out(done.osc) }
+    if done.error.is_empty() { u.note("Copied URL to clipboard", "muted") } else { u.note(done.error, "error") }
 }
 
 /// Shows one agent event.
@@ -173,6 +201,11 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         let what = pi.tool.text_at(e, "type")
         if what == "text_delta" { u.text.push(pi.tool.text_at(e, "delta")); u.settle(false) }
         else if what == "text_end" { u.settle(true) }
+        else if what == "toolcall_start" { u.coming.push(Coming { at: pi.tool.count_at(e, "contentIndex", 0), name: pi.tool.text_at(e, "toolName"), args: pi.stream_json.Arguments {} }) }
+        else if what == "toolcall_delta" {
+            let at = pi.tool.count_at(e, "contentIndex", 0)
+            for i in 0..u.coming.len() { if u.coming[i].at == at { let _ = u.coming[i].args.append(pi.tool.text_at(e, "delta")) } }
+        }
         else if what == "thinking_delta" { u.thought.push(pi.tool.text_at(e, "delta")) }
         else if what == "thinking_end" {
             if !u.thought.trim().is_empty() {
@@ -196,6 +229,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if kind == "message_end" {
         let .Some(m) = v.get_view("message") else { return }
         if pi.tool.text_at(m, "role") != "assistant" { return }
+        u.coming.clear()
         u.settle(true)
         u.thought = ""
         let .Some(x) = pi.message.Message.read(m) else { return }
@@ -207,7 +241,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         }
         return
     }
-    if kind == "tool_execution_start" { u.tools.push(Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args"), shown: pi.tool.text_at(v, "shown") }); return }
+    if kind == "tool_execution_start" { u.tools.push(Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args"), shown: pi.tool.text_at(v, "shown"), at_ms: pi.tool.count_at(v, "startedAt", 0) }); return }
     if kind == "tool_execution_update" {
         let id = pi.tool.text_at(v, "toolCallId")
         let k = u.tools.find_index({ t => t.id == id }) ?? return
@@ -224,7 +258,8 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
             if r.get_view("content") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(b) { text.push(if pi.tool.text_at(b, "type") == "image" { "\n[image]" } else { pi.tool.text_at(b, "text") }) } } }
         }
         let drawn = pi.tool.text_at(v, "shown")
-        u.finished(t, if drawn.is_empty() { text } else { drawn }, pi.tool.flag_at(v, "isError", false), pi.tool.count_at(v, "durationMs", 0))
+        let details = if v.get_view("result") is .Some(r) { pi.tool.raw_at(r, "details") } else { "" }
+        u.finished(t, if drawn.is_empty() { text } else { drawn }, pi.tool.flag_at(v, "isError", false), pi.tool.count_at(v, "durationMs", 0), details)
         return
     }
     if kind == "auto_retry_start" { u.status = "Retrying in ${pi.tool.count_at(v, "delayMs", 0) / 1000}s (${pi.tool.count_at(v, "attempt", 0)}/${pi.tool.count_at(v, "maxAttempts", 0)})"; return }
@@ -236,7 +271,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         u.note(if why.is_empty() { "Older messages were summarized." } else { "Compaction failed: $why" }, if why.is_empty() { "muted" } else { "error" })
         return
     }
-    if kind == "extension_notice" { u.note(pi.tool.text_at(v, "text"), "warning") }
+    if kind == "extension_notice" { u.notice(pi.tool.text_at(v, "text")) }
     if kind == "extension_ui_request" {
         let (text, escape) = u.ext.take(v)
         if !text.is_empty() { u.editor.set_text(text) }
@@ -291,9 +326,18 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         tail(lines, std.num.min<u64>(room, 6), mut out)
     }
     if !u.text.is_empty() { tail(pi.markdown.render(u.text, u.cols - u.style.pad * 2), room, mut out) }
+    for c in u.coming {
+        if out.len() < room + 4 { out.push(pi.ansi.fit("${u.paint("dim", "○")} ${pi.view.title(c.name, c.args.shown, "", u.style)}", u.cols - 1)) }
+    }
     for t in u.tools {
         if out.len() >= room + 4 { continue }
-        out.push(pi.ansi.fit("${u.paint("warning", "●")} ${pi.view.title(t.name, t.args, t.shown, u.style)}", u.cols - 1))
+        let line = "${u.paint("warning", "●")} ${pi.view.title(t.name, t.args, t.shown, u.style)}"
+        // A script can run long, so its row counts the time.
+        if t.name == "codemode" && t.at_ms > 0 {
+            let spent = pi.now_ms() - t.at_ms
+            line = "$line ${u.paint("dim", "Elapsed ${spent / 1000}.${spent % 1000 / 100}s")}"
+        }
+        out.push(pi.ansi.fit(line, u.cols - 1))
         // The last lines of a running command, as many as upstream's collapsed view shows.
         if t.partial.is_empty() { continue }
         let lines: Vec<str> = []
@@ -401,6 +445,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         let k = pi.keys.next(mut typed, true) ?? return Act.None
         return if u.ext.press(k) is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
     }
+    if !u.sign_url.is_empty() && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-url" } }
     for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
     let now = std.sys.Clock.now()
     let empty = u.editor.text().is_empty()
@@ -608,7 +653,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
             .Command { line } => if line == "/dequeue" {
                 while steer.try_recv() is .Ok(_) {}
                 u.dequeue()
-            },
+            } else if line == "/copy-url" { u.copy_sign_url() },
             _ => (),
         }
     }
@@ -692,6 +737,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     let done = back.pop() ?? blank()
     done.ext.open = .None
     done.busy = false
+    done.sign_url = ""
     done.dirty = true
     done.tools.clear()
     if starting { done.hold_early() }
@@ -770,9 +816,9 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) {
                 u.add(Item.Reply { reply: reply.clone() })
                 u.say("")
             }
-            .Result { call, text, failed, .. } => {
+            .Result { call, text, failed, details, .. } => {
                 let k = calls.find_index({ c => c.id == call }) ?? continue
-                u.finished(Tool { id: call.clone(), name: calls[k].name.clone(), args: calls[k].args.clone() }, text, failed, 0)
+                u.finished(Tool { id: call.clone(), name: calls[k].name.clone(), args: calls[k].args.clone() }, text, failed, 0, details)
             }
         }
     }
@@ -842,20 +888,30 @@ fn Ui.hidden_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> n
 fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given: str) -> str needs { pi.World, std.tasks.Tasks } {
     let id = given.clone()
     if id.is_empty() {
-        let n = u.choose(mut p, "Sign in to", plain_rows(pi.login.LABELS.split("|"))) ?? return ""
-        if n < 4 { id = pi.login.FIRST.split(" ")[n].clone() } else {
-            let names: Vec<str> = []
-            for m in a.models.all() { if !names.contains(m.provider) && !pi.login.FIRST.split(" ").contains(m.provider) { names.push(m.provider.clone()) } }
-            let k = u.choose(mut p, "Provider", plain_rows(names)) ?? return ""
+        let labels = pi.login.LABELS.split("|")
+        let first = pi.login.FIRST.split(" ")
+        let top: Vec<pi.selector.Row> = []
+        for i in 0..first.len() { top.push(pi.login.row(a.models, first[i], if pi.login.methods(first[i]).len() > 0 { "oauth" } else { "api_key" }, labels[i])) }
+        top.push(row(labels[4]))
+        let n = u.choose(mut p, "Sign in to", move top) ?? return ""
+        if n < 4 { id = first[n].clone() } else {
+            let names = pi.login.others(a.models)
+            let rows: Vec<pi.selector.Row> = []
+            for name in names { rows.push(pi.login.row(a.models, name, "api_key", pi.login.label(name))) }
+            let k = u.choose(mut p, "Provider", move rows) ?? return ""
             id = names[k].clone()
         }
     }
     let ways = pi.login.choices(id)
     let method = "api_key"
     if ways.len() > 1 {
-        let labels: Vec<str> = []
-        for (_, _, label) in ways { labels.push(label.clone()) }
-        let k = u.choose(mut p, "How to sign in to $id", plain_rows(labels)) ?? return ""
+        let rows: Vec<pi.selector.Row> = []
+        for (to, how, label) in ways {
+            let r = pi.login.row(a.models, to, if how == "api_key" { "api_key" } else { "oauth" }, label)
+            if r.detail == "not configured" { r.detail = "" }
+            rows.push(move r)
+        }
+        let k = u.choose(mut p, "How to sign in to $id", move rows) ?? return ""
         id = ways[k].0.clone()
         method = ways[k].1.clone()
     }
@@ -863,8 +919,21 @@ fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given:
     let key = u.hidden_line(mut p, "API key for $id") ?? return ""
     if key.is_empty() { return "" }
     let problem = pi.login.save_key(a.models.dir, id, key)
-    if problem.is_empty() { pi.commands.refresh(mut a); u.account(a); u.note("Saved the key of $id", "muted") } else { u.note(problem, "error") }
-    ""
+    if !problem.is_empty() { u.note(problem, "error"); return "" }
+    pi.commands.refresh(mut a)
+    u.account(a)
+    u.note("Saved the key of $id", "muted")
+    if id == "radius" && u.offer_radius_mcp(mut p, a.models.dir) { "/reload" } else { "" }
+}
+
+/// Asks, after a Radius sign-in, to use it for the Radius MCP server too.
+fn Ui.offer_radius_mcp(mut u: Ui, mut p: std.sys.Poller, dir: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let plan = pi.auth_login.radius_mcp(dir) ?? return false
+    let k = u.choose(mut p, "Configure the Radius MCP for the best experience within Pi and to add web search?", plain_rows(["Yes", "No"])) ?? return false
+    if k != 0 { return false }
+    let (line, failed) = pi.auth_login.add_radius_mcp(plan)
+    u.note(line, if failed { "error" } else { "muted" })
+    !failed
 }
 
 /// Returns why nothing was copied, or "".
@@ -906,11 +975,11 @@ pub fn reported_color(reply: str) -> Option<pi.color.Rgb> {
 fn Ui.terminal(u: Ui) -> pi.theme.Terminal { pi.theme.Terminal { background: reported_color(u.background) } }
 
 /// Applies the theme `setting` names: a theme, or `light/dark`.
-fn Ui.use_theme(mut u: Ui, dir: str, setting: str) needs { pi.World, std.tasks.Tasks } {
+fn Ui.use_theme(mut u: Ui, files: Vec<str>, setting: str) needs { pi.World, std.tasks.Tasks } {
     let term = u.terminal()
     let kind = pi.theme.detect(term, "", std.sys.Env.var("COLORFGBG") ?? "")
     let name = pi.theme.resolve(setting, kind) ?? pi.theme.SYSTEM
-    match pi.theme.load(dir, name, term, "") {
+    match pi.theme.load_from(files, name, term, "") {
         .Ok(t) => u.style.theme = t.clone(),
         .Err(why) => u.note(why, "error"),
     }
@@ -925,13 +994,13 @@ fn Ui.save(mut u: Ui, a: pi.agent.Agent, keys: Vec<str>, value: str) needs { pi.
 }
 
 fn Ui.theme_menu(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
-    let names = pi.theme.available("${a.host.dir}")
+    let names = pi.theme.available_from(a.themes)
     let now = current_settings(a).theme_setting() ?? pi.theme.SYSTEM
     let rows: Vec<pi.selector.Row> = []
     for n in names { rows.push(pi.selector.Row { label: n.clone(), current: n == now }) }
     let i = u.choose(mut p, "Theme", move rows) ?? return
     u.save(a, ["theme"], pi.tool.quoted(names[i]))
-    u.use_theme(a.host.dir, names[i])
+    u.use_theme(a.themes, names[i])
     u.redraw()
 }
 
@@ -1319,7 +1388,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     // The terminal's answers arrive before the first key.
     let _ = u.step(mut p, 100)
     let set = current_settings(a)
-    u.use_theme(a.host.dir, set.theme_setting() ?? pi.theme.SYSTEM)
+    u.use_theme(a.themes, set.theme_setting() ?? pi.theme.SYSTEM)
     u.style.pad = set.output_pad()
     u.style.hide_thinking = set.hide_thinking()
     u.draw()
@@ -1431,6 +1500,12 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         u = move after
         if !answer.is_empty() { if job is .Shell { .. } { u.add(Item.Shell { text: answer.clone() }) } else { u.note(answer, "muted") } }
         if job is .Command { .. } { u.account(a) }
+        if line.starts_with("/login radius ") && answer.starts_with("Signed in") && u.offer_radius_mcp(mut p, a.models.dir) {
+            let (reloaded, said, _) = during(mut a, move u, Job.Command { line: "/reload" }, "Reloading")
+            u = move reloaded
+            u.note(said, "muted")
+            u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose))
+        }
         if line == "/reload" { u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose)) }
         if job is .Prompt { .. } && a.messages.len() > 0 {
             if a.messages[a.messages.len() - 1] is .Assistant { reply } { if pi.bug.suggests(reply.stop, reply.error) { u.note(pi.bug.HINT, "muted") } }

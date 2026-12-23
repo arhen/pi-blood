@@ -30,6 +30,8 @@ pub struct Provider {
     extra: Vec<(str, str)> = [],
     /// Tokens of this provider only ever go back to this origin.
     gateway: str = "",
+    /// Whether to open the browser at the addresses shown.
+    open: bool = true,
 }
 
 pub const RADIUS: str = "https://radius.pi.dev";
@@ -79,7 +81,7 @@ fn origin(url: str) -> str {
 // ---- auth.json ----
 
 /// The file itself when `auth.json` is a link to it, so that writing keeps the link.
-fn file_of(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
+pub fn file_of(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
     let path = "$dir/auth.json"
     std.sys.Fs.resolve(path) ?? path
 }
@@ -378,8 +380,8 @@ fn browser(p: Provider, stop: std.tasks.CancelSource, tell: str -> (), pasted: |
     let redirect = "http://${p.redirect_host}:$port${p.path}"
     let url = address(base, p, redirect, secret.challenge, state)
     if !web(url) { return .Err("the sign-in address is not a web address") }
-    tell("Sign in to ${p.name}: $url")
-    pi.oauth.browse(url)
+    tell("Open this URL to sign in:\n  $url")
+    if p.open { pi.oauth.browse(url) }
     caught(listener, p, redirect, secret.verifier, state, stop, pasted)
 }
 
@@ -425,7 +427,9 @@ fn device(p: Provider, stop: std.tasks.CancelSource, tell: str -> ()) -> Result<
     if code.is_empty() || user.is_empty() || uri.is_empty() || life == 0 { return .Err("${p.name} OAuth device authorization response is missing required fields") }
     if !web(uri) { return .Err("Untrusted verification_uri in ${p.name} OAuth device authorization response") }
     let full = pi.tool.text_at(a.v, "verification_uri_complete")
-    tell("Sign in to ${p.name}: open ${if web(full) { full } else { uri.clone() }} and enter the code $user")
+    let at = if web(full) { full } else { uri.clone() }
+    tell("Open $at and enter code: $user")
+    if p.open { pi.oauth.browse(at) }
     let wait = poll_wait(pi.tool.count_at(a.v, "interval", 5))
     let deadline = std.sys.Clock.now() + life * 1000000000
     let slowed = false
@@ -450,6 +454,11 @@ fn device(p: Provider, stop: std.tasks.CancelSource, tell: str -> ()) -> Result<
 pub fn sign_in(dir: str, id: str, method: str, stop: std.tasks.CancelSource, tell: str -> (), pasted: || -> Option<str>) -> str needs { pi.World, std.tasks.Tasks } {
     let .Some(p) = provider(id) else { return "$id has no sign-in; give it an API key" }
     let chosen = if method.is_empty() { "browser" } else { method.clone() }
+    // `:quiet` shows the addresses and opens nothing.
+    if chosen.ends_with(":quiet") {
+        p.open = false
+        chosen = chosen[0..chosen.len() - 6].clone()
+    }
     let known = false
     for (name, _) in methods(id) { if name == chosen { known = true } }
     if !known { return "Unknown ${p.name} sign-in method: $chosen" }
@@ -465,6 +474,11 @@ pub fn sign_in(dir: str, id: str, method: str, stop: std.tasks.CancelSource, tel
 
 /// One line from standard input if it is there, without waiting for it; `.None` at its end.
 pub fn typed() -> Option<str> needs { std.sys.Poll, std.sys.Stdio } {
+    match line_there() { .Some(found) => .Some(found ?? ""), .None => .None }
+}
+
+/// Like [[typed]], but `.Some(.None)` when no line is there, which an empty line is not.
+pub fn line_there() -> Option<Option<str>> needs { std.sys.Poll, std.sys.Stdio } {
     let ready = try {
         let p = std.sys.Poll.open()?
         std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
@@ -472,11 +486,11 @@ pub fn typed() -> Option<str> needs { std.sys.Poll, std.sys.Stdio } {
         std.sys.Poll.wait(mut p, mut found, .Some(0))? > 0
     }
     // A descriptor that cannot be polled must not be read: the read would block.
-    let .Ok(yes) = ready else { return .Some("") }
-    if !yes { return .Some("") }
+    let .Ok(yes) = ready else { return .Some(Option.None) }
+    if !yes { return .Some(Option.None) }
     let b = std.bytes.Bytes.new()
     if (std.sys.Stdio.read_in(mut b) ?? 0) == 0 { return .None }
-    .Some(std.text.from_utf8_lossy(b).trim())
+    .Some(.Some(std.text.from_utf8_lossy(b).trim()))
 }
 
 // ---- `pi auth` ----
@@ -484,110 +498,22 @@ pub fn typed() -> Option<str> needs { std.sys.Poll, std.sys.Stdio } {
 /// Listed first in `pi auth login` and `/login`; any other provider takes an API key.
 pub const FIRST: str = "opencode openai anthropic radius";
 
-fn say(text: str) needs { pi.World, std.tasks.Tasks } { let _ = try std.sys.Stdio.write_out("$text\n") }
-
 fn wrong(text: str) -> u8 needs { pi.World, std.tasks.Tasks } { std.sys.Stdio.eprintln("pi: $text"); 1 }
-
-fn line_of(input: std.bytes.Bytes) -> bool {
-    for b in [10u8, 13u8, 3u8] { if std.bytes.find_byte(input, 0, input.len(), b) < input.len() { return true } }
-    false
-}
-
-/// Reads one line without showing it; "" when cancelled.
-fn secret(prompt: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
-    let input = std.bytes.Bytes.new()
-    if !std.sys.Stdio.is_tty(0) {
-        while (std.sys.Stdio.read_in(mut input) ?? 0) > 0 {}
-    } else {
-        std.sys.Stdio.eprintln(prompt)
-        // A key must not show up on screen or in a scrollback.
-        let done = try {
-            let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
-            defer std.sys.Fs.close_quiet(move tty)
-            let mode = std.sys.Tty.raw_mode(tty)?
-            while !line_of(input) { if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break } }
-            std.sys.Tty.restore(tty, mode)?
-        }
-        if done is .Err(_) { return .Err("cannot hide the input on this terminal") }
-    }
-    if std.bytes.find_byte(input, 0, input.len(), 3) < input.len() { return .Err("cancelled") }
-    .Ok(std.text.from_utf8_lossy(input).trim())
-}
-
-/// Asks for a numbered choice; .None when the answer is not one.
-fn pick(title: str, labels: Vec<str>) -> Option<u64> needs { pi.World, std.tasks.Tasks } {
-    std.sys.Stdio.eprintln(title)
-    for i in 0..labels.len() { std.sys.Stdio.eprintln("  ${i + 1}) ${labels[i]}") }
-    let input = std.bytes.Bytes.new()
-    while !line_of(input) { if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break } }
-    let n = std.num.parse_u64(std.text.from_utf8_lossy(input).trim()) ?? return .None
-    if n >= 1 && n <= labels.len() { .Some(n - 1) } else { .None }
-}
-
-fn login_command(dir: str, given: str, method: str) -> u8 needs { pi.World, std.tasks.Tasks } {
-    let id = given.clone()
-    let tty = std.sys.Stdio.is_tty(0)
-    if id.is_empty() {
-        if !tty { return wrong("usage: pi auth login <provider>, for example ${std.text.join(FIRST.split(" "), ", ")}") }
-        let labels: Vec<str> = ["OpenCode (API key)", "GPT: OpenAI", "Claude: Anthropic", "Radius", "Other provider (API key)"]
-        let .Some(n) = pick("Sign in to:", labels) else { return wrong("cancelled") }
-        if n < 4 { id = FIRST.split(" ")[n].clone() } else {
-            std.sys.Stdio.eprintln("Provider id:")
-            let input = std.bytes.Bytes.new()
-            while !line_of(input) { if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break } }
-            id = std.text.from_utf8_lossy(input).trim()
-            if id.is_empty() { return wrong("no provider given") }
-        }
-    }
-    let known = FIRST.split(" ")
-    for m in pi.model.Registry.load(dir).all() { if !known.contains(m.provider) { known.push(m.provider.clone()) } }
-    if !known.contains(id) { return wrong("unknown provider ${pi.ansi.clean(id)}. Known: ${std.text.join(known, ", ")}") }
-    let chosen = method.clone()
-    let ways = offers(id, true)
-    if chosen.is_empty() && tty && ways.len() > 1 {
-        let labels: Vec<str> = []
-        for (_, _, label) in ways { labels.push(label.clone()) }
-        let .Some(n) = pick("How to sign in:", labels) else { return wrong("cancelled") }
-        id = ways[n].0.clone()
-        chosen = ways[n].1.clone()
-    }
-    if !chosen.is_empty() && chosen != "api_key" {
-        let stop = std.tasks.CancelSource.new()
-        defer std.tasks.CancelSource.close(move stop)
-        let problem = sign_in(dir, id, chosen, stop, { text => std.sys.Stdio.eprintln(text) }, { => typed() })
-        if !problem.is_empty() { return wrong(problem) }
-        say("Signed in to $id")
-        return 0
-    }
-    let key = match secret("Paste the API key for $id, then press Enter:") { .Ok(k) => k.clone(), .Err(why) => return wrong(why) }
-    if key.is_empty() { return wrong("no key given") }
-    let problem = save_key(dir, id, key)
-    if !problem.is_empty() { return wrong(problem) }
-    say("Saved the key of $id in ${file_of(dir)}")
-    0
-}
-
-const USAGE: str = "usage: pi auth login [provider] [--method browser|copy_code|device|api_key] | logout <provider> | list | check --provider <provider> [--json]";
 
 /// `pi auth ...`; `argv` starts with "auth".
 pub fn command(argv: Vec<str>, dir: str) -> u8 needs { pi.World, std.tasks.Tasks } {
     let verb = if argv.len() > 1 { argv[1].clone() } else { "" }
     if verb != "login" && verb != "list" { return pi.auth_cli.command(argv, dir) }
-    let id = ""
-    let method = ""
-    let i: u64 = 2
-    while i < argv.len() {
-        let a = argv[i].clone()
-        i += 1
-        if a == "--method" && i < argv.len() { method = argv[i].clone(); i += 1 }
-        else if a == "--provider" && i < argv.len() { id = argv[i].clone(); i += 1 }
-        else if id.is_empty() && !a.starts_with("-") { id = a.clone() }
-        else { return wrong(USAGE) }
+    if verb == "login" {
+        let rest: Vec<str> = []
+        for i in 2..argv.len() { rest.push(argv[i].clone()) }
+        let terminal = pi.auth_login.Terminal { raw: true }
+        return pi.auth_login.run(dir, rest, mut terminal)
     }
-    if verb == "login" { return login_command(dir, id, method) }
+    if argv.len() > 2 { return wrong("usage: pi auth list") }
     let damaged = broken(dir)
     if !damaged.is_empty() { return wrong(damaged) }
-    for (name, _) in list(dir) { say(name) }
+    for (name, _) in list(dir) { let _ = try std.sys.Stdio.write_out("$name\n") }
     0
 }
 
@@ -648,4 +574,48 @@ pub fn slash(dir: str, args: str, stop: std.tasks.CancelSource, tell: str -> ())
     }
     let problem = sign_in(dir, id, method, stop, tell, { => .Some("") })
     if problem.is_empty() { ("Signed in to $id", false) } else { (problem, true) }
+}
+
+// ---- the `/login` lists ----
+
+/// Providers upstream marks as partners, listed first among the others.
+const PARTNERS: str = "radius openrouter";
+
+/// What a `/login` row says about the credential `status` found, on an entry of `kind` ("api_key" or
+/// "oauth"); `stored` is the type of the stored credential, "" for none.
+pub fn status_text(status: pi.model.Status, stored: str, kind: str) -> str {
+    if !status.configured { return if status.source == "stored" { "stored key did not resolve" } else { "not configured" } }
+    if !stored.is_empty() && stored != kind { return "${if stored == "oauth" { "subscription" } else { "API key" }} configured" }
+    match status.source {
+        "environment" => "✓ env: ${status.label}"
+        "models_json_key" => "✓ key in models.json"
+        "models_json_command" => "✓ command in models.json"
+        "runtime" => "✓ --api-key"
+        _ => "✓ configured"
+    }
+}
+
+pub fn label(id: str) -> str {
+    let name = pi.providers.display_name(id)
+    if PARTNERS.split(" ").contains(id) { "$name ✦" } else { name }
+}
+
+/// The providers behind "Other provider (API key)": partners first, then by name.
+pub fn others(models: pi.model.Registry) -> Vec<str> {
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new<str>()
+    for id in FIRST.split(" ") { let _ = seen.insert(id.clone()) }
+    for m in models.all() {
+        if seen.insert(m.provider.clone()) { names.push("${if PARTNERS.split(" ").contains(m.provider) { "0" } else { "1" }}\t${std.text.lower(pi.providers.display_name(m.provider))}\t${m.provider}") }
+    }
+    names.sort()
+    let out: Vec<str> = []
+    for n in names { out.push(n.split("\t")[2].clone()) }
+    out
+}
+
+/// The row of provider `id`, or of one of its sign-ins with `kind` "oauth".
+pub fn row(models: pi.model.Registry, id: str, kind: str, text: str) -> pi.selector.Row needs { pi.World, std.tasks.Tasks } {
+    let stored = if stored(models.dir, id) is .Some(c) { pi.tool.text_at(c, "type") } else { "" }
+    pi.selector.Row { label: text.clone(), detail: status_text(models.status(id), stored, kind), search: "$text $id", value: id.clone() }
 }

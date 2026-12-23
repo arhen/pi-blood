@@ -111,6 +111,22 @@ const lastResult = (k = 1) => seen[k].body.messages.at(-1).content.map((b) => b.
 const M = ["--model", "anthropic/claude-opus-5-5"];
 
 const tests = {
+	async "packages: install, list, load into a session and remove"() {
+		const at = setup({
+			"work/pack/package.json": { name: "pack", pi: { extensions: ["ext.js"], skills: ["skills"] } },
+			"work/pack/ext.js": `export default function (pi) { pi.registerTool({ name: "from_package", description: "d", parameters: { type: "object" }, execute: async () => "ran" }); }`,
+			"work/pack/skills/packed/SKILL.md": "---\nname: packed\ndescription: From the package\n---\nbody",
+		});
+		const installed = await run(at, ["install", "./pack"]);
+		assert.deepEqual([installed.out, installed.code], ["Installing ./pack...\nInstalled ./pack\n", 0]);
+		assert.match((await run(at, ["list"])).out, /User packages:\n.*work\/pack/);
+		plays({ calls: [["from_package", {}]] }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).out, "done\n");
+		assert.deepEqual(lastResult(), ["ran"]);
+		assert.ok(JSON.stringify(seen[0].body.system).includes("From the package"));
+		assert.equal((await run(at, ["remove", "./pack"])).code, 0);
+		assert.equal((await run(at, ["list"])).out, "No packages installed.\n");
+	},
 	async "print mode answers and saves a session that continues"() {
 		const at = setup();
 		plays({ text: "hello there" }, { text: "again" });
@@ -200,7 +216,8 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 			const text = lastResult()[0];
 			assert.match(text, /^Script completed/, text + r.err);
 			assert.deepEqual(JSON.parse(text.split("Output:\n")[1]), { sums: [3, 7, 11], env: "tok!", failed: true, note: { server: "my-calc", uri: "note://1", contents: [{ uri: "note://1", text: "note body" }] }, quick: true, api: true });
-			assert.ok(seen[0].body.system[0].text.includes("- mcp__my_calc: Adds numbers"));
+			// Servers connect in the background, so the first request may still say so.
+			assert.match(seen[0].body.system[0].text, /- mcp__my_calc( \(connecting: [^)]*\))?: Adds numbers/);
 			assert.ok(!seen[0].body.tools.some((t) => t.name.startsWith("mcp__")));
 		} finally { http.kill(); }
 	},
