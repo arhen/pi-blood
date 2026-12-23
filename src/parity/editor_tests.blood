@@ -1504,3 +1504,613 @@ test "wraps again when the width changes" {
     let _ = e.render(10)
     press(mut e, [UP], 0, 19)
 }
+
+// ---- completion ----
+
+fn item(value: str, label: str = "", trigger: str = "") -> pi.editor.Item {
+    pi.editor.Item { value: value.clone(), label: if label.is_empty() { value.clone() } else { label.clone() }, trigger: trigger.clone() }
+}
+
+/// Items with these values, for the text `prefix`.
+fn found(values: Vec<str>, prefix: str) -> Option<pi.editor.Suggestions> {
+    let items: Vec<pi.editor.Item> = []
+    for v in values { items.push(item(v)) }
+    .Some(pi.editor.Suggestions { items, prefix: prefix.clone(), plain: true })
+}
+
+fn one(value: str, label: str, prefix: str, trigger: str = "") -> Option<pi.editor.Suggestions> {
+    .Some(pi.editor.Suggestions { items: [item(value, label, trigger)], prefix: prefix.clone() })
+}
+
+/// Answers the waiting request, as the caller of the editor does; `due` also answers a debounced one.
+/// The text before the cursor of each answered request goes to `log`.
+fn serve(mut e: pi.editor.Editor, mut log: Vec<str>, give: (str, bool) -> Option<pi.editor.Suggestions>, due: bool = true) {
+    let .Some(r) = e.request() else { return }
+    if r.wait > 0 && !due { return }
+    let before = r.lines[r.line][0..r.col].clone()
+    log.push(before.clone())
+    e.answer(r.id, give(before, r.force))
+}
+
+fn gives(before: str, force: bool) -> Option<pi.editor.Suggestions> { .None }
+
+test "undoes autocomplete" {
+    let e = new()
+    let log: Vec<str> = []
+    keys(mut e, ["d", "i", "\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => if b == "di" { found(["dist/"], "di") } else { .None } })
+    assert e.text() == "dist/" && !e.showing_menu()
+    undoes(mut e, ["di"])
+}
+
+test "moves the autocomplete selection with selection page keys (#7629)" {
+    let e = new()
+    let log: Vec<str> = []
+    keys(mut e, ["/"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        let all: Vec<str> = []
+        for i in 0..12 { all.push("/command-$i") }
+        found(all, "/")
+    })
+    assert e.showing_menu()
+    keys(mut e, ["\x1b[6~", "\x1b[6~", "\x1b[5~"])
+    assert submitted(mut e, "\r") == "/command-5"
+}
+
+test "triggers and debounces symbol completion after CJK punctuation" {
+    let befores: Vec<str> = ["查看，", "\u{3000}", "(", "see (", "`", "["]
+    for c in std.text.chars("，．：；！？（）［］｛｝“”‘’…—。、「」『』《》【】") { let code: u32 = c; befores.push(std.text.from_scalar(code)) }
+    for before in befores {
+        for trigger in ["@", "#", "$$", "-"] {
+            let e = new()
+            e.triggers = "$$-"
+            let log: Vec<str> = []
+            e.set_text(before)
+            keys(mut e, [trigger.clone()])
+            serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => gives(b, f) }, false)
+            assert log.len() == 0
+            let .Some(r) = e.request() else { assert false; return }
+            assert r.wait == 20
+            serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => gives(b, f) })
+            assert log == ["$before$trigger"]
+            keys(mut e, ["r", "e"])
+            serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => gives(b, f) }, false)
+            assert log.len() == 1
+            serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => gives(b, f) })
+            assert log == ["$before$trigger", "$before${trigger}re"]
+        }
+    }
+}
+
+test "does not auto-trigger after CJK letters or for unprefixed paths" {
+    let e = new()
+    for text in ["user@example.com", "张三@example.com", "查看@src", "あ@src", "カ@src", "한@src", "ㄅ@src", "𠮷@src", "か\u{3099}@src",
+        "禰\u{e0100}@src", "々@src", "Ａ@src", "文档@备份", "prefix#123", "foo(@src", "问题#123", "查看，/path/", "查看，./文档/",
+        "src/index.ts", "./文档/说明.md", "文档/说明.md", "查看src/index.ts"] {
+        e.set_text("")
+        typed(mut e, text)
+        assert e.request() is .None
+    }
+}
+
+test "requests path completion after CJK punctuation only on Tab" {
+    let e = new()
+    let log: Vec<str> = []
+    typed(mut e, "查看，/path/")
+    assert e.request() is .None
+    keys(mut e, ["\t"])
+    let .Some(r) = e.request() else { assert false; return }
+    assert r.force && r.wait == 0 && r.lines[0][0..r.col] == "查看，/path/"
+}
+
+/// Answers from the program's own provider.
+fn real(mut e: pi.editor.Editor, p: pi.autocomplete.Provider, mut log: Vec<str>) needs { pi.World } {
+    let .Some(r) = e.request() else { return }
+    log.push(r.lines[r.line][0..r.col].clone())
+    let found = p.suggest(r.lines, r.line, r.col, r.force, { (name: str, rest: str) -> Vec<pi.editor.Item> => arguments(name, rest) })
+    e.answer(r.id, found)
+}
+
+fn arguments(name: str, rest: str) -> Vec<pi.editor.Item> {
+    if name == "open" && rest.starts_with("/") { return [item("/tmp/alpha", "alpha")] }
+    if name == "load-skills" && rest.starts_with("s") { return [item("skill-a")] }
+    if name == "model" { return [item("claude-opus")] }
+    []
+}
+
+fn commands(all: Vec<(str, bool)>, base: str = "/tmp") -> pi.autocomplete.Provider {
+    let out: Vec<pi.autocomplete.Command> = []
+    for (name, completes) in all { out.push(pi.autocomplete.Command { name: name.clone(), completes }) }
+    pi.autocomplete.Provider { base: base.clone(), commands: out }
+}
+
+/// Types each character and answers what it asks for.
+fn typed_with(mut e: pi.editor.Editor, p: pi.autocomplete.Provider, text: str) needs { pi.World } {
+    let log: Vec<str> = []
+    for c in std.text.chars(text) { let code: u32 = c; keys(mut e, [std.text.from_scalar(code)]); real(mut e, p, mut log) }
+}
+
+test "completes Chinese path prefixes after whitespace or CJK punctuation with Tab" {
+    provide { pi.World } {
+        let base = "/tmp/pi-ed-${std.sys.Clock.wall().ns}-${pi.random_hex(4)}"
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+        let _ = try std.sys.Fs.make_dir_all("$base/文档")
+        let _ = try std.sys.Fs.write("$base/文档/说明.md", std.bytes.of_str("text"))
+        let p = commands([], base)
+        let e = new()
+        let log: Vec<str> = []
+        for separator in [" ", "\t", "\u{3000}", "\u{a0}", "，", "。"] {
+            e.set_text("查看$separator")
+            let before = e.text()
+            keys(mut e, ["文", "\t"])
+            real(mut e, p, mut log)
+            assert e.text() == "${before}文档/"
+            keys(mut e, ["说", "\t"])
+            real(mut e, p, mut log)
+            assert e.text() == "${before}文档/说明.md"
+            assert at(e, 0, e.cursor().1) && e.col == e.text().len()
+        }
+    }
+}
+
+test "Enter on a Tab path menu with a / prefix completes without submitting" {
+    let e = new()
+    let log: Vec<str> = []
+    e.set_text("look at /tmp/x/fi")
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => found(["/tmp/x/file-one.md", "/tmp/x/file-two.md"], "/tmp/x/fi") })
+    assert e.showing_menu()
+    assert submitted(mut e, "\r") == "(nothing)" && e.text() == "look at /tmp/x/file-one.md"
+}
+
+test "Enter on an argument menu with a / prefix completes without submitting" {
+    provide { pi.World } {
+        let e = new()
+        typed_with(mut e, commands([("open", true)]), "/open /tm")
+        assert e.showing_menu()
+        assert submitted(mut e, "\r") == "(nothing)" && e.text() == "/open /tmp/alpha"
+    }
+}
+
+test "Enter on a Tab slash command menu submits the command" {
+    provide { pi.World } {
+        let e = new()
+        let log: Vec<str> = []
+        e.set_text("/mo")
+        keys(mut e, ["\t"])
+        real(mut e, commands([("model", false), ("session", false)]), mut log)
+        assert e.showing_menu()
+        assert submitted(mut e, "\r") == "/model"
+    }
+}
+
+test "ends unquoted trigger and debounce contexts at whitespace or CJK punctuation" {
+    for separator in [" ", "\u{3000}", "，", "。"] {
+        for trigger in ["@", "#", "$$"] {
+            let e = new()
+            e.triggers = "$$"
+            let log: Vec<str> = []
+            let want = "${trigger}src"
+            e.set_text("${trigger}sr")
+            keys(mut e, ["c"])
+            serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => if b.len() > 3 && b.ends_with("src") { one("$b/", "src/", b) } else { .None } })
+            assert e.showing_menu()
+            keys(mut e, [separator.clone()])
+            serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => if b.len() > 3 && b.ends_with("src") { one("$b/", "src/", b) } else { .None } }, false)
+            assert log == [want.clone(), "$want$separator"] && !e.showing_menu()
+            keys(mut e, ["文"])
+            serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => if b.len() > 3 && b.ends_with("src") { one("$b/", "src/", b) } else { .None } })
+            assert log.len() == 2
+        }
+    }
+}
+
+test "re-triggers CJK path completion after accepting directories and deleting" {
+    for folder in ["文档", "我的 文档", "资料，归档"] {
+        let quoted = folder != "文档"
+        let initial = if quoted { "@\"${folder[0..folder.floor_char_boundary(6)]}" } else { "@文" }
+        let dir_value = if quoted { "@\"$folder/\"" } else { "@$folder/" }
+        let file_value = if quoted { "@\"$folder/说明.md\"" } else { "@$folder/说明.md" }
+        let file_prefix = if quoted { "@\"$folder/说" } else { "@$folder/说" }
+        let e = new()
+        let log: Vec<str> = []
+        e.set_text("查看：$initial")
+        keys(mut e, ["\t"])
+        serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+            let at = b.find("@") ?? 0
+            let p = b[at..].clone()
+            if p == initial { one(dir_value, "$folder/", p) } else if p == file_prefix { one(file_value, "说明.md", p) } else { .None }
+        })
+        assert e.text() == "查看：$dir_value" && !e.showing_menu()
+        keys(mut e, ["说"])
+        serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+            let at = b.find("@") ?? 0
+            let p = b[at..].clone()
+            if p == initial { one(dir_value, "$folder/", p) } else if p == file_prefix { one(file_value, "说明.md", p) } else { .None }
+        })
+        assert e.showing_menu()
+        for deletion in ["\x7f", "\x1b[3~"] {
+            keys(mut e, ["错"])
+            serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+            let at = b.find("@") ?? 0
+            let p = b[at..].clone()
+            if p == initial { one(dir_value, "$folder/", p) } else if p == file_prefix { one(file_value, "说明.md", p) } else { .None }
+        })
+            assert !e.showing_menu()
+            if deletion == "\x1b[3~" { keys(mut e, [LEFT]) }
+            keys(mut e, [deletion.clone()])
+            serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+            let at = b.find("@") ?? 0
+            let p = b[at..].clone()
+            if p == initial { one(dir_value, "$folder/", p) } else if p == file_prefix { one(file_value, "说明.md", p) } else { .None }
+        })
+            assert e.showing_menu()
+        }
+        keys(mut e, ["\t"])
+        assert e.text() == "查看：$file_value " && e.col == e.text().len()
+    }
+}
+
+test "removes an item's trigger and continues the completion inside an accepted directory" {
+    for (initial, folder, file) in [("@sr", "src/", "main.ts"), ("@ty", "@types/", "global.d.ts")] {
+        let e = new()
+        let log: Vec<str> = []
+        e.set_text("see $initial")
+        keys(mut e, ["\t"])
+        serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+            let p = b[(b.find("@") ?? 0)..].clone()
+            if p == initial { one("@$folder", folder, p, "@") }
+            else if p == "@$folder${file[0..1]}" { one("@$folder$file", file, p, "@") }
+            else { .None }
+        })
+        assert e.text() == "see $folder"
+        keys(mut e, [file[0..1].clone()])
+        serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+            let p = b[(b.find("@") ?? 0)..].clone()
+            if p == initial { one("@$folder", folder, p, "@") }
+            else if p == "@$folder${file[0..1]}" { one("@$folder$file", file, p, "@") }
+            else { .None }
+        })
+        assert log[log.len() - 1] == "see @$folder${file[0..1]}" && e.showing_menu()
+        keys(mut e, ["\r"])
+        assert e.text() == "see $folder$file "
+        keys(mut e, ["\x7f"])
+        serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+            let p = b[(b.find("@") ?? 0)..].clone()
+            if p == initial { one("@$folder", folder, p, "@") }
+            else if p == "@$folder${file[0..1]}" { one("@$folder$file", file, p, "@") }
+            else { .None }
+        })
+        assert log[log.len() - 1] == "see @$folder$file"
+    }
+}
+
+fn src_item(before: str) -> Option<pi.editor.Suggestions> { one("@src/", "src/", "@sr", "@") }
+
+test "removes a trigger put back for the provider when the provider replaced only part of the token" {
+    let e = new()
+    let log: Vec<str> = []
+    e.set_text("see @sr")
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if b == "see @sr" { src_item(b) } else if b.ends_with("=ma") { one("main.ts", "main.ts", "ma") } else { .None }
+    })
+    assert e.text() == "see src/"
+    typed(mut e, "=ma")
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if b == "see @sr" { src_item(b) } else if b.ends_with("=ma") { one("main.ts", "main.ts", "ma") } else { .None }
+    })
+    assert e.showing_menu()
+    keys(mut e, ["\r"])
+    assert e.text() == "see src/=main.ts"
+}
+
+fn stale(b: str, f: bool) -> Option<pi.editor.Suggestions> {
+    let p = b[4..].clone()
+    if p == "@sr" { return src_item(b) }
+    if p.starts_with("@src/m") { one("@src/main.ts", "main.ts", p, "@") } else { .None }
+}
+
+/// A list for "@src/m" is open and the next key is not yet answered.
+fn open_list(mut e: pi.editor.Editor, mut log: Vec<str>) {
+    e.set_text("see @sr")
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => stale(b, f) })
+    keys(mut e, ["m"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => stale(b, f) })
+    assert e.showing_menu()
+}
+
+test "applies an item of a stale list to the token as it is now, or not at all" {
+    let e = new()
+    let log: Vec<str> = []
+    open_list(mut e, mut log)
+    keys(mut e, ["a", "\r"])
+    assert e.text() == "see src/main.ts "
+    let f = new()
+    open_list(mut f, mut log)
+    keys(mut f, [HOME])
+    assert submitted(mut f, "\r") == "(nothing)" && f.text() == "see src/m" && !f.showing_menu()
+}
+
+test "decides on triggers and Tab with a removed trigger back in place" {
+    let e = new()
+    let log: Vec<str> = []
+    e.set_text("@pack")
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if b == "@pack" { one("@packages/", "packages/", b, "@") } else if b == "@/tm" { one("@/tmp/", "tmp/", b, "@") } else { .None }
+    })
+    assert e.text() == "packages/"
+    keys(mut e, ["@"])
+    let .Some(r) = e.request() else { assert false; return }
+    assert !r.force && r.lines[0][0..r.col] == "@packages/@"
+    e.set_text("@/tm")
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if b == "@pack" { one("@packages/", "packages/", b, "@") } else if b == "@/tm" { one("@/tmp/", "tmp/", b, "@") } else { .None }
+    })
+    assert e.text() == "/tmp/"
+    keys(mut e, ["\t"])
+    let .Some(s) = e.request() else { assert false; return }
+    assert s.force && s.lines[0][0..s.col] == "@/tmp/"
+}
+
+fn sr(b: str, f: bool) -> Option<pi.editor.Suggestions> { if b == "@sr" { src_item(b) } else { .None } }
+
+/// Accepts "@src/", which leaves "src/" in the text.
+fn accept_src(mut e: pi.editor.Editor, mut log: Vec<str>) {
+    e.set_text("@sr")
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => sr(b, f) })
+    assert e.text() == "src/"
+}
+
+fn type_x(mut e: pi.editor.Editor, mut log: Vec<str>) {
+    keys(mut e, ["x"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => sr(b, f) })
+}
+
+test "forgets a removed trigger on submit, replaced text, history and undo" {
+    for leave in 0..3 {
+        let e = new()
+        let log: Vec<str> = []
+        accept_src(mut e, mut log)
+        if leave == 0 { keys(mut e, ["\r"]); typed(mut e, "src/") }
+        else if leave == 1 { e.set_text("src/") }
+        else { e.remember("src/"); keys(mut e, [UP]) }
+        type_x(mut e, mut log)
+        assert log == ["@sr"]
+    }
+    let e = new()
+    let log: Vec<str> = []
+    accept_src(mut e, mut log)
+    keys(mut e, ["a"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => sr(b, f) })
+    assert log == ["@sr", "@src/a"]
+    check(mut e, "\x1f", "src/")
+    type_x(mut e, mut log)
+    assert log == ["@sr", "@src/a"]
+}
+
+test "forgets a removed trigger once the text before its token changes" {
+    let e = new()
+    let log: Vec<str> = []
+    e.set_text("see @sr")
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => if b == "see @sr" { src_item(b) } else { .None } })
+    assert e.text() == "see src/"
+    keys(mut e, [HOME, "I", END, "m"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => if b == "see @sr" { src_item(b) } else { .None } })
+    assert log == ["see @sr"] && e.text() == "Isee src/m"
+}
+
+test "auto-applies single force-file suggestion without showing menu" {
+    let e = new()
+    let log: Vec<str> = []
+    typed(mut e, "Work")
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => if f && b == "Work" { found(["Workspace/"], "Work") } else { .None } })
+    assert e.text() == "Workspace/" && !e.showing_menu()
+    undoes(mut e, ["Work"])
+}
+
+test "shows menu when force-file has multiple suggestions" {
+    let e = new()
+    let log: Vec<str> = []
+    typed(mut e, "src")
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => if f && b == "src" { found(["src/", "src.txt"], "src") } else { .None } })
+    assert e.text() == "src" && e.showing_menu()
+    check(mut e, "\t", "src/")
+    assert !e.showing_menu()
+}
+
+test "keeps suggestions open when typing in force mode (Tab-triggered)" {
+    let e = new()
+    let log: Vec<str> = []
+    keys(mut e, ["\t"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if !(f || b.contains("/") || b.starts_with(".")) { return .None }
+        let all: Vec<str> = []
+        for name in ["readme.md", "package.json", "src/", "dist/"] { if name.starts_with(b) { all.push(name.clone()) } }
+        if all.len() == 0 { .None } else { found(all, b) }
+    })
+    assert e.showing_menu()
+    for (key, text) in [("r", "r"), ("e", "re")] {
+        keys(mut e, [key.clone()])
+        serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if !(f || b.contains("/") || b.starts_with(".")) { return .None }
+        let all: Vec<str> = []
+        for name in ["readme.md", "package.json", "src/", "dist/"] { if name.starts_with(b) { all.push(name.clone()) } }
+        if all.len() == 0 { .None } else { found(all, b) }
+    })
+        assert e.text() == text && e.showing_menu()
+    }
+    check(mut e, "\t", "readme.md")
+    assert !e.showing_menu()
+}
+
+/// Types `text` without letting a debounce pass, then lets it pass.
+fn debounced(mut e: pi.editor.Editor, text: str, value: str) {
+    let log: Vec<str> = []
+    for c in std.text.chars(text) {
+        let code: u32 = c
+        keys(mut e, [std.text.from_scalar(code)])
+        serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => found([value.clone()], b) }, false)
+    }
+    assert log.len() == 0 && !e.showing_menu()
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> => found([value.clone()], b) })
+    assert log == [text.clone()] && e.showing_menu()
+}
+
+test "debounces @ autocomplete while typing" { let e = new(); debounced(mut e, "@mai", "@main.ts") }
+test "debounces # autocomplete while typing" { let e = new(); debounced(mut e, "#298", "#2983") }
+test "debounces custom triggerCharacters autocomplete while typing" { let e = new(); e.triggers = "$$"; debounced(mut e, "$$sk", "$$skill-name") }
+
+test "resets custom triggerCharacters when provider changes" {
+    let e = new()
+    e.triggers = "$$"
+    e.triggers = ""
+    typed(mut e, "$$s")
+    assert e.request() is .None && !e.showing_menu()
+}
+
+test "re-queries the autocomplete picker when the cursor moves back into the command name" {
+    let e = new()
+    let log: Vec<str> = []
+    for key in ["/", "c", "m", "d", " "] { keys(mut e, [key.clone()]); serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if !b.starts_with("/") { return .None }
+        if b.contains(" ") { return found(["repo", "message", "help"], b[(b.find(" ") ?? 0) + 1..].clone()) }
+        found(["cmd"], b)
+    }) }
+    assert e.text() == "/cmd " && e.showing_menu()
+    assert bare(std.text.join(e.render(80).lines, "\n")).contains("repo")
+    keys(mut e, [LEFT])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if !b.starts_with("/") { return .None }
+        if b.contains(" ") { return found(["repo", "message", "help"], b[(b.find(" ") ?? 0) + 1..].clone()) }
+        found(["cmd"], b)
+    })
+    let after = bare(std.text.join(e.render(80).lines, "\n"))
+    assert !after.contains("repo") && !after.contains("message")
+}
+
+test "aborts active @ autocomplete when typing continues" {
+    let e = new()
+    typed(mut e, "@mai")
+    let .Some(old) = e.request() else { assert false; return }
+    keys(mut e, ["n"])
+    let .Some(new_one) = e.request() else { assert false; return }
+    assert new_one.id != old.id
+    e.answer(old.id, found(["@main.ts"], "@mai"))
+    assert !e.showing_menu() && e.request() is .Some(_)
+}
+
+test "hides autocomplete when backspacing slash command to empty" {
+    let e = new()
+    let log: Vec<str> = []
+    keys(mut e, ["/"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if !b.starts_with("/") { return .None }
+        let all: Vec<str> = []
+        for c in ["/model", "/help"] { if c[1..].starts_with(b[1..]) { all.push(c.clone()) } }
+        if all.len() == 0 { .None } else { found(all, b) }
+    })
+    assert e.text() == "/" && e.showing_menu()
+    keys(mut e, ["\x7f"])
+    serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        if !b.starts_with("/") { return .None }
+        let all: Vec<str> = []
+        for c in ["/model", "/help"] { if c[1..].starts_with(b[1..]) { all.push(c.clone()) } }
+        if all.len() == 0 { .None } else { found(all, b) }
+    })
+    assert e.text() == "" && !e.showing_menu()
+}
+
+/// Types `line`, which starts with a command and a space, offering `all` for its argument, then presses Enter.
+fn argument(all: Vec<str>, filtered: bool, line: str) -> str {
+    let e = new()
+    let log: Vec<str> = []
+    for c in std.text.chars(line) { let code: u32 = c; keys(mut e, [std.text.from_scalar(code)]); serve(mut e, mut log, { (b: str, f: bool) -> Option<pi.editor.Suggestions> =>
+        let at = b.find(" ") ?? return .None
+        let arg = b[at + 1..].clone()
+        if arg.is_empty() { return .None }
+        let out: Vec<str> = []
+        for v in all { if !filtered || v.starts_with(arg) { out.push(v.clone()) } }
+        if out.len() == 0 { .None } else { found(out, arg) }
+    }) }
+    assert e.text() == line && e.showing_menu()
+    keys(mut e, ["\r"])
+    e.text()
+}
+
+test "applies exact typed slash-argument value on Enter even when first item is highlighted" {
+    assert argument(["one", "two", "three"], true, "/argtest two") == "/argtest two"
+}
+test "selects first prefix match on Enter when typed arg is not exact match" { assert argument(["two", "three", "twelve"], true, "/argtest t") == "/argtest two" }
+test "highlights unique prefix match as user types (before full exact match)" { assert argument(["one", "two", "three"], false, "/argtest tw") == "/argtest two" }
+test "selects first prefix match when multiple items match" { assert argument(["one", "two", "three"], false, "/argtest t") == "/argtest two" }
+test "works for built-in-style command argument completion path (model-like)" {
+    assert argument(["gpt-4o", "gpt-4o-mini", "claude-sonnet"], true, "/model gpt-4o-mini") == "/model gpt-4o-mini"
+}
+
+test "awaits async slash command argument completions" {
+    provide { pi.World } {
+        let e = new()
+        let log: Vec<str> = []
+        e.set_text("/load-skills ")
+        keys(mut e, ["s"])
+        real(mut e, commands([("load-skills", true)]), mut log)
+        assert e.showing_menu()
+        check(mut e, "\t", "/load-skills skill-a")
+        assert !e.showing_menu()
+    }
+}
+
+test "does not show argument completions when command has no argument completer" {
+    provide { pi.World } {
+        let e = new()
+        typed_with(mut e, commands([("help", false), ("model", true)]), "/he")
+        assert e.showing_menu()
+        check(mut e, "\t", "/help ")
+        assert !e.showing_menu()
+    }
+}
+
+test "browses history directly without first moving the cursor" {
+    let e = new()
+    e.keys = pi.keybindings.Bindings.new([("tui.editor.historyPrevious", ["ctrl+p"]), ("tui.editor.historyNext", ["ctrl+n"])])
+    remember(mut e, ["older prompt", "newer\nmultiline prompt"])
+    e.set_text("draft")
+    keys(mut e, [LEFT, LEFT, "\x10"])
+    assert e.text() == "newer\nmultiline prompt" && at(e, 0, 0)
+    check(mut e, "\x10", "older prompt")
+    check(mut e, "\x0e", "newer\nmultiline prompt")
+    assert at(e, 1, 16)
+    check(mut e, "\x0e", "draft")
+    assert at(e, 0, 3)
+}
+
+// ---- undo stack ----
+
+test "returns detached snapshots, most recent first" {
+    let stack: pi.editor.Undo<Vec<str>> = pi.editor.Undo { items: [] }
+    let state: Vec<str> = ["a"]
+    stack.push(state.clone())
+    state.push("b")
+    stack.push(state.clone())
+    assert stack.pop() == Option.Some(["a", "b"])
+    assert stack.pop() == Option.Some(["a"])
+    assert stack.pop() is .None
+}
+
+test "keeps at most the limit, dropping the oldest snapshots" {
+    let stack: pi.editor.Undo<u64> = pi.editor.Undo { items: [] }
+    for step in 0..pi.editor.UNDO_LIMIT + 5 { stack.push(step) }
+    assert stack.len() == pi.editor.UNDO_LIMIT
+    assert stack.pop() == Option.Some(pi.editor.UNDO_LIMIT + 4)
+    let oldest: u64 = 0
+    while stack.pop() is .Some(x) { oldest = x }
+    assert oldest == 5
+}

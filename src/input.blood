@@ -1,0 +1,186 @@
+namespace pi.input
+
+// A one-line text field: the editing keys of the prompt editor, scrolled sideways. `input` takes one terminal
+// sequence (a key, or a whole bracketed paste).
+
+@derive(Eq, Show)
+pub enum Event { None, Submit { text: str }, Cancel }
+
+struct Snapshot { value: str, at: u64 }
+
+pub struct Input {
+    value: str = "",
+    /// The cursor, in bytes.
+    at: u64 = 0,
+    prompt: str = "> ",
+    placeholder: str = "",
+    placeholder_style: str = "",
+    keys: pi.keybindings.Bindings = pi.keybindings.Bindings {},
+    kills: pi.editor.KillRing = pi.editor.KillRing {},
+    undone: pi.editor.Undo<Snapshot> = pi.editor.Undo { items: [] },
+    /// What the last key did: 1 kill, 2 yank, 3 typed a word.
+    did: u8 = 0,
+    pasting: bool = false,
+    paste_part: str = "",
+}
+
+fn Input.save(mut f: Input) { f.undone.push(Snapshot { value: f.value.clone(), at: f.at }) }
+
+/// Replaces the value as one undo step and puts the cursor after it.
+pub fn Input.set_value(mut f: Input, value: str) {
+    f.did = 0
+    if value != f.value { f.save() }
+    f.value = value.clone()
+    f.at = value.len()
+}
+
+fn Input.splice(mut f: Input, text: str) {
+    f.value = "${f.value[0..f.at]}$text${f.value[f.at..]}"
+    f.at += text.len()
+}
+
+fn Input.remove(mut f: Input, from: u64, to: u64) {
+    f.value = "${f.value[0..from]}${f.value[to..]}"
+    f.at = from
+}
+
+fn Input.before(f: Input) -> u64 {
+    let at: u64 = 0
+    let last: u64 = 0
+    while at < f.at { last = at; at = std.text.next_grapheme(f.value, at) }
+    last
+}
+
+fn Input.after(f: Input) -> u64 { if f.at >= f.value.len() { f.value.len() } else { std.text.next_grapheme(f.value, f.at) } }
+
+fn Input.type_text(mut f: Input, text: str) {
+    if pi.editor.whitespace(text) || f.did != 3 { f.save() }
+    f.did = 3
+    f.splice(text)
+}
+
+fn Input.paste(mut f: Input, text: str) {
+    f.did = 0
+    f.save()
+    let one = std.text.replace(std.text.replace(std.text.replace(text, "\r", ""), "\n", ""), "\t", "    ")
+    f.splice(pi.ansi.clean(one))
+}
+
+/// Deletes `from..to` into the kill ring.
+fn Input.kill(mut f: Input, from: u64, to: u64, before: bool) {
+    if from == to { return }
+    f.save()
+    f.kills.push(f.value[from..to].clone(), before, f.did == 1)
+    f.did = 1
+    f.remove(from, to)
+}
+
+fn Input.yank(mut f: Input) {
+    let text = f.kills.peek() ?? return
+    f.save()
+    f.splice(text)
+    f.did = 2
+}
+
+fn Input.yank_pop(mut f: Input) {
+    if f.did != 2 || f.kills.ring.len() <= 1 { return }
+    f.save()
+    let last = f.kills.peek() ?? return
+    f.remove(f.at - last.len(), f.at)
+    f.kills.rotate()
+    let text = f.kills.peek() ?? return
+    f.splice(text)
+}
+
+fn Input.undo(mut f: Input) {
+    let .Some(s) = f.undone.pop() else { return }
+    f.value = s.value.clone()
+    f.at = s.at
+    f.did = 0
+}
+
+fn Input.move_to(mut f: Input, at: u64) { f.did = 0; f.at = at }
+
+pub fn Input.input(mut f: Input, data: str) -> Event {
+    let data = data.clone()
+    if data.contains("\x1b[200~") {
+        f.pasting = true
+        f.paste_part = ""
+        data = std.text.replace(data, "\x1b[200~", "")
+    }
+    if f.pasting {
+        f.paste_part.push(data)
+        let end = f.paste_part.find("\x1b[201~") ?? return .None
+        let content = f.paste_part[0..end].clone()
+        let rest = f.paste_part[end + 6..].clone()
+        f.pasting = false
+        f.paste_part = ""
+        f.paste(content)
+        return if rest.is_empty() { .None } else { f.input(rest) }
+    }
+    let keys = f.keys.clone()
+    if keys.matches(data, "tui.select.cancel") { return .Cancel }
+    if keys.matches(data, "tui.editor.undo") { f.undo() }
+    else if keys.matches(data, "tui.input.submit") || data == "\n" { return .Submit { text: f.value.clone() } }
+    else if keys.matches(data, "tui.editor.deleteCharBackward") || pi.keys.matches(data, "shift+backspace", keys.mode) {
+        f.did = 0
+        if f.at > 0 { f.save(); let from = f.before(); f.remove(from, f.at) }
+    }
+    else if keys.matches(data, "tui.editor.deleteCharForward") || pi.keys.matches(data, "shift+delete", keys.mode) {
+        f.did = 0
+        if f.at < f.value.len() { f.save(); let at = f.at; let to = f.after(); f.remove(at, to) }
+    }
+    else if keys.matches(data, "tui.editor.deleteWordBackward") { let to = f.at; if to > 0 { f.kill(pi.words.backward(f.value, to), to, true) } }
+    else if keys.matches(data, "tui.editor.deleteWordForward") { let from = f.at; if from < f.value.len() { f.kill(from, pi.words.forward(f.value, from), false) } }
+    else if keys.matches(data, "tui.editor.deleteToLineStart") { f.kill(0, f.at, true) }
+    else if keys.matches(data, "tui.editor.deleteToLineEnd") { f.kill(f.at, f.value.len(), false) }
+    else if keys.matches(data, "tui.editor.yank") { f.yank() }
+    else if keys.matches(data, "tui.editor.yankPop") { f.yank_pop() }
+    else if keys.matches(data, "tui.editor.cursorLeft") { let to = f.before(); f.move_to(to) }
+    else if keys.matches(data, "tui.editor.cursorRight") { let to = f.after(); f.move_to(to) }
+    else if keys.matches(data, "tui.editor.cursorLineStart") { f.move_to(0) }
+    else if keys.matches(data, "tui.editor.cursorLineEnd") { f.move_to(f.value.len()) }
+    else if keys.matches(data, "tui.editor.cursorWordLeft") { if f.at > 0 { let to = pi.words.backward(f.value, f.at); f.move_to(to) } }
+    else if keys.matches(data, "tui.editor.cursorWordRight") { if f.at < f.value.len() { let to = pi.words.forward(f.value, f.at); f.move_to(to) } }
+    else if pi.keys.printable(data) is .Some(c) { f.type_text(c) }
+    else if !data.is_empty() && !control(data) { f.type_text(data) }
+    .None
+}
+
+fn control(s: str) -> bool {
+    for c in std.text.chars(s) { let code: u32 = c; if code < 32 || (code >= 127 && code <= 159) { return true } }
+    false
+}
+
+/// The row to draw, with a reverse-video cursor.
+pub fn Input.render(f: Input, width: u64) -> str {
+    let taken = pi.ansi.width(f.prompt)
+    if width <= taken { return pi.ansi.truncate(f.prompt, width, "", false) }
+    let room = width - taken
+    let empty = f.value.is_empty() && !f.placeholder.is_empty()
+    let shown = if empty { pi.ansi.truncate(f.placeholder, room, "", false) } else { f.value.clone() }
+    let cursor = if empty { 0 } else { f.at }
+    let total = pi.ansi.width(f.value)
+    if !empty && total >= room {
+        // One column is kept for the cursor when it is at the end.
+        let span = if f.at == f.value.len() { room - 1 } else { room }
+        let column = pi.ansi.width(f.value[0..f.at].clone())
+        let half = span / 2
+        let start = if span == 0 || column < half { 0 }
+            else if column + half > total { if total > span { total - span } else { 0 } }
+            else { column - half }
+        shown = pi.ansi.slice(f.value, start, span, true)
+        cursor = pi.ansi.slice(f.value, start, if column > start { column - start } else { 0 }, true).len()
+    }
+    let end = if cursor < shown.len() { std.text.next_grapheme(shown, cursor) } else { cursor }
+    let at = if cursor < shown.len() { shown[cursor..end].clone() } else { " " }
+    let head = shown[0..cursor].clone()
+    let tail = shown[end..].clone()
+    let used = pi.ansi.width(head) + pi.ansi.width(at) + pi.ansi.width(tail)
+    let pad = " ".repeat(if room > used { room - used } else { 0 })
+    if empty && !f.placeholder_style.is_empty() {
+        let s = f.placeholder_style.clone()
+        return "${f.prompt}\x1b[7m$s$at${pi.ansi.RESET}\x1b[27m$s$tail${pi.ansi.RESET}$pad"
+    }
+    "${f.prompt}$head\x1b[7m$at\x1b[27m$tail$pad"
+}
