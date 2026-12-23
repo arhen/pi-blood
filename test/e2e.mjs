@@ -446,7 +446,7 @@ export default function (pi) {
 		let s = await tui(at, "hi @no", "\\t", "\\r", "@0.4", "also this", "\\r", "@2.8");
 		assert.match(s, / hi @notes\.txt/);
 		assert.match(s, /Hello there\n/);
-		assert.match(s, /✓ bash \$ sleep 2\.5; echo ran.*\n {2}ran/);
+		assert.match(s, /✓ bash \$ sleep 2\.5; echo ran.*\n ran/);
 		assert.match(s, / also this\n[\s\S]*steered/);
 		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium/);
 		assert.equal(said(seen[0].body.messages[0]), "hi @notes.txt");
@@ -457,8 +457,9 @@ export default function (pi) {
 		assert.match(s, /waved/);
 		assert.match(s, /out2/);
 		assert.match(s, /Thinking: high/);
-		s = await tui(at, "/resume\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.4");
+		s = await tui(at, "/resume\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.4", "/tree\\r", "@0.4", "\\r", "@0.3");
 		assert.match(s, /steered\n[\s\S]*Resumed session/);
+		assert.match(s, /Already at this point/);
 		plays({ hang: true });
 		s = await tui(at, "go\\r", "@0.5", "\\x1b", "@0.4");
 		assert.match(s, /partial[\s\S]*Operation aborted/);
@@ -470,6 +471,40 @@ export default function (pi) {
 		assert.doesNotMatch(s, /Went back/);
 		s = await tui(at, "\\x03", "\\x03", "@0.3");
 		assert.match(s, /--- exited 0/);
+	},
+	async "terminal: steering and follow-up queues, and taking them back"() {
+		const at = setup({});
+		const run = async (...steps) => {
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
+			let out = "";
+			child.stdout.on("data", (d) => (out += d));
+			child.stderr.on("data", (d) => (out += d));
+			await new Promise((ok) => child.on("close", ok));
+			return out;
+		};
+		plays({ calls: [["bash", { command: "sleep 8" }]] }, { text: "steered" }, { text: "followed" });
+		let s = await run("start\r", "@0.6", "afterwards\x1b\r", "now\r", "@0.4", "?", "@9");
+		assert.match(s, /next: now\n {2}later: afterwards/);
+		assert.equal(said(seen[1].body.messages.at(-1)), "now");
+		assert.equal(said(seen[2].body.messages.at(-1)), "afterwards");
+		assert.match(s, / now\n[\s\S]*steered[\s\S]* afterwards\n[\s\S]*followed/);
+		plays({ hang: true });
+		s = await run("start\r", "@0.6", "afterwards\x1b\r", "now\r", "@0.4", "\x1b[1;3A", "@0.4", "?");
+		assert.match(s, /\nnow\n\nafterwards\n/);
+		assert.doesNotMatch(s.split("---")[0], /later: |next: /);
+	},
+	async "terminal: ctrl+z stops pi, and continuing it brings the screen back"() {
+		const at = setup({});
+		plays({ text: "still here" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "half typed", "\\x1a", "@1", "?", " draft\\r", "@1"], { env: { ...process.env, PI: pi, JOB: "1" } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /--- stopped in a cooked terminal/);
+		assert.match(s, /half typed/);
+		assert.equal(said(seen[0].body.messages[0]), "half typed draft");
+		assert.match(s, /still here/);
 	},
 	async "terminal: a start without any key waits for /login"() {
 		const at = setup({});

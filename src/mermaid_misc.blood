@@ -1,0 +1,362 @@
+namespace pi.mermaid
+
+// `pie` as bars, `mindmap` as a tree, `timeline` as a list and `gitGraph` as commit lanes.
+
+struct Drawn { canvas: Canvas, warnings: Vec<str>, class_defs: Vec<(str, str)> = [] }
+
+fn unreadable(st: str) -> str { "dropped, unreadable statement: \"$st\"" }
+
+/// What follows `key` in a statement such as `title Pets`.
+fn after_word(st: str, key: str) -> str {
+    let at = std.text.ascii_lower_str(st).find(key) ?? return ""
+    st[at + key.len()..].trim().clone()
+}
+
+struct Slice { label: str, value: f64, shown: str }
+
+fn draw_pie(src: str) -> Option<Drawn> {
+    let sts = statements(src)
+    let head = words(sts[0])
+    let show = head.any({ w => std.text.ascii_lower_str(w) == "showdata" })
+    let title = ""
+    for i in 0..head.len() {
+        if std.text.ascii_lower_str(head[i]) != "title" { continue }
+        for k in i + 1..head.len() { if !title.is_empty() { title.push(" ") }; title.push(head[k]) }
+        break
+    }
+    let slices: Vec<Slice> = []
+    let warnings: Vec<str> = []
+    let truncated = false
+    for n in 1..sts.len() {
+        let st = sts[n].clone()
+        if std.text.ascii_lower_str(first_word(st)) == "title" { title = after_word(st, "title"); continue }
+        let c = chars(st)
+        let quoted = false
+        let colon = c.len()
+        for i in 0..c.len() {
+            if c[i] == "\"" { quoted = !quoted }
+            else if !quoted && c[i] == ":" { colon = i; break }
+        }
+        let label = fit_label(clean_label(join(c, 0, colon)), 24)
+        let number = join(c, colon + 1, c.len()).trim().clone()
+        let value = std.num.parse_f64(number) ?? -1.0
+        if colon == c.len() || label.is_empty() || value < 0.0 || value > 1.0e300 { warnings.push(unreadable(st)); continue }
+        if slices.len() >= MAX_NODES { truncated = true; break }
+        slices.push(Slice { label, value, shown: number })
+    }
+    if truncated { warnings.push("diagram truncated: slice cap ($MAX_NODES) reached") }
+    if slices.len() == 0 { return .None }
+    let label_w: i64 = 0
+    let total = 0.0
+    for s in slices { label_w = hi(label_w, wide(s.label)); total += s.value }
+    let suffixes: Vec<str> = []
+    let suffix_w: i64 = 0
+    for s in slices {
+        let share = if total == 0.0 { 0.0 } else { s.value / total }
+        let pct = "${std.f64.floor(share * 100.0 + 0.5).to_u64()}%"
+        while pct.len() < 4 { pct = " $pct" }
+        if show { let v = "${s.value}"; pct.push("  (${if v.ends_with(".0") { v[0..v.len() - 2].clone() } else { v }})") }
+        suffix_w = hi(suffix_w, wide(pct))
+        suffixes.push(pct)
+    }
+    let bar_x = label_w + 2
+    let suffix_x = bar_x + 21
+    let width = suffix_x + suffix_w
+    let top: i64 = if title.is_empty() { 0 } else { 1 }
+    let c = Canvas.new(width, top + slices.len().to_i64())
+    if !title.is_empty() { draw_text(mut c, title, hi(0, (width - wide(title)) / 2), 0, "title") }
+    let eighths_of = ["", "▏", "▎", "▍", "▌", "▋", "▊", "▉"]
+    for i in 0..slices.len() {
+        let y = top + i.to_i64()
+        draw_text(mut c, slices[i].label, 0, y, "text")
+        let share = if total == 0.0 { 0.0 } else { slices[i].value / total }
+        let eighths = std.f64.floor(share * 160.0 + 0.5).to_u64()
+        let bar = "█".repeat(eighths / 8)
+        bar.push(eighths_of[eighths % 8])
+        if bar.is_empty() && slices[i].value > 0.0 { bar = "▏" }
+        draw_text(mut c, bar, bar_x, y, "edge")
+        draw_text(mut c, "░".repeat((20 - wide(bar)).to_u64()), bar_x + wide(bar), y, "border")
+        draw_text(mut c, suffixes[i], suffix_x, y, "edgeLabel")
+    }
+    .Some(Drawn { canvas: c, warnings })
+}
+
+const MIND_SHAPES: str = "((,)) )),(( (-,-) {{,}} [,] (,)";
+
+fn mind_text(body: str) -> str {
+    for shape in MIND_SHAPES.split(" ") {
+        let p = shape.split(",")
+        let at = body.find(p[0]) ?? continue
+        if body.ends_with(p[1]) && body.len() + 1 > at + p[0].len() + p[1].len() { return clean_label(body[at + p[0].len()..body.len() - p[1].len()]) }
+    }
+    clean_label(body)
+}
+
+struct Branch { text: str, kids: Vec<u64> = [] }
+
+fn draw_mindmap(src: str) -> Option<Drawn> {
+    let all = src_lines(src)
+    let from = std.num.min<u64>(frontmatter_end(all), all.len())
+    let head = from
+    while head < all.len() && all[head].trim().is_empty() { head += 1 }
+    if head >= all.len() || std.text.ascii_lower_str(all[head].trim()) != "mindmap" { return .None }
+    let nodes: Vec<Branch> = []
+    let roots: Vec<u64> = []
+    let stack: Vec<(u64, u64)> = []
+    let warnings: Vec<str> = []
+    let truncated = false
+    for n in head + 1..all.len() {
+        let line = all[n].split("%%")[0].clone()
+        if line.trim().is_empty() { continue }
+        let indent: u64 = 0
+        while indent < line.len() && (line.byte(indent) == ' ' || line.byte(indent) == '\t') { indent += 1 }
+        let body = line.trim().clone()
+        if body.starts_with("::icon") || body.starts_with(":::") { continue }
+        let text = mind_text(body)
+        if text.is_empty() { warnings.push(unreadable(body)); continue }
+        if nodes.len() >= MAX_NODES { truncated = true; break }
+        let at = nodes.len()
+        nodes.push(Branch { text: fit_label(text, WRAP_WIDTH) })
+        while stack.len() > 0 && stack[stack.len() - 1].0 >= indent { stack.truncate(stack.len() - 1) }
+        if stack.len() == 0 { roots.push(at) } else { nodes[stack[stack.len() - 1].1].kids.push(at) }
+        stack.push((indent, at))
+    }
+    if truncated { warnings.push("diagram truncated: node cap ($MAX_NODES) reached") }
+    if roots.len() == 0 { return .None }
+    let rows: Vec<(str, str)> = []
+    for r in roots { walk(nodes, r, "", "", mut rows) }
+    let width: i64 = 0
+    for (p, t) in rows { width = hi(width, wide(p) + wide(t)) }
+    let c = Canvas.new(width, rows.len().to_i64())
+    for y in 0..rows.len() {
+        draw_text(mut c, rows[y].0, 0, y.to_i64(), "edge")
+        draw_text(mut c, rows[y].1, wide(rows[y].0), y.to_i64(), "text")
+    }
+    .Some(Drawn { canvas: c, warnings })
+}
+
+fn walk(nodes: Vec<Branch>, at: u64, prefix: str, under: str, mut rows: Vec<(str, str)>) {
+    rows.push((prefix.clone(), nodes[at].text.clone()))
+    let kids = nodes[at].kids.clone()
+    for i in 0..kids.len() {
+        let last = i == kids.len() - 1
+        walk(nodes, kids[i], "$under${if last { "└── " } else { "├── " }}", "$under${if last { "    " } else { "│   " }}", mut rows)
+    }
+}
+
+struct Row { period: str, event: str, section: bool = false }
+
+fn short(s: str) -> str { fit_label(decode_entities(s.trim()), MAX_LABEL) }
+
+fn draw_timeline(src: str) -> Option<Drawn> {
+    let sts = statements(src)
+    let title = ""
+    let rows: Vec<Row> = []
+    let warnings: Vec<str> = []
+    let truncated = false
+    let period_open = false
+    for n in 1..sts.len() {
+        let st = sts[n].clone()
+        if rows.len() >= MAX_EDGES { truncated = true; break }
+        let first = std.text.ascii_lower_str(first_word(st))
+        if first == "title" { title = after_word(st, "title"); continue }
+        if first == "section" {
+            rows.push(Row { period: "", event: short(after_word(st, "section")), section: true })
+            period_open = false
+            continue
+        }
+        let parts: Vec<str> = []
+        for p in st.split(":") { parts.push(short(p)) }
+        let period = parts.remove(0) ?? ""
+        // A statement of events alone goes on with the period before it.
+        if period.is_empty() && parts.len() > 0 && period_open {
+            for e in parts { rows.push(Row { period: "", event: e.clone() }) }
+            continue
+        }
+        if !period.is_empty() && parts.len() == 0 {
+            rows.push(Row { period, event: "" })
+            period_open = true
+            continue
+        }
+        if period.is_empty() || parts.any({ p => p.is_empty() }) { warnings.push(unreadable(st)); continue }
+        for i in 0..parts.len() { rows.push(Row { period: if i == 0 { period.clone() } else { "" }, event: parts[i].clone() }) }
+        period_open = true
+    }
+    if truncated { warnings.push("diagram truncated: event cap ($MAX_EDGES) reached") }
+    if rows.len() == 0 { return .None }
+    let period_w: i64 = 0
+    for r in rows { if !r.section { period_w = hi(period_w, wide(r.period)) } }
+    let top: i64 = if title.is_empty() { 0 } else { 1 }
+    let width = if title.is_empty() { 0 } else { wide(title) + 6 }
+    for r in rows { width = hi(width, if r.section { wide(r.event) } else { period_w + 3 + wide(r.event) }) }
+    let c = Canvas.new(width, top + rows.len().to_i64())
+    if !title.is_empty() {
+        let t = " $title "
+        let x = hi(0, (width - wide(t) - 4) / 2)
+        draw_text(mut c, "──", x, 0, "edge")
+        draw_text(mut c, t, x + 2, 0, "title")
+        draw_text(mut c, "──", x + 2 + wide(t), 0, "edge")
+    }
+    for i in 0..rows.len() {
+        let y = top + i.to_i64()
+        if rows[i].section { draw_text(mut c, rows[i].event, 0, y, "title"); continue }
+        draw_text(mut c, rows[i].period, 0, y, "text")
+        if rows[i].event.is_empty() { continue }
+        draw_text(mut c, "─", period_w + 1, y, "edge")
+        draw_text(mut c, rows[i].event, period_w + 3, y, "edgeLabel")
+    }
+    .Some(Drawn { canvas: c, warnings })
+}
+
+struct Commit { lane: u64, id: str, tag: str = "", merge: i64 = -1 }
+
+/// The value of `key: "value"` among a commit's attributes.
+fn attribute(rest: str, key: str) -> Option<str> {
+    let parts = rest.split("\"")
+    let found: Option<str> = .None
+    for i in 0..parts.len() {
+        if i + 1 >= parts.len() || i % 2 == 1 { continue }
+        let before = std.text.ascii_lower_str(parts[i].trim())
+        if before.ends_with(":") && before[0..before.len() - 1].trim().ends_with(key) && i + 2 < parts.len() + 1 { found = .Some(fit_label(clean_label(parts[i + 1]), MAX_LABEL)) }
+    }
+    found
+}
+
+/// The branch name that `rest` starts with, quoted or not, and what follows.
+fn name_token(rest: str) -> (str, str) {
+    if rest.starts_with("\"") {
+        let after = rest[1..].clone()
+        let q = after.find("\"") ?? after.len()
+        if q < after.len() { let name: str = after[0..q].clone()
+            let tail: str = after[q + 1..].clone()
+            return (name, tail) }
+    }
+    let w = first_word(rest)
+    (w.clone(), rest[w.len()..].clone())
+}
+
+struct GitRow { kind: str, at: u64 = 0, parent: u64 = 0, lane: u64 = 0 }
+
+fn draw_gitgraph(src: str) -> Option<Drawn> {
+    let sts = statements(src)
+    let branches: Vec<str> = ["main"]
+    let fork: Vec<i64> = [-1]
+    let heads: Vec<i64> = [-1]
+    let commits: Vec<Commit> = []
+    let warnings: Vec<str> = []
+    let cur: u64 = 0
+    let auto: u64 = 0
+    let truncated = false
+    for n in 1..sts.len() {
+        let st = sts[n].clone()
+        if commits.len() >= MAX_EDGES { truncated = true; break }
+        let word = first_word(st)
+        let first = std.text.ascii_lower_str(word)
+        let rest = st[word.len()..].trim().clone()
+        if first == "commit" {
+            let id = attribute(rest, "id")
+            if id is .None { commits.push(Commit { lane: cur, id: "c$auto", tag: attribute(rest, "tag") ?? "" }); auto += 1 }
+            else { commits.push(Commit { lane: cur, id: id ?? "", tag: attribute(rest, "tag") ?? "" }) }
+            heads[cur] = (commits.len() - 1).to_i64()
+        } else if first == "branch" {
+            let (name, _) = name_token(rest)
+            let from = if heads[cur] >= 0 { heads[cur] } else { fork[cur] }
+            if name.is_empty() || branches.contains(name) || from < 0 { warnings.push(unreadable(st)); continue }
+            branches.push(name.clone())
+            fork.push(from)
+            heads.push(-1)
+            cur = branches.len() - 1
+        } else if first == "checkout" || first == "switch" {
+            let (name, _) = name_token(rest)
+            cur = branches.find_index({ b => b == name }) ?? { warnings.push(unreadable(st)); cur }
+        } else if first == "merge" {
+            let (name, after) = name_token(rest)
+            let lane = branches.find_index({ b => b == name }) ?? cur
+            if lane == cur { warnings.push(unreadable(st)); continue }
+            commits.push(Commit { lane: cur, id: attribute(after, "id") ?? "", tag: attribute(after, "tag") ?? "", merge: lane.to_i64() })
+            heads[cur] = (commits.len() - 1).to_i64()
+        } else if first == "cherry-pick" {
+            let id = if attribute(rest, "id") is .Some(x) { "⟲ $x" } else { auto += 1; "c${auto - 1}" }
+            commits.push(Commit { lane: cur, id, tag: attribute(rest, "tag") ?? "" })
+            heads[cur] = (commits.len() - 1).to_i64()
+        } else {
+            warnings.push(unreadable(st))
+        }
+    }
+    if truncated { warnings.push("diagram truncated: commit cap ($MAX_EDGES) reached") }
+    if commits.len() == 0 { return .None }
+    let lanes = branches.len()
+    // The newest commit of each lane wears the branch name.
+    let head_of: Vec<i64> = []
+    let used: Vec<bool> = []
+    for lane in 0..lanes {
+        let last: i64 = -1
+        let merged = false
+        for i in 0..commits.len() {
+            if commits[i].lane == lane { last = i.to_i64() }
+            if commits[i].merge == lane.to_i64() { merged = true }
+        }
+        head_of.push(last)
+        used.push(lane == 0 || merged || last >= 0)
+    }
+    let rows: Vec<GitRow> = []
+    let i = commits.len()
+    while i > 0 {
+        i -= 1
+        rows.push(GitRow { kind: "commit", at: i })
+        if commits[i].merge >= 0 { rows.push(GitRow { kind: "open", parent: commits[i].lane, lane: commits[i].merge.to_u64() }) }
+        let lane = lanes - 1
+        while lane > 0 {
+            if fork[lane] == i.to_i64() - 1 && used[lane] { rows.push(GitRow { kind: "close", parent: commits[i - 1].lane, lane }) }
+            lane -= 1
+        }
+    }
+    let graph_w = (lanes * 2).to_i64()
+    let labels: Vec<Vec<(str, str)>> = []
+    let widest: i64 = 1
+    for row in rows {
+        let parts: Vec<(str, str)> = []
+        if row.kind == "commit" {
+            let k = row.at
+            if !commits[k].id.is_empty() { parts.push((commits[k].id.clone(), "text")) }
+            if head_of[commits[k].lane] == k.to_i64() { parts.push(("(${branches[commits[k].lane]})", "edgeLabel")) }
+            if !commits[k].tag.is_empty() { parts.push(("[${commits[k].tag}]", "edgeLabel")) }
+            if commits[k].merge >= 0 { parts.push(("⇐ ${branches[commits[k].merge.to_u64()]}", "edgeLabel")) }
+            let w: i64 = -1
+            for (t, _) in parts { w += wide(t) + 1 }
+            widest = hi(widest, w)
+        }
+        labels.push(parts)
+    }
+    let c = Canvas.new(graph_w + widest, rows.len().to_i64())
+    let live: Vec<u64> = []
+    for y in 0..rows.len() {
+        let row = rows[y].clone()
+        let at = y.to_i64()
+        if row.kind == "commit" {
+            let lane = commits[row.at].lane
+            if !live.contains(lane) { live.push(lane) }
+            for l in live { if l != lane { c.bits((l * 2).to_i64(), at, UP | DOWN) } }
+            c.set((lane * 2).to_i64(), at, "●", "edge")
+            let x = graph_w
+            for (t, role) in labels[y] {
+                draw_text(mut c, t, x, at, role)
+                x += wide(t) + 1
+            }
+            continue
+        }
+        let open = row.kind == "open"
+        let rejoins = open && live.contains(row.lane)
+        if open && !live.contains(row.lane) { live.push(row.lane) }
+        for l in live { if l != row.parent && l != row.lane { c.bits((l * 2).to_i64(), at, UP | DOWN) } }
+        let px = (row.parent * 2).to_i64()
+        let lx = (row.lane * 2).to_i64()
+        if open { c.bits(px, at, UP | DOWN) } else { c.bits(px, at, DOWN | (if live.contains(row.parent) { UP } else { 0 })) }
+        if !live.contains(row.parent) { live.push(row.parent) }
+        c.seg_h(at, px, lx)
+        c.bits(lx, at, (if open { DOWN } else { UP }) | (if rejoins { UP } else { 0 }))
+        if !open { live.retain({ l => l != row.lane }) }
+    }
+    c.finalize()
+    .Some(Drawn { canvas: c, warnings })
+}
