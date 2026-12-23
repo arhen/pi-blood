@@ -14,6 +14,8 @@ pub linear struct Host {
     store: Map<str, str>,
     /// Store writes not yet in the session file, as custom entry data.
     writes: Vec<str>,
+    /// The tools `tool_search` loaded.
+    loaded: Vec<str>,
     /// Problems worth telling the user once.
     notes: Vec<str>,
     codemode: bool,
@@ -24,15 +26,23 @@ pub linear struct Host {
     /// Extra patterns from `--tools` and `--exclude-tools`; empty means no filter.
     only: Vec<str>,
     without: Vec<str>,
+    /// The `defaultTools` setting and the `+name`/`-name` entries of `--tools`.
+    default_tools: Option<Vec<str>>,
+    tool_changes: Vec<str>,
+    no_builtin: bool,
     /// Cancelled when the user stops the current run.
     stop: std.tasks.CancelSource,
+    /// Whether images are resized, and to what: the `images.autoResize` setting and the model's limits.
+    shrink: bool = true,
+    limits: pi.images.Limits = pi.images.Limits {},
 }
 
 pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
     Host {
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [],
         servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), store: Map.new<str, str>(),
-        writes: [], notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [], stop: std.tasks.CancelSource.new(),
+        writes: [], loaded: [], notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
+        default_tools: .None, tool_changes: [], no_builtin: false, stop: std.tasks.CancelSource.new(),
     }
 }
 
@@ -58,6 +68,8 @@ fn wanted(only: Vec<str>, without: Vec<str>, name: str) -> bool {
 
 /// Adds or replaces a tool, unless the user filtered it out.
 pub fn Host.offer(mut h: Host, move d: pi.tool.Def) {
+    // A tool `tool_search` loaded stays declared, however often its server lists it again.
+    if h.loaded.contains(d.name) { d.reach = pi.tool.Reach.Direct }
     if !wanted(h.only, h.without, d.name) { return }
     // An MCP tool that `--tools` does not name stays callable from scripts, but is not declared.
     if h.only.len() > 0 && d.reach == pi.tool.Reach.Direct && (d.name.starts_with("mcp__") || is_resource_tool(d.name)) {
@@ -73,11 +85,32 @@ pub fn Host.offer(mut h: Host, move d: pi.tool.Def) {
 
 fn read_or(path: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.read_text(path) ?? "" }
 
+/// The tools the settings and flags turn on, `.None` when nothing changes the built-in defaults.
+fn Host.selected(h: Host) -> Option<Vec<str>> {
+    if !h.no_builtin && h.default_tools.is_none() && h.tool_changes.len() == 0 { return .None }
+    let base = if h.no_builtin { [] } else if h.default_tools is .Some(d) { d.clone() } else { pi.settings.default_tool_names() }
+    .Some(pi.settings.modify_tools(base, h.tool_changes))
+}
+
+/// A named or selected built-in is declared. Without a selection, the search tools stay reachable from scripts.
+fn Host.offer_builtin(mut h: Host, move d: pi.tool.Def) {
+    let named = false
+    for p in h.only { if pi.mcp.glob(p, d.name) { named = true } }
+    if named { d.reach = pi.tool.Reach.Direct }
+    else if h.only.len() == 0 {
+        if h.selected() is .Some(picked) {
+            if picked.contains(d.name) { d.reach = pi.tool.Reach.Direct }
+            else if h.no_builtin || h.default_tools.is_some() || d.reach == pi.tool.Reach.Direct || h.tool_changes.contains("-${d.name}") { return }
+        }
+    }
+    h.offer(move d)
+}
+
 /// (Re)builds the tool list, extensions and server list from disk. Conversation state is untouched.
 pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, std.tasks.Tasks } {
     h.defs.clear()
     h.notes.clear()
-    for d in move pi.builtin.defs() { h.offer(move d) }
+    for d in move pi.builtin.defs() { h.offer_builtin(move d) }
     let cfg = pi.mcp.Loaded { servers: [], problems: [] }
     if mcp {
         pi.mcp.load(some(read_or("${h.dir}/mcp.json")), "${h.dir}/mcp.json", false, mut cfg)
@@ -91,12 +124,14 @@ pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, s
         if c.enabled {
             any = true
             if c.reach == pi.tool.Reach.Deferred { search = true }
+            for (_, r) in c.tool_reach { if r == pi.tool.Reach.Deferred { search = true } }
         }
         h.servers.push_linear(move pi.mcp.Server.new(move c, h.cwd, h.dir))
     }
     let cfg_auto = cfg.auto_codemode
-    if cfg_auto { h.offer(pi.builtin.codemode()) }
-    if search { h.offer(pi.builtin.tool_search()) }
+    let picked = h.selected() ?? []
+    if cfg_auto || picked.contains("codemode") || h.only.contains("codemode") { h.offer(pi.builtin.codemode()) }
+    if search || picked.contains("tool_search") || h.only.contains("tool_search") { h.offer(pi.builtin.tool_search()) }
     if any {
         let configs: Vec<pi.mcp.Config> = []
         for i in 0..h.servers.len_linear() { configs.push(h.servers[i].config.clone()) }
@@ -329,7 +364,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
             if !changed.is_empty() { args = changed }
         }
         match d.runner {
-            .Builtin => jobs.push(pi.builtin.Job { at: i, name: d.name.clone(), args, cwd: h.cwd.clone(), home: h.home.clone(), limit_ns }),
+            .Builtin => jobs.push(pi.builtin.Job { at: i, name: d.name.clone(), args, cwd: h.cwd.clone(), home: h.home.clone(), limit_ns, shrink: h.shrink, limits: h.limits }),
             .Mcp => {
                 let .Some(k) = h.server(d.server) else { continue }
                 // A connection that dropped is opened again on the next call.
@@ -412,9 +447,12 @@ fn Host.search(mut h: Host, query: str, limit: u64) -> pi.tool.Outcome {
         if n == limit { break }
         n += 1
         h.defs[i].reach = pi.tool.Reach.Direct
-        text.push("- ${h.defs[i].name}: ${h.defs[i].about}\n")
+        h.loaded.push(h.defs[i].name.clone())
+        let about = h.defs[i].about.trim()
+        let cut = about.find("\n") ?? about.len()
+        text.push("\n- ${h.defs[i].name}: ${about[0..cut].trim_end()}")
     }
-    pi.tool.ok(if n == 0 { "No tool matches \"$query\"." } else { "These tools can now be called directly:\n$text" })
+    pi.tool.ok(if n == 0 { "No matching tools found." } else { "Loaded $n tool${if n == 1 { "" } else { "s" }}. They are available from your next call:$text" })
 }
 
 // ---- codemode store ----
