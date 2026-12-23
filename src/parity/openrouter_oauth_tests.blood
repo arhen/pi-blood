@@ -1,0 +1,232 @@
+namespace pi.parity.openrouter_oauth
+
+/// What the test does once the sign-in address is shown: "" nothing, "visit" the callback with a code,
+/// "twice" as well, "cancel", or else the text to paste, where {callback} is the callback address.
+struct Plan { act: str, code: str = "authorization-code", replies: Vec<(u16, str)> = [] }
+
+struct Ran { out: Result<str, str>, shown: str, pages: Vec<str>, seen: Vec<pi.parity.ai_mock.Seen> }
+
+fn callback_of(shown: str) -> str { pi.oauth.query(shown[shown.find("http") ?? 0..].clone(), "callback_url") }
+
+/// A GET of `url`; "" when nothing answers.
+fn visit(url: str) -> str needs { pi.Crew, std.sys.Net } {
+    let from = (url.find("://") ?? 0) + 3
+    let slash = url.find_from("/", from) ?? url.len()
+    let colon = url.find_from(":", from) ?? return ""
+    let port = std.num.parse_u64(url[colon + 1..slash]) ?? return ""
+    let got: Option<str> = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port.to_u16()), std.sys.ConnectOptions {})?
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = std.sys.Net.send(fd, "GET ${url[slash..]} HTTP/1.1\r\nhost: localhost\r\nconnection: close\r\n\r\n")?
+        let b = std.bytes.Bytes.new()
+        while (std.sys.Net.recv_upto(fd, mut b, 4096) ?? 0) > 0 {}
+        std.text.from_utf8_lossy(b)
+    }
+    got ?? ""
+}
+
+fn typed(act: str, shown: std.sync.Channel<str>, mut said: str, sent: std.sync.Atomic<bool>, visits: std.sync.Channel<str>, stop: std.tasks.CancelSource) -> Option<str> {
+    if shown.try_recv() is .Ok(text) { said = text.clone() }
+    if said.is_empty() || sent.load(std.sync.Ordering.Acquire) { return .Some("") }
+    sent.store(true, std.sync.Ordering.Release)
+    if act == "cancel" { stop.cancel(); return .Some("") }
+    if act == "closed" { return .None }
+    if act == "visit" || act == "twice" { let _ = visits.try_send(callback_of(said)); return .Some("") }
+    .Some(std.text.replace(act, "{callback}", callback_of(said)))
+}
+
+fn browser(visits: std.sync.Channel<str>, code: str, twice: bool) -> Vec<str> needs { pi.Crew, std.sys.Net } {
+    let url = ""
+    let deadline = std.sys.Clock.now() + 5000000000
+    while url.is_empty() && std.sys.Clock.now() < deadline {
+        if visits.try_recv() is .Ok(u) { url = u.clone() } else { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    if url.is_empty() { return [] }
+    if !twice { return [visit("$url?code=$code")] }
+    let first = "$url?code=$code"
+    scope {
+        let one = fork { visit(first) }
+        std.sys.Clock.sleep(std.time.millis(100))
+        let second = visit(first)
+        [std.tasks.Task.join_ok(move one), second]
+    }
+}
+
+/// Answers the token request late, so that a second callback arrives while it is open.
+fn slow(listener: std.os.Fd, replies: Vec<(u16, str)>, wait_ms: i64) -> Vec<pi.parity.ai_mock.Seen> needs { pi.Crew, std.sys.Net } {
+    if wait_ms > 0 { std.sys.Clock.sleep(std.time.millis(wait_ms)) }
+    pi.parity.login.serve(listener, replies)
+}
+
+fn attempt(plan: Plan) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let shown = std.sync.Channel.new<str>(8)
+    let visits = std.sync.Channel.new<str>(1)
+    let sent = std.sync.Atomic<bool>.new(false)
+    let said = ""
+    let wait: i64 = if plan.act == "twice" { 400 } else { 0 }
+    let ran = provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("BROWSER", "/usr/bin/true")
+        std.sys.Env.Test.set("PI_OPENROUTER_AUTH_URL", base)
+        let p = pi.openrouter.provider()
+        scope {
+            let server = fork { slow(listener, plan.replies, wait) }
+            let web = fork { browser(visits, plan.code, plan.act == "twice") }
+            let tell = { (text: str) -> () => let _ = shown.try_send(text.clone()) }
+            let out = pi.openrouter.sign_in(p, stop, tell, { => typed(plan.act, shown, mut said, sent, visits, stop) })
+            if shown.try_recv() is .Ok(text) { said = text.clone() }
+            let _ = visits.try_send("")
+            let pages = std.tasks.Task.join_ok(move web)
+            Ran { out, shown: said.clone(), pages, seen: std.tasks.Task.join_ok(move server) }
+        }
+    }
+    shown.release()
+    visits.release()
+    ran
+}
+
+fn key(key: str) -> Vec<(u16, str)> { [(200u16, "{\"key\":\"$key\"}")] }
+
+fn stored(key: str) -> Result<str, str> { .Ok("{\"type\":\"oauth\",\"access\":\"$key\",\"refresh\":\"\",\"expires\":9007199254740991}") }
+
+test "is exposed alongside API-key auth" {
+    let ways = pi.login.choices("openrouter")
+    assert ways.len() == 2 && ways[0].2 == "Sign in with OpenRouter" && ways[1].1 == "api_key"
+}
+
+test "resolves the same stored OAuth key for chat and image models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        assert pi.login.save(dir, "openrouter", "{\"type\":\"oauth\",\"access\":\"sk-or-stored\",\"refresh\":\"\",\"expires\":9007199254740991}") == ""
+        let r = pi.model.Registry.offline(dir)
+        let chat = r.all().filter({ m => m.provider == "openrouter" })[0].clone()
+        let image = pi.classify.listed(r, "image", "openrouter")[0].clone()
+        assert r.key(chat) == "sk-or-stored" && r.key(image) == "sk-or-stored"
+    }
+}
+
+test "openrouter derives the api key and keeps the permanent credential on refresh" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        assert pi.login.save(dir, "openrouter", "{\"type\":\"oauth\",\"access\":\"token\",\"refresh\":\"\",\"expires\":9007199254740991}") == ""
+        // A rejected key is handed back as it is: nothing can renew it.
+        assert pi.login.token(dir, "openrouter", "token") == .Ok("token")
+        assert pi.login.token(dir, "openrouter", "") == .Ok("token")
+        assert pi.login.stored(dir, "openrouter").is_some()
+    }
+}
+
+test "runs PKCE on a one-shot loopback callback and exchanges the code for a permanent API key" {
+    provide { pi.World } {
+        let r = attempt(Plan { act: "visit", replies: key("sk-or-test") })?
+        assert r.out == stored("sk-or-test")
+        assert r.pages.len() == 1 && r.pages[0].starts_with("HTTP/1.1 200")
+        assert r.shown.contains("/auth?") && r.shown.contains("code_challenge_method=S256")
+        let back = callback_of(r.shown)
+        assert back.starts_with("http://127.0.0.1:") && back.contains("/oauth/callback/")
+        assert r.seen.len() == 1 && r.seen[0].head.starts_with("POST /api/v1/auth/keys ")
+        assert pi.parity.login.said(r.seen, 0, "code") == "authorization-code"
+        assert pi.parity.login.said(r.seen, 0, "code_challenge_method") == "S256"
+        let challenge = std.enc.base64_str(std.crypto.sha256(pi.parity.login.said(r.seen, 0, "code_verifier")), std.enc.Base64.UrlNoPad)
+        assert pi.oauth.query(r.shown[r.shown.find("http") ?? 0..].clone(), "code_challenge") == challenge
+    }
+}
+
+test "reports token exchange failures through both the callback page and login" {
+    provide { pi.World } {
+        let r = attempt(Plan { act: "visit", code: "bad-code", replies: [(403u16, "{\"error\":{\"message\":\"invalid code\"}}")] })?
+        assert r.out == .Err("OpenRouter OAuth key exchange failed (HTTP 403): invalid code")
+        assert r.pages.len() == 1 && r.pages[0].starts_with("HTTP/1.1 502")
+    }
+}
+
+test "allows only one token exchange for a callback" {
+    provide { pi.World } {
+        let r = attempt(Plan { act: "twice", replies: key("sk-or-test") })?
+        assert r.out == stored("sk-or-test") && r.seen.len() == 1
+        assert r.pages.len() == 2 && r.pages[0].starts_with("HTTP/1.1 200") && r.pages[1].starts_with("HTTP/1.1 409")
+    }
+}
+
+test "rejects a successful response that does not contain a key" {
+    provide { pi.World } {
+        let r = attempt(Plan { act: "visit", code: "code-without-key", replies: [(200u16, "{\"user_id\":\"user-1\"}")] })?
+        assert r.out == .Err("OpenRouter OAuth response carries no \"key\"")
+        assert r.pages.len() == 1 && r.pages[0].starts_with("HTTP/1.1 502")
+    }
+}
+
+test "mints a key from a pasted redirect URL when the loopback callback never arrives" {
+    provide { pi.World } {
+        let r = attempt(Plan { act: "{callback}?code=manual-code", replies: key("sk-or-manual") })?
+        assert r.out == stored("sk-or-manual") && r.seen.len() == 1
+        assert pi.parity.login.said(r.seen, 0, "code") == "manual-code" && pi.parity.login.said(r.seen, 0, "code_challenge_method") == "S256"
+    }
+}
+
+test "accepts a bare authorization code from the manual prompt" {
+    provide { pi.World } {
+        let r = attempt(Plan { act: "  manual-code  ", replies: key("sk-or-manual") })?
+        assert r.out == stored("sk-or-manual") && pi.parity.login.said(r.seen, 0, "code") == "manual-code"
+    }
+}
+
+test "fails login when the manual prompt is cancelled" {
+    provide { pi.World } {
+        let r = attempt(Plan { act: "closed" })?
+        assert r.out == .Err("Login cancelled") && r.seen.len() == 0
+    }
+}
+
+test "rejects empty manual input without exchanging a code" {
+    provide { pi.World } {
+        let r = attempt(Plan { act: "   " })?
+        assert r.out == .Err("Missing authorization code") && r.seen.len() == 0
+    }
+}
+
+test "closes the pending callback when login is cancelled" {
+    provide { pi.World } {
+        let r = attempt(Plan { act: "cancel" })?
+        assert r.out == .Err("Login cancelled")
+        assert visit("${callback_of(r.shown)}?code=late") == ""
+    }
+}
+
+test "rejects before opening a callback server when login is already cancelled" {
+    provide { pi.World } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        let shown = std.sync.Channel.new<str>(2)
+        let tell = { (text: str) -> () => let _ = shown.try_send(text.clone()) }
+        let out = pi.openrouter.sign_in(pi.openrouter.provider(), stop, tell, { => Option.Some("") })
+        assert out == .Err("Login cancelled") && shown.try_recv() is .Err(_)
+        shown.release()
+    }
+}
+
+test "uses the configured OAuth callback host" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("BROWSER", "/usr/bin/true")
+            std.sys.Env.Test.set("PI_OAUTH_CALLBACK_HOST", "localhost")
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let shown = std.sync.Channel.new<str>(2)
+            let tell = { (text: str) -> () => let _ = shown.try_send(text.clone()) }
+            let out = pi.openrouter.sign_in(pi.openrouter.provider(), stop, tell, { => Option<str>.None })
+            assert out == .Err("Login cancelled")
+            let said = match shown.try_recv() { .Ok(t) => t.clone(), .Err(_) => "" }
+            assert callback_of(said).starts_with("http://localhost:")
+            shown.release()
+        }
+    }
+}
