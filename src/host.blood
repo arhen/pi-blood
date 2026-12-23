@@ -42,7 +42,7 @@ pub fn Host.close(move h: Host) needs { pi.World, std.tasks.Tasks } {
 fn wanted(only: Vec<str>, without: Vec<str>, name: str) -> bool {
     for p in without { if pi.mcp.glob(p, name) { return false } }
     if only.len() == 0 { return true }
-    let mcp = name.starts_with("mcp__")
+    let mcp = name.starts_with("mcp__") || is_resource_tool(name)
     let about_mcp = false
     for p in only {
         if pi.mcp.glob(p, name) { return true }
@@ -55,6 +55,12 @@ fn wanted(only: Vec<str>, without: Vec<str>, name: str) -> bool {
 /// Adds or replaces a tool, unless the user filtered it out.
 pub fn Host.offer(mut h: Host, move d: pi.tool.Def) {
     if !wanted(h.only, h.without, d.name) { return }
+    // An MCP tool that `--tools` does not name stays callable from scripts, but is not declared.
+    if h.only.len() > 0 && d.reach == pi.tool.Reach.Direct && (d.name.starts_with("mcp__") || is_resource_tool(d.name)) {
+        let named = false
+        for p in h.only { if pi.mcp.glob(p, d.name) { named = true } }
+        if !named { d.reach = pi.tool.Reach.Codemode }
+    }
     for i in 0..h.defs.len() {
         if h.defs[i].name == d.name { h.defs[i] = move d; return }
     }
@@ -84,9 +90,14 @@ pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, s
         }
         h.servers.push_linear(move pi.mcp.Server.new(move c, h.cwd, h.dir))
     }
-    if cfg.auto_codemode { h.offer(pi.builtin.codemode()) }
+    let cfg_auto = cfg.auto_codemode
+    if cfg_auto { h.offer(pi.builtin.codemode()) }
     if search { h.offer(pi.builtin.tool_search()) }
-    if any { for d in move pi.builtin.resources() { h.offer(move d) } }
+    if any {
+        let configs: Vec<pi.mcp.Config> = []
+        for i in 0..h.servers.len_linear() { configs.push(h.servers[i].config.clone()) }
+        for d in move resource_tools(resource_reach(configs)) { h.offer(move d) }
+    }
     h.ext.free()
     h.ext = pi.ext.Extensions.none()
     if extensions {
@@ -95,6 +106,17 @@ pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, s
         h.load_extensions(dirs)
     }
     h.codemode = h.has("codemode")
+    let indirect = false
+    for i in 0..h.servers.len_linear() {
+        let c = h.servers[i].config
+        if c.enabled && (c.reach == pi.tool.Reach.Codemode || c.reach == pi.tool.Reach.Deferred) { indirect = true }
+    }
+    if indirect && !h.codemode && !h.has("tool_search") {
+        let by_code = false
+        for i in 0..h.servers.len_linear() { if h.servers[i].config.enabled && h.servers[i].config.reach == pi.tool.Reach.Codemode { by_code = true } }
+        let why = if cfg_auto || !by_code { "" } else { " (autoEnableCodemode is false)" }
+        h.notes.push("MCP tools are only reachable from the codemode or tool_search tool, but neither is active$why; they cannot be called.")
+    }
 }
 
 fn some(text: str) -> str { if text.is_empty() { "{}" } else { text.clone() } }
@@ -139,7 +161,27 @@ pub fn Host.connect(mut h: Host, direct_only: bool) needs { pi.World, std.tasks.
         if ready is .Err(e) { h.fault(i, e); continue }
         h.list_tools(i)
     }
+    h.expose_resources()
 }
+
+/// Once servers are connected, the resource tools follow those that have resources.
+fn Host.expose_resources(mut h: Host) {
+    let configs: Vec<pi.mcp.Config> = []
+    let waiting = false
+    for i in 0..h.servers.len_linear() {
+        let s = h.servers[i]
+        if s.config.enabled && s.state == pi.mcp.State.Idle { waiting = true }
+        if s.state == pi.mcp.State.Ready && s.resources { configs.push(s.config.clone()) }
+    }
+    if configs.len() == 0 {
+        if !waiting { h.defs.retain({ d => !is_resource_tool(d.name) }) }
+        return
+    }
+    let reach = resource_reach(configs)
+    for i in 0..h.defs.len() { if is_resource_tool(h.defs[i].name) { h.defs[i].reach = reach } }
+}
+
+fn is_resource_tool(name: str) -> bool { name == "list_mcp_resources" || name == "list_mcp_resource_templates" || name == "read_mcp_resource" }
 
 /// Forgets a connection that is gone, so the next use opens it again.
 fn Host.dropped(mut h: Host, i: u64, e: pi.mcp.Failure) needs { pi.World, std.tasks.Tasks } {
@@ -168,6 +210,11 @@ fn Host.list_tools(mut h: Host, i: u64) needs { pi.World, std.tasks.Tasks } {
     match listed {
         .Ok(found) => {
             for note in h.servers[i].excluded { h.notes.push(note.clone()) }
+            let demoted: Vec<str> = []
+            for d in found {
+                if d.reach == pi.tool.Reach.Codemode && pi.mcp.reach_of(h.servers[i].config, d.remote) == pi.tool.Reach.Direct { demoted.push(d.remote.clone()) }
+            }
+            if demoted.len() > 0 { h.notes.push("$name: ${std.text.join(demoted, ", ")} only reachable from codemode (parameter names providers reject)") }
             for d in move found { h.offer(move d) }
         }
         .Err(e) => h.fault(i, e),
@@ -246,7 +293,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         }
         if nested && d.name == "codemode" { out[i] = pi.tool.bad("Scripts cannot start other scripts"); continue }
         let args = parsed(c.args)
-        if (try std.json.Value.parse(args)) is .Err(_) { out[i] = pi.tool.bad("Tool arguments are not valid JSON."); continue }
+        if (try std.json.Value.parse(args)) is .Err(_) { out[i] = pi.tool.bad("Invalid arguments for tool \"${d.name}\": the arguments are not valid JSON"); continue }
         let checked = pi.schema.check(d.name, d.schema, args)
         if !checked.ok { out[i] = pi.tool.bad(checked.text); continue }
         args = checked.text.clone()
@@ -282,7 +329,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         let server = h.servers[k].config.name.clone()
         let reply = try { pi.mcp.call_result(h.servers[k].wait_unless(id, h.stop)?)? }
         match reply {
-            .Ok(r) => out[i] = pi.mcp.outcome(server, calls[i].name, r),
+            .Ok(r) => out[i] = pi.mcp.outcome(server, calls[i].name, r, h.servers[k].resources),
             .Err(e) => { out[i] = pi.tool.bad("MCP server $server: ${e.text}"); h.dropped(k, e) },
         }
     }
@@ -309,26 +356,9 @@ fn Host.meta(mut h: Host, name: str, args: str) -> pi.tool.Outcome needs { pi.Wo
     if name == "codemode" { return pi.codemode.run(mut h, pi.tool.text_at(v, "code")) }
     h.connect_all()
     if name == "tool_search" { return h.search(pi.tool.text_at(v, "query"), pi.tool.count_at(v, "limit", 5)) }
-    let server = pi.tool.text_at(v, "server")
-    if name == "read_mcp_resource" {
-        let .Some(k) = h.server(server) else { return pi.tool.bad("No MCP server is named $server") }
-        let r = try { h.servers[k].read(pi.tool.text_at(v, "uri"))? } catch { e => return pi.tool.bad("MCP server $server: ${e.text}") }
-        return pi.mcp.contents_outcome(server, r)
-    }
-    let (method, key) = if name == "list_mcp_resources" { ("resources/list", "resources") } else { ("resources/templates/list", "resourceTemplates") }
-    let text = ""
-    for i in 0..h.servers.len_linear() {
-        let n = h.servers[i].config.name.clone()
-        if !server.is_empty() && n != server { continue }
-        if h.servers[i].state != pi.mcp.State.Ready || !h.servers[i].resources { continue }
-        // ponytail: first page only; follow nextCursor when a server is found that needs it.
-        let listed = try h.servers[i].ask(method, "{}")
-        match listed {
-            .Ok(r) => text.push("$n: ${pi.tool.raw_at(r, key)}\n"),
-            .Err(e) => text.push("$n: could not be listed: ${e.text}\n"),
-        }
-    }
-    pi.tool.ok(if text.is_empty() { "No resources" } else { text })
+    if name == "read_mcp_resource" { return h.read_resource(v) }
+    if name == "list_mcp_resources" { return h.list_resources("resources/list", "resources", v) }
+    h.list_resources("resources/templates/list", "resourceTemplates", v)
 }
 
 /// Declares the deferred tools that match best, so the model can call them from its next turn on.
@@ -338,6 +368,8 @@ fn Host.search(mut h: Host, query: str, limit: u64) -> pi.tool.Outcome {
     for i in 0..h.defs.len() {
         let d = h.defs[i]
         if d.reach != pi.tool.Reach.Deferred && d.reach != pi.tool.Reach.Codemode { continue }
+        // Declaring such a tool would make the provider reject every request.
+        if !pi.mcp.declarable(std.json.Value.parse(d.schema) ?? std.json.Value.Null) { continue }
         let name = std.text.lower(d.name)
         let about = std.text.lower(d.about)
         let score: u64 = 0
@@ -410,6 +442,25 @@ pub fn Host.recall(mut h: Host, data: std.json.Value) {
     for k in pi.tool.strings_at(data, "delete") { let _ = h.store.shift_remove(k) }
 }
 
+/// Whether `tool_search` is the way to every indirect tool of the server.
+fn searched_only(c: pi.mcp.Config) -> bool {
+    if c.reach != pi.tool.Reach.Deferred { return false }
+    for (_, r) in c.tool_reach { if r == pi.tool.Reach.Codemode { return false } }
+    true
+}
+
+/// The `mcp_servers` section: the servers the `codemode` section does not list.
+pub fn Host.mcp_section(h: Host) -> str {
+    let rest: Vec<pi.mcp.Listing> = []
+    for i in 0..h.servers.len_linear() {
+        let s = h.servers[i]
+        let failed = s.state == pi.mcp.State.Failed || s.state == pi.mcp.State.SignIn
+        if h.codemode && !failed && !searched_only(s.config) { continue }
+        rest.push(pi.mcp.Listing { config: s.config.clone(), instructions: s.instructions.clone() })
+    }
+    pi.mcp.servers_section(rest)
+}
+
 /// The `codemode` section of the system prompt: which namespaces scripts can reach.
 pub fn Host.section(h: Host) -> str {
     if !h.codemode { return "" }
@@ -421,7 +472,7 @@ pub fn Host.section(h: Host) -> str {
     for i in 0..h.servers.len_linear() {
         let s = h.servers[i]
         if !s.config.enabled || s.config.reach == pi.tool.Reach.Hidden { continue }
-        if s.state == pi.mcp.State.Failed || s.state == pi.mcp.State.SignIn { continue }
+        if s.state == pi.mcp.State.Failed || s.state == pi.mcp.State.SignIn || searched_only(s.config) { continue }
         if !head {
             out.push("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n")
             head = true

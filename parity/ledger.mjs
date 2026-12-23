@@ -55,7 +55,8 @@ function cases() {
 				const after = src.slice(m.index + m[0].length);
 				const next = after.search(/^[ \t]*(?:it|test|describe)\b/m);
 				const own = src.slice(m.index, next < 0 ? undefined : m.index + m[0].length + next);
-				const block = src.slice(Math.max(0, src.slice(0, m.index).search(/^[ \t]*describe\b(?![\s\S]*^[ \t]*describe\b)/m)), m.index);
+				// Only what stands above the block's first case belongs to all of them.
+				const block = src.slice(Math.max(0, src.slice(0, m.index).search(/^[ \t]*describe\b(?![\s\S]*^[ \t]*describe\b)/m)), m.index).split(/^[ \t]*(?:it|test)\b/m)[0];
 				const provider = (/getModel\(\s*"([^"]+)"/.exec(own) ?? /getModel\(\s*"([^"]+)"/.exec(block))?.[1];
 				out.set(`${id}:${line}`, { lane, title, provider });
 			}
