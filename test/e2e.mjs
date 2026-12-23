@@ -77,8 +77,10 @@ const model = createServer((req, res) => {
 await new Promise((ok) => model.listen(0, "127.0.0.1", ok));
 const base = `http://127.0.0.1:${model.address().port}`;
 
+const homes = [];
 function setup(files = {}) {
 	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
+	homes.push(home);
 	const cwd = join(home, "work");
 	mkdirSync(cwd);
 	for (const [path, text] of Object.entries(files)) {
@@ -415,4 +417,5 @@ for (const [name, test] of Object.entries(tests)) {
 }
 model.close();
 model.closeAllConnections();
+for (const home of homes) rmSync(home, { recursive: true, force: true });
 process.exit(failed ? 1 : 0);

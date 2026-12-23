@@ -2,7 +2,7 @@ import {readdirSync,readFileSync,writeFileSync} from "node:fs";
 import {homedir} from "node:os";
 // Usage: node bench/catalog.mjs <pi-ai 1.11.0>/dist/providers/data/   (or set PI_AI_DATA)
 const d=(process.argv[2]??process.env.PI_AI_DATA??homedir()+"/.pi/agent/install/releases/1.11.0/node_modules/@earendil-works/pi-ai/dist/providers/data")+"/";
-const ok=new Set(["anthropic-messages","openai-completions","openai-responses","google-generative-ai"]);
+const ok=new Set(["anthropic-messages","openai-completions","openai-responses","openai-codex-responses","google-generative-ai"]);
 const rows=[];const skipped={};const compat={};
 const n=(x)=>Math.round((x??0)*1000);
 const compatOf=(m)=>{const c={...m.compat,...(m.thinkingLevelMap?{thinkingLevelMap:m.thinkingLevelMap}:{})};return Object.keys(c).length?JSON.stringify(c):""};
