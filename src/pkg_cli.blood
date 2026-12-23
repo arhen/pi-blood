@@ -1,0 +1,307 @@
+namespace pi.pkg_cli
+
+// `pi install`, `remove`, `update`, `list` and `config`, which work without a session. As upstream's
+// package-manager-cli.ts (MIT). pi-blood is one binary, so `update --self` only runs the command the
+// user configured (`PI_SELF_UPDATE_COMMAND` or the `selfUpdateCommand` setting).
+
+/// Where the command looks and what the environment says.
+pub struct Where {
+    cwd: str,
+    dir: str,
+    home: str,
+    version_url: str = "",
+    self_update: str = "",
+    /// Print progress as it happens.
+    live: bool = false,
+}
+
+/// What a command printed, and what the package manager reported while it worked.
+pub struct Ran { code: u8 = 0, out: Vec<str> = [], err: Vec<str> = [], progress: Vec<str> = [] }
+
+pub const COMMANDS: str = "install remove uninstall update list config";
+
+fn usage(command: str) -> str {
+    if command == "install" { "pi install <source> [-l] [--approve|--no-approve]" }
+    else if command == "remove" { "pi remove <source> [-l] [--approve|--no-approve]" }
+    else if command == "update" { "pi update [source|self|pi] [--self|--extensions|--models|--all] [--extension <source>] [--approve|--no-approve] [--force]" }
+    else if command == "list" { "pi list [--approve|--no-approve]" }
+    else { "pi config [-l] [--approve|--no-approve]" }
+}
+
+fn help(command: str) -> str {
+    let about = if command == "install" { "Install a package and add it to settings.\n\nOptions:\n  -l, --local       Install project-locally (.pi-blood/settings.json)\n\nExamples:\n  pi install npm:@foo/bar\n  pi install git:github.com/user/repo\n  pi install https://github.com/user/repo\n  pi install ./local/path" }
+        else if command == "remove" { "Remove a package and its source from settings.\nAlias: pi uninstall <source> [-l]\n\nOptions:\n  -l, --local       Remove from project settings (.pi-blood/settings.json)" }
+        else if command == "update" { "Update pi, installed packages, or model catalogs.\n\nOptions:\n  --self                  Update pi only (default when no target is given)\n  --extensions            Update installed packages only\n  --models                Refresh model catalogs only\n  --all                   Update pi and installed packages\n  --extension <source>    Update one package only\n  --force                 Run the self-update even if the current version is latest" }
+        else if command == "list" { "List installed packages from user and project settings." }
+        else { "Enable or disable the resources pi loads. Without -l, changes global settings.\n\nOptions:\n  -l, --local       Edit project overrides (.pi-blood/settings.json)" }
+    "Usage:\n  ${usage(command)}\n\n$about\n  -a, --approve     Trust project-local files for this command\n  -na, --no-approve Ignore project-local files for this command"
+}
+
+/// The parsed words of a command. `target`: self, extensions, models or all.
+pub struct Request {
+    command: str = "",
+    source: str = "",
+    target: str = "",
+    local: bool = false,
+    force: bool = false,
+    trust: Option<bool> = .None,
+    help: bool = false,
+    /// Nothing but `update` was asked for, so extensions are left alone.
+    bare: bool = false,
+    problem: str = "",
+}
+
+fn Request.fail(mut r: Request, problem: str) { if r.problem.is_empty() { r.problem = problem.clone() } }
+
+pub fn parse(argv: Vec<str>) -> Request {
+    let r = Request { command: if argv[0] == "uninstall" { "remove" } else { argv[0].clone() } }
+    let command = r.command.clone()
+    let flags = Map.new<str, bool>()
+    let one = ""
+    let hint = if command == "config" { "Use \"pi --help\" or \"${usage(command)}\"." } else { "Use \"pi --help\" or \"${usage(command)}\"." }
+    let i: u64 = 1
+    while i < argv.len() {
+        let arg = argv[i].clone()
+        i += 1
+        let unknown = "Unknown option $arg for \"$command\".\n$hint"
+        if arg == "-h" || arg == "--help" { r.help = true }
+        else if arg == "-l" || arg == "--local" {
+            if command == "install" || command == "remove" || command == "config" { r.local = true } else { r.fail(unknown) }
+        } else if arg == "-a" || arg == "--approve" { r.trust = .Some(true) }
+        else if arg == "-na" || arg == "--no-approve" { r.trust = .Some(false) }
+        else if arg == "--self" || arg == "--extensions" || arg == "--models" || arg == "--all" || arg == "--force" {
+            if command != "update" { r.fail(unknown) } else if arg == "--force" { r.force = true } else { flags.insert(arg, true) }
+        } else if arg == "--extension" {
+            if command != "update" { r.fail(unknown); continue }
+            if i >= argv.len() || argv[i].starts_with("-") { r.fail("Missing value for $arg.\nUsage: ${usage(command)}") }
+            else {
+                if !one.is_empty() { r.fail("--extension can only be provided once\nUsage: ${usage(command)}") } else { one = argv[i].clone() }
+                i += 1
+            }
+        } else if arg.starts_with("-") { r.fail(unknown) }
+        else if r.source.is_empty() && command != "config" { r.source = arg }
+        else { r.fail("Unexpected argument $arg.\nUsage: ${usage(command)}") }
+    }
+    if (command == "install" || command == "remove") && r.source.is_empty() { r.fail("Missing $command source.\nUsage: ${usage(command)}") }
+    if command == "update" { r.target(flags, one) }
+    r
+}
+
+fn Request.target(mut r: Request, flags: Map<str, bool>, one: str) {
+    let all = flags.contains("--all")
+    let own = flags.contains("--self")
+    let extensions = flags.contains("--extensions")
+    let models = flags.contains("--models")
+    let named = !r.source.is_empty()
+    let tail = "\nUsage: ${usage("update")}"
+    if all && (own || extensions || models || !one.is_empty()) { r.fail("--all cannot be combined with --self, --extensions, --models, or --extension$tail") }
+    if all && named { r.fail("--all cannot be combined with a positional source$tail") }
+    if models {
+        if own || extensions || all || !one.is_empty() { r.fail("--models cannot be combined with --self, --extensions, --all, or --extension$tail") }
+        if named { r.fail("--models cannot be combined with a positional source$tail") }
+        r.target = "models"
+    } else if !one.is_empty() {
+        if own || extensions || all { r.fail("--extension cannot be combined with --self, --extensions, or --all$tail") }
+        if named { r.fail("--extension cannot be combined with a positional source$tail") }
+        r.target = "extensions"
+        r.source = one.clone()
+    } else if named {
+        if r.source == "self" || r.source == "pi" { r.target = if extensions { "all" } else { "self" }; r.source = "" }
+        else {
+            if extensions || own || all { r.fail("positional update targets cannot be combined with --self, --extensions, or --all$tail") }
+            r.target = "extensions"
+        }
+    } else if all || (own && extensions) { r.target = "all" }
+    else if extensions { r.target = "extensions" }
+    else { r.target = "self"; r.bare = !own }
+}
+
+fn say(mut out: Ran, live: bool, text: str) needs { pi.World, std.tasks.Tasks } {
+    if live { let _ = try std.sys.Stdio.write_out("$text\n") }
+    out.out.push(text.clone())
+}
+
+fn complain(mut out: Ran, live: bool, text: str) needs { pi.World, std.tasks.Tasks } {
+    if live { std.sys.Stdio.eprintln(text) }
+    out.err.push(text.clone())
+    out.code = 1
+}
+
+/// Runs `argv`, whose first word is one of [`COMMANDS`].
+pub fn run(argv: Vec<str>, at: Where) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let done = Ran {}
+    let r = parse(argv)
+    if r.help { say(mut done, at.live, help(r.command)); return done }
+    if !r.problem.is_empty() { complain(mut done, at.live, r.problem); return done }
+    if r.command == "update" && r.target == "models" { refresh_models(mut done, at); return done }
+
+    let global = pi.settings.Settings.load(at.dir)
+    // An update never asks: only a saved decision or the flag opens the project.
+    let trusted = if r.command == "update" {
+        let saved = pi.trust.get(at.dir, at.cwd)
+        r.trust ?? match saved { .Ok(v) => v ?? false, .Err(_) => false }
+    } else { pi.trust.decide(at.dir, at.cwd, at.home, r.trust, global.default_trust()) ?? false }
+    let writes = (r.command == "install" || r.command == "remove" || r.command == "config") && r.local
+    if writes && !trusted {
+        complain(mut done, at.live, "Project is not trusted. Use --approve to modify local ${if r.command == "config" { "resource" } else { "package" }} config.")
+        return done
+    }
+    let opened = pi.settings.Settings.open(at.dir, at.cwd, trusted)
+    for w in opened.drain_warnings() { complain(mut done, at.live, "Warning: $w"); done.code = 0 }
+    let m = pi.pkg.Manager.new(at.cwd, at.dir, at.home, trusted)
+    m.live = at.live
+
+    if r.command == "install" {
+        let problem = m.install_and_persist(r.source, r.local)
+        if problem.is_empty() { say(mut done, at.live, "Installed ${r.source}") } else { complain(mut done, at.live, "Error: $problem") }
+    } else if r.command == "remove" {
+        let got = m.remove_and_persist(r.source, r.local)
+        match got {
+            .Ok(found) => if found { say(mut done, at.live, "Removed ${r.source}") } else { complain(mut done, at.live, "No matching package found for ${r.source}") },
+            .Err(e) => complain(mut done, at.live, "Error: $e"),
+        }
+    } else if r.command == "list" { list(mut done, at.live, m) }
+    else if r.command == "config" { config(mut done, at, mut m, r.local) }
+    else { update(mut done, at, mut m, r) }
+    for e in m.events { if e.kind == "start" || e.kind == "progress" { done.progress.push(e.message.clone()) } }
+    done
+}
+
+fn list(mut done: Ran, live: bool, m: pi.pkg.Manager) needs { pi.World, std.tasks.Tasks } {
+    let all = m.configured()
+    if all.len() == 0 { say(mut done, live, "No packages installed."); return }
+    let shown = false
+    for scope in ["user", "project"] {
+        let first = true
+        for p in all {
+            if p.scope != scope { continue }
+            if first { say(mut done, live, "${if shown { "\n" } else { "" }}${if scope == "user" { "User" } else { "Project" }} packages:") }
+            first = false
+            shown = true
+            say(mut done, live, "  ${p.source}${if p.filtered { " (filtered)" } else { "" }}")
+            if !p.installed.is_empty() { say(mut done, live, "    ${p.installed}") }
+        }
+    }
+}
+
+fn config(mut done: Ran, at: Where, mut m: pi.pkg.Manager, local: bool) needs { pi.World, std.tasks.Tasks } {
+    loop {
+        let found = m.resolve("skip")
+        let rows = pi.pkg.rows(found)
+        for i in 0..rows.len() {
+            let row = rows[i]
+            say(mut done, at.live, "${i + 1}. [${if row.resource.enabled { "x" } else { " " }}] ${pi.pkg.TYPES[row.kind]} ${row.resource.path} (${row.resource.meta.source}, ${row.resource.meta.scope})")
+        }
+        if rows.len() == 0 { say(mut done, at.live, "No resources found."); return }
+        if !at.live || !std.sys.Stdio.is_tty(0) { return }
+        say(mut done, at.live, "Number to toggle, or Enter to finish:")
+        let typed = std.bytes.Bytes.new()
+        let _ = try std.sys.Stdio.read_in(mut typed)
+        let n = std.num.parse_u64(std.text.from_utf8_lossy(typed).trim()) ?? return
+        if n == 0 || n > rows.len() { return }
+        let problem = m.toggle(rows[n - 1].kind, rows[n - 1].resource, local)
+        if !problem.is_empty() { complain(mut done, at.live, "Error: $problem"); return }
+    }
+}
+
+fn refresh_models(mut done: Ran, at: Where) needs { pi.World, std.tasks.Tasks } {
+    let problem = pi.radius.refresh(at.dir)
+    if !problem.is_empty() { complain(mut done, at.live, "Could not refresh model catalogs: radius: $problem") }
+    else { say(mut done, at.live, "Model catalogs refreshed") }
+}
+
+fn update(mut done: Ran, at: Where, mut m: pi.pkg.Manager, r: Request) needs { pi.World, std.tasks.Tasks } {
+    if r.bare { say(mut done, at.live, "Extensions are skipped. Run pi update --extensions to update extensions.") }
+    if r.target == "extensions" || r.target == "all" {
+        let problem = m.update(r.source)
+        if !problem.is_empty() { complain(mut done, at.live, "Error: $problem"); return }
+        let updated: Vec<str> = []
+        let warned = false
+        for e in m.events {
+            if e.kind == "result" { updated.push(e.message.clone()) }
+            if e.kind == "progress" && !e.message.is_empty() { warned = true }
+        }
+        if m.offline { say(mut done, at.live, "Skipped package updates (offline mode)") }
+        else if updated.len() == 0 && warned { say(mut done, at.live, if r.source.is_empty() { "No packages were updated, see the warnings above" } else { "${r.source} was not updated, see the warnings above" }) }
+        else if updated.len() == 0 { say(mut done, at.live, if r.source.is_empty() { "Packages are already up to date" } else { "${r.source} is already up to date" }) }
+        else {
+            say(mut done, at.live, "Updated ${updated.len()} package${if updated.len() == 1 { "" } else { "s" }}:")
+            for line in updated { say(mut done, at.live, "  $line") }
+        }
+    }
+    if r.target == "self" || r.target == "all" { update_self(mut done, at, r.force) }
+}
+
+/// `PI_SELF_UPDATE_COMMAND` split at spaces, else the global `selfUpdateCommand` setting.
+fn self_command(at: Where) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for w in at.self_update.split(" ") { if !w.trim().is_empty() { out.push(w.trim()) } }
+    if out.len() > 0 { return out }
+    let text = std.sys.Fs.read_text("${at.dir}/settings.json") ?? return out
+    let v = std.json.Value.parse(text) ?? return out
+    pi.tool.strings_at(v, "selfUpdateCommand")
+}
+
+fn update_self(mut done: Ran, at: Where, force: bool) needs { pi.World, std.tasks.Tasks } {
+    let command = self_command(at)
+    let version = pi.VERSION
+    let release = pi.release.Release { version: "", package: "" }
+    if !at.version_url.is_empty() {
+        let found = pi.release.latest(at.version_url, version, 2)
+        match found {
+            .Ok(.Some(x)) => release = x.clone(),
+            .Ok(.None) => { complain(mut done, at.live, "Error: Could not determine latest pi version."); return },
+            .Err(e) => { complain(mut done, at.live, "Error: Could not determine latest pi version: $e"); return },
+        }
+        if !force && !pi.semver.newer(release.version, version) && (release.package.is_empty() || release.package == "pi-blood") {
+            say(mut done, at.live, "pi is already up to date (v$version)")
+            return
+        }
+    }
+    if command.len() == 0 {
+        complain(mut done, at.live, "error: pi cannot self-update this installation.\nBuild or download the new release yourself, or set PI_SELF_UPDATE_COMMAND or the selfUpdateCommand setting so that `pi update` runs your own command.")
+        return
+    }
+    if !release.note.is_empty() { say(mut done, at.live, "\nUpdate note\n${release.note}\n") }
+    let package = if release.package.is_empty() { "pi-blood" } else { release.package.clone() }
+    let filled: Vec<str> = []
+    for a in command {
+        let x = std.text.replace(a, "{packageName}", package)
+        x = std.text.replace(x, "{installSpec}", "$package@${release.version}")
+        filled.push(std.text.replace(x, "{version}", release.version))
+    }
+    let shown = std.text.join(filled, " ")
+    say(mut done, at.live, "Updating pi with $shown...")
+    let code = run_shown(filled, at.live)
+    if code != 0 { complain(mut done, at.live, "Error: $shown exited with code $code"); return }
+    // A wrapper may install into a new directory, so ask the pi the user runs next.
+    let now = version_on_path()
+    if !release.version.is_empty() && now == release.version { say(mut done, at.live, "Updated pi from $version to ${release.version}") }
+    else if !release.version.is_empty() { say(mut done, at.live, "Ran $shown, but `pi --version` reports ${if now.is_empty() { "no version" } else { now }}, not ${release.version}.") }
+}
+
+fn run_shown(argv: Vec<str>, live: bool) -> i64 needs { pi.World, std.tasks.Tasks } {
+    let cmd = std.sys.command(argv[0])
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    let done = try std.sys.Process.run_status(cmd)
+    match done {
+        .Err(_) => 127,
+        .Ok(o) => {
+            if live { let _ = try std.sys.Stdio.write_out("${o.stdout}${o.stderr}") }
+            let code: i64 = -1
+            if o.status is .Code { code: c } { code = c.to_i64() }
+            code
+        }
+    }
+}
+
+fn version_on_path() -> str needs { pi.World, std.tasks.Tasks } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = ["pi", "--version"]
+    cmd.timeout_ns = 10000000000
+    let done = try std.sys.Process.run_status(cmd)
+    match done {
+        .Err(_) => "",
+        .Ok(o) => { if o.status is .Code { code: c } { if c == 0 { return o.stdout.trim() } }; "" }
+    }
+}
