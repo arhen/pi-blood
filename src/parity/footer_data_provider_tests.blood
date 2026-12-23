@@ -1,0 +1,120 @@
+namespace pi.parity.footer_data_provider
+
+fn put(path: str, text: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/tmp")
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(text))
+}
+
+fn text_of(path: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.read_text(path) ?? "" }
+
+/// A directory with a stand-in for git: it logs its arguments and answers with the text of `answer`, or fails
+/// when that is empty.
+fn scratch() -> str needs { pi.World, std.tasks.Tasks } {
+    let dir = "/tmp/pi-branch-${pi.random_hex(8)}"
+    put("$dir/git", "#!/bin/sh\necho \"$$*\" >> '$dir/log'\ns=$$(cat '$dir/answer')\n[ -n \"$$s\" ] || exit 1\necho \"$$s\"\n")
+    let _ = pi.resolve_value("!chmod +x '$dir/git'")
+    put("$dir/answer", "main")
+    dir
+}
+
+fn drop(dir: str) needs { pi.World, std.tasks.Tasks } { let _ = pi.resolve_value("!rm -rf '$dir'") }
+
+fn asked(dir: str) -> u64 needs { pi.World, std.tasks.Tasks } { text_of("$dir/log").split("\n").len() - 1 }
+
+fn plain(dir: str, head: str) -> str needs { pi.World, std.tasks.Tasks } {
+    put("$dir/repo/.git/HEAD", "ref: refs/heads/$head\n")
+    "$dir/repo"
+}
+
+fn worktree(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let git = "$dir/repo/.git"
+    put("$dir/worktree/.git", "gitdir: $git/worktrees/src\n")
+    put("$git/worktrees/src/HEAD", "ref: refs/heads/.invalid\n")
+    put("$git/worktrees/src/commondir", "../..\n")
+    put("$git/reftable/tables.list", "0\n")
+    "$dir/worktree"
+}
+
+test "uses HEAD directly in a regular repo from a nested directory" {
+    provide { pi.World } {
+        let dir = scratch()
+        let repo = plain(dir, "main")
+        let _ = try std.sys.Fs.make_dir_all("$repo/src/nested")
+        assert pi.footer.branch("$repo/src/nested", "$dir/git") == "main" && asked(dir) == 0
+        drop(dir)
+    }
+}
+
+test "resolves the branch via git when HEAD is .invalid in a reftable repo" {
+    provide { pi.World } {
+        let dir = scratch()
+        let repo = plain(dir, ".invalid")
+        assert pi.footer.branch(repo, "$dir/git") == "main"
+        assert text_of("$dir/log") == "--no-optional-locks -C $repo symbolic-ref --quiet --short HEAD\n"
+        drop(dir)
+    }
+}
+
+test "resolves the branch via git in a reftable-backed worktree" {
+    provide { pi.World } {
+        let dir = scratch()
+        assert pi.footer.branch(worktree(dir), "$dir/git") == "main"
+        drop(dir)
+    }
+}
+
+test "treats an unresolved .invalid reftable HEAD as detached" {
+    provide { pi.World } {
+        let dir = scratch()
+        put("$dir/answer", "")
+        assert pi.footer.branch(plain(dir, ".invalid"), "$dir/git") == "detached"
+        drop(dir)
+    }
+}
+
+test "does not notify listeners when reftable updates keep the same branch" {
+    provide { pi.World } {
+        let dir = scratch()
+        let cwd = worktree(dir)
+        let w = pi.footer.Watch { git: "$dir/git" }
+        assert w.look(cwd, 0) && w.branch == "main"
+        put("$dir/repo/.git/reftable/tables.list", "1\n")
+        assert !w.look(cwd, 1) && !w.look(cwd, 502)
+        assert asked(dir) == 2 && w.branch == "main"
+        drop(dir)
+    }
+}
+
+test "debounces rapid reftable updates into a single async refresh" {
+    provide { pi.World } {
+        let dir = scratch()
+        let cwd = worktree(dir)
+        let w = pi.footer.Watch { git: "$dir/git" }
+        let _ = w.look(cwd, 0)
+        for i in 1u64..4 {
+            put("$dir/repo/.git/reftable/tables.list", "$i\n")
+            let _ = w.look(cwd, i)
+        }
+        let _ = w.look(cwd, 502)
+        assert asked(dir) == 1
+        let _ = w.look(cwd, 504)
+        assert asked(dir) == 2
+        let _ = w.look(cwd, 1200)
+        assert asked(dir) == 2
+        drop(dir)
+    }
+}
+
+test "updates the cached branch when the reftable directory changes" {
+    provide { pi.World } {
+        let dir = scratch()
+        let cwd = worktree(dir)
+        let w = pi.footer.Watch { git: "$dir/git" }
+        let _ = w.look(cwd, 0)
+        put("$dir/answer", "foo")
+        put("$dir/repo/.git/reftable/tables.list", "1\n")
+        assert !w.look(cwd, 10) && w.look(cwd, 600)
+        assert w.branch == "foo" && !w.look(cwd, 1200)
+        drop(dir)
+    }
+}
