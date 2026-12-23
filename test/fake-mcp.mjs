@@ -1,0 +1,91 @@
+// A scripted MCP server for the parity tests. argv[2] is JSON:
+//   { log, port?, modern?, on: { "<method>" | "<method>:<tool or uri>" | "GET": [step, ...] } }
+// Steps answer in order and the last one repeats. A step may have: result, error, silent, exit, delay, before and
+// after (messages to push, "$id" stands for the request id), echo (answer with that request parameter as text),
+// and over HTTP: status, headers, body, sse (events as text or messages).
+import { appendFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+
+const script = JSON.parse(process.argv[2]);
+const used = new Map();
+const http = script.port !== undefined;
+const defaults = {
+	initialize: script.modern
+		? [{ error: { code: -32022, message: "Unsupported protocol version: 2025-11-25" } }]
+		: [{ result: { protocolVersion: "2025-11-25", capabilities: { tools: { listChanged: true }, resources: {} }, serverInfo: { name: "test-server", version: "1.0.0" }, instructions: "Use test tools." } }],
+	...(script.modern && {
+		"server/discover": [{ result: { supportedVersions: ["2026-07-28"], capabilities: { tools: {} }, instructions: "Stateless tools.", resultType: "complete", _meta: { "io.modelcontextprotocol/serverInfo": { name: "stateless-server", version: "3.0.0" } } } }],
+	}),
+};
+
+function next(message) {
+	const { method, params = {} } = message;
+	const named = `${method}:${params.name ?? params.uri ?? params.cursor}`;
+	const key = script.on?.[named] ? named : method;
+	const steps = script.on?.[key] ?? defaults[key];
+	if (!steps) return undefined;
+	const at = used.get(key) ?? 0;
+	used.set(key, at + 1);
+	return steps[Math.min(at, steps.length - 1)];
+}
+
+const fill = (value, id) => JSON.parse(JSON.stringify(value).replaceAll('"$id"', JSON.stringify(id)));
+
+function answer(step, message) {
+	const head = { jsonrpc: "2.0", id: message.id };
+	if (!step) return { ...head, error: { code: -32601, message: `Method not found: ${message.method}` } };
+	if (step.error) return { ...head, error: step.error };
+	if (step.echo) return { ...head, result: { content: [{ type: "text", text: JSON.stringify(message.params[step.echo]) }] } };
+	return { ...head, result: step.result ?? {} };
+}
+
+const record = (entry) => appendFileSync(script.log, `${JSON.stringify(entry)}\n`);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+if (http) {
+	const server = createServer((req, res) => {
+		let body = "";
+		req.on("data", (d) => (body += d)).on("end", async () => {
+			const message = body ? JSON.parse(body) : {};
+			record({ http: req.method, headers: req.headers, message });
+			const request = message.method !== undefined && message.id !== undefined;
+			const step = next(req.method === "POST" ? message : { method: req.method });
+			if (req.method !== "POST" && !step) return res.writeHead(req.method === "DELETE" ? 200 : 405).end();
+			if (step?.delay) await sleep(step.delay);
+			if (step?.silent) return;
+			if (step?.exit) return res.destroy();
+			const headers = { ...(message.method === "initialize" && !script.modern ? { "mcp-session-id": "s1" } : {}), ...step?.headers };
+			if (step?.status) return res.writeHead(step.status, headers).end(step.body ?? "");
+			if (step?.sse) {
+				res.writeHead(200, { "content-type": "text/event-stream", ...headers });
+				for (const event of step.sse) res.write(typeof event === "string" ? event.replaceAll('"$id"', String(message.id)) : `data: ${JSON.stringify(fill(event, message.id))}\n\n`);
+				return step.open ? undefined : res.end();
+			}
+			if (!request) return res.writeHead(202).end();
+			res.writeHead(200, { "content-type": "application/json", ...headers });
+			res.end(step?.body ?? JSON.stringify(answer(step, message)));
+		});
+	}).listen(0, "127.0.0.1", () => writeFileSync(script.port, `${server.address().port}\n`));
+	// The test ends the server; this only covers a test that died.
+	setTimeout(() => process.exit(0), 30_000);
+} else {
+	const send = (m) => process.stdout.write(`${typeof m === "string" ? m : JSON.stringify(m)}\n`);
+	let held = "";
+	process.stdin.on("data", async (d) => {
+		held += d;
+		const lines = held.split("\n");
+		held = lines.pop();
+		for (const line of lines) {
+			const message = JSON.parse(line);
+			record(message);
+			if (message.method === undefined) continue;
+			const step = next(message);
+			for (const m of step?.before ?? []) send(typeof m === "string" ? m : fill(m, message.id));
+			if (message.id === undefined || step?.silent) continue;
+			if (step?.delay) await sleep(step.delay);
+			if (step?.exit) process.exit(step.exit === true ? 0 : step.exit);
+			send(answer(step, message));
+			for (const m of step?.after ?? []) send(fill(m, message.id));
+		}
+	}).on("end", () => process.exit(0));
+}
