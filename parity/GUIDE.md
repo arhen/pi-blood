@@ -97,10 +97,12 @@ You are in your own git worktree. Before anything else:
 - No network calls to real providers, no real credentials, no global installs. Tests use local mock servers,
   a fresh directory under `/tmp`, and clean up after themselves. Never launch a browser: export
   `BROWSER=/usr/bin/true` in your shell, since sign-in code opens the system browser otherwise.
-- About 15 agents share 10 cores and 16 GB. `parity/bin/blood` lets four compiler runs go at a time and queues the
+- Up to 14 agents share 10 cores and 16 GB, and too many compilers at once froze this Mac. `parity/bin/blood` lets two
+  compiler runs go at a time, waits while memory is short, and queues the
   rest, so never call `~/.blood/bin/blood` directly. While you wait for a slot, nothing else is lost: batch your edits,
   use `blood check` and `blood test -k <your files>` while working, and the full test, build and e2e only before a commit.
 - When `.blood` passes 1 GB, `rm -rf .blood/store-main` in your worktree; it is only the build cache.
+- Commits are signed through the user's agent. If signing fails, stop and tell the orchestrator; never turn signing off.
 - Do not add dependencies.
 - The machine is shared: no `blood test` in a loop, one build at a time.
 
