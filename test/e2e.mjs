@@ -176,7 +176,7 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 					if (req.headers.authorization !== "Bearer " + good) return json({}, 401, { "www-authenticate": `Bearer resource_metadata="${here}/meta", scope="files"` });
 					const m = JSON.parse(body);
 					if (m.id === undefined) return res.writeHead(202).end();
-					return json({ jsonrpc: "2.0", id: m.id, result: m.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: {} } : m.method === "tools/list" ? { tools: [{ name: "who", inputSchema: { type: "object" } }] } : { content: [{ type: "text", text: "me" }] } });
+					return json({ jsonrpc: "2.0", id: m.id, result: m.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "team", version: "1" } } : m.method === "tools/list" ? { tools: [{ name: "who", inputSchema: { type: "object" } }] } : { content: [{ type: "text", text: "me" }] } });
 				}
 				if (url.pathname === "/meta") return json({ resource: here + "/mcp", authorization_servers: [here] });
 				if (url.pathname === "/.well-known/oauth-authorization-server") return json({ issuer: here, authorization_endpoint: here + "/go", token_endpoint: here + "/token", registration_endpoint: here + "/reg", code_challenge_methods_supported: ["S256"], authorization_response_iss_parameter_supported: true });
