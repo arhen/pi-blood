@@ -17,9 +17,15 @@ land() { # lanes; sets $in to those merged
 	fresh; in=()
 	for l in "$@"; do
 		local prev; prev=$(git rev-parse HEAD)
-		if ! git merge -q --no-ff -m "Land $l" "$(cat $q/$l.now)"; then
-			echo "conflict with main or a lane that lands now, in: $(git diff --name-only --diff-filter=U | tr '\n' ' '). Run land.sh again." >$q/$l.result; git merge --abort; continue
-		fi >/dev/null 2>&1
+		local out tries=0
+		until out=$(git merge -q --no-ff -m "Land $l" "$(cat $q/$l.now)" 2>&1); do
+			local files; files=$(git diff --name-only --diff-filter=U | tr '\n' ' ')
+			git merge --abort 2>/dev/null; git reset -q --hard "$prev"
+			if [ -n "$files" ]; then echo "conflict with main or a lane that lands now, in: $files. Run land.sh again." >$q/$l.result; continue 2; fi
+			# The signing agent refuses now and then for a few minutes.
+			tries=$((tries + 1)); [ $tries -gt 40 ] && { echo "could not merge: $out" >$q/$l.result; continue 2; }
+			sleep 30
+		done
 		blood check 2>&1 | tail -1 | grep -q '^ok' || { echo "does not check together with main or a lane that lands now. Run land.sh again." >$q/$l.result; git reset -q --hard "$prev"; continue; }
 		in+=("$l")
 	done
@@ -32,6 +38,7 @@ land() { # lanes; sets $in to those merged
 	echo "$(date +%T) landed ${in[*]} as $(git log -1 --format=%h)"
 }
 while :; do
+	[ "$(du -sm .blood/store-main 2>/dev/null | cut -f1)" -gt 2500 ] 2>/dev/null && rm -rf .blood/store-main
 	lanes=(); for f in $q/*.ask; do [ -e "$f" ] || continue; l=$(basename "$f" .ask); mv "$f" $q/$l.now; lanes+=("$l"); done
 	[ ${#lanes[@]} -gt 0 ] || exit 0
 	land "${lanes[@]}"; r=$?
