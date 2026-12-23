@@ -226,6 +226,7 @@ pub fn Agent.replay(mut a: Agent) {
     a.ids = c.ids.clone()
     a.usage = c.usage
     a.name = c.name.clone()
+    a.host.restore_loadout(c.loadout)
     a.host.restore(c.loaded)
     a.host.store.clear()
     for s in c.store { a.host.recall(std.json.Value.parse(s) ?? continue) }
@@ -244,6 +245,7 @@ fn Agent.load_resources(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     if !found.broken.is_empty() { a.host.notes.push(found.broken.clone()) }
     a.composed = found.wanted(a.wanted)
     a.themes = found.themes.clone()
+    for (path, why) in pi.theme.problems(a.themes) { a.host.notes.push("Warning: $path: $why") }
 }
 
 /// Reads everything a user can change on disk again: extensions, MCP servers, skills, templates, project
@@ -262,7 +264,7 @@ pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     for d in a.res.diagnostics { a.host.notes.push("Warning: ${d.path}: ${d.message}") }
     let key = a.models.override_key.clone()
     let owner = a.models.override_provider.clone()
-    a.models = pi.model.Registry.load(a.host.dir)
+    a.models = if a.wanted.offline { pi.model.Registry.offline(a.host.dir) } else { pi.model.Registry.load(a.host.dir) }
     a.models.override_key = key
     a.models.override_provider = owner
     for p in a.models.problems { a.host.notes.push(p.clone()) }
@@ -479,7 +481,10 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     let custom = if prompt.starts_with("\x00") { prompt[1..].clone() } else { "" }
     let text = if custom.is_empty() { a.res.expand(prompt) } else { custom_text(custom) }
     if custom.is_empty() && !offered && !a.input(mut text, mut images, "") { a.flush(io); return }
+    a.models.run_commands(a.model)
     a.host.connect(true)
+    let change = a.host.loadout_change(a.session.context().loadout)
+    if !change.is_empty() { let _ = a.session.add_custom("tool-loadout", change) }
     a.running = true
     let aborted = a.answer(from, move text, move images, io, steer, custom)
     // What a handler queued at the end of the run is part of it: the run settles once.
@@ -559,8 +564,8 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             let _ = a.ask_extensions("turn_end", done)
             a.flush(io)
             aborted = io.stop.is_cancelled() || stop == pi.message.Stop.Aborted
-            // Upstream asks once more after the tools of an aborted turn, and keeps the reply that says so.
-            if aborted && !failed && calls.len() > 0 && !ended { a.tell(io, "{\"type\":\"turn_start\"}"); continue }
+            // Cancelled while tools ran: the turn that would follow ends at once, so the run reads as aborted.
+            if aborted && !failed && calls.len() > 0 && !ended { last = a.ended_aborted(io) }
             if aborted || failed { break }
             a.drain(steer, io)
             let queued = a.take(true, io)
@@ -622,6 +627,24 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
         for s in queued { next.push(s.clone()) }
     }
     aborted
+}
+
+fn Agent.ended_aborted(mut a: Agent, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    let reply = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone(), stop: pi.message.Stop.Aborted, error: "Request was aborted", at_ms: pi.now_ms() }
+    let m = pi.message.Message.Assistant { reply: reply.clone() }
+    a.tell(io, "{\"type\":\"turn_start\"}")
+    a.message_event(io, "message_start", m)
+    a.message_event(io, "message_end", m)
+    let turn = std.bytes.Bytes.new()
+    turn.push_str("{\"type\":\"turn_end\",\"message\":")
+    m.put(mut turn)
+    turn.push_str(",\"toolResults\":[]}")
+    a.push(move m)
+    let done = turn.to_str() ?? "{}"
+    io.emit(done)
+    let _ = a.host.emit("turn_end", done)
+    a.flush(io)
+    reply
 }
 
 fn retry_cancelled(attempt: u64, io: Io) needs { pi.World, std.tasks.Tasks } {

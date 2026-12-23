@@ -1,0 +1,315 @@
+namespace pi.parity.openrouter
+
+const PNG: str = "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":null,\"images\":[{\"image_url\":\"data:image/png;base64,ZmFrZS1wbmc=\"}]}}]}";
+const ASK: str = "{\"input\":[{\"type\":\"text\",\"text\":\"Generate a dog\"}]}";
+
+fn model(id: str, api: str, compat: str, input: u64, output: u64) -> pi.model.Model {
+    pi.model.Model { provider: "openrouter", id: id.clone(), name: id.clone(), api: api.clone(), base: "https://openrouter.ai/api/v1", flags: "i", compat: compat.clone(), input, output }
+}
+
+fn gemini() -> pi.model.Model { model("google/gemini-3.1-flash-image-preview", "openrouter-chat-images", "{\"textOutput\":true}", 15, 30) }
+
+fn flux() -> pi.model.Model { model("black-forest-labs/flux-3-image", "openrouter-images", "{\"imageOutput\":9.82}", 0, 0) }
+
+fn draw(m: pi.model.Model, ctx: str, o: pi.classify.Options, answer: str) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } { drawn(m, ctx, o, answer, 200, false)? }
+
+fn drawn(m: pi.model.Model, ctx: str, o: pi.classify.Options, answer: str, status: u16, cancelled: bool) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    pi.parity.media_mock.run(m, ctx, o, [pi.parity.media_mock.Turn { status, body: answer.clone() }], true, cancelled)?
+}
+
+fn keyed() -> pi.classify.Options { pi.classify.Options { api_key: "test" } }
+
+fn images(r: pi.parity.media_mock.Run) -> std.json.Value { std.json.Value.parse(r.out.images()) ?? std.json.Value.Null }
+
+test "returns text plus images in final output" {
+    provide { pi.World } {
+        let m = gemini()
+        m.headers = [("HTTP-Referer", "https://example.com")]
+        let r = draw(m, ASK, keyed(), "{\"id\":\"img-1\",\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":34,\"prompt_tokens_details\":{\"cached_tokens\":0}},\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"Here is your image.\",\"images\":[{\"image_url\":\"data:image/png;base64,ZmFrZS1wbmc=\"}]}}]}")?
+        assert r.out.stop == pi.message.Stop.Stop && r.out.response_id == "img-1"
+        assert r.out.output.len() == 2
+        assert images(r).encode().contains("Here is your image.")
+        assert match r.out.output[1] { .Image { data, mime } => data == "ZmFrZS1wbmc=" && mime == "image/png", _ => false }
+        assert r.seen[0].head.contains("/api/v1/chat/completions ") && pi.parity.media_mock.head(r).contains("http-referer: https://example.com")
+        let body = pi.parity.media_mock.body(r)
+        assert body.contains("\"stream\":false") && body.contains("\"modalities\":[\"image\",\"text\"]")
+        assert body.contains("\"content\":[{\"type\":\"text\",\"text\":\"Generate a dog\"}]")
+    }
+}
+
+test "passes through abort signal and returns aborted result" {
+    provide { pi.World } {
+        for m in [gemini(), flux()] {
+            let r = drawn(m, ASK, keyed(), PNG, 200, true)?
+            assert r.out.stop == pi.message.Stop.Aborted && r.out.error == "Request aborted"
+        }
+    }
+}
+
+test "generateImages resolves the final assistant images result" {
+    provide { pi.World } {
+        let r = draw(model("black-forest-labs/flux.2-pro", "openrouter-chat-images", "", 15, 30), ASK, keyed(), PNG)?
+        assert r.out.output.any({ x => x is .Image { .. } })
+        let body = pi.parity.media_mock.body(r)
+        assert body.contains("\"modalities\":[\"image\"]") && !body.contains("image_config")
+    }
+}
+
+test "maps aspectRatio and size options to OpenRouter image_config" {
+    provide { pi.World } {
+        let o = keyed()
+        o.aspect_ratio = "16:9"
+        o.size = "2K"
+        let r = draw(gemini(), ASK, o, PNG)?
+        assert r.out.stop == pi.message.Stop.Stop
+        assert pi.parity.media_mock.body(r).contains("\"image_config\":{\"aspect_ratio\":\"16:9\",\"image_size\":\"2K\"}")
+    }
+}
+
+test "returns stopReason error and preserves reported zero cost on OpenRouter finish_reason error" {
+    provide { pi.World } {
+        let r = draw(model("openai/gpt-5-image", "openrouter-chat-images", "", 10000, 10000), ASK, keyed(), "{\"id\":\"gen-err-1\",\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":556,\"cost\":0,\"is_byok\":false,\"cost_details\":{\"upstream_inference_cost\":0.00568,\"upstream_inference_prompt_cost\":0.00012,\"upstream_inference_completions_cost\":0.00556}},\"choices\":[{\"finish_reason\":\"error\",\"native_finish_reason\":null,\"message\":{\"role\":\"assistant\",\"content\":null}}]}")?
+        assert r.out.stop == pi.message.Stop.Error && r.out.error == "Provider finish_reason: error"
+        assert r.out.output.len() == 0 && r.out.response_id == "gen-err-1"
+        assert if r.out.usage is .Some(u) { u.billed == .Some(0) && u.cost() == 0 } else { false }
+    }
+}
+
+test "returns stopReason error when OpenRouter returns no choices or a choice error" {
+    provide { pi.World } {
+        let m = model("openai/gpt-5-image", "openrouter-chat-images", "", 10000, 10000)
+        for (answer, why) in [
+            ("{\"id\":\"gen-empty\",\"error\":{\"message\":null,\"code\":null},\"choices\":[]}", "Provider returned no choices"),
+            ("{\"id\":\"gen-choice-err\",\"error\":{\"code\":503,\"message\":\"Top-level error\"},\"choices\":[{\"finish_reason\":\"error\",\"error\":{\"message\":\"   \",\"code\":\"\"},\"message\":{\"role\":\"assistant\",\"content\":null}}]}", "Top-level error"),
+            ("{\"id\":\"gen-native-reason\",\"choices\":[{\"finish_reason\":\"error\",\"native_finish_reason\":\"IMAGE_SAFETY\",\"message\":{\"role\":\"assistant\",\"content\":null}}]}", "Provider finish_reason: error (native_finish_reason: IMAGE_SAFETY)"),
+        ] {
+            let r = draw(m, ASK, keyed(), answer)?
+            assert r.out.stop == pi.message.Stop.Error && r.out.error == why
+        }
+    }
+}
+
+test "applies OpenRouter reported usage.cost on successful image generation" {
+    provide { pi.World } {
+        let r = draw(model("google/gemini-2.5-flash-image", "openrouter-chat-images", "{\"textOutput\":true}", 300, 2500), ASK, keyed(), "{\"id\":\"gen-ok-1\",\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":1290,\"cost\":0.042,\"is_byok\":false,\"cost_details\":null},\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":null,\"images\":[{\"image_url\":\"data:image/png;base64,ZmFrZS1wbmc=\"}]}}]}")?
+        assert r.out.stop == pi.message.Stop.Stop && r.out.image_output.is_none()
+        assert if r.out.usage is .Some(u) { u.billed == .Some(42000000) && u.reasoning == 0 } else { false }
+    }
+}
+
+test "reports reasoning and image tokens as subsets of output tokens" {
+    provide { pi.World } {
+        let m = model("google/gemini-3-pro-image", "openrouter-chat-images", "{\"imageOutput\":120,\"textOutput\":true}", 2000, 12000)
+        let r = draw(m, ASK, keyed(), "{\"id\":\"gen-reasoning-1\",\"usage\":{\"prompt_tokens\":15,\"completion_tokens\":2290,\"completion_tokens_details\":{\"reasoning_tokens\":1000,\"image_tokens\":1120}},\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":null,\"images\":[{\"image_url\":\"data:image/png;base64,ZmFrZS1wbmc=\"}]}}]}")?
+        assert r.out.image_output == .Some(1120)
+        assert if r.out.usage is .Some(u) { u.output == 2290 && u.reasoning == 1000 && u.billed.is_none() && u.cost_output == (1120 * 120 + 1170 * 12) * 1000 } else { false }
+    }
+}
+
+test "does not retry failed requests when maxRetries is omitted" {
+    provide { pi.World } {
+        let r = drawn(model("google/gemini-2.5-flash-image", "openrouter-chat-images", "", 300, 2500), ASK, keyed(), "{\"error\":{\"message\":\"Upstream error\"}}", 500, false)?
+        assert r.out.stop == pi.message.Stop.Error && r.seen.len() == 1
+    }
+}
+
+test "surfaces the HTTP body reason instead of an opaque status message (openrouter chat images)" {
+    provide { pi.World } {
+        let r = drawn(model("google/gemini-2.5-flash-image", "openrouter-chat-images", "", 300, 2500), ASK, keyed(), "{\"error\":\"blocked by gateway WAF\"}", 403, false)?
+        assert r.out.stop == pi.message.Stop.Error && r.out.error.contains("403") && r.out.error.contains("blocked by gateway WAF")
+    }
+}
+
+test "posts prompt, options, and input_references to POST /api/v1/images and parses inline images and usage" {
+    provide { pi.World } {
+        let o = keyed()
+        o.aspect_ratio = "16:9"
+        o.size = "2K"
+        let ctx = "{\"input\":[{\"type\":\"text\",\"text\":\"Generate a dog\"},{\"type\":\"image\",\"mimeType\":\"image/jpeg\",\"data\":\"/9j/4AAQ\"}]}"
+        let r = draw(flux(), ctx, o, "{\"created\":1790885807,\"data\":[{\"b64_json\":\"ZmFrZS1wbmc=\",\"media_type\":\"image/png\"}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":4175,\"total_tokens\":4187,\"cost\":0.041}}")?
+        assert r.out.stop == pi.message.Stop.Stop && r.out.output.len() == 1 && r.out.image_output.is_none()
+        assert match r.out.output[0] { .Image { data, mime } => data == "ZmFrZS1wbmc=" && mime == "image/png", _ => false }
+        assert if r.out.usage is .Some(u) { u.input == 12 && u.output == 4175 && u.billed == .Some(41000000) } else { false }
+        assert r.seen.len() == 1 && r.seen[0].head.contains("/api/v1/images ")
+        assert pi.parity.media_mock.body(r) == "{\"model\":\"black-forest-labs/flux-3-image\",\"prompt\":\"Generate a dog\",\"response_format\":\"b64_json\",\"aspect_ratio\":\"16:9\",\"resolution\":\"2K\",\"input_references\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/jpeg;base64,/9j/4AAQ\"}}]}"
+    }
+}
+
+test "returns stopReason error on HTTP failure without retrying by default, on empty data, and on a missing media type" {
+    provide { pi.World } {
+        let failed = drawn(flux(), ASK, keyed(), "{\"error\":{\"message\":\"Resolution not supported\"}}", 500, false)?
+        assert failed.out.stop == pi.message.Stop.Error && failed.seen.len() == 1
+        assert failed.out.error.contains("500") && failed.out.error.contains("Resolution not supported")
+        let empty = draw(flux(), ASK, keyed(), "{\"data\":[]}")?
+        assert empty.out.stop == pi.message.Stop.Error && empty.out.error == "Provider returned no images"
+        let untyped = draw(flux(), ASK, keyed(), "{\"created\":1,\"data\":[{\"b64_json\":\"ZmFrZS1wbmc=\",\"media_type\":\"image/png\"},{\"b64_json\":\"ZmFrZS1wbmc=\"}]}")?
+        assert untyped.out.stop == pi.message.Stop.Error && untyped.out.output.len() == 0
+        assert untyped.out.error == "Provider returned an image without a media type"
+    }
+}
+
+fn at(provider: str, base: str) -> pi.model.Model { pi.model.Model { provider: provider.clone(), id: "m", name: "m", api: "openai-completions", base: base.clone() } }
+
+test "recognizes both the built-in provider and custom providers using OpenRouter's endpoint" {
+    assert pi.classify.openrouter(at("openrouter", "https://example.com"))
+    assert pi.classify.openrouter(at("openrouter-work", "https://openrouter.ai/api/v1"))
+    assert !pi.classify.openrouter(at("custom", "https://example.com/v1"))
+}
+
+/// What the bill says after `reports`, `.None` while the catalog's own total stands.
+fn billed(reports: Vec<str>) -> Option<u64> {
+    let u = pi.message.Usage { input: 1, output: 1, cost_input: 250000000, cost_output: 750000000 }
+    for r in reports { pi.classify.openrouter_cost(std.json.Value.parse(r) ?? std.json.Value.Null, mut u) }
+    u.billed
+}
+
+test "uses OpenRouter's reported cost for non-BYOK requests" {
+    assert billed(["{\"cost\":0,\"is_byok\":false,\"cost_details\":{\"upstream_inference_cost\":0,\"upstream_inference_prompt_cost\":0,\"upstream_inference_completions_cost\":0}}"]) == .Some(0)
+}
+
+test "adds the upstream inference cost for BYOK requests" {
+    assert billed(["{\"cost\":0.1,\"is_byok\":true,\"cost_details\":{\"upstream_inference_cost\":0.9,\"upstream_inference_prompt_cost\":0.6,\"upstream_inference_completions_cost\":0.3}}"]) == .Some(1000000000)
+}
+
+test "uses upstream cost components when OpenRouter omits their total" {
+    assert billed(["{\"cost\":0.1,\"is_byok\":true,\"cost_details\":{\"upstream_inference_cost\":null,\"upstream_inference_prompt_cost\":0.6,\"upstream_inference_completions_cost\":0.3}}"]) == .Some(1000000000)
+}
+
+test "keeps the catalog total when OpenRouter's accounting is incomplete" {
+    assert billed(["{\"cost\":null,\"is_byok\":false,\"cost_details\":null}", "{\"cost\":0.1,\"is_byok\":true,\"cost_details\":null}"]).is_none()
+}
+
+fn reasoning_body(levels: str, thinking: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let map = if levels.is_empty() { "" } else { ",\"thinkingLevelMap\":$levels" }
+    let m = pi.model.Model { provider: "openrouter", id: "stealth/ox-alpha", name: "Ox Alpha", api: "openai-completions", base: "https://example.invalid/v1", flags: "r", compat: "{\"thinkingFormat\":\"openrouter\"$map}", format: "openrouter" }
+    let q = pi.parity.ai_mock.question([pi.parity.ai_mock.user("Hello")])
+    q.thinking = thinking.clone()
+    pi.openai.body(m, pi.provider.prepare(q))
+}
+
+/// What the catalog generator says of a model that must reason with max, high or low.
+const MANDATORY: str = "{\"off\":null,\"minimal\":null,\"low\":\"low\",\"medium\":null,\"high\":\"high\",\"xhigh\":null,\"max\":\"max\"}";
+
+test "omits reasoning when a background call does not request it" {
+    provide { pi.World } { assert !reasoning_body(MANDATORY, "off").contains("\"reasoning\"") }
+}
+
+test "still sends an explicitly selected supported effort" {
+    provide { pi.World } { assert reasoning_body(MANDATORY, "low").contains("\"reasoning\":{\"effort\":\"low\"}") }
+}
+
+test "continues to explicitly disable reasoning for optional models" {
+    provide { pi.World } { assert reasoning_body("", "off").contains("\"reasoning\":{\"effort\":\"none\"}") }
+}
+
+fn chat(id: str) -> pi.model.Model {
+    pi.model.Model { provider: "openrouter", id: id.clone(), name: id.clone(), api: "openai-completions", base: "https://openrouter.ai/api/v1", input: 1000, output: 2000, cache_read: 100, context: 200000, max_output: 50000 }
+}
+
+fn entries(json: str) -> Vec<std.json.Value> { pi.classify.items(std.json.Value.parse(json) ?? std.json.Value.Null) }
+
+test "keeps only the key's chat models, with the key's limits and prices" {
+    let allowed = entries("[{\"id\":\"listed\",\"context_length\":1000000,\"top_provider\":{\"context_length\":262144,\"max_completion_tokens\":32768},\"pricing\":{\"prompt\":\"0.000003\",\"completion\":\"0.000015\"}},{\"id\":\"no-limits\",\"context_length\":0,\"top_provider\":{\"context_length\":null,\"max_completion_tokens\":null}},{\"id\":\"router\",\"pricing\":{\"prompt\":\"-1\",\"completion\":\"-1\"}}]")
+    let out = pi.openrouter.personalize([chat("listed"), chat("no-limits"), chat("router"), chat("blocked")], allowed)
+    assert out.len() == 3 && out[0].id == "listed" && out[1].id == "no-limits" && out[2].id == "router"
+    assert out[0].context == 262144 && out[0].max_output == 32768
+    assert out[0].input == 3000 && out[0].output == 15000 && out[0].cache_read == 0 && out[0].cache_write == 0
+    assert out[1].context == 200000 && out[1].max_output == 50000 && out[1].input == 1000 && out[1].output == 2000
+    assert out[2].input == 0 && out[2].output == 0 && out[2].cache_read == 0
+}
+
+test "returns the catalog unchanged when the endpoint rejects the key or is missing" {
+    provide { pi.World } {
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        scope {
+            let server = fork { pi.parity.login.serve(listener, [(401u16, ""), (403u16, ""), (404u16, ""), (500u16, "")]) }
+            for _ in 0..3 { assert pi.openrouter.user_models(base, "sk-or-test") == .Ok(.None) }
+            assert pi.openrouter.user_models(base, "sk-or-test") == .Err("OpenRouter model list request failed: 500")
+            let seen = std.tasks.Task.join_ok(move server)
+            assert seen[0].head.starts_with("GET /models/user ") && std.text.lower(seen[0].head).contains("authorization: bearer sk-or-test")
+        }
+    }
+}
+
+test "a saved OpenRouter list narrows the models a registry offers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/openrouter-user-models.json", std.bytes.of_str("{\"data\":[{\"id\":\"openrouter/auto\"}]}"))?
+        let mine = pi.model.Registry.offline(dir).all().filter({ m => m.provider == "openrouter" })
+        assert mine.len() == 1 && mine[0].id == "openrouter/auto"
+    }
+}
+
+fn of_kind(kind: str, id: str) -> pi.model.Model {
+    pi.classify.find(kind, "openrouter", id) ?? pi.model.Model { provider: "", id: "", name: "", api: "", base: "" }
+}
+
+test "routes OpenRouter classifier models through the System One API" {
+    let all = pi.classify.models("classifier", "openrouter")
+    assert all.len() > 0
+    for m in all {
+        assert m.api == "typesafe-system-one" && m.base == "https://openrouter.ai/api/v1"
+        // Explicit, so that images keep OpenRouter's form when the base URL is overridden.
+        assert m.compat.contains("\"imageInput\":\"state-image-urls\"") && m.compat.contains("\"sendImageOptInHeader\":false")
+        assert pi.model.builtin("openrouter", m.id).is_none() && of_kind("classifier", m.id).id == m.id
+    }
+}
+
+test "builtinModels exposes OpenRouter image models under the openrouter provider" {
+    let images = pi.classify.models("image", "openrouter")
+    assert images.len() > 0 && images.all({ m => m.api == "openrouter-chat-images" || m.api == "openrouter-images" })
+    assert pi.classify.models("image", "").all({ m => !m.api.starts_with("openrouter-") || m.provider == "openrouter" })
+    let chat = pi.model.builtin("openrouter", "google/gemini-3-pro-image") ?? pi.model.Model { provider: "", id: "", name: "", api: "", base: "" }
+    assert chat.api == "openai-completions" && of_kind("image", "google/gemini-3-pro-image").api.starts_with("openrouter-")
+}
+
+test "lists built-in OpenRouter image models separately from chat models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = pi.model.Registry.offline(tmp.path())
+        let images = pi.classify.listed(r, "image", "openrouter")
+        assert images.len() > 0 && r.all().all({ m => !m.api.starts_with("openrouter-") && m.api != "typesafe-system-one" })
+        let chat = r.find("google/gemini-3-pro-image", "openrouter") ?? { assert false; return }
+        assert chat.api == "openai-completions"
+        assert pi.classify.find("image", "openrouter", "google/gemini-3-pro-image").is_some()
+    }
+}
+
+test "keeps image generation on a built-in provider composed with models.json overrides" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/models.json", std.bytes.of_str("{\"providers\":{\"openrouter\":{\"headers\":{\"X-Title\":\"pi\"},\"modelOverrides\":{\"openrouter/auto\":{\"name\":\"Auto (renamed)\"},\"google/gemini-3-pro-image\":{\"headers\":{\"X-Chat-Only\":\"yes\"}}}}}}"))?
+        let r = pi.model.Registry.offline(dir)
+        r.override_key = "sk-or"
+        assert r.all().filter({ m => m.provider == "openrouter" && m.id == "openrouter/auto" })[0].name == "Auto (renamed)"
+        let chat = r.find("google/gemini-3-pro-image", "openrouter") ?? { assert false; return }
+        let sent = pi.model.headers_of(chat, "sk-or")
+        assert sent.contains(("X-Title", "pi")) && sent.contains(("X-Chat-Only", "yes"))
+        let image = pi.classify.listed(r, "image", "openrouter").filter({ m => m.id == "google/gemini-3-pro-image" })[0].clone()
+        assert pi.classify.authorized(r, image, pi.classify.Options {}).api_key == "sk-or"
+        assert image.headers.contains(("X-Title", "pi")) && !image.headers.any({ h => h.0 == "X-Chat-Only" })
+    }
+}
+
+test "keeps OpenRouter's image form when models.json routes OpenRouter through a proxy" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/models.json", std.bytes.of_str("{\"providers\":{\"openrouter\":{\"baseUrl\":\"https://proxy.example.com/v1\"}}}"))?
+        let m = pi.classify.listed(pi.model.Registry.offline(dir), "classifier", "openrouter").filter({ m => m.id == "typesafe/jev-1.14" })[0].clone()
+        assert m.base == "https://proxy.example.com/v1"
+        let ctx = "{\"state\":\"s\",\"images\":[{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"cG5n\"}],\"questions\":{\"approved\":{\"type\":\"bool\",\"prompt\":\"ok?\"}}}"
+        let r = pi.parity.media_mock.run(m, ctx, pi.classify.Options { api_key: "sk", max_retries: 0 }, [pi.parity.media_mock.Turn { body: "{\"answers\":{\"approved\":{\"type\":\"noul\",\"noul\":0.8}}}" }], false, false)?
+        assert r.seen[0].head.starts_with("POST /v1/systemone ")
+        let body = pi.parity.media_mock.body(r)
+        assert body.contains("\"state\":[{\"type\":\"image_url\",\"image_url\":{\"url\":\"data:image/png;base64,cG5n\"}},\"s\"]") && !body.contains("assets")
+        assert !pi.parity.media_mock.head(r).contains("typesafe-danger-zone-images")
+    }
+}
