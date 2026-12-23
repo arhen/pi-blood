@@ -183,3 +183,67 @@ test "fails immediately when a provider-requested retry delay exceeds the limit"
         assert requests == 1
     }
 }
+
+test "uses %s for SSE retries" {
+    let now = std.time.parse_rfc3339("2026-05-13T00:00:00Z") ?? std.time.Timestamp { ns: 0 }
+    let p = pi.provider_retry.Policy { max_retries: 1 }
+    for (name, value, wait) in [("retry-after-ms", "1500", 1500u64), ("retry-after", "60", 60000), ("retry-after", "Wed, 13 May 2026 00:00:45 GMT", 45000)] {
+        let said = if name == "retry-after" { pi.provider_retry.seconds(value, now) } else { value.clone() }
+        let got = pi.provider_retry.delay(p, failed(429, [(name.clone(), said)]), 0)
+        let ms = match got { .Ok(x) => x, .Err(_) => 0 }
+        assert ms == wait
+    }
+    provide { pi.World } {
+        let (reply, requests, took) = codex_reply([refused(429, "retry-after-ms: 1500"), codex_done()], 60000)?
+        assert reply.text() == "Hello"
+        assert requests == 2 && took >= 1500
+    }
+}
+
+test "aborts SSE body reads after response headers arrive" {
+    provide { pi.World } {
+        let added = r#"{"type":"response.output_item.added","item":{"type":"message"}}"#
+        let delta = r#"{"type":"response.output_text.delta","delta":"one"}"#
+        let turn = pi.parity.ai_mock.Turn { body: "data: $added\n\ndata: $delta\n\n", hold: true }
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let m = pi.model.Model { provider: "openai-codex", id: "gpt-5.1-codex", name: "GPT-5.1 Codex", api: "openai-codex-responses", base: "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}", flags: "r", context: 400000, max_output: 128000 }
+        let key = "aaa.${std.enc.base64_str(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc_test"}}"#, std.enc.Base64.Standard)}.bbb"
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        let turns: Vec<str> = ["HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n${turn.body}"]
+        let reply = scope {
+            let server = fork { hold(listener, turns) }
+            let timer = fork { std.sys.Clock.sleep(std.time.millis(300)); stop.cancel() }
+            let (r, _) = pi.provider.stream(m, pi.parity.openai_support.hi(), key, io)
+            std.tasks.Task.join_ok(move server)
+            std.tasks.Task.join_ok(move timer)
+            r
+        }
+        io.close()
+        assert reply.stop == pi.message.Stop.Aborted
+        assert reply.error == "Request was aborted" && reply.text() == "one"
+    }
+}
+
+/// Sends the first response and keeps the connection open until the client leaves.
+fn hold(listener: std.os.Fd, turns: Vec<str>) needs { pi.Crew, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let _ = pi.parity.ai_mock.read_request(fd)
+        let _ = try std.sys.Net.send(fd, turns[0])
+        let b = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < deadline {
+            let r = try std.sys.Net.recv_upto(fd, mut b, 16)
+            if r is .Ok(0) { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        return
+    }
+}
