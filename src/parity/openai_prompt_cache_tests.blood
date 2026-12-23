@@ -1,0 +1,192 @@
+namespace pi.parity.openai_prompt_cache
+
+fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+fn header(list: Vec<(str, str)>, name: str) -> str { pi.parity.openai_support.header(list, name) }
+fn builtin(p: str, id: str) -> pi.model.Model { pi.parity.openai_support.builtin(p, id) }
+
+fn model(compat: str) -> pi.model.Model {
+    let m = pi.parity.openai_support.gpt4o()
+    m.compat = compat.clone()
+    m
+}
+
+fn proxy(compat: str) -> pi.model.Model {
+    let m = model(compat)
+    m.base = "https://proxy.example.com/v1"
+    m
+}
+
+fn ask(session: str, cache: str) -> pi.provider.Ask {
+    let q = pi.parity.openai_support.hi()
+    q.system = "sys"
+    q.session = session.clone()
+    q.cache = cache.clone()
+    q
+}
+
+fn body(m: pi.model.Model, session: str, cache: str) -> str { pi.openai.body(m, ask(session, cache)) }
+fn key(p: str) -> str { at(p, "prompt_cache_key") }
+fn retention(p: str) -> str { at(p, "prompt_cache_retention") }
+fn headers(m: pi.model.Model, session: str, cache: str) -> Vec<(str, str)> { pi.provider.headers(m, ask(session, cache), "test-key", []) }
+
+test "sets prompt_cache_key for direct OpenAI requests when caching is enabled" {
+    let p = body(model(""), "session-123", "")
+    assert key(p) == "\"session-123\""
+    assert retention(p) == ""
+}
+
+test "sets prompt_cache_retention to 24h for direct OpenAI requests when cacheRetention is long" {
+    let p = body(model(""), "session-456", "long")
+    assert key(p) == "\"session-456\""
+    assert retention(p) == "\"24h\""
+}
+
+test "clamps prompt_cache_key to OpenAI's 64-character limit" {
+    assert key(body(model(""), std.text.repeat("x", 67), "")) == "\"${std.text.repeat("x", 64)}\""
+}
+
+test "omits prompt cache fields when cacheRetention is none" {
+    let p = body(model(""), "session-789", "none")
+    assert key(p) == ""
+    assert retention(p) == ""
+}
+
+test "omits prompt cache fields for non-OpenAI base URLs without compatible long retention" {
+    let p = body(proxy("{\"supportsLongCacheRetention\":false}"), "session-proxy", "long")
+    assert key(p) == ""
+    assert retention(p) == ""
+}
+
+test "sends a stable cache key through an opted-in proxy with retention %s" {
+    let m = proxy(r#"{"promptCacheKeyMode":"enabled","supportsLongCacheRetention":false}"#)
+    for cache in ["", "short", "long"] {
+        let first = body(m, "session-proxy", cache)
+        assert key(first) == "\"session-proxy\""
+        assert key(body(m, "session-proxy", cache)) == key(first)
+        assert key(body(m, "other-session", cache)) == "\"other-session\""
+        assert retention(first) == ""
+        assert header(headers(m, "session-proxy", cache), "session_id") == ""
+    }
+}
+
+test "preserves default proxy behavior with mode %s" {
+    for compat in ["", "{\"promptCacheKeyMode\":\"auto\"}"] {
+        let m = proxy(compat)
+        assert key(body(m, "session-proxy", "")) == ""
+        let long = body(m, "session-proxy", "long")
+        assert key(long) == "\"session-proxy\""
+        assert retention(long) == "\"24h\""
+    }
+}
+
+test "respects disabled caching on an opted-in proxy" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PI_CACHE_RETENTION", "long")
+        let m = proxy("{\"promptCacheKeyMode\":\"enabled\"}")
+        let p = pi.openai.body(m, pi.provider.prepare(ask("session-proxy", "none")))
+        assert key(p) == ""
+        assert retention(p) == ""
+    }
+}
+
+test "allows disabling cache keys with %s retention" {
+    for (cache, kept) in [("short", ""), ("long", "\"24h\"")] {
+        let p = body(model("{\"promptCacheKeyMode\":\"disabled\"}"), "session-disabled", cache)
+        assert key(p) == ""
+        assert retention(p) == kept
+    }
+}
+
+test "lets a proxy disable cache keys independently of long retention" {
+    let p = body(proxy(r#"{"promptCacheKeyMode":"disabled","supportsLongCacheRetention":true}"#), "session-proxy", "long")
+    assert key(p) == ""
+    assert retention(p) == "\"24h\""
+}
+
+test "does not invent an identity for an opted-in proxy" {
+    assert key(body(proxy("{\"promptCacheKeyMode\":\"enabled\"}"), "", "")) == ""
+}
+
+test "clamps proxy cache keys to 64 Unicode characters" {
+    let m = proxy("{\"promptCacheKeyMode\":\"enabled\"}")
+    assert key(body(m, std.text.repeat("\u{10400}", 67), "")) == "\"${std.text.repeat("\u{10400}", 64)}\""
+}
+
+test "uses PI_CACHE_RETENTION for direct OpenAI requests" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PI_CACHE_RETENTION", "long")
+        let p = pi.openai.body(model(""), pi.provider.prepare(ask("session-env", "")))
+        assert key(p) == "\"session-env\""
+        assert retention(p) == "\"24h\""
+    }
+}
+
+const AFFINITY: str = "{\"sendSessionAffinityHeaders\":true}";
+
+test "sends known session-affinity headers when compat.sendSessionAffinityHeaders is enabled" {
+    let sent = headers(proxy(AFFINITY), "session-affinity", "")
+    for name in ["session_id", "x-client-request-id", "x-session-affinity"] { assert header(sent, name) == "session-affinity" }
+}
+
+test "sends Fireworks session affinity for %s" {
+    for id in ["accounts/fireworks/models/glm-5p3", "accounts/fireworks/routers/glm-5p3-fast"] {
+        assert header(headers(builtin("fireworks", id), "fireworks-session", ""), "x-session-affinity") == "fireworks-session"
+    }
+}
+
+test "sends Baseten session affinity for built-in catalog models" {
+    let sent = headers(builtin("baseten", "zai-org/GLM-5.2"), "baseten-catalog-session", "")
+    assert header(sent, "x-session-affinity") == "baseten-catalog-session"
+    assert header(sent, "x-client-request-id") == "baseten-catalog-session"
+}
+
+test "uses OpenAI no-session format when configured" {
+    let m = model(r#"{"sendSessionAffinityHeaders":true,"sessionAffinityFormat":"openai-nosession"}"#)
+    let p = body(m, "session-nosession", "")
+    let sent = headers(m, "session-nosession", "")
+    assert at(p, "session_id") == ""
+    assert key(p) == "\"session-nosession\""
+    assert header(sent, "session_id") == ""
+    assert header(sent, "x-client-request-id") == "session-nosession"
+    assert header(sent, "x-session-affinity") == "session-nosession"
+    assert header(sent, "x-session-id") == ""
+}
+
+fn only_session_id(m: pi.model.Model, session: str) -> bool {
+    let p = body(m, session, "")
+    let sent = headers(m, session, "")
+    at(p, "session_id") == "" && key(p) == "" && header(sent, "x-session-id") == session
+        && header(sent, "session_id") == "" && header(sent, "x-client-request-id") == "" && header(sent, "x-session-affinity") == ""
+}
+
+test "uses OpenRouter session-affinity header when configured" {
+    assert only_session_id(proxy(r#"{"sendSessionAffinityHeaders":true,"sessionAffinityFormat":"openrouter"}"#), "session-proxy")
+}
+
+test "sends OpenRouter session-affinity header by default for built-in OpenRouter models" {
+    assert only_session_id(builtin("openrouter", "auto"), "session-openrouter")
+}
+
+test "omits OpenRouter session-affinity data when disabled" {
+    let m = model("{\"sendSessionAffinityHeaders\":false}")
+    m.provider = "openrouter"
+    m.base = "https://openrouter.ai/api/v1"
+    let p = body(m, "session-openrouter", "")
+    assert at(p, "session_id") == ""
+    assert key(p) == ""
+    assert header(headers(m, "session-openrouter", ""), "x-session-id") == ""
+}
+
+test "omits session-affinity headers when cacheRetention is none" {
+    let sent = headers(proxy(AFFINITY), "session-affinity", "none")
+    for name in ["session_id", "x-client-request-id", "x-session-affinity"] { assert header(sent, name) == "" }
+}
+
+test "lets explicit headers override generated session-affinity headers" {
+    let q = ask("session-affinity", "")
+    q.headers = [("session_id", "override-session"), ("x-client-request-id", "override-request"), ("x-session-affinity", "override-affinity")]
+    let sent = pi.provider.headers(proxy(AFFINITY), q, "test-key", [])
+    assert header(sent, "session_id") == "override-session"
+    assert header(sent, "x-client-request-id") == "override-request"
+    assert header(sent, "x-session-affinity") == "override-affinity"
+}
