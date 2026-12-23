@@ -222,11 +222,13 @@ fn Registry.read(dir: str, network: bool) -> Registry needs { pi.World, std.task
     let saved = std.sys.Fs.read_text("$dir/auth.json") ?? "{}"
     r.auth = std.json.Value.parse(saved) ?? { r.problems.push("auth.json is not valid JSON"); std.json.Value.Null }
     let listed = radius_list(mut r, network)
+    llama_list(mut r, network)
     let file = pi.models_config.load(dir)
     let errors: Vec<str> = []
     if !file.error.is_empty() { errors.push(file.error.clone()) }
     for (provider, config) in file.providers {
-        let base = if provider == "radius" && r.listed_radius { listed.clone() } else { pi.remote_catalog.overlaid(dir, provider, rows_of(provider), pi.remote_catalog.GENERATED_MS) }
+        let gateway = provider != "radius" && pi.tool.text_at(config, "oauth") == "radius"
+        let base = if gateway { gateway_list(mut r, provider, network) } else if provider == "radius" && r.listed_radius { listed.clone() } else { pi.remote_catalog.overlaid(dir, provider, rows_of(provider), pi.remote_catalog.GENERATED_MS) }
         match pi.models_config.compose(provider, config, base) {
             .Ok(models) => for m in models { r.custom.push(m.clone()) }
             .Err(why) => errors.push("Provider \"$provider\": $why")
@@ -279,6 +281,25 @@ pub fn Registry.reloaded(r: Registry) -> Registry needs { pi.World, std.tasks.Ta
     fresh
 }
 
+/// The models of the llama.cpp server, once it is set up.
+fn llama_list(mut r: Registry, network: bool) needs { pi.World, std.tasks.Tasks } {
+    let server = pi.llama.configured(r.dir) ?? return
+    if network && std.sys.Env.var("PI_OFFLINE").is_none() {
+        let why = pi.llama.refresh(r.dir, server)
+        if !why.is_empty() { r.problems.push(why) }
+    }
+    for m in pi.llama.chat(pi.llama.cached(r.dir, server.url)) { r.custom.push(m.clone()) }
+}
+
+/// The models of another Radius gateway, from the account signed in there.
+fn gateway_list(mut r: Registry, id: str, network: bool) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    if network && pi.radius.missing(r.dir, id) && std.sys.Env.var("PI_OFFLINE").is_none() {
+        let why = pi.radius.refresh(r.dir, id)
+        if !why.is_empty() { r.problems.push(why) }
+    }
+    pi.radius.listed(r.dir, id) ?? []
+}
+
 /// The account's Radius models, which replace the built-in ones.
 fn radius_list(mut r: Registry, network: bool) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
     if network && pi.radius.missing(r.dir) && std.sys.Env.var("PI_OFFLINE").is_none() {
@@ -321,8 +342,34 @@ pub fn Registry.key(r: Registry, m: Model) -> str needs { pi.World, std.tasks.Ta
     }
     if !m.key.is_empty() { return resolved(m.key, std.json.Value.Null) }
     if m.provider == "anthropic" { return pi.anthropic.env_key() }
+    if m.provider == pi.llama.ID { return if pi.llama.configured(r.dir) is .Some(server) { if server.key.is_empty() { "local" } else { server.key.clone() } } else { "" } }
     if m.provider == "google-vertex" { return std.sys.Env.var_non_empty("GOOGLE_CLOUD_API_KEY") ?? pi.vertex.ambient() }
     env_key(m.provider)
+}
+
+/// The name of a provider: the one `models.json` or an extension gives it, else the built-in one.
+pub fn Registry.display_name(r: Registry, id: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let configs = pi.models_config.load(r.dir).providers
+    for (name, config) in r.registered { if name == id { configs.push((name.clone(), std.json.Value.parse(config) ?? std.json.Value.Null)) } }
+    let shown = ""
+    for (name, config) in configs {
+        if name == id && !pi.tool.text_at(config, "name").is_empty() { shown = pi.ansi.clean(pi.tool.text_at(config, "name")) }
+    }
+    if shown.is_empty() { pi.providers.display_name(id) } else { shown }
+}
+
+/// `m` with the header values that need the variables stored with the provider's key filled in.
+pub fn Registry.with_env(r: Registry, m: Model) -> Model needs { pi.World, std.tasks.Tasks } {
+    let out = m.clone()
+    let stored = r.stored(m.provider) ?? return out
+    let env = stored.get_view("env") ?? return out
+    let own = env.to_owned()
+    out.headers = []
+    for (name, raw) in m.headers {
+        let value = if raw.starts_with("!") { raw.clone() } else { std.text.replace(resolved(raw, own.clone()), "$$", "$$$$") }
+        out.headers.push((name.clone(), value))
+    }
+    out
 }
 
 /// The headers `models.json` gives `m`, resolved; `authHeader` sends `key` as a bearer token.
@@ -341,19 +388,19 @@ pub fn Registry.request_auth(r: Registry, m: Model) -> Result<Auth, str> needs {
     if key.is_empty() && m.auth_header {
         return .Err(if m.key.is_empty() { "No API key found for \"${m.provider}\"" } else { "Failed to resolve API key for provider \"${m.provider}\"" })
     }
-    let headers = headers_of(m, key)
+    let headers = headers_of(r.with_env(m), key)
     .Ok(Auth { key, headers })
 }
 
 /// The gateway's recommendation if the account has it, else the built-in default, else its first model.
-fn Registry.radius_choice(r: Registry) -> Option<Model> needs { pi.World, std.tasks.Tasks } {
-    let recommended = pi.radius.recommended(r.dir)
+fn Registry.radius_choice(r: Registry, provider: str) -> Option<Model> needs { pi.World, std.tasks.Tasks } {
+    let recommended = pi.radius.recommended(r.dir, provider)
     // The refresh may have changed the list.
     let now = Registry.load(r.dir)
     now.override_key = r.override_key.clone()
     now.override_provider = r.override_provider.clone()
     let all = now.all()
-    all.retain({ m => m.provider == "radius" })
+    all.retain({ m => m.provider == provider })
     if all.len() == 0 || now.key(all[0]).is_empty() { return .None }
     for id in [recommended, "deepseek-v4.1-flash"] {
         if all.find_index({ m => m.id == id }) is .Some(k) { return .Some(all[k].clone()) }
@@ -365,7 +412,7 @@ fn Registry.radius_choice(r: Registry) -> Option<Model> needs { pi.World, std.ta
 pub fn Registry.first(r: Registry) -> Option<Model> needs { pi.World, std.tasks.Tasks } {
     let start = pi.resolve.initial(pi.resolve.Start {}, r.all(), r.available())
     let m = start.model ?? return .None
-    if m.provider == "radius" { if r.radius_choice() is .Some(c) { return .Some(c.clone()) } }
+    if !pi.radius.gateway_of(r.dir, m.provider).is_empty() { if r.radius_choice(m.provider) is .Some(c) { return .Some(c.clone()) } }
     .Some(m.clone())
 }
 
@@ -423,6 +470,9 @@ pub fn Registry.status(r: Registry, provider: str) -> Status needs { pi.World, s
         let names = pi.models_config.env_names(m.key)
         if names.len() > 0 { return Status { configured: true, source: "environment", label: std.text.join(names, ", ") } }
         return Status { configured: true, source: "models_json_key" }
+    }
+    if provider == pi.llama.ID {
+        return if pi.llama.configured(r.dir) is .Some(_) { Status { configured: true, source: "environment", label: "LLAMA_BASE_URL" } } else { Status { configured: false } }
     }
     let found = if provider == "anthropic" { !pi.anthropic.env_key().is_empty() }
         else if provider == "google-vertex" { !std.sys.Env.var_non_empty("GOOGLE_CLOUD_API_KEY").is_none() || !pi.vertex.ambient().is_empty() }
