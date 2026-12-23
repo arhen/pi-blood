@@ -51,6 +51,9 @@ struct Ui {
     sel: Option<pi.selector.Selector> = Option.None,
     armed: u64 = 0,
     escaped: u64 = 0,
+    ext: pi.ext_ui.Screen = pi.ext_ui.Screen {},
+    /// Keys extensions bound.
+    shortcuts: Vec<str> = [],
     cwd: str = "",
     report: pi.program.Reporter = pi.program.Reporter {},
     /// Whether the terminal takes program status reports.
@@ -72,6 +75,8 @@ enum Act {
     Cycle { by: i64 },
     Command { line: str },
     Picked { what: pi.selector.Picked },
+    Answer { line: str },
+    Shortcut { key: str },
 }
 
 fn Ui.say(mut u: Ui, line: str) { u.ready.push(line.clone()); u.dirty = true }
@@ -202,6 +207,13 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         return
     }
     if kind == "extension_notice" { u.note(pi.tool.text_at(v, "text"), "warning") }
+    if kind == "extension_ui_request" {
+        let (text, escape) = u.ext.take(v)
+        if !text.is_empty() { u.editor.set_text(text) }
+        if !escape.is_empty() { u.ready.push(escape) }
+        u.facts.statuses.clear()
+        for (_, status) in u.ext.statuses { u.facts.statuses.push(status.clone()) }
+    }
 }
 
 // ---- drawing ----
@@ -209,6 +221,33 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
 fn tail(lines: Vec<str>, max: u64, mut out: Vec<str>) {
     let from = if lines.len() > max { lines.len() - max } else { 0 }
     for i in from..lines.len() { out.push(lines[i].clone()) }
+}
+
+/// Draws the editor into `out`; returns the cursor's row in `out` and its column.
+pub fn put_field(f: pi.keys.Field, sign: str, cols: u64, most: u64, mut out: Vec<str>) -> (u64, u64) {
+    let room = cols - 3
+    let lines: Vec<str> = [""]
+    let row: u64 = 0
+    let col: u64 = 0
+    let at: u64 = 0
+    let x: u64 = 0
+    loop {
+        if at == f.at { row = lines.len() - 1; col = x }
+        if at >= f.text.len() { break }
+        let d = std.text.decode_char(f.text, at)
+        let piece = f.text[at..at + d.len].clone()
+        at += d.len
+        if piece == "\n" { lines.push(""); x = 0; continue }
+        let w = piece.str_width()
+        if x + w > room { lines.push(""); x = 0; if at - d.len == f.at { row = lines.len() - 1; col = 0 } }
+        let k = lines.len() - 1
+        lines[k].push(piece)
+        x += w
+    }
+    let first = if row >= most { row + 1 - most } else { 0 }
+    let shown: u64 = 0
+    for i in first..std.num.min<u64>(lines.len(), first + most) { out.push("${if i == 0 { sign.clone() } else { "  " }}${lines[i]}"); shown += 1 }
+    (out.len() - shown + row - first, col + 2)
 }
 
 /// The live region, the cursor's place in it and whether the terminal's cursor shows.
@@ -237,6 +276,13 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         for l in lines { out.push(l.clone()) }
         return (out, at, col, true)
     }
+    if u.ext.open is .Some(d) {
+        let (lines, row, col) = d.lines(u.cols)
+        let at = out.len() + row
+        for l in lines { out.push(l.clone()) }
+        return (out, at, col, true)
+    }
+    for (_, lines) in u.ext.widgets { for l in lines { out.push(pi.ansi.fit(pi.ansi.clean(l), u.cols - 1)) } }
     let level = u.facts.thinking.clone()
     let bash = u.editor.text().trim_start().starts_with("!")
     let token = if bash { "bashMode" } else { "thinking${std.text.upper(level[0..1])}${level[1..]}" }
@@ -310,6 +356,13 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         u.sel = .Some(move s)
         return if what is .None { Act.None } else { Act.Picked { what } }
     }
+    if u.ext.open.is_some() {
+        let typed = std.bytes.Bytes.new()
+        typed.push_str(data)
+        let k = pi.keys.next(mut typed, true) ?? return Act.None
+        return if u.ext.press(k) is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
+    }
+    for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
     let now = std.sys.Clock.now()
     let empty = u.editor.text().is_empty()
     if keys.matches(data, "app.interrupt") && !u.editor.showing_menu() {
@@ -500,7 +553,7 @@ fn poller() -> std.sys.Poller needs { pi.Crew } fails { std.sys.IoError } {
 // ---- running ----
 
 /// Keeps the screen alive while the agent works, until `busy` clears.
-fn attend(move ui: Ui, events: std.sync.Channel<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
+fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
     let u = move ui
     let p = poller() ?? { while busy.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(20)) }; return u }
     loop {
@@ -511,6 +564,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, steer: std.sync.Channel<st
         match u.step(mut p, FRAME_MS) {
             .Submit { text } => { u.queued.push(text.clone()); let _ = steer.try_send(text.clone()) }
             .Abort => { u.status = "Stopping"; stop.cancel() }
+            .Answer { line } => { let _ = answers.try_send(line.clone()) }
             .Quit => { quit.store(true, std.sync.Ordering.Release); stop.cancel() }
             .Command { line } => if line == "/dequeue" {
                 while steer.try_recv() is .Ok(_) {}
@@ -538,14 +592,17 @@ fn Ui.dequeue(mut u: Ui) {
 }
 
 /// Work the agent does while the screen stays live.
-enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str } }
+enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Start, Stop }
 
 fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Channel<str>) -> str needs { pi.World, std.tasks.Tasks } {
     match job {
         .Prompt { text, images } => { a.run(text.clone(), images.clone(), io, steer); "" }
         .Compact { focus } => pi.compact.run(mut a, "manual", focus, io),
+        .Start => { a.started(); a.flush(io); "" }
+        .Stop => { a.shutdown_event("quit"); a.flush(io); "" }
+        .Shortcut { key } => { a.shortcut(key, io); "" }
         .Shell { command, keep } => {
-            let o = pi.tools.bash(command, a.host.cwd, 0, 0, io.stop)
+            let o = a.user_bash(command, !keep) ?? pi.tools.bash(command, a.host.cwd, 0, 0, io.stop)
             a.record_bash(command, o, !keep)
             o.text.clone()
         }
@@ -574,14 +631,19 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     let io = pi.agent.Io.queued(events, stop)
     let answer = ""
     let back: Vec<Ui> = []
+    let answers = a.host.post.share()
+    a.host.screen.push_linear(move pi.agent.Io.queued(events, stop))
     scope {
-        let screen = fork { attend(hand.recv() ?? blank(), events, steer, stop, busy, quit) }
+        let screen = fork { attend(hand.recv() ?? blank(), events, answers, steer, stop, busy, quit) }
         answer = perform(mut a, job, io, steer)
         busy.store(false, std.sync.Ordering.Release)
         back.push(std.tasks.Task.join_ok(move screen))
     }
+    std.sync.Sink.release(move answers)
     io.close()
+    while a.host.screen.len() > 0 { let s = a.host.screen.pop_linear() ?? break; s.close() }
     let done = back.pop() ?? blank()
+    done.ext.open = .None
     done.busy = false
     done.dirty = true
     done.tools.clear()
@@ -643,6 +705,8 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     for (n, about) in a.host.ext.commands { u.offers.push((n.clone(), about.clone())) }
     for t in a.res.templates { u.offers.push((t.name.clone(), t.about.clone())) }
     for s in a.res.skills { u.offers.push(("skill:${s.name}", s.about.clone())) }
+    u.shortcuts.clear()
+    for (key, _) in pi.ext.bound(a.host.ext.shortcuts, pi.ext.keys()).0 { u.shortcuts.push(key.clone()) }
     u.report.name = a.name.clone()
     u.dirty = true
 }
@@ -1187,13 +1251,17 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     if !a.host.trusted && (std.sys.Fs.exists("${a.host.cwd}/.pi-blood") ?? false) && a.host.notes.find_index({ n => n.contains("/trust") }) is .None { u.note("This project has its own pi-blood resources. They stay off until you run /trust.", "warning") }
     a.host.notes.clear()
     if !broken.is_empty() { u.note(broken, "warning") }
+    for w in pi.ext.bound(a.host.ext.shortcuts, pi.ext.keys()).1 { u.note(w, "warning") }
     u.say("")
+    let (greeted, _, _) = during(mut a, move u, Job.Start, "Starting")
+    u = move greeted
     let back = pi.program.Resume { token: std.sys.Env.var("OSC7577_TOKEN") ?? "", pid: std.sys.Process.pid().to_u64() }
     let flags = pi.app.resume_flags(std.os.args())
     if resume { u.resume_menu(mut a, mut p) } else if a.messages.len() > 0 { u.replay(a) }
     let waiting = prompts.clone()
     let first = images.clone()
     loop {
+        if a.host.ext.quit { break }
         u.refresh(a)
         u.announce(a, mut back, flags)
         let line = ""
@@ -1212,6 +1280,12 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
                     continue
                 }
                 .Model => line = "/model",
+                .Shortcut { key } => {
+                    let (after, _, left) = during(mut a, move u, Job.Shortcut { key: key.clone() }, "Working")
+                    u = move after
+                    if left { break }
+                    continue
+                }
                 .Cycle { by } => {
                     let own: Vec<pi.model.Model> = []
                     for m in a.models.all() { if model_key(a, m) { own.push(m.clone()) } }
@@ -1286,6 +1360,10 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         a.host.notes.clear()
         if left { break }
     }
+    let (closed, _, _) = during(mut a, move u, Job.Stop, "Leaving")
+    u = move closed
+    u.ext = pi.ext_ui.Screen {}
+    u.facts.statuses.clear()
     u.editor.set_text("")
     u.dirty = true
     u.draw()

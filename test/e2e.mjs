@@ -365,6 +365,39 @@ export default function (pi) {
 		child.stdin.end();
 		assert.equal(await new Promise((ok) => child.on("close", ok)), 0);
 	},
+	async "extension dialogs, user_bash and shutdown over rpc"() {
+		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
+  pi.on("session_start", async (e, ctx) => pi.appendEntry("started", await ctx.ui.input("name?")));
+  pi.on("user_bash", (e) => e.command === "secret" ? { result: { output: "not run", exitCode: 0, cancelled: false, truncated: false } } : undefined);
+  pi.on("session_shutdown", async (e) => { await pi.exec("echo " + e.reason + " > bye"); });
+  pi.registerCommand("ask", { handler: async (args, ctx) => {
+    const picked = await ctx.ui.select("Pick", ["a", "b"]);
+    const sure = await ctx.ui.confirm("Sure?", "really");
+    ctx.ui.setStatus("s", "busy");
+    return [picked, sure, ctx.mode, ctx.hasUI].join(" ");
+  } });
+}` });
+		const child = start(at, ["--mode", "rpc", ...M]);
+		const lines = [];
+		let held = "";
+		child.stdout.on("data", (d) => { held += d; const all = held.split("\n"); held = all.pop(); for (const l of all) lines.push(JSON.parse(l)); });
+		const until = async (test) => { const end = Date.now() + 10000; for (;;) { const hit = lines.find(test); if (hit) return hit; assert.ok(Date.now() < end, "timed out: " + JSON.stringify(lines.slice(-4))); await new Promise((r) => setTimeout(r, 20)); } };
+		const send = (m) => child.stdin.write(JSON.stringify(m) + "\n");
+		const answer = async (method, reply) => send({ type: "extension_ui_response", id: (await until((l) => l.type === "extension_ui_request" && l.method === method)).id, ...reply });
+		await answer("input", { value: "Ann" });
+		send({ id: "1", type: "prompt", message: "/ask" });
+		await answer("select", { value: "b" });
+		await answer("confirm", { confirmed: true });
+		assert.equal((await until((l) => l.type === "command_result")).text, "b true rpc true");
+		assert.equal((await until((l) => l.method === "setStatus")).statusText, "busy");
+		send({ id: "2", type: "bash", command: "secret" });
+		assert.equal((await until((l) => l.id === "2")).data.output, "not run");
+		send({ id: "3", type: "get_entries" });
+		assert.equal((await until((l) => l.id === "3")).data.entries.find((e) => e.customType === "started").data, "Ann");
+		child.stdin.end();
+		assert.equal(await new Promise((ok) => child.on("close", ok)), 0);
+		assert.equal(readFileSync(join(at.cwd, "bye"), "utf8"), "quit\n");
+	},
 	async "files, images and search tools"() {
 		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
 		const at = setup({ "work/src/a.ts": "let x = 1\nTODO here\n", "work/src/deep/b.ts": "none\n", "work/skip.log": "TODO" , "work/.gitignore": "*.log\n" });
@@ -409,6 +442,27 @@ export default function (pi) {
 		assert.match(s, /partial[\s\S]*Operation aborted/);
 		assert.match(s, /--- alive/);
 		s = await tui(at, "\\x03", "\\x03", "@0.3");
+		assert.match(s, /--- exited 0/);
+	},
+	async "terminal: extension dialogs, status, widgets and shortcuts"() {
+		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
+  pi.on("session_start", (e, ctx) => { ctx.ui.setStatus("s", "STATUS-ON"); ctx.ui.setWidget("w", ["WIDGET-LINE"]); });
+  pi.registerShortcut("ctrl+y", { handler: async (ctx) => ctx.ui.notify("got " + await ctx.ui.input("Your name")) });
+  pi.registerCommand("ask", { handler: async (args, ctx) => {
+    const picked = await ctx.ui.select("Pick one", ["alpha", "beta"]);
+    return "picked " + picked + " " + await ctx.ui.confirm("Sure?");
+  } });
+}` });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/ask\\r", "@0.5", "?", "\\x1b[B", "@0.1", "\\r", "@0.3", "\\r", "@0.5", "\\x19", "@0.4", "?", "Bo\\r", "@0.5", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /STATUS-ON/);
+		assert.match(s, /WIDGET-LINE/);
+		assert.match(s, /→ alpha/);
+		assert.match(s, /picked beta true/);
+		assert.match(s, /got Bo/);
 		assert.match(s, /--- exited 0/);
 	},
 };
