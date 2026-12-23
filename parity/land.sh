@@ -12,7 +12,7 @@ b=$(git branch --show-current); l=${b##*/}
 [[ $b == subagents/* ]] || { echo "run this in your lane's worktree, on its branch"; exit 1; }
 [ "$1" = status ] && { [ -e $q/$l.ask ] && echo "waiting"; cat $q/$l.result 2>/dev/null || echo "no result yet"; exit 0; }
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "commit your work first"; exit 1; }
-if ! git merge -q -m "Merge main into $l" main; then
+if ! $root/parity/commit.sh merge -q -m "Merge main into $l" main; then
 	echo "main conflicts with your branch in: $(git diff --name-only --diff-filter=U | tr '\n' ' ')"
 	echo "Resolve, keep both sides' behavior, commit, and run this again."; exit 1
 fi
