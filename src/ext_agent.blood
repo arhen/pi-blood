@@ -123,21 +123,42 @@ fn Agent.before_start(mut a: Agent, prompt: str, images: Vec<pi.tool.Image>, mut
     added
 }
 
-/// The conversation as this request sends it: `context` handlers may change it without changing the session.
-fn Agent.context_messages(mut a: Agent) -> Vec<pi.message.Message> needs { pi.World, std.tasks.Tasks } {
-    if !a.host.ext.hears("context") { return a.messages.clone() }
+/// What the handlers of `name` make of `messages`; `.None` when they leave them as they are.
+fn Agent.rewritten(mut a: Agent, name: str, messages: Vec<pi.message.Message>) -> Option<Vec<pi.message.Message>> needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears(name) { return .None }
     let out = std.bytes.Bytes.new()
-    out.push_str("{\"type\":\"context\",\"messages\":[")
-    for i in 0..a.messages.len() {
+    out.push_str("{\"type\":\"$name\",\"messages\":[")
+    for i in 0..messages.len() {
         if i > 0 { out.push_byte(',') }
-        a.messages[i].put(mut out)
+        messages[i].put(mut out)
     }
     out.push_str("]}")
-    let v = a.ask_extensions("context", out.to_str() ?? "{}")
-    let .Some(list) = v.get_view("messages") else { return a.messages.clone() }
+    let v = a.ask_extensions(name, out.to_str() ?? "{}")
+    let list = v.get_view("messages") ?? return .None
     let kept: Vec<pi.message.Message> = []
     for i in 0..list.len() { if list.at_view(i) is .Some(x) { if pi.message.Message.read(x) is .Some(m) { kept.push(m.clone()) } } }
-    kept
+    .Some(move kept)
+}
+
+/// The conversation as this request sends it: handlers may change it without changing the session. `context`
+/// handlers do not see the system messages, and the replayed prompt and tools lead what they return.
+/// `context_with_system` handlers see and decide everything.
+fn Agent.context_messages(mut a: Agent) -> Vec<pi.message.Message> needs { pi.World, std.tasks.Tasks } {
+    let sent = a.messages.clone()
+    if a.rewritten("context", pi.transcript.without_system(sent)) is .Some(changed) {
+        let list: Vec<pi.message.Message> = []
+        if pi.transcript.current(sent) is .Some(head) { list.push(pi.message.Message.System { change: head, at_ms: 0 }) }
+        for m in changed { list.push(m.clone()) }
+        sent = list
+    }
+    let led = pi.transcript.head(sent).is_some()
+    if a.rewritten("context_with_system", sent) is .Some(changed) {
+        if led && pi.transcript.head(changed).is_none() {
+            a.host.ext.errors.push("{\"type\":\"extension_error\",\"event\":\"context_with_system\",\"error\":\"Handler removed the leading system message; the request has no prompt or initial tool declarations. Keep it at index 0 or replace a dropped prefix with the replayed system message.\"}")
+        }
+        return changed.clone()
+    }
+    sent
 }
 
 /// Adds a message of `pi.sendMessage` or `before_agent_start` to the conversation.
@@ -174,8 +195,20 @@ fn Agent.apply(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
             let _ = a.session.add("custom", "\"customType\":${pi.tool.quoted(pi.tool.text_at(v, "customType"))},\"data\":${pi.tool.raw_at(v, "data")}")
             let shown = pi.tool.text_at(v, "shown")
             if !shown.is_empty() { notice(io, shown) }
+        } else if op == "say" {
+            let text = pi.tool.text_at(v, "text")
+            let how = pi.tool.text_at(v, "deliverAs")
+            if a.running && (how == "steer" || how == "followUp") {
+                a.enqueue(how == "followUp", pi.agent.Queued { text })
+                io.emit(a.queue_event())
+            } else { a.host.ext.say.push(text) }
         } else if op == "message" {
-            if pi.tool.flag_at(v, "triggerTurn", false) { a.host.ext.say.push(pi.tool.text_at(v, "content")) } else { a.custom_message(raw, io) }
+            let how = pi.tool.text_at(v, "deliverAs")
+            if how == "nextTurn" { a.next_turn.push(raw.clone()) }
+            else if how == "followUp" && a.running {
+                a.enqueue(true, pi.agent.Queued { text: pi.tool.text_at(v, "content"), custom: raw.clone() })
+                io.emit(a.queue_event())
+            } else if pi.tool.flag_at(v, "triggerTurn", false) { a.host.ext.say.push(pi.tool.text_at(v, "content")) } else { a.custom_message(raw, io) }
         } else if op == "name" {
             a.name = pi.tool.text_at(v, "name")
             let _ = a.session.add("session_info", "\"name\":${pi.tool.quoted(a.name)}")

@@ -58,13 +58,50 @@ fn text_part(text: str) -> str { "{\"type\":\"input_text\",\"text\":${pi.tool.qu
 
 fn update(effort: str) -> str { "{\"type\":\"configuration_update\",\"reasoning\":{\"effort\":${pi.tool.quoted(effort)}}}" }
 
+/// How this model takes tool changes after the first request.
+pub fn support(c: std.json.Value) -> pi.transcript.Support {
+    if flag(c, "supportsMidConvoSystemMessages", false) && flag(c, "supportsAdditionalTools", false) { return pi.transcript.Support.Changes }
+    if flag(c, "supportsToolSearch", false) { pi.transcript.Support.Additions } else { pi.transcript.Support.None }
+}
+
+pub fn lay(m: pi.model.Model, q: pi.provider.Ask) -> pi.provider.Laid {
+    let c = compat(m)
+    pi.provider.lay(q, flag(c, "supportsMidConvoSystemMessages", false), support(c))
+}
+
+fn additional(list: Vec<str>) -> str { "{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[${std.text.join(list, ",")}]}" }
+
+fn instruction_role(m: pi.model.Model) -> str { if m.has("r") && flag(compat(m), "supportsDeveloperRole", true) { "developer" } else { "system" } }
+
+/// The leading items: the tools declared in place, then the prompt.
+pub fn opening(m: pi.model.Model, laid: pi.provider.Laid, tools: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if !tools.is_empty() { out.push(additional(tools)) }
+    if !laid.q.system.is_empty() { out.push("{\"role\":\"${instruction_role(m)}\"${field("content", laid.q.system)}}") }
+    out
+}
+
+fn loaded(c: std.json.Value, d: pi.tool.Def, codex: bool) -> str {
+    let one = if codex { pi.codex.tool_json(c, d) } else { tool_json(c, d) }
+    "${one[0..one.len() - 1]},\"defer_loading\":true}"
+}
+
 /// The `input` items of the history. `effort` is the level to record as `configuration_update` items, "" for none.
-pub fn items(m: pi.model.Model, q: pi.provider.Ask, effort: str) -> Vec<str> {
+pub fn items(m: pi.model.Model, q: pi.provider.Ask, effort: str) -> Vec<str> { items_of(m, lay(m, q), effort) }
+
+pub fn items_of(m: pi.model.Model, laid: pi.provider.Laid, effort: str) -> Vec<str> {
+    let q = laid.q.clone()
+    let c = compat(m)
+    let codex = m.api == "openai-codex-responses"
+    let changes = support(c) == pi.transcript.Support.Changes
+    let declared_one = !laid.first.is_empty()
+    // Tools announced as removed and not declared again since.
+    let gone: Vec<str> = []
     let history = pi.provider.repair(q.messages)
     let out: Vec<str> = []
     let sees = m.has("i")
     let renamed: Vec<(str, str)> = []
-    let custom = pi.grammar.properties(m, q.tools)
+    let custom = pi.grammar.properties(m, laid.declared)
     let index: u64 = 0
     for x in history {
         match x {
@@ -133,6 +170,40 @@ pub fn items(m: pi.model.Model, q: pi.provider.Ask, effort: str) -> Vec<str> {
                 let kind = if pi.grammar.property_of(custom, tool).is_empty() { "function_call_output" } else { "custom_tool_call_output" }
                 out.push("{\"type\":\"$kind\"${field("call_id", call_of(id))},\"output\":$output}")
             }
+            .System { change, .. } => {
+                let added: Vec<str> = []
+                for d in change.added {
+                    added.push(d.name.clone())
+                    gone.retain({ n => n != d.name })
+                }
+                if change.added.len() > 0 && changes {
+                    let list: Vec<str> = []
+                    for d in change.added { list.push(if codex { pi.codex.tool_json(c, d) } else { tool_json(c, d) }) }
+                    if declared_one {
+                        let still = if gone.is_empty() { "" } else { "\nStill unavailable: ${std.text.join(gone, ", ")}." }
+                        out.push("{\"role\":\"${instruction_role(m)}\"${field("content", "This is an incremental tools update. Previously declared tools remain available unless explicitly marked unavailable. A tool declared again here is available again, and its latest definition replaces the earlier one.$still")}}")
+                    }
+                    declared_one = true
+                    out.push(additional(list))
+                } else if change.added.len() > 0 {
+                    let list: Vec<str> = []
+                    for d in change.added { list.push(loaded(c, d, codex)) }
+                    let names = std.text.join(added, ",")
+                    let call = "pi_tool_load_${pi.openai.short_hash("system:$index:$names")}"
+                    out.push("{\"type\":\"tool_search_call\",\"call_id\":\"$call\",\"execution\":\"client\",\"status\":\"completed\",\"arguments\":{\"query\":${pi.tool.quoted(std.text.join(added, " "))},\"limit\":${added.len()}}}")
+                    out.push("{\"type\":\"tool_search_output\",\"call_id\":\"$call\",\"execution\":\"client\",\"status\":\"completed\",\"tools\":[${std.text.join(list, ",")}]}")
+                }
+                let parts: Vec<str> = []
+                let text = change.update()
+                if !text.is_empty() { parts.push(text) }
+                let removed: Vec<str> = []
+                for name in change.removed { if !added.contains(name) { removed.push(name.clone()) } }
+                if !removed.is_empty() {
+                    parts.push("The following tools are no longer available. Do not call them:\n- ${std.text.join(removed, "\n- ")}")
+                    for name in removed { if !gone.contains(name) { gone.push(name.clone()) } }
+                }
+                if !parts.is_empty() { out.push("{\"role\":\"${instruction_role(m)}\"${field("content", std.text.join(parts, "\n\n"))}}") }
+            }
         }
         index += 1
     }
@@ -154,7 +225,9 @@ fn tool_json(c: std.json.Value, d: pi.tool.Def) -> str {
 
 // ---- the request ----
 
-pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
+pub fn body(m: pi.model.Model, asked: pi.provider.Ask) -> str {
+    let laid = lay(m, asked)
+    let q = laid.q.clone()
     let c = compat(m)
     let cache = if q.cache.is_empty() { "short" } else { q.cache.clone() }
     let long = cache == "long" && flag(c, "supportsLongCacheRetention", true)
@@ -166,14 +239,10 @@ pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
 
     let tools: Vec<str> = []
     for d in q.tools { if d.reach == pi.tool.Reach.Direct { tools.push(tool_json(c, d)) } }
-    let inline = flag(c, "supportsMidConvoSystemMessages", false) && flag(c, "supportsAdditionalTools", false)
-    let input: Vec<str> = []
-    if inline && tools.len() > 0 { input.push("{\"type\":\"additional_tools\",\"role\":\"developer\",\"tools\":[${std.text.join(tools, ",")}]}") }
-    if !q.system.is_empty() {
-        let role = if m.has("r") && flag(c, "supportsDeveloperRole", true) { "developer" } else { "system" }
-        input.push("{\"role\":\"$role\"${field("content", q.system)}}")
-    }
-    for item in items(m, q, recorded) { input.push(item.clone()) }
+    let inline: Vec<str> = []
+    for d in laid.first { inline.push(tool_json(c, d)) }
+    let input = opening(m, laid, inline)
+    for item in items_of(m, laid, recorded) { input.push(item.clone()) }
 
     let out = std.bytes.Bytes.new()
     out.push_str("{\"model\":")
@@ -190,7 +259,7 @@ pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
         if !q.temperature.is_empty() { out.push_str(",\"temperature\":${q.temperature}") }
     }
     if !q.service_tier.is_empty() { out.push_str(field("service_tier", q.service_tier)) }
-    if !inline && tools.len() > 0 { out.push_str(",\"tools\":[${std.text.join(tools, ",")}]") }
+    if tools.len() > 0 { out.push_str(",\"tools\":[${std.text.join(tools, ",")}]") }
     if !q.tool_choice.is_empty() { out.push_str(",\"tool_choice\":${q.tool_choice}") }
     if m.has("r") {
         let off = m.mapped("off")

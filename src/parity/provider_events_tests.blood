@@ -1,0 +1,208 @@
+namespace pi.parity.provider_events
+
+// What `provider_stream_event` and `after_provider_response` of extensions are fed with: every parsed payload of a
+// stream in order, and the status and headers of every attempt.
+
+fn model(api: str) -> pi.model.Model {
+    let m = pi.parity.ai_mock.model("test-provider", "test-model", api)
+    m.compat = ""
+    m
+}
+
+fn run(m: pi.model.Model, q: pi.provider.Ask, key: str, turns: Vec<pi.parity.media_mock.Turn>) -> (pi.message.Reply, Vec<pi.parity.ai_mock.Seen>) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let there = m.clone()
+    there.base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { pi.parity.media_mock.serve(listener, turns, done) }
+        let (reply, _) = pi.provider.stream(there, q, key, io)
+        done.store(true, std.sync.Ordering.Release)
+        (reply, std.tasks.Task.join_ok(move server))
+    }
+}
+
+fn ask() -> pi.provider.Ask {
+    let q = pi.parity.openai_support.hi()
+    q.observe = true
+    q
+}
+
+fn served(events: Vec<str>) -> pi.parity.media_mock.Turn { pi.parity.media_mock.Turn { body: pi.parity.ai_mock.sse(events) } }
+
+fn types(raw: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for e in raw { out.push(pi.tool.text_at(std.json.Value.parse(e) ?? std.json.Value.Null, "type")) }
+    std.text.join(out, " ")
+}
+
+const ANTHROPIC: str = "message_start content_block_start content_block_delta content_block_stop message_delta message_stop";
+
+fn anthropic() -> pi.parity.media_mock.Turn {
+    served([
+        r#"{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+        r#"{"type":"message_stop"}"#,
+    ])
+}
+
+test "forwards parsed provider stream events in order" {
+    provide { pi.World } {
+        let (reply, _) = run(model("anthropic-messages"), ask(), "key", [anthropic()])?
+        assert reply.stop == pi.message.Stop.Stop && types(reply.raw) == ANTHROPIC
+        let wire: Vec<str> = [r#"{"type":"response.created","response":{"id":"resp_1"}}"#, r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1"}}"#, r#"{"type":"response.reasoning_text.delta","output_index":0,"delta":"think"}"#]
+        let (responses, _) = run(model("openai-responses"), ask(), "key", [served(wire.clone())])?
+        assert responses.raw == wire
+    }
+}
+
+test "exposes provider chunks including OpenRouter metadata" {
+    provide { pi.World } {
+        let first = r#"{"id":"chatcmpl-1","model":"anthropic/claude-sonnet-4.6","choices":[{"index":0,"delta":{"content":"hello"}}]}"#
+        let last = r#"{"id":"chatcmpl-1","model":"anthropic/claude-sonnet-4.6","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cost":0.0012,"is_byok":false},"openrouter_metadata":{"strategy":"direct","region":"iad"}}"#
+        let (reply, _) = run(model("openai-completions"), ask(), "test", [served([first.clone(), last.clone(), "[DONE]"])])?
+        assert reply.text() == "hello" && reply.raw == [first, last]
+    }
+}
+
+fn codex_events() -> pi.parity.media_mock.Turn {
+    served([
+        r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+        r#"{"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":"msg_1"}}"#,
+        r#"{"type":"response.output_text.delta","output_index":0,"delta":"Hello"}"#,
+        r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":"msg_1","content":[{"type":"output_text","text":"Hello"}]}}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}"#,
+    ])
+}
+
+const CODEX: str = "response.created response.output_item.added response.output_text.delta response.output_item.done response.completed";
+const TOKEN: str = "aaa.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjX3Rlc3QifX0.bbb";
+
+test "streams SSE responses and forwards raw provider events" {
+    provide { pi.World } {
+        let q = ask()
+        q.transport = "sse"
+        let (reply, _) = run(model("openai-codex-responses"), q, TOKEN, [codex_events()])?
+        assert reply.stop == pi.message.Stop.Stop && reply.text() == "Hello" && types(reply.raw) == CODEX
+    }
+}
+
+test "forces streaming after an onPayload replacement" {
+    provide { pi.World } {
+        let q = ask()
+        q.payload = r#"{"model":"claude-fable-5-1","max_tokens":10,"stream":false,"messages":[{"role":"user","content":"Hello"}]}"#
+        let (reply, seen) = run(model("anthropic-messages"), q, "key", [anthropic()])?
+        assert reply.stop == pi.message.Stop.Stop
+        assert pi.parity.openai_support.at(seen[0].body, "stream") == "true"
+    }
+}
+
+fn status_and(r: (u16, Vec<(str, str)>), name: str) -> str {
+    let found = ""
+    for (n, v) in r.1 { if n == name { found = v.clone() } }
+    "${r.0} $found"
+}
+
+fn failed(status: u16, headers: str) -> pi.parity.media_mock.Turn { pi.parity.media_mock.Turn { status, headers: headers.clone(), body: r#"{"error":{"message":"no"}}"# } }
+
+fn refused(reply: pi.message.Reply) -> Vec<(u16, Vec<(str, str)>)> {
+    let out: Vec<(u16, Vec<(str, str)>)> = []
+    for r in reply.responses { if r.0 >= 300 { out.push(r.clone()) } }
+    out
+}
+
+test "reports each failed attempt's status and headers before retrying" {
+    provide { pi.World } {
+        let q = ask()
+        q.max_retries = 2
+        let ok = served([r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#, "[DONE]"])
+        let (reply, _) = run(model("openai-completions"), q, "key", [failed(429, "retry-after-ms: 0\r\n"), failed(503, "retry-after-ms: 0\r\n"), ok])?
+        assert reply.text() == "ok"
+        let got = refused(reply)
+        assert got.len() == 2 && status_and(got[0], "retry-after-ms") == "429 0" && status_and(got[1], "retry-after-ms") == "503 0"
+    }
+}
+
+test "reports the final non-retryable failure" {
+    provide { pi.World } {
+        let q = ask()
+        q.max_retries = 2
+        let (reply, seen) = run(model("openai-completions"), q, "key", [failed(400, "x-request-id: req-1\r\n")])?
+        let got = refused(reply)
+        assert reply.stop == pi.message.Stop.Error && seen.len() == 1
+        assert got.len() == 1 && status_and(got[0], "x-request-id") == "400 req-1"
+    }
+}
+
+test "does not report failures without an HTTP status" {
+    provide { pi.World } {
+        let m = model("openai-completions")
+        // Nothing listens here.
+        m.base = "http://127.0.0.1:1"
+        let stop = std.tasks.CancelSource.new()
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        let (reply, _) = pi.provider.stream(m, ask(), "key", io)
+        io.close()
+        std.tasks.CancelSource.close(move stop)
+        assert reply.stop == pi.message.Stop.Error && reply.responses.len() == 0
+    }
+}
+
+fn refuse_after_cancel(listener: std.os.Fd, stop: std.tasks.CancelSource) needs { pi.Crew, std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = pi.parity.ai_mock.read_request(fd)
+    stop.cancel()
+    std.sys.Clock.sleep(std.time.millis(200))
+    let _ = try std.sys.Net.send(fd, "HTTP/1.1 429 X\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}")
+}
+
+test "does not report a failure after the request was aborted" {
+    provide { pi.World } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let m = model("openai-completions")
+        m.base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let reply = scope {
+            let server = fork { refuse_after_cancel(listener, stop) }
+            let (reply, _) = pi.provider.stream(m, ask(), "key", io)
+            std.tasks.Task.join_ok(move server)
+            reply
+        }
+        assert reply.stop == pi.message.Stop.Aborted && refused(reply).len() == 0
+    }
+}
+
+fn encoding(head: str) -> str {
+    for line in head.split("\r\n") { if std.text.lower(line).starts_with("content-encoding:") { return line[17..].trim().clone() } }
+    ""
+}
+
+test "zstd-compresses SSE request bodies" {
+    provide { pi.World } {
+        let q = ask()
+        q.transport = "sse"
+        let large = std.text.repeat("compress me ", 400)
+        q.messages = [pi.parity.openai_support.user(large)]
+        let (reply, seen) = run(model("openai-codex-responses"), q, TOKEN, [codex_events()])?
+        assert reply.stop == pi.message.Stop.Stop && encoding(seen[0].head) == "zstd"
+        // The mock server reads it back through zstd.
+        assert pi.parity.openai_support.at(seen[0].body, "input.0.content.0.text") == "\"$large\""
+        let sent = 0u64
+        for line in seen[0].head.split("\r\n") { if std.text.lower(line).starts_with("content-length:") { sent = std.num.parse_u64(line[15..].trim()) ?? 0 } }
+        assert sent > 0 && sent < large.len()
+    }
+}
