@@ -3,7 +3,8 @@
 // With `auth`, an HTTP request without that Authorization header gets a 401.
 // Steps answer in order and the last one repeats. A step may have: result, error, silent, exit, delay, before and
 // after (messages to push, "$id" stands for the request id), echo (answer with that request parameter as text),
-// and over HTTP: status, headers, body, sse (events as text or messages).
+// and over HTTP: status, headers, body, sse (events as text or messages),
+// open (keep the stream), endless (an error body without end), large (a tool result of that many bytes).
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 
@@ -62,7 +63,17 @@ if (http) {
 			if (step?.silent) return;
 			if (step?.exit) return res.destroy();
 			const headers = { ...(message.method === "initialize" && !script.modern ? { "mcp-session-id": "s1" } : {}), ...step?.headers };
+			if (step?.endless) {
+				res.writeHead(step.status, headers);
+				const more = () => res.write("x".repeat(1024), () => setImmediate(more));
+				res.on("error", () => {});
+				return more();
+			}
 			if (step?.status) return res.writeHead(step.status, headers).end(step.body ?? "");
+			if (step?.large) {
+				res.writeHead(200, { "content-type": "text/event-stream" });
+				return res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "x".repeat(step.large) }] } })}\n\n`);
+			}
 			if (step?.sse) {
 				res.writeHead(200, { "content-type": "text/event-stream", ...headers });
 				for (const event of step.sse) res.write(typeof event === "string" ? event.replaceAll('"$id"', String(message.id)) : `data: ${JSON.stringify(fill(event, message.id))}\n\n`);
