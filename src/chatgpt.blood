@@ -63,8 +63,7 @@ fn codex(p: pi.login.Provider, stop: std.tasks.CancelSource, tell: str -> (), pa
     let url = pi.login.address(p.authorize, p, redirect, secret.challenge, state)
     tell("Sign in to ${p.name}: $url")
     pi.oauth.browse(url)
-    let code = match pi.login.caught(listener, p, state, stop, pasted) { .Ok(c) => c.clone(), .Err(why) => return .Err(why.clone()) }
-    pi.login.exchange(p, code, redirect, secret.verifier, state)
+    pi.login.caught(listener, p, redirect, secret.verifier, state, stop, pasted)
 }
 
 // ---- Sign in with ChatGPT ----
@@ -117,12 +116,22 @@ fn pasted_address(line: str, redirect: str, state: str) -> Result<(str, str), st
     issued(value, state)
 }
 
-fn came_back(listener: std.os.Fd, p: pi.login.Provider, redirect: str, state: str, stop: std.tasks.CancelSource, pasted: || -> Option<str>) -> Result<(str, str), str> needs { pi.World, std.tasks.Tasks } {
+fn came_back(listener: std.os.Fd, p: pi.login.Provider, redirect: str, verifier: str, state: str, stop: std.tasks.CancelSource, pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
     let deadline = std.sys.Clock.now() + 300000000000
     while std.sys.Clock.now() < deadline && !stop.is_cancelled() {
-        if (try pi.oauth.callback(listener, p.path, state, 1, stop)) is .Ok(target) { return issued(target, state) }
+        let got = try pi.oauth.arrived(listener, p.path, state, 1, stop)
+        if move got is .Ok(came) {
+            let pi.oauth.Arrival { target, fd } = move came
+            let out = if !pi.oauth.query(target, "error").is_empty() {
+                Result<str, str>.Err("ChatGPT authorization failed: ${pi.oauth.query(target, "error")}")
+            } else { match issued(target, state) { .Ok(x) => exchanged(p, x.0, x.1, verifier, redirect), .Err(why) => Result<str, str>.Err(why.clone()) } }
+            pi.oauth.answer_page(move fd, "OpenAI", target, match out { .Ok(_) => "", .Err(why) => why.clone() })
+            return out
+        }
         let .Some(line) = pasted() else { return .Err("Login cancelled") }
-        if !line.is_empty() { return pasted_address(line, redirect, state) }
+        if !line.is_empty() {
+            return match pasted_address(line, redirect, state) { .Ok(x) => exchanged(p, x.0, x.1, verifier, redirect), .Err(why) => .Err(why.clone()) }
+        }
     }
     .Err(if stop.is_cancelled() { "Login cancelled" } else { "nobody signed in within 5 minutes" })
 }
@@ -143,10 +152,13 @@ fn registered(dir: str, p: pi.login.Provider, stop: std.tasks.CancelSource, tell
     let url = pi.login.address(p.authorize, asked, redirect, secret.challenge, state)
     tell("Sign in with ChatGPT, then paste the final redirect URL here if the browser cannot reach this machine: $url")
     pi.oauth.browse(url)
-    let (code, client) = match came_back(listener, p, redirect, state, stop, pasted) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    came_back(listener, p, redirect, secret.verifier, state, stop, pasted)
+}
+
+fn exchanged(p: pi.login.Provider, code: str, client: str, verifier: str, redirect: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
     let own = p.clone()
-    own.client_id = client
-    let pairs: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code), ("code_verifier", secret.verifier.clone()), ("redirect_uri", redirect), ("resource", RESOURCE)]
+    own.client_id = client.clone()
+    let pairs: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code.clone()), ("code_verifier", verifier.clone()), ("redirect_uri", redirect.clone()), ("resource", RESOURCE)]
     let answer = match pi.login.grant(own, pairs) { .Ok(a) => a, .Err(why) => return .Err(why.clone()) }
     if answer.status >= 300 { return .Err("OpenAI OAuth token request failed (${answer.status}): ${pi.login.refusal(answer)}") }
     if pi.tool.text_at(answer.v, "id_token").trim().is_empty() { return .Err("OpenAI OAuth token response did not contain an ID token") }
