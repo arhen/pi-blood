@@ -316,7 +316,14 @@ fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_n
     }
     for a in asks {
         if !a.global { continue }
-        if pi.codemode_models.NAMES.split(" ").contains(a.name) { out.push(h.model_call(a)); continue }
+        if MODEL_CALLS.split(" ").contains(a.name) { continue }
+        if pi.codemode_models.NAMES.split(" ").contains(a.name) {
+            out.push(match pi.codemode_models.call(h.dir, a.name, a.args) {
+                .Ok(done) => Answer { id: a.id, value: done.value.clone() }
+                .Err(why) => Answer { id: a.id, ok: false, value: why.clone() }
+            })
+            continue
+        }
         let args = std.json.Value.parse(a.args) ?? std.json.Value.Null
         let reply = if LOOKUPS.split(" ").contains(a.name) {
             pi.discovery.answer(cat, a.name, args)
@@ -325,20 +332,40 @@ fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_n
         }
         out.push(if reply.error.is_empty() { Answer { id: a.id, value: reply.value.clone() } } else { Answer { id: a.id, ok: false, value: reply.error.clone() } })
     }
+    h.model_calls(asks, mut out)
     out
 }
 
-/// A `models.*` call. Calls run one at a time: an HTTPS request reaches the system's TLS root loader, which is not
-/// shareable, so it cannot run in a fork.
-fn pi.host.Host.model_call(mut h: pi.host.Host, a: Ask) -> Answer needs { pi.World, std.tasks.Tasks } {
+const MODEL_CALLS: str = "models.classify models.generateImages";
+
+/// Runs the script's calls to models, at most four at once as upstream does.
+fn pi.host.Host.model_calls(mut h: pi.host.Host, asks: Vec<Ask>, mut out: Vec<Answer>) needs { pi.World, std.tasks.Tasks } {
     let stop = h.stop.share()
     defer std.tasks.CancelSource.close(move stop)
-    match pi.codemode_models.call(h.dir, h.session, a.name, a.args, stop, mut h.label_tokens) {
-        .Ok(done) => {
-            if done.ran is .Some(ran) { h.ran.push(ran.clone()) }
-            Answer { id: a.id, value: done.value.clone() }
+    let ids: Vec<u64> = []
+    let calls: Vec<pi.codemode_models.Checked> = []
+    for a in asks {
+        if !a.global || !MODEL_CALLS.split(" ").contains(a.name) { continue }
+        match pi.codemode_models.check(h.dir, h.session, a.name, a.args, stop, h.label_tokens) {
+            .Ok(c) => { ids.push(a.id); calls.push(c.clone()) }
+            .Err(why) => out.push(Answer { id: a.id, ok: false, value: why.clone() })
         }
-        .Err(why) => Answer { id: a.id, ok: false, value: why.clone() }
+    }
+    if calls.len() == 0 { return }
+    let got: Vec<(pi.classify.Outcome, u64)> = []
+    scope(max_concurrency = 4) {
+        let running = Vec.new_linear<std.tasks.Task<(pi.classify.Outcome, u64), std.tasks.NoError>>()
+        for i in 0..calls.len() { running.push_linear(fork { calls[i].run(stop) }) }
+        running.drain_with { move t => got.push(std.tasks.Task.join_ok(move t)) }
+    }
+    for i in 0..calls.len() {
+        let (outcome, ms) = got[i].clone()
+        for (key, token) in outcome.label_tokens {
+            if !h.label_tokens.any({ known => known.0 == key }) { h.label_tokens.push((key.clone(), token.clone())) }
+        }
+        let done = calls[i].done(outcome, ms)
+        if done.ran is .Some(ran) { h.ran.push(ran.clone()) }
+        out.push(Answer { id: ids[i], value: done.value.clone() })
     }
 }
 

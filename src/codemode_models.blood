@@ -21,6 +21,9 @@ pub struct Ran {
 
 pub struct Done { value: str, ran: Option<Ran> = .None }
 
+/// A model call that passed its checks and waits for the network, or the outcome it has without it.
+pub struct Checked { name: str, model: pi.model.Model, ready: Result<pi.classify.Ready, pi.classify.Outcome> }
+
 fn q(s: str) -> str { pi.tool.quoted(s) }
 
 fn arg(args: std.json.Value, i: u64) -> std.json.Value {
@@ -199,7 +202,9 @@ fn images_options(options: std.json.Value, docs: str) -> Result<pi.classify.Opti
 
 // ---- calls ----
 
-fn run_model(dir: str, session: str, name: str, args: std.json.Value, stop: std.tasks.CancelSource, mut labels: Vec<(str, str)>) -> Result<Done, str> needs { pi.World, std.tasks.Tasks } {
+/// Checks a `models.classify` or `models.generateImages` call. `.Err` rejects the script's promise.
+pub fn check(dir: str, session: str, name: str, code: str, stop: std.tasks.CancelSource, labels: Vec<(str, str)>) -> Result<Checked, str> needs { pi.World, std.tasks.Tasks } {
+    let args = std.json.Value.parse(code) ?? std.json.Value.Null
     let kind = if name == "models.classify" { "classifier" } else { "image" }
     let docs = "$dir/docs/README.md"
     let hint = "List the $kind models you can use with models.getAvailableOfType(\"$kind\")."
@@ -228,25 +233,33 @@ fn run_model(dir: str, session: str, name: str, args: std.json.Value, stop: std.
     let o = if kind == "image" { images_options(arg(args, 2), docs)? } else { pi.classify.Options {} }
     o.session_id = session.clone()
     o.label_tokens = labels.clone()
-    let began = std.sys.Clock.now()
     let io = pi.agent.Io.new(pi.agent.Out.None, stop)
-    let out = if kind == "classifier" { pi.classify.classify_configured(r, m, context, o, io) } else { pi.classify.images_configured(r, m, context, o, io) }
+    let ready = pi.classify.prepare(r, m, kind == "image", context, o, io)
     io.close()
-    if out.label_tokens.len() > 0 { labels = out.label_tokens.clone() }
+    .Ok(Checked { name: name.clone(), model: m, ready })
+}
+
+/// The network part of a call, and how long it took; safe in a fork.
+pub fn Checked.run(c: Checked, stop: std.tasks.CancelSource) -> (pi.classify.Outcome, u64) needs { pi.Crew, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    let out = match c.ready { .Ok(ready) => ready.run_apart(stop), .Err(known) => known.clone() }
+    (out, (std.sys.Clock.now() - began) / 1000000)
+}
+
+pub fn Checked.done(c: Checked, out: pi.classify.Outcome, ms: u64) -> Done {
     let status = if out.stop == pi.message.Stop.Stop { "ok" } else if out.stop == pi.message.Stop.Aborted { "cancelled" } else { "error" }
-    let ran = Ran { name: name.clone(), provider: m.provider.clone(), model: m.id.clone(), status, error: out.error.clone(), ms: (std.sys.Clock.now() - began) / 1000000 }
+    let ran = Ran { name: c.name.clone(), provider: c.model.provider.clone(), model: c.model.id.clone(), status, error: out.error.clone(), ms }
     if out.usage is .Some(u) {
         ran.usage = u
         ran.usage_json = pi.classify.usage_json(u, out.image_output)
     }
     for block in out.output { if block is .Image { .. } { ran.images += 1 } }
-    .Ok(Done { value: if kind == "classifier" { out.classification() } else { out.images() }, ran: .Some(ran) })
+    Done { value: if c.name == "models.classify" { out.classification() } else { out.images() }, ran: .Some(ran) }
 }
 
-/// Answers one `models.*` call. `.Err` rejects the script's promise; a provider failure is in the value.
-pub fn call(dir: str, session: str, name: str, args: str, stop: std.tasks.CancelSource, mut labels: Vec<(str, str)>) -> Result<Done, str> needs { pi.World, std.tasks.Tasks } {
+/// Answers a question about the catalog. `.Err` rejects the script's promise.
+pub fn call(dir: str, name: str, args: str) -> Result<Done, str> needs { pi.World, std.tasks.Tasks } {
     let v = std.json.Value.parse(args) ?? std.json.Value.Null
-    if name == "models.classify" || name == "models.generateImages" { return run_model(dir, session, name, v, stop, mut labels) }
     let kind = kind_of(arg(v, 0))?
     let r = pi.model.Registry.load(dir)
     if name == "models.getModelOfType" {

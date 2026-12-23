@@ -43,13 +43,18 @@ land() { # lanes; sets $in to those merged
 	[ ${#in[@]} -gt 0 ] || return 0
 	why=$(passes) || return 1
 	until [ -z "$(git -C "$root" status --porcelain --untracked-files=no)" ]; do sleep 10; done
-	git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" || return 2
+	if ! git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" 2>/dev/null; then
+		# main moved during the run. When that touched only the porting tools, the tests still hold.
+		git diff --quiet HEAD...main -- . ':!parity/*.sh' ':!parity/bin' ':!parity/GUIDE.md' ':!parity/ledger.mjs' ':!bench' || return 2
+		git merge -q --no-ff -m "Merge main" main && node parity/ledger.mjs check >/dev/null && git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" || return 2
+	fi
 	cp pi "$root/pi"
 	for l in "${in[@]}"; do echo "landed in $(git log -1 --format=%h)" >$q/$l.result; done
 	echo "$(date +%T) landed ${in[*]} as $(git log -1 --format=%h)"
 }
 while :; do
 	[ "$(du -sm .blood/store-main 2>/dev/null | cut -f1)" -gt 2500 ] 2>/dev/null && rm -rf .blood/store-main
+	"$HOME/.blood/bin/blood" cache prune --max-gb 5 >/dev/null 2>&1
 	lanes=(); for f in $q/*.ask; do [ -e "$f" ] || continue; l=$(basename "$f" .ask); mv "$f" $q/$l.now; lanes+=("$l"); done
 	[ ${#lanes[@]} -gt 0 ] || exit 0
 	land "${lanes[@]}"; r=$?

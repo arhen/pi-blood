@@ -116,11 +116,15 @@ pub linear struct Agent {
     custom: str,
     appended: str,
     auto_compact: bool,
+    /// `--model` chose the model, so the session's own selection does not replace it.
+    pinned: bool = false,
     /// The `compaction` settings object.
     compaction: str = "{}",
     retry: pi.retry.Policy,
     /// The session whose strict tools Claude refused; its later requests send preferred tools non-strict.
     loose_session: str = "",
+    /// The Radius credit pool of the last response, as "provider/model pool".
+    credit_pool: str = "",
     mcp: bool,
     extensions: bool,
     steering_mode: str,
@@ -498,7 +502,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
     let written = system != a.system
     if !written { system = pi.context.render(a.prompt_parts()) }
     a.system = system.clone()
-    if a.auto_compact && pi.compact.due(a.messages, a.model.context, a.compaction, a.model) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+    if a.auto_compact && pi.compact.due(a.messages, a.limits_model().context, a.compaction, a.limits_model()) { let _ = pi.compact.run(mut a, "threshold", "", io) }
     a.drain(steer, io)
     let next: Vec<Queued> = [Queued { text, images }]
     for s in a.take(true, io) { next.push(s.clone()) }
@@ -507,6 +511,10 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
     let attempt: u64 = 0
     let recovered = false
     let aborted = false
+    // Why the next request is made, for a virtual model's router.
+    let reason = "user"
+    let failure: Option<pi.message.Reply> = .None
+    a.record_selection()
     loop {
         let from = a.messages.len()
         a.tell(io, "{\"type\":\"agent_start\"}")
@@ -518,7 +526,9 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
         added.clear()
         let last = pi.message.Reply { api: "", provider: "", model: "" }
         loop {
-            let reply = a.ask(if written { system.clone() } else { "" }, io)
+            let reply = a.ask_routed(if written { system.clone() } else { "" }, reason, failure.clone(), io)
+            reason = "continuation"
+            failure = .None
             last = reply.clone()
             let calls = reply.calls()
             let stop = reply.stop
@@ -549,7 +559,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             let answered = calls.len() == 0 || ended
             if answered && queued.is_empty() { queued = a.take(false, io) }
             if answered && queued.is_empty() { break }
-            if a.auto_compact && pi.compact.due(a.messages, a.model.context, a.compaction, a.model) {
+            if a.auto_compact && pi.compact.due(a.messages, a.limits_model().context, a.compaction, a.limits_model()) {
                 let _ = pi.compact.run(mut a, "threshold", "", io)
                 // What arrived while the summary was written joins this request.
                 a.drain(steer, io)
@@ -561,10 +571,11 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             }
             a.tell(io, "{\"type\":\"turn_start\"}")
             a.declare(io)
+            if queued.len() > 0 { reason = "user" }
             for s in queued { a.said(s, io) }
         }
         let retry = !aborted && last.stop == pi.message.Stop.Error && a.retry.enabled && attempt < a.retry.max_retries
-            && pi.retry.retryable(last.error) && !pi.retry.overflowed(last, a.model.context)
+            && pi.retry.retryable(last.error) && !pi.retry.overflowed(last, a.maker(last).context)
         a.ended(from, retry, io)
         if aborted {
             if attempt > 0 { retry_cancelled(attempt, io) }
@@ -575,6 +586,8 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             let wait = pi.retry.delay_ms(a.retry, attempt)
             io.emit("{\"type\":\"auto_retry_start\",\"attempt\":$attempt,\"maxAttempts\":${a.retry.max_retries},\"delayMs\":$wait,\"errorMessage\":${pi.tool.quoted(last.error)}}")
             a.omit_last()
+            reason = "retry"
+            failure = .Some(last.clone())
             if a.pause(wait, steer, io) { continue }
             retry_cancelled(attempt, io)
             aborted = io.stop.is_cancelled()
@@ -584,12 +597,17 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             io.emit("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":$attempt,\"finalError\":${pi.tool.quoted(last.error)}}")
             attempt = 0
         }
-        if a.recover(last, mut recovered, io) { continue }
+        if a.recover(last, mut recovered, io) {
+            reason = "retry"
+            failure = .Some(last.clone())
+            continue
+        }
         if io.stop.is_cancelled() { aborted = true; break }
         a.drain(steer, io)
         let queued = a.take(true, io)
         if queued.is_empty() { queued = a.take(false, io) }
         if queued.is_empty() { break }
+        reason = "user"
         for s in queued { next.push(s.clone()) }
     }
     aborted
@@ -694,14 +712,15 @@ fn Agent.omit_last(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
 /// request is to be made again.
 fn Agent.recover(mut a: Agent, reply: pi.message.Reply, mut recovered: bool, io: Io) -> bool needs { pi.World, std.tasks.Tasks } {
     if !a.auto_compact { return false }
-    let same = reply.provider == a.model.provider && reply.model == a.model.id
-    let over = same && pi.retry.overflowed(reply, a.model.context)
-    let short = same && pi.retry.recoverable_length(reply, a.model.max_output)
+    let model = a.maker(reply)
+    let same = reply.provider == model.provider && reply.model == model.id
+    let over = same && pi.retry.overflowed(reply, model.context)
+    let short = same && pi.retry.recoverable_length(reply, model.max_output)
     if !over && !short {
         // What the provider counted decides; without a count, an estimate of the messages does.
         let counted = if reply.stop == pi.message.Stop.Error { 0 } else { reply.usage.total() }
-        let full = if counted > 0 { pi.compact.full(counted, a.model.context, a.compaction, a.model) }
-            else { pi.compact.due(a.messages, a.model.context, a.compaction, a.model) }
+        let full = if counted > 0 { pi.compact.full(counted, model.context, a.compaction, model) }
+            else { pi.compact.due(a.messages, model.context, a.compaction, model) }
         if full { let _ = pi.compact.run(mut a, "threshold", "", io) }
         return false
     }
