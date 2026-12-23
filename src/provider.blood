@@ -18,6 +18,10 @@ pub struct Ask {
     headers: Vec<(str, str)> = [],
     /// Sampling temperature as JSON number text.
     temperature: str = "",
+    /// The key is a Sign in with ChatGPT token.
+    signed_in: bool = false,
+    /// OpenAI's `service_tier`.
+    service_tier: str = "",
 }
 
 /// Providers reject a tool call without its result, which an abort or crash can leave behind.
@@ -84,6 +88,9 @@ pub fn headers(m: pi.model.Model, q: Ask, key: str, own: Vec<(str, str)>) -> Vec
     if m.api == "anthropic-messages" { put_header(mut out, "anthropic-version", "2023-06-01") }
     for (name, value) in own { put_header(mut out, name, value) }
     if m.api == "openai-completions" || m.api == "anthropic-messages" { for (name, value) in pi.openai.affinity(m, q) { put_header(mut out, name, value) } }
+    if m.api == "openai-responses" { for (name, value) in pi.responses.affinity(m, q) { put_header(mut out, name, value) } }
+    let opencode = m.provider == "opencode" || m.provider == "opencode-go" || m.base.contains("opencode.ai")
+    if opencode && !q.session.is_empty() { put_header(mut out, "x-opencode-session", q.session) }
     for (name, value) in q.headers { put_header(mut out, name, value) }
     out
 }
@@ -92,6 +99,7 @@ fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> ne
     let base = base_of(m)
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
     let a = prepare(q)
+    a.signed_in = pi.responses.signed_in(m, key)
     let own: Vec<(str, str)> = []
     for (name, raw) in m.headers { own.push((name.clone(), pi.resolve_value(raw))) }
     let (url, body) = if m.api == "anthropic-messages" { ("$base/v1/messages", pi.anthropic.body(m, a)) }
@@ -117,6 +125,17 @@ fn error_text(raw: str) -> str {
     raw.clone()
 }
 
+/// What to say about a refused request.
+pub fn http_failure(status: u16, raw: str) -> str {
+    let text = "HTTP $status: ${error_text(raw)}"
+    if raw.contains("subscription_sharing") {
+        let code = ""
+        if (try std.json.Value.parse(raw)) is .Ok(v) { if v.get_view("error") is .Some(e) { code = pi.tool.text_at(e, "code") } }
+        return pi.responses.usage_hint("$code: $text")
+    }
+    text
+}
+
 /// Failures inside a stream that are worth another attempt.
 pub fn retryable(error: str) -> bool {
     let e = std.text.lower(error)
@@ -132,6 +151,13 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() } }
     let chat = m.api == "openai-completions"
     f.chat.openrouter = m.provider == "openrouter" || m.base.contains("openrouter.ai")
+    let responses = m.api == "openai-responses"
+    f.tier = q.service_tier.clone()
+    if responses {
+        let sent = q.clone()
+        sent.signed_in = pi.responses.signed_in(m, key)
+        f.r.effort = pi.responses.recorded_effort(m, sent)
+    }
     let .Some(req) = request(m, q, key) else { f.refuse("The API key or a configured header contains characters a header cannot hold."); return (f.r.clone(), false) }
     let token = io.stop.token()
     let stopped = false
@@ -144,7 +170,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         defer http.HttpStream.close(move s)
         if !s.is_ok() {
             retry = passing(s.status())
-            f.refuse("HTTP ${s.status()}: ${error_text(s.read_all_text()?)}")
+            f.refuse(http_failure(s.status(), s.read_all_text()?))
         } else {
             let parser = http.SseParser.new()
             loop {
@@ -157,7 +183,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
                 f.events.clear()
                 if io.stop.is_cancelled() { stopped = true; break }
             }
-            if chat && !stopped { pi.openai.finish(mut f, m) } else { f.settle() }
+            if chat && !stopped { pi.openai.finish(mut f, m) } else if responses && !stopped { pi.responses.finish(mut f) } else { f.settle() }
             for e in f.events { io.update(f.r.usage, e) }
             if f.r.stop == pi.message.Stop.Error { retry = retryable(f.r.error) }
             else if f.r.stop == pi.message.Stop.Pending { retry = true; f.refuse("The response ended early.") }
@@ -175,5 +201,6 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         retry = false
     }
     m.price(mut f.r.usage)
+    if responses { pi.responses.tiered(m, mut f.r.usage, f.tier) }
     (f.r.clone(), retry)
 }
