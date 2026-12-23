@@ -18,6 +18,10 @@ pub struct Ask {
     headers: Vec<(str, str)> = [],
     /// Sampling temperature as JSON number text.
     temperature: str = "",
+    /// The key is a Sign in with ChatGPT token.
+    signed_in: bool = false,
+    /// OpenAI's `service_tier`.
+    service_tier: str = "",
 }
 
 /// Providers reject a tool call without its result, which an abort or crash can leave behind.
@@ -65,12 +69,16 @@ pub fn prepare(q: Ask) -> Ask needs { std.sys.Env } {
 fn put_header(mut list: Vec<(str, str)>, name: str, value: str) {
     let want = std.text.lower(name)
     list.retain({ h => std.text.lower(h.0) != want })
-    list.push((name.clone(), value.clone()))
+    if !value.is_empty() { list.push((name.clone(), value.clone())) }
 }
 
 /// The headers of a request, later ones winning: auth, the model's own (`own`, resolved), session affinity, the caller's.
 pub fn headers(m: pi.model.Model, q: Ask, key: str, own: Vec<(str, str)>) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
+    if m.provider == "opencode" || m.provider == "opencode-go" || m.base.contains("opencode.ai") {
+        put_header(mut out, "x-opencode-client", "pi")
+        put_header(mut out, "x-opencode-session", q.session)
+    }
     if m.api == "anthropic-messages" {
         let configured = m.clone()
         configured.headers = own.clone()
@@ -91,6 +99,7 @@ pub fn headers(m: pi.model.Model, q: Ask, key: str, own: Vec<(str, str)>) -> Vec
     }
     for (name, value) in own { put_header(mut out, name, value) }
     if m.api == "openai-completions" { for (name, value) in pi.openai.affinity(m, q) { put_header(mut out, name, value) } }
+    if m.api == "openai-responses" { for (name, value) in pi.responses.affinity(m, q) { put_header(mut out, name, value) } }
     for (name, value) in q.headers { put_header(mut out, name, value) }
     out
 }
@@ -99,6 +108,7 @@ fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> ne
     let base = base_of(m)
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
     let a = prepare(q)
+    a.signed_in = pi.responses.signed_in(m, key)
     let own: Vec<(str, str)> = []
     for (name, raw) in m.headers { own.push((name.clone(), pi.resolve_value(raw))) }
     let (url, body) = if m.api == "anthropic-messages" { ("$base/v1/messages", pi.anthropic.body_with(m, a, pi.anthropic.options(m, key))) }
@@ -129,12 +139,34 @@ fn error_text(raw: str) -> str {
     raw.clone()
 }
 
+/// What to say about a refused request.
+pub fn http_failure(status: u16, raw: str) -> str {
+    let text = "HTTP $status: ${error_text(raw)}"
+    // OpenCode names an exhausted subscription in the error's type, which decides that waiting will not help.
+    if raw.contains("UsageLimitError") {
+        if (try std.json.Value.parse(raw)) is .Ok(v) { if v.get_view("error") is .Some(e) { return "${pi.tool.text_at(e, "type")}: $text" } }
+    }
+    if raw.contains("subscription_sharing") {
+        let code = ""
+        if (try std.json.Value.parse(raw)) is .Ok(v) { if v.get_view("error") is .Some(e) { code = pi.tool.text_at(e, "code") } }
+        return pi.responses.usage_hint("$code: $text")
+    }
+    text
+}
+
 /// Streams one reply. `on_event` gets each `assistantMessageEvent` with the usage so far. Returns the
 /// reply and whether trying again may help.
 pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
     let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() } }
     let chat = m.api == "openai-completions"
     f.chat.openrouter = m.provider == "openrouter" || m.base.contains("openrouter.ai")
+    let responses = m.api == "openai-responses"
+    f.tier = q.service_tier.clone()
+    if responses {
+        let sent = q.clone()
+        sent.signed_in = pi.responses.signed_in(m, key)
+        f.r.level = pi.responses.recorded_effort(m, sent)
+    }
     if m.api == "anthropic-messages" {
         let why = pi.anthropic.refusal(m, q)
         if !why.is_empty() { f.refuse(why); return (f.r.clone(), false) }
@@ -165,7 +197,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         let s = http.HttpStream.open_with_cancel(req, local, token)?
         defer http.HttpStream.close(move s)
         if !s.is_ok() {
-            f.refuse("HTTP ${s.status()}: ${error_text(s.read_all_text()?)}")
+            f.refuse(http_failure(s.status(), s.read_all_text()?))
         } else {
             let parser = http.SseParser.new()
             loop {
@@ -180,7 +212,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
             }
             if m.api == "anthropic-messages" { pi.anthropic.finish(mut f) }
             if m.api.starts_with("google-") && !stopped { pi.google.finish(mut f) }
-            if chat && !stopped { pi.openai.finish(mut f, m) } else { f.settle() }
+            if chat && !stopped { pi.openai.finish(mut f, m) } else if responses && !stopped { pi.responses.finish(mut f) } else { f.settle() }
             for e in f.events { io.update(f.r.usage, e) }
             if f.r.stop == pi.message.Stop.Pending { f.refuse("The stream ended before a terminal response event.") }
         }
@@ -196,5 +228,6 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         f.r.error = "Request was aborted"
     }
     if m.api == "anthropic-messages" { pi.anthropic.price(m, mut f.r) } else { m.price(mut f.r.usage) }
+    if responses { pi.responses.tiered(m, mut f.r.usage, f.tier) }
     (f.r.clone(), f.r.stop == pi.message.Stop.Error && pi.retry.retryable(f.r.error))
 }

@@ -1,6 +1,7 @@
 /* The whole surface between Blood and QuickJS: evaluate code, call one global function with a
  * JSON string, and collect the strings JS passes to __send(). No other host access exists in the VM. */
 #include "quickjs.h"
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +19,8 @@ typedef struct {
     Msg *head, *tail;
     size_t queued, max_queued;
     uint64_t deadline_ms; /* 0: none */
+    atomic_int aborted;    /* set from another thread */
+    Msg *error;            /* the last exception, "text\x01stack" */
 } Vm;
 
 static uint64_t now_ms(void) {
@@ -29,7 +32,7 @@ static uint64_t now_ms(void) {
 static int on_interrupt(JSContext *ctx, void *opaque) {
     (void)ctx;
     Vm *vm = opaque;
-    return vm->deadline_ms && now_ms() >= vm->deadline_ms;
+    return atomic_load(&vm->aborted) || (vm->deadline_ms && now_ms() >= vm->deadline_ms);
 }
 
 static int push(Vm *vm, const char *s, size_t len) {
@@ -56,18 +59,27 @@ static JSValue js_send(JSContext *ctx, JSValueConst self, int argc, JSValueConst
     return JS_UNDEFINED;
 }
 
-/* Queues the pending exception as raw text, so the caller can report it. */
+/* Keeps the pending exception apart from the queue, so the caller can report it. */
 static int32_t fail(Vm *vm) {
     JSContext *ctx = vm->ctx;
     JSValue e = JS_GetException(ctx);
-    size_t len = 0;
+    size_t len = 0, stack_len = 0;
     const char *s = JS_ToCStringLen(ctx, &len, e);
-    if (s) {
-        push(vm, s, len);
-        JS_FreeCString(ctx, s);
-    } else {
-        JS_FreeValue(ctx, JS_GetException(ctx));
+    if (!s) JS_FreeValue(ctx, JS_GetException(ctx));
+    JSValue st = JS_IsObject(e) ? JS_GetPropertyStr(ctx, e, "stack") : JS_UNDEFINED;
+    const char *stack = JS_IsString(st) ? JS_ToCStringLen(ctx, &stack_len, st) : NULL;
+    free(vm->error);
+    vm->error = malloc(sizeof(Msg) + len + 1 + stack_len);
+    if (vm->error) {
+        vm->error->next = NULL;
+        vm->error->len = len + 1 + stack_len;
+        if (s) memcpy(vm->error->data, s, len);
+        vm->error->data[len] = 1;
+        if (stack) memcpy(vm->error->data + len + 1, stack, stack_len);
     }
+    if (s) JS_FreeCString(ctx, s);
+    if (stack) JS_FreeCString(ctx, stack);
+    JS_FreeValue(ctx, st);
     JS_FreeValue(ctx, e);
     return -1;
 }
@@ -91,6 +103,7 @@ void pi_js_free(uint64_t h) {
         vm->head = m->next;
         free(m);
     }
+    free(vm->error);
     free(vm);
 }
 
@@ -151,6 +164,24 @@ int32_t pi_js_recv(uint64_t h, const char *text, size_t len) {
     JS_FreeValue(vm->ctx, f);
     JS_FreeValue(vm->ctx, g);
     return settle(vm, v);
+}
+
+/* Interrupts the running script for good. The one call that is safe from another thread. */
+void pi_js_abort(uint64_t h) {
+    Vm *vm = (Vm *)(uintptr_t)h;
+    atomic_store(&vm->aborted, 1);
+}
+
+/* Puts the last exception at the head of the queue. */
+void pi_js_failure(uint64_t h) {
+    Vm *vm = (Vm *)(uintptr_t)h;
+    Msg *m = vm->error;
+    if (!m) return;
+    vm->error = NULL;
+    m->next = vm->head;
+    vm->head = m;
+    if (!vm->tail) vm->tail = m;
+    vm->queued += m->len;
 }
 
 /* Length of the oldest queued message, or -1 when there is none. */

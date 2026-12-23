@@ -4,6 +4,8 @@ const PREFIX: str = "// @options:";
 const MEMORY: u64 = 268435456;
 /// Room for the sandbox's own output limit (16 MiB of characters) plus its JSON framing.
 const QUEUE: u64 = 134217728;
+/// The globals that look tools and namespaces up.
+const LOOKUPS: str = "api searchTools describeTool describeNamespace";
 
 pub const ABOUT: str = "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script. The sandbox is plain JavaScript without Node or browser APIs (no `process`, `require`, `fs`, `fetch` or timers): reach files, commands and the network through tools.
 Before first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: \"what you want to do\", namespace? }` to search. Ask for everything you need in one call.
@@ -51,100 +53,361 @@ pub fn parse(input: str) -> Source fails { Bad } {
     s
 }
 
-struct Item { console: bool, text: str }
+// ---- the engine ----
 
-/// What one script did. `writes` is the JSON list of its `store()` calls.
-struct Run { items: Vec<Item> = [], images: Vec<pi.tool.Image> = [], done: bool = false, ok: bool = false, value: str = "", error: str = "", writes: str = "" }
+pub struct Global { name: str, spread: bool = true }
 
-/// Everything a script may call, as the sandbox wants it.
-fn catalog(defs: Vec<pi.tool.Def>) -> str {
-    let out = std.bytes.Bytes.new()
-    out.push_byte('[')
-    for i in 0..defs.len() {
-        let d = defs[i]
-        if d.name == "codemode" { continue }
-        if out.len() > 1 { out.push_byte(',') }
-        out.push_str("{\"name\":")
-        pi.message.put_str(mut out, d.name)
-        pi.message.put_field(mut out, "description", d.about)
-        out.push_str(",\"schema\":")
-        out.push_str(d.schema)
-        if !d.output.is_empty() { out.push_str(",\"output\":"); out.push_str(d.output) }
-        out.push_byte('}')
+/// What a script can reach. `store` is an object of key to JSON text; `pending` names namespaces still connecting.
+pub struct Setup {
+    tools: Vec<pi.discovery.Tool> = [],
+    globals: Vec<Global> = [],
+    store: str = "{}",
+    pending: Vec<str> = [],
+}
+
+/// One call a script waits for. `args` is JSON text, "" when the script passed nothing.
+pub struct Ask { id: u64, global: bool = false, name: str, args: str = "" }
+
+/// `value` is the result as JSON text ("" for `undefined`), or the error message when not `ok`.
+pub struct Answer { id: u64, ok: bool = true, value: str = "" }
+
+pub struct Item { kind: str, text: str, mime: str = "" }
+
+/// `kind` is "", "script", "timeout", "aborted" or "sandbox".
+pub struct Failure { kind: str = "", name: str = "", message: str = "", stack: str = "" }
+
+pub struct Called { id: u64, name: str, status: str }
+
+/// What one script did. `value` is JSON text, "" when it returned nothing. `writes` lists its `store()` calls
+/// as `[[key, json] | [key]]`.
+pub struct Report { value: str = "", failure: Failure = Failure {}, items: Vec<Item> = [], writes: str = "[]", calls: Vec<Called> = [] }
+
+/// One script in its own VM. `next` gives what it waits for and `answer` resumes it; call `close` once.
+pub struct Script {
+    vm: Option<pi.js.Vm>,
+    began: u64,
+    limit_ms: u64,
+    finished: bool = false,
+    report: Report = Report {},
+}
+
+fn jsons(parts: Vec<str>) -> str { "[${std.text.join(parts, ",")}]" }
+
+fn setup_call(setup: Setup) -> str {
+    let tools: Vec<str> = []
+    for t in setup.tools {
+        let about = pi.declare.sample(pi.declare.Tool { name: t.name.clone(), about: t.about.clone(), input: t.input.clone(), output: t.output.clone() })
+        tools.push("{\"name\":${pi.tool.quoted(t.name)},\"jsName\":${pi.tool.quoted(pi.declare.ident(t.name))},\"description\":${pi.tool.quoted(about)}}")
     }
-    out.push_byte(']')
-    out.to_str() ?? "[]"
+    let globals: Vec<str> = []
+    for g in setup.globals { globals.push("{\"name\":${pi.tool.quoted(g.name)},\"spread\":${g.spread}}") }
+    let pending: Vec<str> = []
+    for p in setup.pending { pending.push(pi.tool.quoted(p)) }
+    "(${pi.prelude.SANDBOX}, __send, ${pi.tool.quoted(jsons(tools))}, ${pi.tool.quoted(jsons(globals))}, ${pi.tool.quoted(setup.store)}, ${pi.tool.quoted(jsons(pending))})"
 }
 
-fn boot(vm: pi.js.Vm, defs: str, store: str) needs { pi.World, std.tasks.Tasks } fails { pi.js.Threw } {
-    let q = std.bytes.Bytes.new()
-    q.push_str(pi.prelude.GLUE)
-    q.push_str("(")
-    q.push_str(pi.prelude.SANDBOX)
-    q.push_str(", __send, ")
-    pi.message.put_str(mut q, defs)
-    q.push_str(", ")
-    pi.message.put_str(mut q, store)
-    q.push_str(")")
-    vm.eval(q.to_str() ?? "", "codemode-prelude.js")?
+pub fn Script.start(setup: Setup, code: str, limit_ms: u64) -> Script needs { pi.World, std.tasks.Tasks } {
+    let s = Script { vm: pi.js.Vm.new(MEMORY, QUEUE), began: std.sys.Clock.now(), limit_ms }
+    let .Some(vm) = s.vm else { s.fail(Failure { kind: "sandbox", message: "Not enough memory for a script sandbox" }); return s }
+    if limit_ms > 0 { vm.deadline(limit_ms) }
+    try {
+        vm.eval("${pi.prelude.GLUE}${setup_call(setup)}", "codemode-prelude.js")?
+        vm.eval("__run(async () => {${code}\n})", "codemode.js")?
+    } catch { pi.js.Threw { text, stack } => s.threw(text, stack) }
+    s
 }
 
-fn at(v: std.json.Value, i: u64) -> str {
+fn Script.fail(mut s: Script, move failure: Failure) {
+    if s.finished { return }
+    s.finished = true
+    s.report.failure = failure
+}
+
+fn Script.threw(mut s: Script, text: str, stack: str) needs { pi.World, std.tasks.Tasks } {
+    // The VM's clock is in whole milliseconds, so it can stop a script just before `timed_out` says so.
+    if s.timed_out() || text.contains("interrupted") {
+        if s.limit_ms > 0 { s.timeout() } else { s.abort() }
+        return
+    }
+    let name: str = if (try text.find(":")) is .Ok(at) { text[0..at].clone() } else { "Error" }
+    let message: str = if text.len() > name.len() + 2 { text[name.len() + 2..].clone() } else { text.clone() }
+    let frames = stack.trim_end()
+    s.fail(Failure { kind: "script", name, message, stack: if frames.is_empty() { text.clone() } else { "$text\n$frames" } })
+}
+
+fn Script.timed_out(s: Script) -> bool needs { pi.World, std.tasks.Tasks } {
+    s.limit_ms > 0 && std.sys.Clock.now() - s.began >= s.limit_ms * 1000000
+}
+
+fn Script.timeout(mut s: Script) { s.fail(Failure { kind: "timeout", message: "Execution timed out after ${s.limit_ms} ms" }) }
+
+pub fn Script.abort(mut s: Script) { s.fail(Failure { kind: "aborted", message: "Execution aborted" }) }
+
+fn str_of(v: std.json.Value, i: u64) -> str {
     let .Some(x) = v.at_view(i) else { return "" }
     x.as_str() ?? ""
 }
 
-/// Takes what the script sent since the last look; returns the tool calls among it.
-fn collect(vm: pi.js.Vm, mut r: Run) -> Vec<pi.tool.Call> needs { pi.World, std.tasks.Tasks } {
-    let calls: Vec<pi.tool.Call> = []
+/// Takes what the script sent since the last look; returns the calls among it.
+fn Script.collect(mut s: Script) -> Vec<Ask> needs { pi.World, std.tasks.Tasks } {
+    let asks: Vec<Ask> = []
+    let .Some(vm) = s.vm else { return asks }
     while vm.next() is .Some(raw) {
         let v = std.json.Value.parse(raw) ?? continue
-        let kind = at(v, 0)
-        if kind == "call" {
-            let n: u64 = 0
-            if v.at_view(1) is .Some(x) { n = x.as_u64() ?? 0 }
-            calls.push(pi.tool.Call { id: "$n", name: at(v, 2), args: at(v, 3) })
+        let kind = str_of(v, 0)
+        if kind == "call" || kind == "global" {
+            let id: u64 = 0
+            if v.at_view(1) is .Some(x) { id = x.as_u64() ?? 0 }
+            let ask = Ask { id, global: kind == "global", name: str_of(v, 2), args: str_of(v, 3) }
+            if !ask.global { s.report.calls.push(Called { id, name: ask.name.clone(), status: "cancelled" }) }
+            asks.push(ask)
         } else if kind == "output" {
-            if at(v, 1) == "image" { r.images.push(pi.tool.Image { data: at(v, 2), mime: at(v, 3) }) }
-            else { r.items.push(Item { console: at(v, 1) == "console", text: at(v, 2) }) }
-        } else if kind == "done" && !r.done {
-            r.done = true
-            if v.at_view(1) is .Some(x) { r.ok = x.as_bool() ?? false }
-            if r.ok { r.value = at(v, 2); r.writes = at(v, 3) } else { r.error = at(v, 2) }
+            let what = str_of(v, 1)
+            s.report.items.push(Item { kind: what, text: str_of(v, 2), mime: str_of(v, 3) })
+        } else if kind == "done" && !s.finished {
+            s.finished = true
+            let ok = false
+            if v.at_view(1) is .Some(x) { ok = x.as_bool() ?? false }
+            if ok {
+                s.report.value = str_of(v, 2)
+                s.report.writes = str_of(v, 3)
+            } else {
+                let e = std.json.Value.parse(str_of(v, 2)) ?? std.json.Value.Null
+                s.report.failure = Failure {
+                    kind: "script",
+                    name: pi.tool.text_at(e, "name"),
+                    message: pi.tool.text_at(e, "message"),
+                    stack: pi.tool.text_at(e, "stack"),
+                }
+            }
         }
     }
-    calls
+    asks
 }
 
-fn describe(error: str) -> str {
-    let v = std.json.Value.parse(error) ?? return error.clone()
-    let stack = pi.tool.text_at(v, "stack")
-    if stack.is_empty() { pi.tool.text_at(v, "message") } else { stack }
+fn Script.resume(mut s: Script, text: str) needs { pi.World, std.tasks.Tasks } {
+    let .Some(vm) = s.vm else { return }
+    if (try vm.recv(text)) is .Err(e) { s.threw(e.text, e.stack) }
 }
 
-/// Lays the output out the way models are told to expect it.
-fn layout(items: Vec<Item>) -> str {
-    let texts: u64 = 0
-    for i in items { if !i.console { texts += 1 } }
-    let out = ""
-    let n: u64 = 0
-    let quiet = true
-    for i in items {
-        if i.console {
-            if quiet { out.push("<console_output>\n"); quiet = false }
-            out.push(i.text)
-            out.push("\n")
+/// The calls the script now waits for; none when it has finished.
+pub fn Script.next(mut s: Script) -> Vec<Ask> needs { pi.World, std.tasks.Tasks } {
+    let asks = s.collect()
+    if asks.len() == 0 && !s.finished {
+        // Nothing is waited for: the script waits on a promise that cannot settle.
+        s.resume("[]")
+        asks = s.collect()
+        if asks.len() == 0 { s.fail(Failure { kind: "sandbox", message: "The script stopped without a result" }) }
+    }
+    if s.finished { return [] }
+    asks
+}
+
+pub fn Script.answer(mut s: Script, answers: Vec<Answer>) needs { pi.World, std.tasks.Tasks } {
+    if s.finished { return }
+    let parts: Vec<str> = []
+    for a in answers {
+        for i in 0..s.report.calls.len() {
+            if s.report.calls[i].id == a.id { s.report.calls[i].status = if a.ok { "ok" } else { "error" } }
+        }
+        let value: str = if a.ok && a.value.is_empty() { "null" } else { pi.tool.quoted(a.value) }
+        parts.push("[${a.id},${a.ok},$value]")
+    }
+    if s.timed_out() { s.timeout(); return }
+    if s.limit_ms > 0 && s.vm is .Some(vm) {
+        vm.deadline(s.limit_ms - (std.sys.Clock.now() - s.began) / 1000000)
+    }
+    s.resume(jsons(parts))
+}
+
+pub fn Script.close(s: Script) needs { pi.World, std.tasks.Tasks } {
+    if s.vm is .Some(vm) { vm.free() }
+}
+
+// ---- the tool ----
+
+/// What scripts see of the host's tools and namespaces.
+pub fn catalog(h: pi.host.Host) -> pi.discovery.Catalog {
+    let cat = pi.discovery.Catalog {}
+    for d in h.defs {
+        if d.name == "codemode" || d.reach == pi.tool.Reach.Hidden { continue }
+        let space = if d.server.is_empty() { "" } else { pi.mcp.namespace_of(d.server) }
+        let output: str = if d.output.is_empty() { "{\"type\":\"string\"}" } else { d.output.clone() }
+        cat.tools.push(pi.discovery.Tool { name: d.name.clone(), about: d.about.clone(), input: d.schema.clone(), output, space })
+    }
+    for i in 0..h.servers.len_linear() {
+        let c = h.servers[i].config
+        if !c.enabled || c.reach == pi.tool.Reach.Hidden { continue }
+        if h.servers[i].state == pi.mcp.State.Failed || h.servers[i].state == pi.mcp.State.SignIn { continue }
+        cat.spaces.push(pi.discovery.Space {
+            name: pi.mcp.namespace_of(c.name),
+            about: pi.mcp.summary(c, h.servers[i].instructions),
+            instructions: h.servers[i].instructions.clone(),
+            pending: h.servers[i].state != pi.mcp.State.Ready,
+        })
+    }
+    cat
+}
+
+fn said(o: pi.tool.Outcome, id: u64, name: str) -> Answer {
+    // A structured result reports its own failure.
+    if !o.structured.is_empty() { return Answer { id, value: o.structured.clone() } }
+    if o.failed { return Answer { id, ok: false, value: if o.text.is_empty() { "Tool \"$name\" failed" } else { o.text.clone() } } }
+    Answer { id, value: pi.tool.quoted(o.text) }
+}
+
+/// Runs what the script waits for: tools together, then lookups.
+fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_ns: u64) -> Vec<Answer> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<Answer> = []
+    let calls: Vec<pi.tool.Call> = []
+    for a in asks {
+        if !a.global { calls.push(pi.tool.Call { id: "${a.id}", name: a.name.clone(), args: a.args.clone() }) }
+    }
+    if calls.len() > 0 {
+        let got = h.batch(calls, true, limit_ns)
+        for i in 0..calls.len() {
+            let id = std.text.parse_u64(calls[i].id) ?? 0
+            out.push(said(got[i], id, calls[i].name))
         }
     }
-    if !quiet { out.push("</console_output>\n") }
-    for i in items {
-        if i.console { continue }
-        n += 1
-        if texts > 1 { out.push("==> text $n/$texts <==\n") }
-        out.push(i.text)
-        out.push("\n")
+    for a in asks {
+        if !a.global { continue }
+        let args = std.json.Value.parse(a.args) ?? std.json.Value.Null
+        let reply = if LOOKUPS.split(" ").contains(a.name) {
+            pi.discovery.answer(cat, a.name, args)
+        } else {
+            pi.discovery.Reply { error: "${a.name} is not available" }
+        }
+        out.push(if reply.error.is_empty() { Answer { id: a.id, value: reply.value.clone() } } else { Answer { id: a.id, ok: false, value: reply.error.clone() } })
     }
     out
+}
+
+/// Ends the script when the user stops the run, also inside a loop that never calls out.
+fn watch(vm: Option<pi.js.Vm>, stop: std.tasks.CancelSource, done: std.sync.WaitFlag) needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+    let .Some(vm) = vm else { return }
+    while !done.is_set() {
+        if stop.token().wait_timeout(20000000) { vm.abort(); return }
+    }
+}
+
+fn execute(mut h: pi.host.Host, src: Source) -> Report needs { pi.World, std.tasks.Tasks } {
+    let setup = Setup { store: h.store_json() }
+    let cat = catalog(h)
+    for t in cat.tools { setup.tools.push(pi.discovery.Tool { name: t.name.clone(), about: t.about.clone(), input: t.input.clone(), output: t.output.clone() }) }
+    let lookups = LOOKUPS.split(" ")
+    for name in lookups { setup.globals.push(Global { name: name.clone() }) }
+    let stop = h.stop.share()
+    defer std.tasks.CancelSource.close(move stop)
+    let done = std.sync.WaitFlag.new()
+    let s = Script.start(setup, src.code, src.timeout_ms)
+    defer s.close()
+    scope {
+        let vm = s.vm
+        let watcher = fork { watch(vm, stop, done) }
+        loop {
+            let asks = s.next()
+            if asks.len() == 0 { break }
+            let spent = (std.sys.Clock.now() - s.began) / 1000000
+            let limit_ns: u64 = if src.timeout_ms > spent { (src.timeout_ms - spent) * 1000000 } else if src.timeout_ms > 0 { 1 } else { 0 }
+            let answers = serve(mut h, asks, cat, limit_ns)
+            if stop.is_cancelled() { s.abort(); break }
+            s.answer(answers)
+        }
+        done.notify_all()
+        std.tasks.Task.join_ok(move watcher)
+    }
+    std.sync.WaitFlag.close(move done)
+    // A loop interrupted by the user reads as a thrown "interrupted".
+    if stop.is_cancelled() && !s.report.failure.kind.is_empty() {
+        s.report.failure = Failure { kind: "aborted", message: "Execution aborted" }
+    }
+    std.mem.replace(mut s.report, Report {})
+}
+
+// ---- the result ----
+
+/// Numbers several texts, and puts `console.*` lines last in one block.
+fn layout(items: Vec<Item>) -> Vec<Item> {
+    let total: u64 = 0
+    for i in items { if i.kind == "text" { total += 1 } }
+    let out: Vec<Item> = []
+    let console: Vec<str> = []
+    let n: u64 = 0
+    for i in items {
+        if i.kind == "image" { out.push(Item { kind: "image", text: i.text.clone(), mime: i.mime.clone() }) }
+        else if i.kind == "console" { console.push(i.text.clone()) }
+        else {
+            n += 1
+            out.push(Item { kind: "text", text: if total > 1 { "==> text $n/$total <==\n${i.text}" } else { i.text.clone() } })
+        }
+    }
+    if console.len() > 0 { out.push(Item { kind: "text", text: "<console_output>\n${std.text.join(console, "\n")}\n</console_output>" }) }
+    out
+}
+
+/// Joins the texts, each part on a new line.
+fn join_texts(texts: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let open = false
+    for t in texts {
+        if t.is_empty() { continue }
+        if open { out.push_byte('\n') }
+        out.push_str(t)
+        open = !t.ends_with("\n")
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The start and end of `text` within `max` characters; the full text goes to a file.
+fn truncated(text: str, max: u64) -> str needs { pi.World, std.tasks.Tasks } {
+    let budget = max * 4
+    let length = pi.schema.code_points(text)
+    if length <= budget { return text.clone() }
+    let head_chars = budget / 2
+    let tail_chars = budget - head_chars
+    let head_end: u64 = 0
+    let tail_start = text.len()
+    let seen: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) >= 0x80 && text.byte(i) < 0xC0 { continue }
+        if seen == head_chars { head_end = i }
+        if seen == length - tail_chars { tail_start = i }
+        seen += 1
+    }
+    let dropped = (length - head_chars - tail_chars + 3) / 4
+    let out = "Warning: truncated output (original token count: ${(length + 3) / 4})\nTotal output lines: ${std.text.count(text, "\n") + 1}\n\n${text[0..head_end]}…$dropped tokens truncated…${text[tail_start..]}"
+    let path = pi.spill(text, ".txt")
+    out.push(if path.is_empty() { "\n\n[Could not save the full output]" } else { "\n\n[Full output: $path (read with offset/limit)]" })
+    out
+}
+
+fn extension(mime: str) -> str {
+    if mime == "image/png" { ".png" } else if mime == "image/jpeg" { ".jpg" } else if mime == "image/gif" { ".gif" } else { ".webp" }
+}
+
+/// Saves the image to a file, so the model can reach its bytes, and says where.
+fn save(i: Item) -> str needs { pi.World, std.tasks.Tasks } {
+    let bytes = std.enc.base64_decode_vec(i.text, std.enc.Base64.Standard) ?? return "[Image (${i.mime}) could not be saved: invalid base64]"
+    let kind = "${i.mime}, ${pi.truncate.size(bytes.len())}"
+    let path = pi.spill(bytes.view_of(), extension(i.mime))
+    if path.is_empty() { "[Image (${kind}) could not be saved]" } else { "[Image saved to $path (${kind})]" }
+}
+
+fn failure_text(f: Failure, calls: Vec<Called>) -> str {
+    let head: str = if f.kind == "script" {
+        if !f.stack.is_empty() { f.stack.clone() } else { "${if f.name.is_empty() { "Error" } else { f.name.clone() }}: ${f.message}" }
+    } else if f.kind == "timeout" {
+        "Script timed out: ${f.message}"
+    } else if f.kind == "aborted" {
+        "Script aborted: ${f.message}"
+    } else {
+        "Script sandbox failed: ${f.message}"
+    }
+    let made: Vec<str> = []
+    for c in calls { made.push("${c.name} (${c.status})") }
+    let summary = if made.len() == 0 { "No tool calls were made." } else { "Tool calls made before the failure (they are not undone): ${std.text.join(made, ", ")}" }
+    "Script error:\n$head\n\n$summary"
 }
 
 /// Runs a script. Calls it makes together also run together.
@@ -152,62 +415,36 @@ pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World,
     let src = try { parse(input)? } catch { Bad { text } => return pi.tool.bad(text) }
     h.connect_all()
     let began = std.sys.Clock.now()
-    let limit = src.timeout_ms * 1000000
-    let vm = pi.js.Vm.new(MEMORY, QUEUE) ?? return pi.tool.bad("Not enough memory for a script sandbox")
-    defer vm.free()
-    let r = Run {}
-    let failure = ""
-    if limit > 0 { vm.deadline(src.timeout_ms) }
-    try {
-        boot(vm, catalog(h.defs), h.store_json())?
-        vm.eval("__run(async () => {${src.code}\n})", "script.js")?
-        loop {
-            let calls = collect(vm, mut r)
-            if r.done { break }
-            if calls.len() == 0 { vm.recv("[]")?; continue }
-            let spent = std.sys.Clock.now() - began
-            if limit > 0 && spent >= limit { fail pi.js.Threw { text: "interrupted" } }
-            let got = h.batch(calls, true, if limit > 0 { limit - spent } else { 0 })
-            let left = std.sys.Clock.now() - began
-            if limit > 0 {
-                if left >= limit { fail pi.js.Threw { text: "interrupted" } }
-                vm.deadline((limit - left) / 1000000 + 1)
-            }
-            let q = std.bytes.Bytes.new()
-            q.push_byte('[')
-            for i in 0..calls.len() {
-                let o = got[i]
-                if i > 0 { q.push_byte(',') }
-                q.push_byte('[')
-                q.push_str(calls[i].id)
-                // A structured result reports its own failure.
-                let structured = !o.structured.is_empty()
-                q.push_str(if o.failed && !structured { ",false," } else { ",true," })
-                if structured { q.push_str(o.structured) } else { pi.message.put_str(mut q, o.text) }
-                q.push_byte(']')
-            }
-            q.push_byte(']')
-            vm.recv(q.to_str() ?? "[]")?
-        }
-    } catch {
-        pi.js.Threw { text } => failure = if text.contains("interrupted") {
-            "Script timed out after ${src.timeout_ms} ms"
-        } else { text },
-    }
-    if failure.is_empty() && !r.ok { failure = describe(r.error) }
-    let ok = failure.is_empty()
+    let r = execute(mut h, src)
+    let ok = r.failure.kind.is_empty()
     if ok {
         h.keep(r.writes)
         if !r.value.is_empty() {
             let v = std.json.Value.parse(r.value) ?? std.json.Value.Null
-            r.items.push(Item { console: false, text: v.as_str() ?? r.value.clone() })
+            r.items.push(Item { kind: "text", text: v.as_str() ?? r.value.clone() })
         }
     }
-    let whole = layout(r.items)
-    let body = pi.truncate.middle(whole, src.max_tokens * 4)
-    if body.len() < whole.len() { body.push("\n[Full output: ${pi.spill(whole, ".txt")}]\n") }
+    let items = layout(r.items)
+    if !ok { items.push(Item { kind: "text", text: failure_text(r.failure, r.calls) }) }
+    let texts: Vec<str> = []
+    for i in items { if i.kind == "text" { texts.push(i.text.clone()) } }
+    let body = join_texts(texts)
+    let whole = truncated(body, src.max_tokens)
+    let cut = whole != body
+    let images: Vec<pi.tool.Image> = []
+    let shown: Vec<str> = []
+    let saved = Map.new<str, str>()
+    if cut { shown.push(whole.clone()) }
+    for i in items {
+        if i.kind == "text" {
+            if !cut { shown.push(i.text.clone()) }
+            continue
+        }
+        if saved.get_view(i.text) is .None { saved.insert(i.text.clone(), save(i)) }
+        shown.push(saved.get(i.text) ?? "")
+        images.push(pi.tool.Image { data: i.text.clone(), mime: i.mime.clone() })
+    }
     let tenths = (std.sys.Clock.now() - began) / 100000000
-    let text = "Script ${if ok { "completed" } else { "failed" }}\nWall time ${tenths / 10}.${tenths % 10} seconds\nOutput:\n$body"
-    if !ok { text.push("Script error:\n$failure\n") }
-    pi.tool.Outcome { text, failed: !ok, images: r.images.clone() }
+    let text = "Script ${if ok { "completed" } else { "failed" }}\nWall time ${tenths / 10}.${tenths % 10} seconds\nOutput:\n${join_texts(shown)}"
+    pi.tool.Outcome { text, failed: !ok, images }
 }
