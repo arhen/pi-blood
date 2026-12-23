@@ -1,6 +1,6 @@
 // The authorization server of an MCP server at <origin>/mcp, for the parity tests: discovery, dynamic client
 // registration, PKCE and rotating refresh tokens. argv[2] is JSON: { log, port, cimd?, iss?, wrongIss?, rotate?,
-// stall?: [paths], redirectPath? }. GET /control/revoke forgets refresh tokens; /control/fail?error=E fails the
+// stall?: [paths], redirectPath?, badServers? }. GET /control/revoke forgets refresh tokens; /control/fail?error=E fails the
 // next refresh with E, after storing `client` in the file `store` when given.
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -15,6 +15,7 @@ let issued = 0;
 let registered = 0;
 let authorized = 0;
 let dropping;
+const stalled = new Set(script.stall);
 
 const issue = () => {
 	issued++;
@@ -28,7 +29,7 @@ const server = createServer((request, response) => {
 		const origin = `http://127.0.0.1:${server.address().port}`;
 		const url = new URL(request.url, origin);
 		const json = (status, value) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
-		if (script.stall?.includes(url.pathname)) return;
+		if (stalled.has(url.pathname)) return record({ stalled: url.pathname });
 		if (url.pathname === dropping) {
 			dropping = undefined;
 			return response.destroy();
@@ -46,7 +47,7 @@ const server = createServer((request, response) => {
 		};
 		switch (url.pathname) {
 			case "/.well-known/oauth-protected-resource/mcp":
-				return json(200, { resource: `${origin}/mcp`, authorization_servers: [origin] });
+				return json(200, { resource: `${origin}/mcp`, authorization_servers: [script.badServers ? "not a url" : origin] });
 			case "/.well-known/oauth-authorization-server":
 				return json(200, metadata);
 			case "/tenant/metadata":
@@ -111,6 +112,9 @@ const server = createServer((request, response) => {
 			// Makes the last access token stale without touching refresh tokens.
 			case "/control/expire":
 				issued++;
+				return json(200, {});
+			case "/control/stall":
+				stalled.add(url.searchParams.get("path"));
 				return json(200, {});
 			case "/control/fail":
 				failure = Object.fromEntries(url.searchParams);

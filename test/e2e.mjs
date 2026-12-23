@@ -216,7 +216,8 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 			const text = lastResult()[0];
 			assert.match(text, /^Script completed/, text + r.err);
 			assert.deepEqual(JSON.parse(text.split("Output:\n")[1]), { sums: [3, 7, 11], env: "tok!", failed: true, note: { server: "my-calc", uri: "note://1", contents: [{ uri: "note://1", text: "note body" }] }, quick: true, api: true });
-			assert.ok(seen[0].body.system[0].text.includes("- mcp__my_calc: Adds numbers"));
+			// Servers connect in the background, so the first request may still say so.
+			assert.match(seen[0].body.system[0].text, /- mcp__my_calc( \(connecting: [^)]*\))?: Adds numbers/);
 			assert.ok(!seen[0].body.tools.some((t) => t.name.startsWith("mcp__")));
 		} finally { http.kill(); }
 	},
@@ -470,8 +471,8 @@ export default function (pi) {
 			await new Promise((ok) => child.on("close", ok));
 			return out;
 		};
-		plays({ calls: [["bash", { command: "sleep 2.5" }]] }, { text: "steered" }, { text: "followed" });
-		let s = await run("start\r", "@0.6", "afterwards\x1b\r", "now\r", "@0.4", "?", "@3.5");
+		plays({ calls: [["bash", { command: "sleep 8" }]] }, { text: "steered" }, { text: "followed" });
+		let s = await run("start\r", "@0.6", "afterwards\x1b\r", "now\r", "@0.4", "?", "@9");
 		assert.match(s, /next: now\n {2}later: afterwards/);
 		assert.equal(said(seen[1].body.messages.at(-1)), "now");
 		assert.equal(said(seen[2].body.messages.at(-1)), "afterwards");
