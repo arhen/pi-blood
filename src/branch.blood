@@ -44,7 +44,7 @@ pub fn messages(s: pi.session.Session, path: Vec<u64>, budget: u64) -> Vec<pi.me
     let edits: Map<str, std.json.Value> = Map.new<str, std.json.Value>()
     for i in path {
         if s.entries[i].kind != "context_edit" { continue }
-        let v = std.json.Value.parse(s.entries[i].raw) ?? continue
+        let v = s.value(i)
         let _ = edits.insert(pi.tool.text_at(v, "targetId"), v.get_view("replacement").map({ move r => r.to_owned() }) ?? std.json.Value.Null)
     }
     let out: Vec<pi.message.Message> = []
@@ -52,13 +52,13 @@ pub fn messages(s: pi.session.Session, path: Vec<u64>, budget: u64) -> Vec<pi.me
     let k = path.len()
     while k > 0 {
         k -= 1
-        let e = s.entries[path[k]].clone()
-        let v = std.json.Value.parse(e.raw) ?? continue
-        let m = pi.session.projected(e.kind, v, true) ?? continue
+        let kind = s.entries[path[k]].kind.clone()
+        let id = s.entries[path[k]].id.clone()
+        let m = pi.session.projected(kind, s.value(path[k]), true) ?? continue
         if m is .Result { .. } { continue }
-        if edits.contains(e.id) { m = pi.session.edited(m, edits.get(e.id) ?? std.json.Value.Null) ?? continue }
-        let tokens = pi.estimate.message(m)
-        let summary = e.kind == "compaction" || e.kind == "branch_summary"
+        if edits.contains(id) { m = pi.session.edited(m, edits.get(id) ?? std.json.Value.Null) ?? continue }
+        let tokens = pi.compact.weigh(m)
+        let summary = kind == "compaction" || kind == "branch_summary"
         if budget > 0 && used + tokens > budget {
             if summary && used * 10 < budget * 9 { out.push(move m) }
             break
@@ -70,7 +70,7 @@ pub fn messages(s: pi.session.Session, path: Vec<u64>, budget: u64) -> Vec<pi.me
     out
 }
 
-pub struct Summary { text: str = "", usage: str = "", error: str = "", aborted: bool = false }
+pub struct Summary { text: str = "", usage: str = "", details: str = "", error: str = "", aborted: bool = false }
 
 /// Asks the model for the summary of the entries `path`. `focus` adds to the instructions, or with
 /// `replace` stands for them.
@@ -80,32 +80,20 @@ pub fn summarize(mut a: pi.agent.Agent, path: Vec<u64>, focus: str, replace: boo
     let reserve = set.value(["branchSummary", "reserveTokens"]).as_u64() ?? RESERVE
     let said = messages(a.session, path, if window > reserve { window - reserve } else { 0 })
     if said.len() == 0 { return Summary { text: "No content to summarize" } }
-    let story = ""
-    for m in said { pi.compact.told(m, mut story) }
+    let files = pi.compact.Files.new()
+    for i in path { if a.session.entries[i].kind == "branch_summary" { files.recall(a.session.value(i)) } }
+    for m in said { files.add(m) }
     let instructions = if replace && !focus.is_empty() { focus.clone() } else if focus.is_empty() { PROMPT.clone() } else { "$PROMPT\n\nAdditional focus: $focus" }
-    let q = pi.provider.Ask {
-        system: pi.compact.SYSTEM, tools: [], messages: [pi.message.Message.User { text: "<conversation>\n$story\n</conversation>\n\n$instructions", images: [], at_ms: pi.now_ms() }],
-        max_tokens: std.num.min<u64>(4096, a.model.max_output), thinking: if a.model.has("r") { a.thinking.clone() } else { "off" }, session: a.session.id.clone(),
-    }
-    let quiet = pi.agent.Io.new(pi.agent.Out.None, io.stop)
-    let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone() }
-    let reply = pi.retry.run(a.retry, a.model.context, blank, { step, mut reply =>
-        match step {
-            .Call => { let (got, _) = pi.login.stream(a.models, a.model, q, quiet); reply = move got }
-            .Scheduled { attempt, max, delay_ms } => io.emit("{\"type\":\"summarization_retry_scheduled\",\"attempt\":$attempt,\"maxAttempts\":$max,\"delayMs\":$delay_ms,\"errorMessage\":${pi.tool.quoted(reply.error)}}"),
-            .Started => io.emit("{\"type\":\"summarization_retry_attempt_start\",\"source\":\"branchSummary\"}"),
-            .Finished { .. } => io.emit("{\"type\":\"summarization_retry_finished\"}"),
-        }
-    }, { wait => io.stop.token().wait_timeout(wait * 1000000) || io.stop.is_cancelled() })
-    quiet.close()
-    if reply.stop == pi.message.Stop.Aborted { return Summary { aborted: true } }
-    if reply.stop == pi.message.Stop.Error { return Summary { error: "Branch summarization failed: ${reply.error}" } }
-    if reply.stop == pi.message.Stop.Length { return Summary { error: "Branch summarization failed: generation hit the token cap and the summary is incomplete" } }
-    if reply.calls().len() > 0 { return Summary { error: "Branch summarization attempted to call a tool" } }
+    let prompt = "<conversation>\n${pi.compact.serialize(said)}\n</conversation>\n\n$instructions"
+    let reply = pi.compact.ask(mut a, prompt, "\"source\":\"branchSummary\"", a.model.max_output, "none", io)
+    if reply.stop == pi.message.Stop.Aborted || io.stop.is_cancelled() { return Summary { aborted: true } }
+    let problem = pi.compact.failure(reply, "Branch summarization")
+    if !problem.is_empty() { return Summary { error: problem } }
     let used = std.bytes.Bytes.new()
     reply.usage.put(mut used)
     a.usage.add(reply.usage)
-    Summary { text: "$PREAMBLE${reply.text()}${pi.compact.files(said, said.len())}", usage: used.to_str() ?? "" }
+    let (read, changed) = files.lists()
+    Summary { text: "$PREAMBLE${reply.text()}${pi.compact.file_sections(read, changed)}", usage: used.to_str() ?? "", details: pi.compact.details(read, changed) }
 }
 
 pub struct Moved {
@@ -118,34 +106,66 @@ pub struct Moved {
     summary: str = "",
 }
 
-/// Moves to `target`. A user or custom message goes back to before it and returns its text.
+fn member(v: std.json.Value, key: str, other: str) -> str { v.get_view(key).map({ move x => x.as_str() ?? "" }) ?? other.clone() }
+
+/// Moves to `target`. A user or custom message goes back to before it and returns its text. A
+/// `session_before_tree` handler is asked first: it can cancel, or give the summary and the label.
 pub fn navigate(mut a: pi.agent.Agent, target: str, want_summary: bool, focus: str, replace: bool, label: str, io: pi.agent.Io) -> Moved needs { pi.World, std.tasks.Tasks } {
     let old = a.session.leaf.clone()
     let at = a.session.at(target) ?? return Moved { error: "Entry $target not found" }
-    let entry = a.session.entries[at].clone()
-    let v = std.json.Value.parse(entry.raw) ?? std.json.Value.Null
-    let back = entry.kind == "custom_message" || (entry.kind == "message" && pi.tool.text_at(v.get_view("message") ?? std.json.Value.Null, "role") == "user")
-    let leaf = if back { entry.parent.clone() } else { target.clone() }
+    let kind = a.session.entries[at].kind.clone()
+    let v = a.session.value(at)
+    let back = kind == "custom_message" || (kind == "message" && pi.tool.text_at(v.get_view("message") ?? std.json.Value.Null, "role") == "user")
+    let leaf = if back { a.session.entries[at].parent.clone() } else { target.clone() }
     let editor = ""
-    if back { if pi.session.projected(entry.kind, v, false) is .Some(.User { text, .. }) { editor = text.clone() } }
+    if back { if pi.session.projected(kind, v, false) is .Some(.User { text, .. }) { editor = text.clone() } }
     if target == old && leaf == target { return Moved {} }
-    let left = a.session.path_to(old)
+    let left: Set<str> = Set.new<str>()
+    for i in a.session.path_to(old) { let _ = left.insert(a.session.entries[i].id.clone()) }
     let kept: Set<str> = Set.new<str>()
-    for i in a.session.path_to(leaf) { let _ = kept.insert(a.session.entries[i].id.clone()) }
+    let ancestor = ""
+    for i in a.session.path_to(leaf) {
+        let id = a.session.entries[i].id.clone()
+        if left.contains(id) { ancestor = id.clone() }
+        let _ = kept.insert(id)
+    }
     let abandoned: Vec<u64> = []
-    for i in left { if !kept.contains(a.session.entries[i].id) { abandoned.push(i) } }
+    for i in a.session.path_to(old) { if !kept.contains(a.session.entries[i].id) { abandoned.push(i) } }
+    let focus_on = focus.clone()
+    let replacing = replace
+    let name = label.clone()
     let made = Summary {}
-    if want_summary && abandoned.len() > 0 {
-        made = summarize(mut a, abandoned, focus, replace, io)
+    let from_extension = false
+    if a.host.ext.hears("session_before_tree") {
+        let entries: Vec<str> = []
+        for i in abandoned { entries.push(a.session.entries[i].raw.clone()) }
+        let preparation = "{\"targetId\":${pi.tool.quoted(target)},\"oldLeafId\":${id_or_null(old)},\"commonAncestorId\":${id_or_null(ancestor)},\"entriesToSummarize\":[${std.text.join(entries, ",")}],\"userWantsSummary\":$want_summary,\"customInstructions\":${pi.tool.quoted(focus)},\"replaceInstructions\":$replace,\"label\":${pi.tool.quoted(label)}}"
+        let got = a.ask_extensions("session_before_tree", "{\"type\":\"session_before_tree\",\"preparation\":$preparation}")
+        if pi.tool.flag_at(got, "cancel", false) { return Moved { cancelled: true } }
+        if want_summary {
+            if got.get_view("summary") is .Some(s) {
+                from_extension = true
+                made = Summary { text: pi.tool.text_at(s, "summary"), usage: pi.tool.raw_at(s, "usage"), details: pi.tool.raw_at(s, "details") }
+            }
+        }
+        focus_on = member(got, "customInstructions", focus)
+        replacing = pi.tool.flag_at(got, "replaceInstructions", replace)
+        name = member(got, "label", label)
+    }
+    if want_summary && abandoned.len() > 0 && !from_extension {
+        made = summarize(mut a, abandoned, focus_on, replacing, io)
         if made.aborted { return Moved { cancelled: true, aborted: true } }
         if !made.error.is_empty() { return Moved { error: made.error.clone() } }
     }
-    if !a.go_to(leaf) { return Moved { cancelled: true } }
     let id = ""
-    if !made.text.is_empty() {
-        id = a.session.branch_with_summary(leaf, made.text, made.usage)
-        a.replay()
+    if made.text.is_empty() { a.session.leaf = leaf.clone() } else { id = a.session.branch_with_summary_of(leaf, made.text, made.usage, made.details, from_extension) }
+    if !name.is_empty() { let _ = a.session.set_label(if id.is_empty() { target } else { id }, name) }
+    a.replay()
+    if a.host.ext.hears("session_tree") {
+        let summary = match a.session.at(id) { .Some(i) => ",\"summaryEntry\":${a.session.entries[i].raw},\"fromExtension\":$from_extension", .None => "" }
+        let _ = a.ask_extensions("session_tree", "{\"type\":\"session_tree\",\"newLeafId\":${id_or_null(a.session.leaf)},\"oldLeafId\":${id_or_null(old)}$summary}")
     }
-    if !label.is_empty() { let _ = a.session.set_label(if id.is_empty() { target } else { id }, label) }
     Moved { editor: editor.clone(), summary: id.clone() }
 }
+
+fn id_or_null(id: str) -> str { if id.is_empty() { "null" } else { pi.tool.quoted(id) } }

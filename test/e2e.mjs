@@ -332,14 +332,14 @@ export default function (pi) {
 	},
 	async "a long conversation is compacted"() {
 		const at = setup({ ".pi-blood/models.json": { providers: { mine: { baseUrl: base, api: "anthropic-messages", apiKey: "k", models: [{ id: "small", contextWindow: 60000, maxTokens: 4000 }] } } } });
-		plays({ text: "one", input: 50000 }, { text: "## Goal\nSUMMARY" }, { text: "two" }, { text: "three" });
+		plays({ text: "one" }, { text: "two", input: 50000 }, { text: "## Goal\nSUMMARY" }, { text: "three" }, { text: "four" });
 		const big = "x".repeat(100000);
-		const r = await run(at, ["-p", "--model", "mine/small", big, "next"]);
-		assert.equal(r.out, "two\n", r.err);
-		assert.match(seen[1].body.system[0].text, /summarization assistant/);
-		assert.match(said(seen[2].body.messages[0]), /SUMMARY/);
-		await run(at, ["-p", "-c", "after"]);
+		const r = await run(at, ["-p", "--model", "mine/small", big, big, "next"]);
+		assert.equal(r.out, "three\n", r.err);
+		assert.match(seen[2].body.system[0].text, /summarization assistant/);
 		assert.match(said(seen[3].body.messages[0]), /SUMMARY/);
+		await run(at, ["-p", "-c", "after"]);
+		assert.match(said(seen[4].body.messages[0]), /SUMMARY/);
 	},
 	async "rpc: prompts, state, steering and abort"() {
 		const at = setup();
