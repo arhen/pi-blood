@@ -1,0 +1,70 @@
+namespace pi.parity.login
+
+/// A provider's sign-in server: answers one canned (status, JSON) per request, in order.
+pub fn serve(listener: std.os.Fd, replies: Vec<(u16, str)>) -> Vec<pi.parity.ai_mock.Seen> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<pi.parity.ai_mock.Seen> = []
+    let deadline = std.sys.Clock.now() + 8000000000
+    while seen.len() < replies.len() && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let request = pi.parity.ai_mock.read_request(fd)
+        let (status, body) = replies[seen.len()]
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 $status X\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n$body")
+        seen.push(request)
+    }
+    seen
+}
+
+pub fn open() -> (std.os.Fd, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener) ?? 0
+    (listener, "http://127.0.0.1:$port")
+}
+
+/// Sends the test to a server of its own, never to a real one, and keeps a real browser shut.
+pub fn point(base: str) needs { std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("BROWSER", "/usr/bin/true")
+    std.sys.Env.Test.set("PI_ANTHROPIC_AUTHORIZE_URL", "$base/authorize")
+    std.sys.Env.Test.set("PI_ANTHROPIC_TOKEN_URL", "$base/v1/oauth/token")
+    std.sys.Env.Test.set("PI_RADIUS_GATEWAY", base)
+}
+
+pub fn tokens(access: str, refresh: str) -> str { "{\"access_token\":\"$access\",\"refresh_token\":\"$refresh\",\"expires_in\":3600}" }
+
+pub fn credential(dir: str, id: str, key: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if pi.login.stored(dir, id) is .Some(c) { return pi.tool.text_at(c, key) }
+    ""
+}
+
+/// Signs in with a pasted answer. `paste` is the text, where {redirect} and {state} come from the address shown.
+pub fn pasted_login(dir: str, id: str, method: str, paste: str) -> (str, str) needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let shown = std.sync.Channel.new<str>(8)
+    let answered = std.sync.Atomic<bool>.new(false)
+    let address = ""
+    let problem = pi.login.sign_in(dir, id, method, stop, { text => let _ = shown.try_send(text.clone()) }, { => .Some(answer(shown, answered, paste, mut address)) })
+    shown.release()
+    (problem, address)
+}
+
+fn answer(shown: std.sync.Channel<str>, answered: std.sync.Atomic<bool>, paste: str, mut address: str) -> str {
+    if shown.try_recv() is .Ok(text) { address = text.clone() }
+    if address.is_empty() || answered.load(std.sync.Ordering.Acquire) { return "" }
+    answered.store(true, std.sync.Ordering.Release)
+    let url = address[address.find("http") ?? 0..].clone()
+    let out = std.text.replace(paste, "{redirect}", pi.oauth.query(url, "redirect_uri"))
+    std.text.replace(out, "{state}", pi.oauth.query(url, "state"))
+}
+
+pub fn said(seen: Vec<pi.parity.ai_mock.Seen>, at: u64, key: str) -> str {
+    let body = seen[at].body.clone()
+    if body.starts_with("{") {
+        let v = std.json.Value.parse(body) ?? std.json.Value.Null
+        return pi.tool.text_at(v, key)
+    }
+    pi.oauth.query("?$body", key)
+}

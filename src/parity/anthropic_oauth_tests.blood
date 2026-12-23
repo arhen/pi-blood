@@ -1,0 +1,135 @@
+namespace pi.parity.anthropic_oauth
+
+test "keeps the localhost redirect_uri for manual callback login" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("access-token", "refresh-token"))]) }
+                let (problem, address) = pi.parity.login.pasted_login(dir, "anthropic", "browser", "{redirect}?code=manual-code&state={state}")
+                let seen = std.tasks.Task.join_ok(move server)
+                assert problem == ""
+                assert seen.len() == 1 && seen[0].head.starts_with("POST /v1/oauth/token")
+                assert pi.parity.login.said(seen, 0, "grant_type") == "authorization_code"
+                assert pi.parity.login.said(seen, 0, "code") == "manual-code"
+                let redirect = pi.parity.login.said(seen, 0, "redirect_uri")
+                assert redirect == pi.oauth.query(address[address.find("http") ?? 0..].clone(), "redirect_uri")
+                assert redirect.starts_with("http://localhost:") && redirect.ends_with("/callback")
+                assert pi.parity.login.credential(dir, "anthropic", "access") == "access-token"
+                assert pi.parity.login.credential(dir, "anthropic", "refresh") == "refresh-token"
+                assert pi.parity.login.credential(dir, "anthropic", "type") == "oauth"
+            }
+        }
+    }
+}
+
+test "offers browser login first as the default, and an app ignoring it uses the selected copy code flow" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        let ways = pi.login.methods("anthropic")
+        assert ways.len() == 2 && ways[0].0 == "browser" && ways[0].1 == "Browser login (default)"
+        assert ways[1].0 == "copy_code" && ways[1].1 == "Copy code login (headless)"
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("access-token", "refresh-token"))]) }
+                let (problem, address) = pi.parity.login.pasted_login(dir, "anthropic", "copy_code", "copied-code#{state}")
+                let seen = std.tasks.Task.join_ok(move server)
+                assert problem == ""
+                let url = address[address.find("http") ?? 0..].clone()
+                assert pi.parity.login.said(seen, 0, "grant_type") == "authorization_code"
+                assert pi.parity.login.said(seen, 0, "code") == "copied-code"
+                assert pi.parity.login.said(seen, 0, "state") == pi.oauth.query(url, "state")
+                assert pi.parity.login.said(seen, 0, "redirect_uri") == "https://platform.claude.com/oauth/code/callback"
+                assert pi.oauth.query(url, "redirect_uri") == "https://platform.claude.com/oauth/code/callback"
+                assert pi.parity.login.credential(dir, "anthropic", "refresh") == "refresh-token"
+            }
+        }
+    }
+}
+
+test "omits scope from refresh token requests" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "anthropic", "{\"type\":\"oauth\",\"access\":\"old-access-token\",\"refresh\":\"refresh-token\",\"expires\":0}") == ""
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("new-access-token", "new-refresh-token"))]) }
+                let got = pi.login.token(dir, "anthropic", "")
+                let seen = std.tasks.Task.join_ok(move server)
+                assert got == .Ok("new-access-token")
+                assert pi.parity.login.said(seen, 0, "grant_type") == "refresh_token"
+                assert !pi.parity.login.said(seen, 0, "client_id").is_empty()
+                assert pi.parity.login.said(seen, 0, "refresh_token") == "refresh-token"
+                assert !seen[0].body.contains("\"scope\"")
+                assert pi.parity.login.credential(dir, "anthropic", "refresh") == "new-refresh-token"
+                // The stored token is good now, so nothing is sent again.
+                assert pi.login.token(dir, "anthropic", "") == .Ok("new-access-token")
+            }
+        }
+    }
+}
+
+/// Stands for the browser: visits the redirect address of the sign-in page it is given, in the background.
+const BROWSER: str = r#"#!/bin/sh
+redirect=$(printf '%s' "$1" | sed 's/.*redirect_uri=\([^&]*\).*/\1/; s/%3A/:/g; s/%2F/\//g; s/localhost/127.0.0.1/')
+state=$(printf '%s' "$1" | sed 's/.*[?&]state=\([^&]*\).*/\1/')
+(curl -s -i --max-time 8 "$redirect?code=browser-code&state=$state" > "$(dirname "$0")/page.part"; mv "$(dirname "$0")/page.part" "$(dirname "$0")/page") >/dev/null 2>&1 &
+"#
+
+/// A browser sign-in that comes back through the callback server; returns what went wrong and the page shown.
+fn through_browser(dir: str) -> (str, str) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let script = std.sys.Fs.open_mode_os(std.path.OsPath.from_str("$dir/browser"), std.sys.OpenHow.CreateNew, 0o700)?
+    { defer std.sys.Fs.close_quiet(move script); std.sys.Fs.write_all(script, BROWSER)? }
+    std.sys.Env.Test.set("BROWSER", "$dir/browser")
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let problem = pi.login.sign_in(dir, "anthropic", "browser", stop, { _ => () }, { => .Some("") })
+    let deadline = std.sys.Clock.now() + 8000000000
+    while !(std.sys.Fs.exists("$dir/page") ?? false) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(20)) }
+    (problem, std.sys.Fs.read_text("$dir/page") ?? "")
+}
+
+fn logs_in_through_callback(taken: bool) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        // Holds the preferred port, unless somebody else holds it already.
+        let held = try std.sys.Net.listen(std.sys.SocketAddr.localhost(if taken { 53692 } else { 0 }), std.sys.ListenOptions {})
+        defer { if move held is .Ok(fd) { std.sys.Net.close_quiet(move fd) } }
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("access", "refresh"))]) }
+                let (problem, page) = through_browser(dir) ?? ("could not write the browser stub", "")
+                assert problem == ""
+                let seen = std.tasks.Task.join_ok(move server)
+                assert page.starts_with("HTTP/1.1 200") && page.contains("Signed in.")
+                assert pi.parity.login.said(seen, 0, "code") == "browser-code"
+                let redirect = pi.parity.login.said(seen, 0, "redirect_uri")
+                assert redirect.starts_with("http://localhost:") && redirect.ends_with("/callback")
+                if taken { assert !redirect.contains(":53692/") }
+                assert pi.parity.login.credential(dir, "anthropic", "access") == "access"
+            }
+        }
+}
+
+test "completes login through the browser callback and shows the sign-in page" { provide { pi.World } { logs_in_through_callback(false)? } }
+
+test "falls back to a free callback port when the preferred port cannot be bound" { provide { pi.World } { logs_in_through_callback(true)? } }
