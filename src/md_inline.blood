@@ -1,0 +1,459 @@
+namespace pi.md
+
+pub enum Node {
+    Plain { s: str },
+    Escape { raw: str, s: str },
+    Codespan { s: str },
+    Strong { kids: Vec<Node> },
+    Em { kids: Vec<Node> },
+    Del { kids: Vec<Node> },
+    Link { kids: Vec<Node>, href: str, text: str },
+    Break,
+    Tag { raw: str },
+    Formula { raw: str, text: str, pending: bool },
+    Delim { c: u8, n: u64, total: u64, open: bool, close: bool },
+}
+
+fn space(c: u32) -> bool { c == 0x20 || (c >= 9 && c <= 13) || c == 0xa0 || c == 0x3000 || (c >= 0x2000 && c <= 0x200a) }
+
+fn cjk_punct(c: u32) -> bool {
+    (c >= 0x3001 && c <= 0x303f) || c == 0x30fb || c == 0xb7 || (c >= 0xff01 && c <= 0xff0f) || (c >= 0xff1a && c <= 0xff20)
+        || (c >= 0xff3b && c <= 0xff40) || (c >= 0xff5b && c <= 0xff65) || c == 0x2018 || c == 0x2019 || c == 0x201c
+        || c == 0x201d || c == 0x2026 || c == 0x2014
+}
+
+fn cjk(c: u32) -> bool {
+    cjk_punct(c) || (c >= 0x2e80 && c <= 0x9fff) || (c >= 0xac00 && c <= 0xd7af) || (c >= 0xf900 && c <= 0xfaff)
+        || (c >= 0xff00 && c <= 0xffef) || (c >= 0x20000 && c <= 0x3fffd)
+}
+
+/// Punctuation that restricts emphasis: CJK punctuation does not.
+fn punct(c: u32) -> bool {
+    if cjk_punct(c) { return false }
+    (c > 32 && c < 48) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126)
+        || (c >= 0x2010 && c <= 0x205e) || (c >= 0xa1 && c <= 0xbf) || (c >= 0x2190 && c <= 0x2bff)
+}
+
+fn ascii_punct(c: u8) -> bool { (c > 32 && c < 48) || (c >= 58 && c <= 64) || (c >= 91 && c <= 96) || (c >= 123 && c <= 126) }
+
+fn word_byte(c: u8) -> bool { std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) }
+
+fn before(s: str, at: u64) -> u32 {
+    if at == 0 { return 32 }
+    std.text.decode_char(s, std.text.char_start_before(s, at)).c
+}
+
+fn after(s: str, at: u64) -> u32 {
+    if at >= s.len() { return 32 }
+    std.text.decode_char(s, at).c
+}
+
+fn run(s: str, at: u64, c: u8) -> u64 {
+    let n: u64 = 0
+    while at + n < s.len() && s.byte(at + n) == c { n += 1 }
+    n
+}
+
+/// The end of the code span that opens at `at`: where its closing backticks start.
+fn code_end(s: str, at: u64, n: u64) -> Option<u64> {
+    let j = at + n
+    while j < s.len() {
+        if s.byte(j) != '`' { j += 1; continue }
+        let m = run(s, j, '`')
+        if m == n { return .Some(j) }
+        j += m
+    }
+    .None
+}
+
+/// The `]` that closes the `[` at `at`.
+fn bracket_end(s: str, at: u64) -> Option<u64> {
+    let j = at + 1
+    let depth: u64 = 0
+    while j < s.len() {
+        let c = s.byte(j)
+        if c == '\\' { j += 2; continue }
+        if c == '`' {
+            let n = run(s, j, '`')
+            j = if code_end(s, j, n) is .Some(e) { e + n } else { j + n }
+            continue
+        }
+        if c == '[' { depth += 1 }
+        if c == ']' {
+            if depth == 0 { return .Some(j) }
+            depth -= 1
+        }
+        j += 1
+    }
+    .None
+}
+
+/// `(destination "title")` at `at`: the destination and where the construct ends.
+fn destination(s: str, at: u64) -> Option<(str, u64)> {
+    if at >= s.len() || s.byte(at) != '(' { return .None }
+    let j = at + 1
+    while j < s.len() && (s.byte(j) == ' ' || s.byte(j) == '\n') { j += 1 }
+    let url = ""
+    if j < s.len() && s.byte(j) == '<' {
+        let e = s.find_from(">", j + 1) ?? return .None
+        url = s[j + 1..e].clone()
+        j = e + 1
+    } else {
+        let from = j
+        let depth: u64 = 0
+        while j < s.len() {
+            let c = s.byte(j)
+            if c == '\\' && j + 1 < s.len() { j += 2; continue }
+            if c <= 32 { break }
+            if c == '(' { depth += 1 }
+            if c == ')' { if depth == 0 { break }; depth -= 1 }
+            j += 1
+        }
+        url = s[from..j].clone()
+    }
+    while j < s.len() && (s.byte(j) == ' ' || s.byte(j) == '\n') { j += 1 }
+    if j < s.len() && (s.byte(j) == '"' || s.byte(j) == '\'') {
+        let q = s[j..j + 1].clone()
+        let e = s.find_from(q, j + 1) ?? return .None
+        j = e + 1
+        while j < s.len() && s.byte(j) == ' ' { j += 1 }
+    }
+    if j >= s.len() || s.byte(j) != ')' { return .None }
+    .Some((url, j + 1))
+}
+
+/// An `<autolink>` or an inline HTML tag at `at`.
+fn angle(s: str, at: u64) -> Option<(Node, u64)> {
+    let end = s.find_from(">", at + 1) ?? return .None
+    if s[at..].starts_with("<!--") {
+        let close = s.find_from("-->", at + 4) ?? return .None
+        return .Some((Node.Tag { raw: s[at..close + 3].clone() }, close + 3))
+    }
+    let inner = s[at + 1..end].clone()
+    if inner.is_empty() { return .None }
+    let plain = !inner.contains(" ") && !inner.contains("\n") && !inner.contains("<")
+    if plain {
+        let colon = inner.find(":") ?? 0
+        if colon > 1 && std.text.is_ascii_alpha(inner.byte(0)) {
+            let kids: Vec<Node> = [Node.Plain { s: inner.clone() }]
+            return .Some((Node.Link { kids, href: inner.clone(), text: inner.clone() }, end + 1))
+        }
+        let pos = inner.find("@") ?? 0
+        if pos > 0 && inner[pos..].contains(".") {
+            let kids: Vec<Node> = [Node.Plain { s: inner.clone() }]
+            return .Some((Node.Link { kids, href: "mailto:$inner", text: inner.clone() }, end + 1))
+        }
+    }
+    let k: u64 = if inner.starts_with("/") { 1 } else { 0 }
+    if k >= inner.len() || !std.text.is_ascii_alpha(inner.byte(k)) { return .None }
+    while k < inner.len() && (word_byte(inner.byte(k)) || inner.byte(k) == '-') { k += 1 }
+    if k < inner.len() && inner.byte(k) != ' ' && inner.byte(k) != '/' && inner.byte(k) != '\n' { return .None }
+    .Some((Node.Tag { raw: s[at..end + 1].clone() }, end + 1))
+}
+
+/// Where the bare URL that starts at `at` ends.
+fn url_end(s: str, at: u64) -> u64 {
+    let j = at
+    while j < s.len() {
+        let c = s.byte(j)
+        if c <= 32 || c == '<' { break }
+        let d = std.text.decode_char(s, j)
+        if cjk_punct(d.c) { break }
+        j += d.len
+    }
+    loop {
+        if j <= at { break }
+        let c = s.byte(j - 1)
+        if c == '?' || c == '!' || c == '.' || c == ',' || c == ':' || c == '*' || c == '_' || c == '~' || c == '\'' || c == '"' || c == ';' { j -= 1; continue }
+        if c == ')' {
+            let text = s[at..j].clone()
+            if text.split(")").len() > text.split("(").len() { j -= 1; continue }
+        }
+        break
+    }
+    j
+}
+
+fn bare_url(s: str, at: u64) -> Option<(Node, u64)> {
+    if at > 0 {
+        let c = s.byte(at - 1)
+        if word_byte(c) || c == '/' { return .None }
+    }
+    let tail: view str = s[at..]
+    let www = tail.starts_with("www.")
+    if !www && !tail.starts_with("http://") && !tail.starts_with("https://") && !tail.starts_with("ftp://") { return .None }
+    let end = url_end(s, at)
+    let text = s[at..end].clone()
+    let host_from = if www { 4 } else { (text.find("://") ?? return .None) + 3 }
+    if text.len() <= host_from { return .None }
+    let href = if www { "http://$text" } else { text.clone() }
+    let kids: Vec<Node> = [Node.Plain { s: text.clone() }]
+    .Some((Node.Link { kids, href, text }, end))
+}
+
+fn local_byte(c: u8) -> bool { word_byte(c) || c == '.' || c == '_' || c == '+' || c == '-' }
+
+/// The address around the `@` at `at`: where it starts and ends.
+fn email(s: str, at: u64) -> Option<(u64, u64)> {
+    let from = at
+    while from > 0 && local_byte(s.byte(from - 1)) { from -= 1 }
+    if from == at { return .None }
+    let end = at + 1
+    while end < s.len() && (word_byte(s.byte(end)) || s.byte(end) == '-' || s.byte(end) == '_' || s.byte(end) == '.') { end += 1 }
+    while end > at + 1 && !word_byte(s.byte(end - 1)) { end -= 1 }
+    if !s[at + 1..end].contains(".") { return .None }
+    .Some((from, end))
+}
+
+/// Inline math at `at`, when the text there is math and not a price or a shell variable.
+fn formula(s: str, at: u64) -> Option<(Node, u64)> {
+    let tail = s[at..].clone()
+    let open = ""
+    let close = ""
+    if tail.starts_with("$$$$") { open = "$$$$"; close = "$$$$" }
+    else if tail.starts_with("\\(") { open = "\\("; close = "\\)" }
+    else if tail.starts_with("\\[") { open = "\\["; close = "\\]" }
+    else if tail.starts_with("$$") && !(tail.len() > 1 && space(tail.byte(1).to_u32())) { open = "$$"; close = "$$" }
+    else { return .None }
+    let end = open.len()
+    let found = false
+    loop {
+        end = tail.find_from(close, end) ?? break
+        if !escaped_at(tail, end) { found = true; break }
+        end += close.len()
+    }
+    if found && open == "$$" {
+        let inner = tail[1..end].clone()
+        let next = after(tail, end + 1)
+        if (!inner.is_empty() && space(inner.byte(inner.len() - 1).to_u32())) || (next >= 48 && next <= 57) || inner.contains("`") { return .None }
+        if shell_names(inner, tail[end + 1..].clone()) { return .None }
+    }
+    if !found {
+        let rest = tail[open.len()..].clone()
+        let digit = !rest.is_empty() && std.text.is_ascii_digit(rest.byte(0))
+        if open.starts_with("\\") || (!digit && !rest.contains("\n") && pending_math(rest)) {
+            return .Some((Node.Formula { raw: tail.clone(), text: rest, pending: true }, s.len()))
+        }
+        return .None
+    }
+    let text = tail[open.len()..end].clone()
+    if text.is_empty() || text.contains("\n") { return .None }
+    .Some((Node.Formula { raw: tail[0..end + close.len()].clone(), text, pending: false }, at + end + close.len()))
+}
+
+/// `$HOME/$USER`: a capitalized name, maybe with one sign, then another name.
+fn shell_names(inner: str, next: str) -> bool {
+    if inner.is_empty() || next.is_empty() || !(std.text.is_ascii_alpha(next.byte(0)) || next.byte(0) == '_') { return false }
+    let n = inner.len()
+    let last = inner.byte(n - 1)
+    if !word_byte(last) && last != '_' && last > 32 { n -= 1 }
+    if n == 0 { return false }
+    for i in 0..n {
+        let c = inner.byte(i)
+        if !(c == '_' || (c >= 'A' && c <= 'Z') || (i > 0 && std.text.is_ascii_digit(c))) { return false }
+    }
+    true
+}
+
+fn strikethrough(s: str, at: u64) -> Option<(str, u64)> {
+    let from = at + 2
+    if from >= s.len() || s.byte(from) == '~' || space(after(s, from)) { return .None }
+    let j = from
+    while j < s.len() {
+        if s.byte(j) == '\\' { j += 2; continue }
+        if s.byte(j) == '~' && j + 1 < s.len() && s.byte(j + 1) == '~' && j > from && !space(before(s, j)) && s.byte(j - 1) != '~' && (j + 2 >= s.len() || s.byte(j + 2) != '~') {
+            return .Some((s[from..j].clone(), j + 2))
+        }
+        j += 1
+    }
+    .None
+}
+
+fn flush(mut out: Vec<Node>, mut text: str) {
+    if !text.is_empty() { out.push(Node.Plain { s: text.clone() }); text = "" }
+}
+
+/// The inline nodes of `s`.
+pub fn inline(s: str, refs: Vec<(str, str)>, depth: u64) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let text = ""
+    let at: u64 = 0
+    while at < s.len() {
+        let c = s.byte(at)
+        if (c == '$' || (c == '\\' && at + 1 < s.len() && (s.byte(at + 1) == '(' || s.byte(at + 1) == '['))) && formula(s, at) is .Some((node, end)) {
+            flush(mut out, mut text)
+            out.push(node.clone())
+            at = end
+            continue
+        }
+        if c == '\\' && at + 1 < s.len() {
+            let n = s.byte(at + 1)
+            if n == '\n' { flush(mut out, mut text); out.push(Node.Break); at += 2; continue }
+            if ascii_punct(n) {
+                flush(mut out, mut text)
+                out.push(Node.Escape { raw: s[at..at + 2].clone(), s: s[at + 1..at + 2].clone() })
+                at += 2
+                continue
+            }
+        }
+        if c == '\n' {
+            if text.ends_with("  ") { text = std.text.trim_end(text); flush(mut out, mut text); out.push(Node.Break) }
+            else { text = std.text.trim_end(text); text.push("\n") }
+            at += 1
+            while at < s.len() && s.byte(at) == ' ' { at += 1 }
+            continue
+        }
+        if c == '`' {
+            let n = run(s, at, '`')
+            if code_end(s, at, n) is .Some(e) {
+                let body = std.text.replace(s[at + n..e].clone(), "\n", " ")
+                if body.len() > 1 && body.starts_with(" ") && body.ends_with(" ") && !body.trim().is_empty() { body = body[1..body.len() - 1].clone() }
+                flush(mut out, mut text)
+                out.push(Node.Codespan { s: body })
+                at = e + n
+                continue
+            }
+            text.push(s[at..at + n])
+            at += n
+            continue
+        }
+        if c == '<' && angle(s, at) is .Some((node, end)) {
+            flush(mut out, mut text)
+            out.push(node.clone())
+            at = end
+            continue
+        }
+        let image = c == '!' && at + 1 < s.len() && s.byte(at + 1) == '['
+        if (c == '[' || image) && depth < 20 {
+            let open = if image { at + 1 } else { at }
+            if bracket_end(s, open) is .Some(e) {
+                let label = s[open + 1..e].clone()
+                let url = ""
+                let end: u64 = 0
+                if destination(s, e + 1) is .Some((u, stop)) { url = u.clone(); end = stop }
+                else {
+                    let key = label.clone()
+                    let stop = e + 1
+                    if e + 1 < s.len() && s.byte(e + 1) == '[' && bracket_end(s, e + 1) is .Some(f) {
+                        if f > e + 2 { key = s[e + 2..f].clone() }
+                        stop = f + 1
+                    }
+                    let want = std.text.lower(key.trim())
+                    for (name, target) in refs { if name == want { url = target.clone(); end = stop; break } }
+                }
+                if end > 0 {
+                    flush(mut out, mut text)
+                    if image { out.push(Node.Plain { s: label }) } else {
+                        out.push(Node.Link { kids: inline(label, refs, depth + 1), href: url, text: label })
+                    }
+                    at = end
+                    continue
+                }
+            }
+        }
+        if (c == 'h' || c == 'w' || c == 'f') && bare_url(s, at) is .Some((node, end)) {
+            flush(mut out, mut text)
+            out.push(node.clone())
+            at = end
+            continue
+        }
+        if c == '@' && email(s, at) is .Some((from, end)) && text.ends_with(s[from..at].clone()) {
+            text = text[0..text.len() - (at - from)].clone()
+            let address = s[from..end].clone()
+            let kids: Vec<Node> = [Node.Plain { s: address.clone() }]
+            flush(mut out, mut text)
+            out.push(Node.Link { kids, href: "mailto:$address", text: address })
+            at = end
+            continue
+        }
+        if c == '~' {
+            let n = run(s, at, '~')
+            if n == 2 && depth < 20 && strikethrough(s, at) is .Some((body, end)) {
+                flush(mut out, mut text)
+                out.push(Node.Del { kids: inline(body, refs, depth + 1) })
+                at = end
+                continue
+            }
+            text.push(s[at..at + n])
+            at += n
+            continue
+        }
+        if c == '*' || c == '_' {
+            let n = run(s, at, c)
+            let prev = before(s, at)
+            let next = after(s, at + n)
+            let left = !space(next) && (!punct(next) || space(prev) || punct(prev) || cjk(prev))
+            let right = !space(prev) && (!punct(prev) || space(next) || punct(next) || cjk(next))
+            let open = if c == '_' { left && (!right || punct(prev)) } else { left }
+            let close = if c == '_' { right && (!left || punct(next)) } else { right }
+            flush(mut out, mut text)
+            out.push(Node.Delim { c, n, total: n, open, close })
+            at += n
+            continue
+        }
+        let d = std.text.decode_char(s, at)
+        text.push(s[at..at + d.len])
+        at += d.len
+    }
+    flush(mut out, mut text)
+    emphasis(move out)
+}
+
+/// The opening run that the closing run at `k` pairs with.
+fn opener(nodes: Vec<Node>, k: u64) -> Option<(u64, u64)> {
+    let .Delim { c, n, total, open, close } = nodes[k] else { return .None }
+    if !close || n == 0 { return .None }
+    let j = k
+    while j > 0 {
+        j -= 1
+        if nodes[j] is .Delim { c: c2, n: n2, total: total2, open: open2, close: close2 } && c2 == c && open2 && n2 > 0 {
+            if (open || close2) && (total + total2) % 3 == 0 && !(total % 3 == 0 && total2 % 3 == 0) { continue }
+            return .Some((j, if n >= 2 && n2 >= 2 { 2 } else { 1 }))
+        }
+    }
+    .None
+}
+
+fn take_from(mut nodes: Vec<Node>, from: u64) -> Vec<Node> {
+    let tail: Vec<Node> = []
+    while nodes.len() > from { if nodes.try_pop() is .Some(x) { tail.push(x) } }
+    tail.reverse()
+    tail
+}
+
+fn emphasis(move nodes: Vec<Node>) -> Vec<Node> {
+    let done: Vec<Node> = []
+    for x in move nodes {
+        done.push(x)
+        loop {
+            let k = done.len() - 1
+            let (j, use) = opener(done, k) ?? break
+            let .Delim { c, n, total, open, close } = done[k].clone() else { break }
+            let _ = done.try_pop()
+            let kids = literal(take_from(mut done, j + 1))
+            let .Delim { n: had, total: all, open: o2, close: c2, .. } = done[j].clone() else { break }
+            if had == use { let _ = done.try_pop() } else { done[j] = Node.Delim { c, n: had - use, total: all, open: o2, close: c2 } }
+            done.push(if use == 2 { Node.Strong { kids } } else { Node.Em { kids } })
+            if n == use { break }
+            done.push(Node.Delim { c, n: n - use, total, open, close })
+        }
+    }
+    literal(move done)
+}
+
+/// Runs that found no partner are text, and neighbouring text is one node.
+fn literal(move nodes: Vec<Node>) -> Vec<Node> {
+    let out: Vec<Node> = []
+    let text = ""
+    for x in move nodes {
+        if x is .Plain { s } { text.push(s); continue }
+        if x is .Delim { c, n, .. } {
+            for _ in 0..n { std.text.push_byte(mut text, c) }
+            continue
+        }
+        flush(mut out, mut text)
+        out.push(x)
+    }
+    flush(mut out, mut text)
+    out
+}
