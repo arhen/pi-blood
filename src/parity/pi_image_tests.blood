@@ -1,0 +1,88 @@
+namespace pi.parity.pi_image
+
+fn model() -> pi.model.Model {
+    pi.model.Model { provider: "radius", id: "nano-banana", name: "Nano Banana", api: "pi-image", base: "https://radius.example/v1", flags: "i", input: 300, output: 2500, cache_read: 30, cache_write: 83 }
+}
+
+const FOX: str = r#"{"input":[{"type":"text","text":"A red fox in the snow"}]}"#;
+const PNG: str = r#"{"output":[{"type":"image","data":"AAAA","mimeType":"image/png"}]}"#;
+
+fn run(m: pi.model.Model, ctx: str, turn: pi.parity.media_mock.Turn) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    pi.parity.media_mock.run(m, ctx, pi.parity.media_mock.keyed(), [turn.clone()], true)?
+}
+
+fn served(body: str) -> pi.parity.media_mock.Turn { pi.parity.media_mock.Turn { body: body.clone() } }
+
+test "posts canonical context and options to /image and returns output blocks with authoritative cost" {
+    provide { pi.World } {
+        let reply = r#"{"output":[{"type":"text","text":"Here is your fox."},{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}],"usage":{"input":15,"output":1290,"cacheRead":0,"cacheWrite":0,"reasoning":200,"imageOutput":1000,"totalTokens":1305,"cost":{"input":0.0000045,"output":0.003225,"cacheRead":0,"cacheWrite":0,"total":0.0032295,"totalFromProvider":true}},"responseId":"gen-img-1"}"#
+        let o = pi.classify.Options { api_key: "radius-key", aspect_ratio: "16:9", size: "2K", session_id: "sess-1", metadata: r#"{"tag":"demo"}"# }
+        let r = pi.parity.media_mock.run(model(), FOX, o, [served(reply)], true)?
+        assert r.seen.len() == 1 && r.seen[0].head.starts_with("POST /v1/image ")
+        assert pi.parity.media_mock.body(r) == r#"{"model":"nano-banana","context":{"input":[{"type":"text","text":"A red fox in the snow"}]},"options":{"aspectRatio":"16:9","size":"2K","sessionId":"sess-1","metadata":{"tag":"demo"}}}"#
+        assert r.out.api == "pi-image" && r.out.provider == "radius" && r.out.model == "nano-banana" && r.out.stop == pi.message.Stop.Stop
+        assert r.out.output.len() == 2
+        assert r.out.output[0] is .Text { text } && text == "Here is your fox."
+        assert r.out.output[1] is .Image { data, mime } && data == "iVBORw0KGgo=" && mime == "image/png"
+        assert r.out.usage is .Some(u) && u.input == 15 && u.output == 1290 && u.reasoning == 200 && u.total() == 1305 && u.cost() == 3229500 && u.billed.is_some()
+        assert r.out.image_output == .Some(1000) && r.out.response_id == "gen-img-1"
+    }
+}
+
+test "calculates cost from model pricing when usage omits cost" {
+    provide { pi.World } {
+        let r = run(model(), FOX, served(r#"{"output":[{"type":"image","data":"AAAA","mimeType":"image/png"}],"usage":{"input":1000,"output":2000,"cacheRead":0,"cacheWrite":0,"totalTokens":3000}}"#))?
+        assert r.out.stop == pi.message.Stop.Stop
+        assert r.out.usage is .Some(u) && u.cost_input == 300000 && u.cost_output == 5000000 && u.cost() == 5300000 && u.reasoning == 0
+        assert r.out.image_output.is_none()
+    }
+}
+
+test "accepts provider-reported cost without token counts" {
+    provide { pi.World } {
+        let r = run(model(), FOX, served(r#"{"output":[{"type":"image","data":"AAAA","mimeType":"image/png"}],"usage":{"cost":{"input":0,"output":0.04,"cacheRead":0,"cacheWrite":0,"total":0.04,"totalFromProvider":true}}}"#))?
+        assert r.out.stop == pi.message.Stop.Stop
+        assert r.out.usage is .Some(u) && u.cost() == 40000000 && u.billed.is_some()
+    }
+}
+
+test "returns an error result when the backend responds with an image error envelope" {
+    provide { pi.World } {
+        let r = run(model(), FOX, pi.parity.media_mock.Turn { status: 402, body: r#"{"error":{"message":"Insufficient credits","code":"insufficient_credits"}}"# })?
+        assert r.out.stop == pi.message.Stop.Error && r.out.output.len() == 0 && r.out.error.contains("Insufficient credits")
+    }
+}
+
+test "reports an image error response to onResponse even when its body fails" {
+    provide { pi.World } {
+        let r = run(model(), FOX, pi.parity.media_mock.Turn { status: 503, headers: "retry-after: 7\r\n", cut: true })?
+        assert r.out.stop == pi.message.Stop.Error && r.out.attempts.len() == 1
+        assert r.out.attempts[0].status == 503 && r.out.attempts[0].headers.any({ h => h.0 == "retry-after" && h.1 == "7" })
+    }
+}
+
+test "rejects malformed output blocks" {
+    provide { pi.World } {
+        let r = run(model(), FOX, served(r#"{"output":[{"type":"image","data":"","mimeType":"image/png"}]}"#))?
+        assert r.out.stop == pi.message.Stop.Error && r.out.output.len() == 0 && r.out.error.contains("invalid image block")
+    }
+}
+
+test "forwards input images when supported and rejects them on text-only models" {
+    provide { pi.World } {
+        let input = r#"{"input":[{"type":"image","data":"AAAA","mimeType":"image/png"},{"type":"text","text":"Make it blue"}]}"#
+        let ok = run(model(), input, served(PNG))?
+        assert ok.out.stop == pi.message.Stop.Stop && ok.seen.len() == 1
+        let blind = model()
+        blind.flags = ""
+        let no = run(blind, input, served(PNG))?
+        assert no.out.stop == pi.message.Stop.Error && no.out.error.contains("does not support image input") && no.seen.len() == 0
+    }
+}
+
+test "reports aborted when signal is aborted" {
+    provide { pi.World } {
+        let r = pi.parity.media_mock.run(model(), FOX, pi.parity.media_mock.keyed(), [served(PNG)], true, true)?
+        assert r.out.stop == pi.message.Stop.Aborted && r.out.output.len() == 0
+    }
+}

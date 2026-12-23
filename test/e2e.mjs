@@ -93,7 +93,7 @@ function setup(files = {}) {
 	return { home, cwd, dir: join(home, ".pi-blood") };
 }
 function start(at, args, env = {}) {
-	return spawn(pi, args, { cwd: at.cwd, env: { PATH: process.env.PATH, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+	return spawn(pi, args, { cwd: at.cwd, env: { PATH: process.env.PATH, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, BROWSER: "/usr/bin/true", ...env }, stdio: ["pipe", "pipe", "pipe"] });
 }
 async function run(at, args, { input = "", env } = {}) {
 	const child = start(at, args, env);
