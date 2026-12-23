@@ -1,0 +1,163 @@
+/// `coding-agent/test/suite/agent-session-prompt.test.ts` and `agent-session-queue.test.ts`, through the real loop.
+namespace pi.parity.agent_session_prompt
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn call(command: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("t1", "bash", "{\"command\":\"$command\"}")] }) }
+
+fn waiting() -> pi.parity.ai_mock.Turn { call("true") }
+
+fn play(p: pi.parity.loop_kit.Play) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { pi.parity.loop_kit.play(p)? }
+
+fn said(r: pi.parity.loop_kit.Ran) -> str { std.text.join(pi.parity.loop_kit.said(r), "|") }
+
+fn roles(r: pi.parity.loop_kit.Ran) -> str {
+    let out: Vec<str> = []
+    for e in r.entries {
+        let v = std.json.Value.parse(e) ?? continue
+        if pi.tool.text_at(v, "type") == "custom_message" { out.push("custom") }
+        if v.get_view("message") is .Some(m) { out.push(pi.tool.text_at(m, "role")) }
+    }
+    std.text.join(out, " ")
+}
+
+/// What extensions said with `pi.notify`.
+fn notices(r: pi.parity.loop_kit.Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in pi.parity.loop_kit.of(r, "extension_notice") { out.push(pi.tool.text_at(v, "text")) }
+    out
+}
+
+fn png() -> pi.tool.Image { pi.tool.Image { mime: "image/png", data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhWmMIQAAAABJRU5ErkJggg==" } }
+
+test "prompts while idle and records a single text response" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [text("hello")], prompts: ["hi"] })?
+        assert roles(r) == "system user assistant"
+        assert said(r) == "user:hi|assistant:hello"
+        assert r.requests.len() == 1
+    }
+}
+
+test "handles a tool call turn and waits for the follow-up LLM response" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [call("echo echo:hello"), text("done")], prompts: ["start"] })?
+        assert pi.parity.loop_kit.of(r, "tool_execution_start").len() == 1
+        assert roles(r) == "system user assistant toolResult assistant"
+    }
+}
+
+test "executes multiple tool calls from one response and continues with a single follow-up response" {
+    provide { pi.World } {
+        let two = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("a", "bash", "{\"command\":\"sleep 0.05; echo slow:a\"}"), ("b", "bash", "{\"command\":\"echo fast:b\"}")] })
+        let r = play(pi.parity.loop_kit.Play { turns: [two, text("tool results: 2")], prompts: ["run tools"] })?
+        assert said(r).contains("toolResult:slow:a") && said(r).contains("toolResult:fast:b")
+        assert roles(r) == "system user assistant toolResult toolResult assistant"
+        assert r.requests.len() == 2
+    }
+}
+
+test "preserves image attachments in the provider context" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [text("ok")], prompts: ["describe"], images: [png()] })?
+        assert r.requests[0].contains("\"type\":\"image\"") && r.requests[0].contains(png().data)
+    }
+}
+
+test "sendUserMessage while idle triggers a turn" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.registerCommand('send', { description: 'd', handler: () => pi.sendUserMessage('from extension') })"
+        let r = play(pi.parity.loop_kit.Play { turns: [text("response")], prompts: ["/send"], scripted: true, extension })?
+        assert said(r) == "user:from extension|assistant:response"
+        assert roles(r) == "system user assistant"
+    }
+}
+
+test "does not report streamingBehavior to input handlers while idle" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('input', (e) => { pi.notify('input ' + e.streamingBehavior) })"
+        let r = play(pi.parity.loop_kit.Play { turns: [text("ok")], prompts: ["idle"], extension })?
+        assert notices(r) == ["input undefined"]
+    }
+}
+
+test "reports streamingBehavior to input handlers while streaming" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('input', (e) => { pi.notify('input ' + e.streamingBehavior) })"
+        let r = play(pi.parity.loop_kit.Play { turns: [waiting(), text("done"), text("more")], prompts: ["start"], send: [(0, pi.agent.follow_up("queued"))], extension })?
+        assert notices(r) == ["input undefined", "input followUp"]
+    }
+}
+
+test "runs direct steering and follow-up messages through input handlers" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('input', (e) => { if (e.text === 'start') return; pi.notify(e.text + ' ' + e.source + ' ' + e.streamingBehavior); return e.text.startsWith('handle') ? { action: 'handled' } : { action: 'transform', text: 'transformed: ' + e.text } })"
+        let r = play(pi.parity.loop_kit.Play {
+            turns: [waiting(), text("steered"), text("followed up")], prompts: ["start"], extension,
+            send: [(0, "steer me"), (0, "handle steer"), (0, pi.agent.follow_up("follow me")), (0, pi.agent.follow_up("handle follow"))],
+        })?
+        assert notices(r) == ["steer me interactive steer", "handle steer interactive steer", "follow me interactive followUp", "handle follow interactive followUp"]
+        assert said(r) == "user:start|assistant:|toolResult:(no output)|user:transformed: steer me|assistant:steered|user:transformed: follow me|assistant:followed up"
+    }
+}
+
+test "delivers extension-origin steering messages before the next LLM call" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('tool_call', () => { pi.sendUserMessage('steer now', { deliverAs: 'steer' }) })"
+        let r = play(pi.parity.loop_kit.Play { turns: [waiting(), text("saw steer")], prompts: ["start"], extension })?
+        assert said(r).contains("user:start|") && said(r).ends_with("user:steer now|assistant:saw steer")
+        assert r.requests[1].contains("steer now")
+    }
+}
+
+test "delivers follow-ups queued during agent_end" {
+    provide { pi.World } {
+        let extension = "export default (pi) => { let sent = false; pi.on('agent_end', () => { if (sent) return; sent = true; pi.sendUserMessage('conflict report', { deliverAs: 'followUp' }) }) }"
+        let r = play(pi.parity.loop_kit.Play { turns: [text("reply"), text("follow-up reply")], prompts: ["hello"], extension })?
+        assert said(r) == "user:hello|assistant:reply|user:conflict report|assistant:follow-up reply"
+    }
+}
+
+fn custom(how: str) -> str { "export default (pi) => { let sent = false; pi.on('tool_call', () => { pi.sendMessage({ customType: 'queue-test', content: '$how custom', display: true, details: { value: 1 } }, { deliverAs: '$how' }) }) }" }
+
+test "queues custom messages with deliverAs steer while streaming" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [waiting(), text("done")], prompts: ["start"], extension: custom("steer") })?
+        assert r.requests[1].contains("steer custom")
+        assert roles(r) == "system user assistant toolResult custom assistant"
+    }
+}
+
+test "queues custom messages with deliverAs followUp while streaming" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [waiting(), text("original turn complete"), text("done")], prompts: ["start"], extension: custom("followUp") })?
+        assert !r.requests[1].contains("followUp custom") && r.requests[2].contains("followUp custom")
+        assert roles(r) == "system user assistant toolResult assistant custom assistant"
+    }
+}
+
+test "injects nextTurn custom messages into the next prompt" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.registerCommand('carry', { description: 'd', handler: () => pi.sendMessage({ customType: 'next-turn', content: 'carry this', display: true, details: {} }, { deliverAs: 'nextTurn' }) })"
+        let r = play(pi.parity.loop_kit.Play { turns: [text("done")], prompts: ["/carry", "normal prompt"], scripted: true, extension })?
+        assert r.requests[0].contains("carry this")
+        assert roles(r) == "system user custom assistant"
+    }
+}
+
+test "removes an image-only steering message after delivery" {
+    provide { pi.World } {
+        let r = play(pi.parity.loop_kit.Play { turns: [waiting(), text("done")], prompts: ["start"], send: [(0, pi.agent.line(false, "", [png()]))] })?
+        assert r.requests[1].contains(png().data)
+        assert pi.parity.loop_kit.field(r, "queue_update", "steering") == "[\"\"] []"
+    }
+}
+
+test "dispatches extension commands immediately when prompted while idle" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.registerCommand('testcmd', { description: 'Test command', handler: (args) => pi.notify('ran ' + args) })"
+        let r = play(pi.parity.loop_kit.Play { turns: [text("should stay queued")], prompts: ["/testcmd hello world"], scripted: true, extension })?
+        assert notices(r) == ["ran hello world"]
+        assert r.requests.len() == 0 && r.messages.len() == 0
+    }
+}
