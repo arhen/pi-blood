@@ -102,26 +102,78 @@ pub fn billing(provider: str, oauth: bool) -> str {
     if provider == "kimi-coding" || (oauth && "anthropic openai openai-codex github-copilot xai".split(" ").contains(provider)) { "(sub)" } else { "" }
 }
 
-/// The git branch of `cwd`: "detached" for a detached head, "" outside a repository.
-pub fn branch(cwd: str) -> str needs { pi.World, std.tasks.Tasks } {
+/// Where the repository around `cwd` keeps HEAD, the data that worktrees share, and its top directory.
+struct GitPaths { repo: str, common: str, head: str }
+
+fn git_paths(cwd: str) -> Option<GitPaths> needs { pi.World, std.tasks.Tasks } {
     let dir = cwd.clone()
     loop {
         let git = "$dir/.git"
         if std.sys.Fs.exists(git) ?? false {
-            let head = std.sys.Fs.read_text("$git/HEAD") ?? {
-                // A worktree or submodule: `.git` is a file that names the real directory.
-                let link = std.sys.Fs.read_text(git) ?? return ""
-                if !link.starts_with("gitdir: ") { return "" }
-                let real = link[8..].trim()
-                std.sys.Fs.read_text("${if real.starts_with("/") { real } else { "$dir/$real" }}/HEAD") ?? return ""
-            }
-            let line = head.trim()
-            return if line.starts_with("ref: refs/heads/") { line[16..].clone() } else { "detached" }
+            if std.sys.Fs.exists("$git/HEAD") ?? false { return .Some(GitPaths { repo: dir.clone(), common: git.clone(), head: "$git/HEAD" }) }
+            // A worktree or submodule: `.git` is a file that names the real directory.
+            let link = std.sys.Fs.read_text(git) ?? return .None
+            if !link.starts_with("gitdir: ") { return .None }
+            let named = link[8..].trim()
+            let real = if named.starts_with("/") { named.clone() } else { "$dir/$named" }
+            let common = std.sys.Fs.read_text("$real/commondir") ?? ""
+            let common = common.trim()
+            let shared = if common.is_empty() { real.clone() } else if common.starts_with("/") { common.clone() } else { "$real/$common" }
+            return .Some(GitPaths { repo: dir.clone(), common: shared, head: "$real/HEAD" })
         }
-        let up = std.path.parent(dir) ?? return ""
-        if up == dir || up.is_empty() { return "" }
+        let up = std.path.parent(dir) ?? return .None
+        if up == dir || up.is_empty() { return .None }
         dir = up
     }
+}
+
+/// The branch that HEAD names. A reftable repository keeps a placeholder there, so `git` is asked.
+fn named(paths: GitPaths, git: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let head = std.sys.Fs.read_text(paths.head) ?? return ""
+    let line = head.trim()
+    if !line.starts_with("ref: refs/heads/") { return "detached" }
+    if line[16..] != ".invalid" { return line[16..].clone() }
+    let cmd = std.sys.command(git)
+    cmd.args = ["--no-optional-locks", "-C", paths.repo.clone(), "symbolic-ref", "--quiet", "--short", "HEAD"]
+    cmd.timeout_ns = 5000000000
+    let out = std.sys.run_bytes(cmd, 10000) ?? return "detached"
+    let got = std.text.from_utf8_lossy(out.stdout.view_of()).trim()
+    if (out.status is .Code { code: 0 }) && !got.is_empty() { got.clone() } else { "detached" }
+}
+
+/// The git branch of `cwd`: "detached" for a detached head, "" outside a repository.
+pub fn branch(cwd: str, git: str = "git") -> str needs { pi.World, std.tasks.Tasks } {
+    let paths = git_paths(cwd) ?? return ""
+    named(paths, git)
+}
+
+/// The branch as the footer follows it: the files are read on each look, git runs only after they changed and
+/// then stayed for half a second.
+pub struct Watch {
+    git: str = "git",
+    cwd: str = "",
+    seen: str = "",
+    branch: str = "",
+    due: Option<u64> = .None,
+}
+
+/// True when the branch is not what the last look answered.
+pub fn Watch.look(mut w: Watch, cwd: str, now_ms: u64) -> bool needs { pi.World, std.tasks.Tasks } {
+    let paths = git_paths(cwd)
+    let seen = if paths is .Some(p) {
+        "${std.sys.Fs.read_text(p.head) ?? ""}\n${std.sys.Fs.read_text("${p.common}/reftable/tables.list") ?? ""}"
+    } else { "" }
+    let moved = w.cwd != cwd
+    if !moved && seen != w.seen { w.due = .Some(now_ms + 500) }
+    w.seen = seen
+    let ready = if w.due is .Some(at) { now_ms >= at } else { false }
+    if !moved && !ready { return false }
+    w.cwd = cwd.clone()
+    w.due = .None
+    let next = if paths is .Some(p) { named(p, w.git) } else { "" }
+    let changed = next != w.branch
+    w.branch = next
+    changed
 }
 
 /// `s` cut to `max` columns, ending in `end` when something is missing.

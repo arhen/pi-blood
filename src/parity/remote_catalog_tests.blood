@@ -202,3 +202,73 @@ test "are dropped instead of failing the refresh" {
         }
     }
 }
+
+fn media(dir: str, kind: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for m in pi.classify.listed(pi.model.Registry.offline(dir), kind, "test-provider") { out.push(m.id.clone()) }
+    std.text.join(out, " ")
+}
+
+test "overlays image and classifier models and drops unknown model types" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let flux = r#"{"type":"image","id":"flux","name":"FLUX","api":"openrouter-chat-images","baseUrl":"https://example.test/v1","input":["text"],"output":["image"]}"#
+            let jev = r#"{"type":"classifier","id":"jev","name":"Jev","api":"typesafe-system-one","baseUrl":"https://example.test/v1","input":["text"],"contextWindow":64000}"#
+            let body = "{\"chat\":${typed("chat", "chat")},\"flux\":$flux,\"jev\":$jev,\"clip\":${typed("clip", "video")}}"
+            let (after, _) = run(dir, [Answer { status: "200 OK", headers: MODIFIED.clone(), body }], [false])?
+            assert after[0].shown == "static chat" && after[0].ids == "chat flux jev"
+            assert media(dir, "image") == "flux" && media(dir, "classifier") == "jev"
+            drop(dir)
+        }
+    }
+}
+
+test "keeps a discovered model available when the next scoped catalog request times out" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let (after, _) = run(dir, [keyed("remote-only", MODIFIED)], [true, true])?
+            assert after[0].problem == "" && after[0].shown == "static remote-only"
+            assert after[1].problem == "Model catalog request failed for test-provider" && after[1].shown == "static remote-only"
+            drop(dir)
+        }
+    }
+}
+
+/// Answers the one request of the older refresh, after a newer refresh saved its list.
+fn stall(listener: std.os.Fd, dir: str) needs { pi.Crew, std.sys.Net, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let _ = pi.parity.ai_mock.read_request(fd)
+        std.sys.Clock.sleep(std.time.millis(5))
+        let saved = "{\"test-provider\":{\"models\":[${model("newer")}],\"checkedAt\":${pi.now_ms()},\"lastModified\":4102444800000}}"
+        let _ = try std.sys.Fs.write("$dir/models-store.json", std.bytes.of_str(saved))
+        let body = "{\"older\":${model("older")}}"
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\n${MODIFIED}content-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")
+        return
+    }
+}
+
+test "lets a newer catalog request bypass a stalled older request without stale publication" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = scratch()
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            let _ = try std.sys.Net.set_nonblocking(listener, true)
+            std.sys.Env.Test.set("PI_CATALOG_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+            scope {
+                let server = fork { stall(listener, dir) }
+                assert pi.remote_catalog.refresh(dir, "test-provider", true) == ""
+                std.tasks.Task.join_ok(move server)
+            }
+            assert shown(dir, 0) == "static newer" && kept_ids(dir) == "newer"
+            drop(dir)
+        }
+    }
+}

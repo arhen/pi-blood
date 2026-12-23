@@ -1,0 +1,137 @@
+/// `agent/test/e2e.test.ts` and the run behavior of `agent.test.ts`, through the real loop.
+namespace pi.parity.agent_e2e
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn run(p: pi.parity.loop_kit.Play) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { pi.parity.loop_kit.play(p)? }
+
+fn said(r: pi.parity.loop_kit.Ran) -> str { std.text.join(pi.parity.loop_kit.said(r), "|") }
+
+fn roles(r: pi.parity.loop_kit.Ran) -> str {
+    let out: Vec<str> = []
+    for m in r.messages {
+        out.push(match m { .System { .. } => "system", .User { .. } => "user", .Assistant { .. } => "assistant", .Result { .. } => "toolResult" })
+    }
+    std.text.join(out, " ")
+}
+
+test "handles a basic text prompt" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [text("4")], prompts: ["What is 2+2? Answer with just the number."] })?
+        assert roles(r) == "system user assistant"
+        assert said(r).ends_with("assistant:4")
+        assert pi.parity.loop_kit.of(r, "agent_settled").len() == 1
+    }
+}
+
+test "executes tools and tracks pending tool calls" {
+    provide { pi.World } {
+        let call = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "Let me calculate that.", calls: [("calc-1", "bash", "{\"command\":\"echo '123 * 456 = 56088'\"}")] })
+        let r = run(pi.parity.loop_kit.Play { turns: [call, text("The result is 56088.")], prompts: ["Calculate 123 * 456 using the calculator tool."] })?
+        assert roles(r) == "system user assistant toolResult assistant"
+        assert said(r).contains("123 * 456 = 56088") && said(r).ends_with("assistant:The result is 56088.")
+        assert pi.parity.loop_kit.field(r, "tool_execution_start", "toolCallId") == "\"calc-1\""
+        assert pi.parity.loop_kit.field(r, "tool_execution_end", "toolCallId") == "\"calc-1\""
+    }
+}
+
+test "handles abort during streaming" {
+    provide { pi.World } {
+        let held = pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse(["{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"one two\"}}"]), hold: true }
+        let r = run(pi.parity.loop_kit.Play { turns: [held], prompts: ["Count slowly from 1 to 20."], stop_after_ms: 200 })?
+        assert r.messages.len() >= 2
+        assert r.messages[r.messages.len() - 1] is .Assistant { .. }
+        if r.messages[r.messages.len() - 1] is .Assistant { reply } { assert reply.stop == pi.message.Stop.Aborted && !reply.error.is_empty() }
+        assert pi.parity.loop_kit.field(r, "agent_settled", "aborted") == "true"
+    }
+}
+
+test "emits lifecycle updates while streaming" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [text("1 2 3 4 5")], prompts: ["Count from 1 to 5."] })?
+        let order = pi.parity.loop_kit.order(r)
+        for want in ["agent_start", "turn_start", "message_start:assistant", "message_update", "message_end:assistant", "turn_end", "agent_end"] { assert order.contains(want) }
+        let began = order.find_index({ x => x == "agent_start" }) ?? 99
+        let asked = order.find_index({ x => x == "message_start:user" }) ?? 0
+        assert began < asked
+        assert order[order.len() - 2] == "agent_end"
+        assert roles(r) == "system user assistant"
+    }
+}
+
+test "maintains context across multiple turns" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [text("Nice to meet you, Alice."), text("Your name is Alice.")], prompts: ["My name is Alice.", "What is my name?"] })?
+        assert r.requests[1].contains("My name is Alice.") && r.requests[1].contains("Nice to meet you, Alice.")
+        assert roles(r) == "system user assistant user assistant"
+    }
+}
+
+test "preserves thinking content blocks" {
+    provide { pi.World } {
+        let turn = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { thinking: "step by step", text: "4" })
+        let r = run(pi.parity.loop_kit.Play { turns: [turn], prompts: ["What is 2+2?"], thinking: "low" })?
+        assert r.messages[2] is .Assistant { .. }
+        if r.messages[2] is .Assistant { reply } {
+            assert reply.blocks.len() == 2
+            assert reply.blocks[0] is .Thinking { .. } && reply.blocks[1] is .Text { .. }
+            if reply.blocks[0] is .Thinking { text: thought, .. } { assert thought == "step by step" }
+            assert reply.text() == "4"
+        }
+    }
+}
+
+test "converts initial prompt and tools into transcript state" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [text("done")] })?
+        let first = pi.transcript.head(r.messages) ?? { assert false; pi.transcript.Change {} }
+        assert first.render().contains("You are a coding assistant")
+        assert first.added.any({ d => d.name == "bash" })
+    }
+}
+
+const SWAP: str = "export default (pi) => { for (const name of ['first', 'second']) pi.registerTool({ name, description: name + ' tool', parameters: { type: 'object' }, execute: () => 'x' }); let turn = 0; pi.on('before_agent_start', () => { turn++; pi.setActiveTools(turn === 1 ? ['first'] : ['second']) }) }";
+
+fn names(list: Vec<pi.tool.Def>) -> str {
+    let out: Vec<str> = []
+    for d in list { out.push(d.name.clone()) }
+    std.text.join(out, ",")
+}
+
+test "declares tool loadout changes to the model before the next request" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [text("done"), text("done"), text("done")], prompts: ["one", "two", "three"], extension: SWAP.clone() })?
+        let changes = pi.transcript.changes(r.messages)
+        assert changes.len() == 2
+        assert names(changes[0].added).ends_with("first") && !names(changes[0].added).contains("second")
+        assert names(changes[1].added) == "second" && changes[1].removed.contains("first")
+        assert changes[1].text.is_empty()
+    }
+}
+
+test "emits full lifecycle events for thrown run failures" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.broken("provider exploded")], prompts: ["hello"], settings: "{\"retry\":{\"enabled\":false}}" })?
+        let order = pi.parity.loop_kit.order(r)
+        assert std.text.join(order, " ") == "agent_start turn_start message_start:system message_end:system message_start:user message_end:user message_start:assistant message_update message_end:assistant turn_end agent_end agent_settled" || std.text.join(order, " ") == "agent_start turn_start message_start:system message_end:system message_start:user message_end:user message_start:assistant message_end:assistant turn_end agent_end agent_settled"
+        assert r.messages[r.messages.len() - 1] is .Assistant { .. }
+        if r.messages[r.messages.len() - 1] is .Assistant { reply } { assert reply.stop == pi.message.Stop.Error && reply.error.contains("provider exploded") }
+    }
+}
+
+test "forwards provider stream event observers through AgentOptions" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('provider_stream_event', (e) => { if (e.data?.type === 'ping') pi.notify('cost ' + e.data.request_cost) })"
+        let turn = pi.parity.ai_mock.Turn { body: "event: ping\ndata: {\"type\":\"ping\",\"request_cost\":0.01}\n\n${pi.parity.loop_kit.text("ok").body}" }
+        let r = run(pi.parity.loop_kit.Play { turns: [turn], prompts: ["hello"], extension })?
+        assert pi.parity.loop_kit.field(r, "extension_notice", "text") == "\"cost 0.01\""
+    }
+}
+
+test "forwards sessionId to streamFunction options" {
+    provide { pi.World } {
+        let turn = pi.parity.ai_mock.say("openai-responses", pi.parity.ai_mock.Say { text: "ok" })
+        let r = run(pi.parity.loop_kit.Play { turns: [turn], prompts: ["hello"], api: "openai-responses", session: "{\"type\":\"session\",\"version\":3,\"id\":\"session-abc\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n" })?
+        assert r.requests[0].contains("\"prompt_cache_key\":\"session-abc\"")
+    }
+}
