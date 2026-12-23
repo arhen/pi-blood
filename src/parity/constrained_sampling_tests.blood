@@ -1,0 +1,149 @@
+namespace pi.parity.constrained_sampling
+
+const PAYLOAD: str = r#"{"type":"object","properties":{"payload":{"type":"string"}},"required":["payload"],"additionalProperties":false}"#;
+const LARK: str = "start: /[a-z]+/";
+
+fn model(compat: str) -> pi.model.Model {
+    pi.model.Model { provider: "openai", id: "gpt-test", name: "GPT Test", api: "openai-responses", base: "https://api.openai.com/v1", flags: "i", context: 128000, max_output: 4096, compat: compat.clone() }
+}
+
+fn tool(sampling: str, grammar: Option<str>, schema: str) -> pi.tool.Def {
+    pi.tool.Def { name: "sample_tool", about: "Sample tool", schema: schema.clone(), sampling: sampling.clone(), grammar: grammar.clone() }
+}
+
+fn body(m: pi.model.Model, d: pi.tool.Def, messages: Vec<pi.message.Message>) -> str {
+    pi.responses.body(m, pi.provider.Ask { system: "", messages: messages.clone(), tools: [d.clone()], max_tokens: 1000 })
+}
+
+fn first_tool(sent: str) -> std.json.Value {
+    let v = std.json.Value.parse(sent) ?? std.json.Value.Null
+    let .Some(list) = v.get_view("tools") else { return std.json.Value.Null }
+    let .Some(x) = list.at_view(0) else { return std.json.Value.Null }
+    x.to_owned()
+}
+
+fn refusal(r: Result<Option<pi.grammar.Custom>, str>) -> str { match r { .Ok(_) => "", .Err(why) => why.clone() } }
+
+test "converts supported constraints and falls back when unsupported" {
+    let strict = model(r#"{"supportsStrictMode":true,"supportsOpenAIGrammarTools":true}"#)
+    let plain = model(r#"{"supportsStrictMode":false,"supportsOpenAIGrammarTools":false}"#)
+    let preferred = first_tool(body(strict, tool("prefer", .None, PAYLOAD), []))
+    assert pi.tool.text_at(preferred, "type") == "function" && pi.tool.text_at(preferred, "name") == "sample_tool" && pi.tool.flag_at(preferred, "strict", false)
+    assert pi.grammar.strict(tool("require", .None, PAYLOAD), false) is .Err(why) && why.contains("Tool \"sample_tool\" requires JSON-schema constrained sampling")
+    let grammar = tool("", .Some(LARK), PAYLOAD)
+    let custom = first_tool(body(strict, grammar, []))
+    assert pi.tool.text_at(custom, "type") == "custom" && pi.tool.text_at(custom, "name") == "sample_tool"
+    assert pi.tool.raw_at(custom, "format") == "{\"type\":\"grammar\",\"syntax\":\"lark\",\"definition\":\"start: /[a-z]+/\"}"
+    assert refusal(pi.grammar.resolve(tool("", .Some(""), PAYLOAD), true)) == "Tool \"sample_tool\" cannot use grammar constrained sampling: no supported grammar variant was provided."
+    let fallback = first_tool(body(plain, grammar, []))
+    assert pi.tool.text_at(fallback, "type") == "function" && pi.tool.text_at(fallback, "name") == "sample_tool" && fallback.get_view("strict").is_none()
+    assert body(strict, tool("", .None, PAYLOAD), []) == body(strict, pi.tool.Def { name: "sample_tool", about: "Sample tool", schema: PAYLOAD }, [])
+}
+
+test "derives strict provider schemas without changing tool definitions" {
+    let parameters = r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"number"},"metadata":{"type":"object","properties":{"enabled":{"type":"boolean"}}},"nullable":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["path","metadata"]}"#
+    let strict = pi.openai.strict_schema(std.json.Value.parse(parameters)?) ?? return
+    assert strict == r#"{"type":"object","properties":{"path":{"type":"string"},"offset":{"anyOf":[{"type":"number"},{"type":"null"}]},"metadata":{"type":"object","properties":{"enabled":{"anyOf":[{"type":"boolean"},{"type":"null"}]}},"required":["enabled"],"additionalProperties":false},"nullable":{"anyOf":[{"type":"string"},{"type":"null"}]}},"required":["path","offset","metadata","nullable"],"additionalProperties":false}"#
+}
+
+test "keeps strict mode for enum-only schemas" {
+    let d = tool("prefer", .None, r#"{"type":"object","properties":{"level":{"enum":["low","high"]}},"required":["level"]}"#)
+    assert pi.tool.flag_at(first_tool(body(model(r#"{"supportsStrictMode":true}"#), d, [])), "strict", false)
+}
+
+test "falls back or rejects schemas that cannot be safely converted" {
+    for (parameters, error) in [
+        (r#"{"type":"object","properties":{"metadata":{"type":"object","properties":{},"additionalProperties":{"type":"string"}}},"required":["metadata"]}"#, "additionalProperties is unsupported"),
+        (r#"{"allOf":[{"type":"object","properties":{"a":{"type":"string"}}},{"type":"object","properties":{"b":{"type":"number"}}}]}"#, "allOf schemas are unsupported"),
+        (r#"{"type":"object","properties":{"value":{"anyOf":[{"type":"object","properties":{"nested":{"type":"string"}},"required":["nested"]},{"type":"null"}]}},"required":["value"]}"#, "object and array unions are unsupported"),
+        (r#"{"type":"object","properties":{"child":{"$ref":"https://example.com/child.json"}},"required":["child"]}"#, "$$ref schemas are unsupported"),
+        (r#"{"type":"object","properties":{"commandArguments":{"type":"array","items":{}}}}"#, "schemas without a type are unsupported"),
+        (r#"{"type":"object","properties":{"value":{"description":"Any JSON value"}},"required":["value"]}"#, "schemas without a type are unsupported"),
+        (r#"{"type":"object","properties":{"mode":{"const":"fast"}},"required":["mode"]}"#, "schemas without a type are unsupported"),
+    ] {
+        let parsed = std.json.Value.parse(parameters)?
+        assert pi.openai.strict_or_why(parsed) is .Err(why) && why.contains(error)
+        assert pi.grammar.strict(tool("prefer", .None, parameters), true) == .Ok(.None)
+        let sent = body(model(r#"{"supportsStrictMode":true}"#), tool("prefer", .None, parameters), [])
+        assert sent.contains("\"parameters\":$parameters,\"strict\":false")
+        assert pi.grammar.strict(tool("require", .None, parameters), true) is .Err(refused) && refused.contains(error)
+    }
+}
+
+fn history(provider: str, api: str, name: str, args: str) -> Vec<pi.message.Message> {
+    let blocks: Vec<pi.message.Block> = [pi.message.Block.Call { id: "call_1|ctc_1", name: "sample_tool", args: args.clone() }]
+    let reply = pi.message.Reply { api: api.clone(), provider: provider.clone(), model: name.clone(), blocks, stop: pi.message.Stop.ToolUse }
+    let out: Vec<pi.message.Message> = []
+    out.push(pi.message.Message.Assistant { reply })
+    out.push(pi.message.Message.Result { call: "call_1|ctc_1", tool: "sample_tool", text: "done", images: [], failed: false, at_ms: 0 })
+    out
+}
+
+test "replays grammar calls as custom Responses items" {
+    let m = model(r#"{"supportsOpenAIGrammarTools":true}"#)
+    let d = tool("", .Some(LARK), PAYLOAD)
+    for args in ["{}", r#"{"payload":42}"#] {
+        assert pi.grammar.problem(m, [d.clone()], history("openai", "openai-responses", "gpt-test", args)) == "Grammar tool call \"sample_tool\" requires argument \"payload\" to be a string."
+    }
+    let messages = history("openai", "openai-responses", "gpt-test", r#"{"payload":"abc"}"#)
+    assert pi.grammar.problem(m, [d.clone()], messages) == ""
+    let sent = body(m, d, messages)
+    assert sent.contains(r#"{"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"sample_tool","input":"abc","status":"completed"}"#)
+    assert sent.contains(r#"{"type":"custom_tool_call_output","call_id":"call_1","output":"done"}"#)
+}
+
+test "drops foreign item ids when replaying grammar calls as custom Responses items" {
+    let m = model(r#"{"supportsOpenAIGrammarTools":true}"#)
+    let sent = body(m, tool("", .Some(LARK), PAYLOAD), history("radius", "pi-messages", "gpt-other", r#"{"payload":"abc"}"#))
+    assert sent.contains(r#"{"type":"custom_tool_call","call_id":"call_1","name":"sample_tool","input":"abc","status":"completed"}"#)
+}
+
+fn custom_fold() -> pi.stream.Fold {
+    let f = pi.stream.Fold { r: pi.message.Reply { api: "openai-responses", provider: "openai", model: "gpt-test" } }
+    f.inputs.push(("sample_tool", "payload"))
+    f
+}
+
+fn added(input: str) -> str {
+    "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"custom_tool_call\",\"call_id\":\"call_1\",\"id\":\"ctc_1\",\"name\":\"sample_tool\",\"input\":${pi.tool.quoted(input)}}}"
+}
+
+fn delta(text: str) -> str { "{\"type\":\"response.custom_tool_call_input.delta\",\"output_index\":0,\"delta\":${pi.tool.quoted(text)}}" }
+
+fn done(input: str) -> str { "{\"type\":\"response.custom_tool_call_input.done\",\"output_index\":0,\"input\":${pi.tool.quoted(input)}}" }
+
+fn args(f: pi.stream.Fold) -> str {
+    let calls = f.r.calls()
+    if calls.len() == 0 { "" } else { calls[0].args.clone() }
+}
+
+fn fed(events: Vec<str>) -> pi.stream.Fold fails { std.json.Bad } {
+    let f = custom_fold()
+    for e in events { pi.responses.fold(mut f, e)? }
+    f
+}
+
+test "keeps grammar input JSON deltas append-only" {
+    let f = fed([added(""), delta("a\""), done("a\"\nb")])?
+    assert args(f) == r#"{"payload":"a\"\nb"}"# && f.r.error == ""
+    pi.responses.fold(mut f, done("a\"\nb"))?
+    assert args(f) == r#"{"payload":"a\"\nb"}"# && f.r.error == ""
+    assert fed([added(""), done("a"), done("changed")])?.r.error == "grammar tool input for property \"payload\" changed after it was closed"
+    assert fed([added(""), done("a"), delta("x")])?.r.error == "grammar tool input for property \"payload\" changed after it was closed"
+}
+
+test "rejects a final grammar input that does not continue the streamed input" {
+    let f = fed([added(""), delta("abc"), done("abd")])?
+    assert f.r.stop == pi.message.Stop.Error && f.r.error == "grammar tool input for property \"payload\" changed non-monotonically"
+}
+
+test "starts custom Responses tool calls with their initial input" {
+    assert args(fed([added("a")])?) == r#"{"payload":"a"#
+    let item = r#"{"type":"response.output_item.done","output_index":0,"item":{"type":"custom_tool_call","call_id":"call_1","id":"ctc_1","name":"sample_tool","input":"abc"}}"#
+    let completed = r#"{"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}}"#
+    let f = fed([added("a"), delta("b"), done("abc"), item, completed])?
+    pi.responses.finish(mut f)
+    let calls = f.r.calls()
+    assert f.r.stop == pi.message.Stop.ToolUse && calls.len() == 1 && calls[0].id == "call_1|ctc_1" && calls[0].name == "sample_tool"
+    assert args(f) == r#"{"payload":"abc"}"#
+}

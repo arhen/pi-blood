@@ -13,12 +13,22 @@ pub linear struct Host {
     /// Where extensions draw dialogs and status, while somebody is there to answer.
     screen: Vec<pi.agent.Io>,
     answers: std.sync.Channel<str>,
+    /// Kept for the host's life: a channel closes with its last sink.
+    post: std.sync.Sink<str>,
     /// Command line flags meant for extensions: name and value, "" for a bare flag.
     flags: Vec<(str, str)> = [],
     /// Codemode's `store()`: key to JSON text.
     store: Map<str, str>,
     /// Store writes not yet in the session file, as custom entry data.
     writes: Vec<str>,
+    /// The `models.*` calls of the running script.
+    ran: Vec<pi.codemode_models.Ran>,
+    /// What those calls cost and the session file does not have yet: provider, model, usage as JSON and as numbers.
+    spent: Vec<(str, str, str, pi.message.Usage)>,
+    /// llama.cpp label tokens already looked up.
+    label_tokens: Vec<(str, str)>,
+    /// The session's id, for the gateways that route by it.
+    session: str,
     /// The tools `tool_search` loaded.
     loaded: Vec<str>,
     /// Problems worth telling the user once.
@@ -39,20 +49,26 @@ pub linear struct Host {
     stop: std.tasks.CancelSource,
     /// Whether images are resized, and to what: the `images.autoResize` setting and the model's limits.
     shrink: bool = true,
+    /// The `shellPath` and `shellCommandPrefix` settings.
+    shell: str = "/bin/bash",
+    shell_prefix: str = "",
     limits: pi.images.Limits = pi.images.Limits {},
 }
 
 pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
+    let answers = std.sync.Channel.new<str>(0)
+    let post = answers.sink()
     Host {
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [],
-        servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), answers: std.sync.Channel.new<str>(0), store: Map.new<str, str>(),
-        writes: [], loaded: [], notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
+        servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), answers, post, store: Map.new<str, str>(),
+        writes: [], loaded: [], ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
         default_tools: .None, tool_changes: [], no_builtin: false, stop: std.tasks.CancelSource.new(),
     }
 }
 
 pub fn Host.close(move h: Host) needs { pi.World, std.tasks.Tasks } {
-    let Host { servers, ext, stop, screen, answers, .. } = move h
+    let Host { servers, ext, stop, screen, answers, post, .. } = move h
+    std.sync.Sink.release(move post)
     screen.drain_with { move s => s.close() }
     std.sync.Channel.release(move answers)
     std.tasks.CancelSource.close(move stop)
@@ -137,7 +153,8 @@ pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, s
     }
     let cfg_auto = cfg.auto_codemode
     let picked = h.selected() ?? []
-    if cfg_auto || picked.contains("codemode") || h.only.contains("codemode") { h.offer(pi.builtin.codemode()) }
+    // With a tool selection, only MCP servers bring codemode unasked.
+    if (cfg_auto && (any || (h.default_tools.is_none() && !h.no_builtin))) || picked.contains("codemode") || h.only.contains("codemode") { h.offer(pi.builtin.codemode()) }
     if search || picked.contains("tool_search") || h.only.contains("tool_search") { h.offer(pi.builtin.tool_search()) }
     if any {
         let configs: Vec<pi.mcp.Config> = []
@@ -175,6 +192,11 @@ pub fn Host.has(h: Host, name: str) -> bool {
 pub fn Host.find(h: Host, name: str) -> Option<pi.tool.Def> {
     for d in h.defs { if d.name == name { return .Some(d.clone()) } }
     .None
+}
+
+/// Runs a command the user or an extension asked for, in the configured shell.
+pub fn Host.run_shell(h: Host, command: str, timeout_s: u64, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew } {
+    pi.tools.bash_in(h.shell, pi.builtin.prefixed(h.shell_prefix, command), h.cwd, timeout_s, 0, stop)
 }
 
 /// Connects every enabled server that is not connected yet, side by side.
@@ -371,7 +393,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
             if !changed.is_empty() { args = changed }
         }
         match d.runner {
-            .Builtin => jobs.push(pi.builtin.Job { at: i, name: d.name.clone(), args, cwd: h.cwd.clone(), home: h.home.clone(), limit_ns, shrink: h.shrink, limits: h.limits }),
+            .Builtin => jobs.push(pi.builtin.Job { at: i, name: d.name.clone(), args, cwd: h.cwd.clone(), home: h.home.clone(), limit_ns, shrink: h.shrink, limits: h.limits, shell: h.shell.clone(), prefix: h.shell_prefix.clone() }),
             .Mcp => {
                 let .Some(k) = h.server(d.server) else { continue }
                 // A connection that dropped is opened again on the next call.
