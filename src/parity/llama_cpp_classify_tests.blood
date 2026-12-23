@@ -1,0 +1,293 @@
+namespace pi.parity.llama_cpp_classify
+
+const STATE: str = r#"{"message":"Help! My payouts have been failing for 3 days."}"#;
+const TEAM: str = r#""team":{"type":"choice","instructions":"Which team should handle this?","criteria":{"billing":"Payments and refunds","technical":"Bugs and outages","sales":""}}"#;
+const URGENT: str = r#""urgent":{"type":"bool","instructions":"Does this convey urgency?","criteria":{"true":"The user needs help soon","false":"No time pressure"}}"#;
+const SEVERITY: str = r#""severity":{"type":"score","instructions":"How severe is this?","criteria":["low","medium","high"]}"#;
+
+fn context() -> str { "{\"state\":$STATE,\"questions\":{$TEAM,$URGENT,$SEVERITY}}" }
+
+fn pick() -> str { r#"{"state":{},"questions":{"pick":{"type":"choice","instructions":"Pick one","criteria":{"a":"","b":""}}}}"# }
+
+/// What the fake llama-server does: `ranks` picks the log-probabilities, `words` maps `Yes` and `No` to one token,
+/// `merge` glues a newline to the letter after it.
+struct Fake { ranks: str = "fixed", words: bool = false, merge: bool = false, template: str = "", status: u16 = 200 }
+
+struct Ran { out: Vec<pi.classify.Outcome>, seen: Vec<pi.parity.ai_mock.Seen> }
+
+fn tokens(content: str, f: Fake) -> str {
+    if f.merge && content.starts_with("\n") && content.len() > 1 { return "[1000]" }
+    let out: Vec<str> = []
+    let lines = content.split("\n")
+    for i in 0..lines.len() {
+        if i > 0 { out.push("10") }
+        if f.words && lines[i] == "Yes" { out.push("89") }
+        else if f.words && lines[i] == "No" { out.push("78") }
+        else { for k in 0..lines[i].len() { out.push("${lines[i].byte(k)}") } }
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn entry(id: u64, p: str) -> str { "{\"id\":$id,\"logprob\":$p}" }
+
+fn ranked(prompt: str, depth: u64, f: Fake) -> str {
+    let list: Vec<str> = if f.ranks == "by-prompt" {
+        if prompt.contains("Answer Yes or No.") { [entry(89, "-0.05"), entry(78, "-3")] }
+        else if prompt.contains("Answer with one level number.") { [entry(50, "-0.2"), entry(49, "-1.8"), entry(48, "-4")] }
+        else { [entry(66, "-0.3"), entry(65, "-1.5"), entry(67, "-3")] }
+    } else if f.ranks == "never" || (f.ranks == "deep" && depth < 4096) { [entry(65, "-0.1")] }
+    else if f.ranks == "deep" { [entry(65, "-0.1"), entry(66, "-9")] }
+    else { [entry(65, "-0.1"), entry(66, "-2.5")] }
+    "[${std.text.join(list, ",")}]"
+}
+
+fn reply(seen: pi.parity.ai_mock.Seen, f: Fake) -> (u16, str) {
+    let v = std.json.Value.parse(seen.body) ?? std.json.Value.Null
+    if seen.head.contains(" /tokenize ") { return (200, "{\"tokens\":${tokens(pi.tool.text_at(v, "content"), f)}}") }
+    if seen.head.contains(" /apply-template ") {
+        if !f.template.is_empty() { return (200, "{\"prompt\":${pi.tool.quoted(f.template)}}") }
+        let prompt = ""
+        if v.get_view("messages") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(m) { let one = m.to_owned(); prompt.push("<|${pi.tool.text_at(one, "role")}|>\n${pi.tool.text_at(one, "content")}\n") }
+            }
+        }
+        return (200, "{\"prompt\":${pi.tool.quoted("$prompt<|assistant|>\n")}}")
+    }
+    if f.status != 200 { return (f.status, "busy") }
+    (200, "{\"content\":\"A\",\"completion_probabilities\":[{\"id\":65,\"top_logprobs\":${ranked(pi.tool.text_at(v, "prompt"), pi.tool.count_at(v, "n_probs", 0), f)}}]}")
+}
+
+fn serve(listener: std.os.Fd, f: Fake, done: std.sync.Atomic<bool>) -> Vec<pi.parity.ai_mock.Seen> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<pi.parity.ai_mock.Seen> = []
+    let deadline = std.sys.Clock.now() + 20000000000
+    while !done.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let asked = pi.parity.ai_mock.read_request(fd)
+        let (status, body) = reply(asked, f)
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 $status X\r\ncontent-type: application/json\r\ncontent-length: ${body.len()}\r\nretry-after-ms: 0\r\nconnection: close\r\n\r\n$body")
+        seen.push(asked)
+    }
+    seen
+}
+
+fn run(ctx: str, f: Fake, o: pi.classify.Options) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    run_as(ctx, f, o, 1, "llama-cpp-classify", false)?
+}
+
+/// `calls` classifications, each keeping the label tokens of the one before.
+fn run_as(ctx: str, f: Fake, o: pi.classify.Options, calls: u64, api: str, cancelled: bool) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+    let m = pi.model.Model { provider: "llama.cpp", id: "qwen", name: "qwen", api: api.clone(), base, context: 32768 }
+    let input = std.json.Value.parse(ctx)?
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    if cancelled { stop.cancel() }
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { serve(listener, f, done) }
+        let out: Vec<pi.classify.Outcome> = []
+        let with = o.clone()
+        for _ in 0..calls {
+            let got = pi.classify.classify(m, input, with, io)
+            with.label_tokens = got.label_tokens.clone()
+            out.push(got.clone())
+        }
+        done.store(true, std.sync.Ordering.Release)
+        Ran { out, seen: std.tasks.Task.join_ok(move server) }
+    }
+}
+
+fn plain() -> pi.classify.Options { pi.classify.Options { max_retries: 0 } }
+
+fn depths(r: Ran) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in r.seen {
+        if s.head.contains(" /completion ") { out.push(pi.tool.count_at(std.json.Value.parse(s.body) ?? std.json.Value.Null, "n_probs", 0)) }
+    }
+    out
+}
+
+fn tokenizations(r: Ran) -> u64 {
+    let n: u64 = 0
+    for s in r.seen { if s.head.contains(" /tokenize ") { n += 1 } }
+    n
+}
+
+fn list(values: Vec<f64>, temperature: f64 = 1.0) -> Vec<f64> { pi.classify.llama.probabilities(values, temperature) }
+
+fn choice_answer(question: str, keys: Vec<str>, p: Vec<f64>) -> str needs { pi.World } {
+    pi.classify.llama.answer(std.json.Value.parse(question) ?? std.json.Value.Null, keys, p)
+}
+
+fn near(a: f64, b: f64) -> bool { a - b < 0.005 && b - a < 0.005 }
+
+test "answers choice, bool and score questions from label log-probabilities" {
+    provide { pi.World } {
+        let r = run(context(), Fake { ranks: "by-prompt", words: true }, pi.classify.Options { api_key: "local", max_retries: 0 })?
+        let got = r.out[0].clone()
+        assert got.error == "" && got.stop == pi.message.Stop.Stop
+        let choice = list([-1.5, -0.3, -3.0])
+        let c = pi.classify.llama.confidence(choice)
+        assert got.answers.contains("\"team\":{\"type\":\"choice\",\"choice\":\"technical\",\"probabilities\":{\"billing\":${choice[0]},\"technical\":${choice[1]},\"sales\":${choice[2]}},\"confidence\":$c}")
+        assert got.answers.contains("\"urgent\":{\"type\":\"bool\",\"probability\":${list([-0.05, -3.0])[0]}}")
+        let levels = list([-4.0, -1.8, -0.2])
+        assert got.answers.contains("\"severity\":{\"type\":\"score\",\"score\":${levels[1] + 2.0 * levels[2]},\"confidence\":${pi.classify.llama.confidence(levels)}}")
+        assert r.seen.len() > 0 && r.seen.all({ s => s.body.starts_with("{\"model\":\"qwen\",") && std.text.lower(s.head).contains("authorization: bearer local") })
+        let completion = r.seen.find_index({ s => s.head.contains(" /completion ") }) ?? return
+        assert r.seen[completion].body.contains(r#""n_predict":1,"n_probs":256,"post_sampling_probs":false,"cache_prompt":true"#)
+        let template = r.seen.find_index({ s => s.head.contains(" /apply-template ") }) ?? return
+        assert r.seen[template].body.contains(r#""chat_template_kwargs":{"enable_thinking":false}"#)
+    }
+}
+
+test "repeats the state around all questions and ends with this question's labels" {
+    provide { pi.World } {
+        let .Ok(rendered) = pi.classify.llama.render(std.json.Value.parse(context())?, "team") else { assert false; return }
+        let state = "State:\n{\n \"message\": \"Help! My payouts have been failing for 3 days.\"\n}"
+        assert rendered.labels == ["A", "B", "C"] && rendered.keys == ["billing", "technical", "sales"]
+        let lines: Vec<str> = [state.clone(), "", "Task: answer each of the following questions about the state.", "", "Question: Which team should handle this?", "", "Options:", "- billing: Payments and refunds", "- technical: Bugs and outages", "- sales", "", "Question: Does this convey urgency?", "", "Yes means: The user needs help soon", "No means: No time pressure", "", "Question: How severe is this?", "", "Levels:", "0. low", "1. medium", "2. high", "", state, "", "Question: Which team should handle this?", "", "Options:", "A. billing: Payments and refunds", "B. technical: Bugs and outages", "C. sales", "", "Answer with one letter."]
+        assert rendered.content == std.text.join(lines, "\n")
+    }
+}
+
+test "shares everything before the final question across the questions of a request" {
+    provide { pi.World } {
+        let ctx = std.json.Value.parse(context())?
+        let prefixes: Vec<str> = []
+        for id in ["team", "urgent", "severity"] {
+            let .Ok(rendered) = pi.classify.llama.render(ctx, id) else { assert false; return }
+            let at = rendered.content.rfind("Question:") ?? return
+            prefixes.push(rendered.content[0..at].clone())
+            if id == "urgent" { assert rendered.content.ends_with("No means: No time pressure\n\nAnswer Yes or No.") }
+            if id == "severity" { assert rendered.content.ends_with("2. high\n\nAnswer with one level number.") }
+        }
+        assert prefixes[0] == prefixes[1] && prefixes[0] == prefixes[2]
+    }
+}
+
+test "divides label log-probabilities by the temperature" {
+    provide { pi.World } {
+        let r = run(pick(), Fake {}, pi.classify.Options { temperature: 2.0, max_retries: 0 })?
+        let expected = list([-0.1 / 2.0, -2.5 / 2.0])
+        assert r.out[0].answers.contains("\"probabilities\":{\"a\":${expected[0]},\"b\":${expected[1]}}")
+        assert list([-0.1, -2.5], 2.0) == expected
+    }
+}
+
+test "rejects non-positive temperatures before sending requests" {
+    provide { pi.World } {
+        let r = run(context(), Fake {}, pi.classify.Options { temperature: 0.0, max_retries: 0 })?
+        assert r.out[0].stop == pi.message.Stop.Error && r.out[0].error.contains("Temperature must be a positive number, got 0")
+        assert r.seen.len() == 0
+    }
+}
+
+test "retries deeper readouts when a label is missing and fails without inventing zeros" {
+    provide { pi.World } {
+        let deep = run(pick(), Fake { ranks: "deep" }, plain())?
+        assert deep.out[0].stop == pi.message.Stop.Stop && depths(deep) == [256, 4096]
+        let never = run(pick(), Fake { ranks: "never" }, plain())?
+        assert never.out[0].stop == pi.message.Stop.Error && never.out[0].answers == "{}"
+        assert never.out[0].error.contains("did not rank labels B for pick within the top 32768 tokens")
+        assert depths(never) == [256, 4096, 32768]
+    }
+}
+
+test "closes a reasoning block the template leaves open" {
+    provide { pi.World } {
+        let r = run(pick(), Fake { template: "<|assistant|>\n<think>" }, plain())?
+        let at = r.seen.find_index({ s => s.head.contains(" /completion ") }) ?? return
+        assert pi.tool.text_at(std.json.Value.parse(r.seen[at].body)?, "prompt") == "<|assistant|>\n<think></think>"
+    }
+}
+
+test "reads labels in reply position and rejects labels that are not one token" {
+    provide { pi.World } {
+        let merged = run(pick(), Fake { merge: true }, plain())?
+        assert merged.out[0].stop == pi.message.Stop.Stop
+        let split = run(r#"{"state":{},"questions":{"ok":{"type":"bool","instructions":"OK?","criteria":{"true":"","false":""}}}}"#, Fake {}, plain())?
+        assert split.out[0].stop == pi.message.Stop.Error && split.out[0].error.contains("Label \"Yes\" is not a single token for qwen")
+    }
+}
+
+test "caches label tokens per server and model" {
+    provide { pi.World } {
+        let once = run(pick(), Fake {}, plain())?
+        let twice = run_as(pick(), Fake {}, plain(), 2, "llama-cpp-classify", false)?
+        assert tokenizations(once) > 0 && tokenizations(twice) == tokenizations(once) && twice.out[1].stop == pi.message.Stop.Stop
+    }
+}
+
+test "validates option counts before sending requests" {
+    provide { pi.World } {
+        let criteria: Vec<str> = []
+        for i in 0..63 { criteria.push("\"option$i\":\"\"") }
+        let many = run("{\"state\":{},\"questions\":{\"pick\":{\"type\":\"choice\",\"instructions\":\"Pick\",\"criteria\":{${std.text.join(criteria, ",")}}}}}", Fake {}, plain())?
+        let few = run(r#"{"state":{},"questions":{"rate":{"type":"score","instructions":"Rate","criteria":["only"]}}}"#, Fake {}, plain())?
+        assert many.out[0].error.contains("A choice question needs 2 to 62 options, got 63")
+        assert few.out[0].error.contains("A score question needs 2 to 10 levels, got 1")
+        assert many.seen.len() == 0 && few.seen.len() == 0
+    }
+}
+
+test "reports each failed completion attempt to onResponse" {
+    provide { pi.World } {
+        let r = run(context(), Fake { words: true, status: 503 }, pi.classify.Options { max_retries: 1 })?
+        assert r.out[0].stop == pi.message.Stop.Error
+        assert r.out[0].attempts.len() == 2 && r.out[0].attempts.all({ a => a.status == 503 })
+    }
+}
+
+test "reports server errors and cancellation" {
+    provide { pi.World } {
+        let failing = run(context(), Fake { words: true, status: 400 }, plain())?
+        assert failing.out[0].stop == pi.message.Stop.Error
+        assert failing.out[0].error.contains("llama.cpp error (400)") && failing.out[0].error.contains("busy")
+        let aborted = run_as(context(), Fake {}, plain(), 1, "llama-cpp-classify", true)?
+        assert aborted.out[0].stop == pi.message.Stop.Aborted
+    }
+}
+
+test "rejects models for other classifier APIs" {
+    provide { pi.World } {
+        let r = run_as(context(), Fake {}, plain(), 1, "typesafe-system-one-x", false)?
+        assert r.out[0].error.contains("Unsupported classifier API: typesafe-system-one-x") && r.seen.len() == 0
+    }
+}
+
+test "derives the server root from OpenAI-compatible base URLs" {
+    assert pi.classify.llama.root("http://127.0.0.1:9931/v1/") == "http://127.0.0.1:9931"
+    assert pi.classify.llama.root("https://example.com/prefix/v1") == "https://example.com/prefix"
+    assert pi.classify.llama.root("http://127.0.0.1:9931") == "http://127.0.0.1:9931"
+}
+
+test "computes TypeSafe's confidence and expected scores" {
+    provide { pi.World } {
+        assert near(pi.classify.llama.confidence([0.89, 0.06, 0.05]), 0.835)
+        assert pi.classify.llama.confidence([0.5, 0.5]) == 0.0
+        assert pi.classify.llama.confidence([1.0, 0.0, 0.0]) == 1.0
+        let p: Vec<f64> = [0.2, 0.3, 0.5]
+        let got = choice_answer(r#"{"type":"score","instructions":"","criteria":["a","b","c"]}"#, ["0", "1", "2"], p)
+        assert got == "{\"type\":\"score\",\"score\":1.3,\"confidence\":${pi.classify.llama.confidence(p)}}"
+    }
+}
+
+test "models.json declares a classifier on a local llama-server, and a script classifies with it" {
+    provide { pi.World } {
+        let dir = pi.parity.mcp_fake.dir()
+        std.sys.write_text("$dir/models.json", r#"{"providers":{"local":{"baseUrl":"http://127.0.0.1:1/v1","apiKey":"k","models":[{"type":"classifier","id":"gemma","api":"llama-cpp-classify","contextWindow":32768},{"type":"classifier","id":"chatty","api":"openai-completions"}]}}}"#)?
+        let r = pi.model.Registry.load(dir)
+        let list = pi.classify.listed(r, "classifier", "local")
+        assert list.len() == 1 && list[0].id == "gemma" && list[0].context == 32768 && list[0].base == "http://127.0.0.1:1/v1"
+        assert pi.classify.available(r, "classifier", "local").len() == 1 && r.all().all({ m => m.provider != "local" })
+    }
+}

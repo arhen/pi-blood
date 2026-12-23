@@ -64,6 +64,7 @@ pub fn items(m: pi.model.Model, q: pi.provider.Ask, effort: str) -> Vec<str> {
     let out: Vec<str> = []
     let sees = m.has("i")
     let renamed: Vec<(str, str)> = []
+    let custom = pi.grammar.properties(m, q.tools)
     let index: u64 = 0
     for x in history {
         match x {
@@ -94,7 +95,15 @@ pub fn items(m: pi.model.Model, q: pi.provider.Ask, effort: str) -> Vec<str> {
                                 renamed.push((id.clone(), full.clone()))
                             }
                             let parts = full.split("|")
-                            let item = if parts.len() > 1 && parts[1].starts_with("fc_") && !(same_api && !same) { field("id", parts[1]) } else { "" }
+                            let property = pi.grammar.property_of(custom, name)
+                            // Item ids name their type; one of the other type would be refused.
+                            let prefix = if property.is_empty() { "fc_" } else { "ctc_" }
+                            let item = if parts.len() > 1 && parts[1].starts_with(prefix) && !(same_api && !same) { field("id", parts[1]) } else { "" }
+                            if !property.is_empty() {
+                                let raw = match pi.grammar.input(name, args, property) { .Ok(t) => t.clone(), .Err(_) => args.clone() }
+                                own.push("{\"type\":\"custom_tool_call\"$item${field("call_id", parts[0])}${field("name", name)}${field("input", raw)},\"status\":\"completed\"}")
+                                continue
+                            }
                             own.push("{\"type\":\"function_call\"$item${field("call_id", parts[0])}${field("name", name)}${field("arguments", if args.is_empty() { "{}" } else { args })},\"status\":\"completed\"}")
                         }
                     }
@@ -103,7 +112,7 @@ pub fn items(m: pi.model.Model, q: pi.provider.Ask, effort: str) -> Vec<str> {
                 if !effort.is_empty() && same && !reply.level.is_empty() { out.push(update(reply.level)) }
                 for item in own { out.push(item.clone()) }
             }
-            .Result { call, text, images, .. } => {
+            .Result { call, tool, text, images, .. } => {
                 let id = call.clone()
                 for (from, to) in renamed { if from == call { id = to.clone() } }
                 let said = text.clone()
@@ -118,7 +127,8 @@ pub fn items(m: pi.model.Model, q: pi.provider.Ask, effort: str) -> Vec<str> {
                     for i in images { parts.push(image_part(i)) }
                     output = "[${std.text.join(parts, ",")}]"
                 } else { output = pi.tool.quoted(if blank(said) { "(no tool output)" } else { said.clone() }) }
-                out.push("{\"type\":\"function_call_output\"${field("call_id", call_of(id))},\"output\":$output}")
+                let kind = if pi.grammar.property_of(custom, tool).is_empty() { "function_call_output" } else { "custom_tool_call_output" }
+                out.push("{\"type\":\"$kind\"${field("call_id", call_of(id))},\"output\":$output}")
             }
         }
         index += 1
@@ -128,6 +138,7 @@ pub fn items(m: pi.model.Model, q: pi.provider.Ask, effort: str) -> Vec<str> {
 }
 
 fn tool_json(c: std.json.Value, d: pi.tool.Def) -> str {
+    if pi.grammar.resolve(d, flag(c, "supportsOpenAIGrammarTools", false)) is .Ok(.Some(custom)) { return pi.grammar.tool_json(d, custom) }
     let supported = flag(c, "supportsStrictMode", false)
     let schema = d.schema.clone()
     let strict = false
@@ -208,7 +219,7 @@ fn slot_of(v: std.json.Value) -> u64 { pi.tool.count_at(v, "output_index", 99999
 /// The block of `slot`, when it is of the wanted kind.
 fn slot_at(f: pi.stream.Fold, slot: u64, kind: str) -> Option<u64> {
     let at = f.at(slot) ?? return .None
-    let fits = match f.r.blocks[at] { .Text { .. } => kind == "message", .Thinking { .. } => kind == "reasoning", .Call { .. } => kind == "function_call" }
+    let fits = match f.r.blocks[at] { .Text { .. } => kind == "message", .Thinking { .. } => kind == "reasoning", .Call { .. } => kind == "function_call" || kind == "custom_tool_call" }
     if fits { .Some(at) } else { .None }
 }
 
@@ -222,9 +233,51 @@ fn open_slot(mut f: pi.stream.Fold, slot: u64, item: std.json.Value) {
         let args = pi.tool.text_at(item, "arguments")
         if f.r.blocks[at].clone() is .Call { id, name, .. } { f.r.blocks[at] = pi.message.Block.Call { id: id.clone(), name: name.clone(), args } }
         f.unfinished.push(at)
+    } else if kind == "custom_tool_call" {
+        let name = pi.tool.text_at(item, "name")
+        at = f.add_call("${pi.tool.text_at(item, "call_id")}|${pi.tool.text_at(item, "id")}", name)
+        f.extend_call(at, "", "", "{${pi.tool.quoted(input_property(f, name))}:\"")
+        custom_delta(mut f, at, pi.tool.text_at(item, "input"))
+        f.unfinished.push(at)
     } else { return }
     f.slots.retain({ s => s.0 != slot })
     f.slots.push((slot, at))
+}
+
+// A custom tool's input is raw text, streamed as the JSON arguments `{property: input}`.
+
+fn input_property(f: pi.stream.Fold, name: str) -> str {
+    let property = pi.grammar.property_of(f.inputs, name)
+    if property.is_empty() { "input" } else { property }
+}
+
+/// `text` as it stands inside a JSON string.
+fn escaped(text: str) -> str { let q = pi.tool.quoted(text); q[1..q.len() - 1].clone() }
+
+/// The input in the arguments so far, and whether they are closed.
+fn custom_input(args: str, property: str) -> (str, bool) {
+    let closed = (try std.json.Value.parse(args)) is .Ok(_)
+    let v = std.json.Value.parse(if closed { args.clone() } else { "$args\"}" }) ?? std.json.Value.Null
+    (pi.tool.text_at(v, property), closed)
+}
+
+fn changed(mut f: pi.stream.Fold, property: str, how: str) { f.refuse("grammar tool input for property \"$property\" changed $how") }
+
+pub fn custom_delta(mut f: pi.stream.Fold, at: u64, delta: str) {
+    let .Call { name, args, .. } = f.r.blocks[at].clone() else { return }
+    let property = input_property(f, name)
+    if args.ends_with("\"}") && custom_input(args, property).1 { changed(mut f, property, "after it was closed"); return }
+    if !delta.is_empty() { f.extend_call(at, "", "", escaped(delta)) }
+}
+
+/// Ends the input with the provider's complete one, which must continue what was streamed.
+pub fn close_custom(mut f: pi.stream.Fold, at: u64, full: str) {
+    let .Call { name, args, .. } = f.r.blocks[at].clone() else { return }
+    let property = input_property(f, name)
+    let (so_far, closed) = custom_input(args, property)
+    if closed { if full != so_far { changed(mut f, property, "after it was closed") }; return }
+    if !full.starts_with(so_far) { changed(mut f, property, "non-monotonically"); return }
+    f.extend_call(at, "", "", "${escaped(full[so_far.len()..])}\"}")
 }
 
 fn phase(mut f: pi.stream.Fold, item: std.json.Value) {
@@ -265,7 +318,8 @@ fn close_slot(mut f: pi.stream.Fold, slot: u64, item: std.json.Value) {
             f.r.blocks[at] = pi.message.Block.Text { text: said }
         }
     } else {
-        settle_args(mut f, at, pi.tool.text_at(item, "arguments"))
+        if kind == "custom_tool_call" { close_custom(mut f, at, pi.tool.text_at(item, "input")) }
+        else { settle_args(mut f, at, pi.tool.text_at(item, "arguments")) }
         f.unfinished.retain({ x => x != at })
     }
     f.slots.retain({ s => s.0 != slot })
@@ -362,6 +416,10 @@ pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
         if slot_at(f, slot, "function_call") is .Some(at) { f.extend_call(at, "", "", pi.tool.text_at(v, "delta")) }
     } else if kind == "response.function_call_arguments.done" {
         if slot_at(f, slot, "function_call") is .Some(at) { settle_args(mut f, at, pi.tool.text_at(v, "arguments")) }
+    } else if kind == "response.custom_tool_call_input.delta" {
+        if slot_at(f, slot, "custom_tool_call") is .Some(at) { custom_delta(mut f, at, pi.tool.text_at(v, "delta")) }
+    } else if kind == "response.custom_tool_call_input.done" {
+        if slot_at(f, slot, "custom_tool_call") is .Some(at) { close_custom(mut f, at, pi.tool.text_at(v, "input")) }
     } else if kind == "response.output_item.done" {
         if v.get_view("item") is .Some(item) { phase(mut f, item.clone()); close_slot(mut f, slot, item.clone()) }
     } else if kind == "response.completed" || kind == "response.incomplete" {
