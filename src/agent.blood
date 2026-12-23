@@ -95,14 +95,13 @@ pub linear struct Agent {
     custom: str,
     appended: str,
     auto_compact: bool,
+    /// The `compaction` settings object.
+    compaction: str = "{}",
     retry: pi.retry.Policy,
     /// The session whose strict tools Claude refused; its later requests send preferred tools non-strict.
     loose_session: str = "",
     mcp: bool,
     extensions: bool,
-    /// Tokens kept free for the reply, and recent tokens a compaction keeps word for word.
-    reserve: u64,
-    keep: u64,
     steering_mode: str,
     follow_up_mode: str,
     queues: std.sync.Shared<std.sync.Mutex<Queues>>,
@@ -121,7 +120,7 @@ pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.m
         host: move host, models: models.clone(), model: model.clone(), thinking: thinking.clone(), res: pi.context.Resources {},
         wanted: pi.context.Wanted {}, session: session.clone(), messages: [], ids: [], usage: pi.message.Usage {}, name: "", custom: "",
         appended: "", auto_compact: true, mcp: true, extensions: true, sessions: "", all_sessions: "",
-        retry: pi.retry.Policy {}, reserve: 16384, keep: 20000, steering_mode: "one-at-a-time", follow_up_mode: "one-at-a-time",
+        retry: pi.retry.Policy {}, steering_mode: "one-at-a-time", follow_up_mode: "one-at-a-time",
         queues: std.sync.Shared.new_mutex(Queues { steering: [], follow_up: [] }),
     }
 }
@@ -147,8 +146,7 @@ pub fn Agent.configure(mut a: Agent, set: pi.settings.Settings) {
     let r = set.retry()
     a.retry = pi.retry.Policy { enabled: r.enabled, max_retries: r.max_retries, base_ms: r.base_delay_ms, max_ms: r.max_agent_delay_ms }
     a.auto_compact = set.compact
-    a.reserve = set.value(["compaction", "reserveTokens"]).as_u64() ?? 16384
-    a.keep = set.value(["compaction", "keepRecentTokens"]).as_u64() ?? 20000
+    a.compaction = set.value(["compaction"]).encode()
     a.steering_mode = set.steering_mode()
     a.follow_up_mode = set.follow_up_mode()
 }
@@ -225,6 +223,11 @@ pub fn Agent.record_bash(mut a: Agent, command: str, o: pi.tool.Outcome, exclude
 fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
     for w in a.host.writes { let _ = a.session.add_custom("codemode-store", w) }
     a.host.writes.clear()
+    for (provider, model, usage, numbers) in a.host.spent {
+        let _ = a.session.add_usage("codemode", provider, model, usage, "")
+        a.usage.add(numbers)
+    }
+    a.host.spent.clear()
     a.apply(io)
     for n in a.host.ext.notices { io.emit("{\"type\":\"extension_notice\",\"text\":${pi.tool.quoted(n)}}") }
     a.host.ext.notices.clear()
@@ -234,9 +237,11 @@ fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.W
     let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone(), at_ms: pi.now_ms() }
     let tools = a.host.declared()
     let sent = a.context_messages()
+    let (retries, longest) = pi.settings.Settings.load(a.host.dir).provider_retry()
     let q = pi.provider.Ask {
         system: system.clone(), tools: tools.clone(), messages: if a.block_images { pi.images.block(sent) } else { sent.clone() },
         max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context(system, tools, a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
+        max_retries: retries, max_retry_delay_ms: longest,
         loose_strict: !a.loose_session.is_empty() && a.loose_session == a.session.id,
     }
     a.provider_hooks(mut q)
@@ -276,7 +281,10 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
     let got: Vec<pi.tool.Outcome> = []
     if cut {
         for c in calls { got.push(pi.tool.bad("${c.name} was not run: the reply hit the output limit, so its arguments may be incomplete.")) }
-    } else { got = a.host.batch(calls, false, 0) }
+    } else {
+        a.host.session = a.session.id.clone()
+        got = a.host.batch(calls, false, 0)
+    }
     for i in 0..calls.len() {
         let c = calls[i]
         let o = got[i].clone()
@@ -310,7 +318,7 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     a.host.connect(true)
     let system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
     let added = a.before_start(text, images, mut system)
-    if a.auto_compact && pi.compact.due(a.messages, a.model.context, a.reserve) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+    if a.auto_compact && pi.compact.due(a.messages, a.model.context, a.compaction, a.model) { let _ = pi.compact.run(mut a, "threshold", "", io) }
     a.drain(steer, io)
     let next: Vec<pi.message.Message> = [pi.message.Message.User { text, images, at_ms: pi.now_ms() }]
     for s in a.take(true, io) { next.push(a.said(s)) }
@@ -357,7 +365,7 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
             let queued = a.take(true, io)
             if calls.len() == 0 && queued.is_empty() { queued = a.take(false, io) }
             if calls.len() == 0 && queued.is_empty() { break }
-            if a.auto_compact && pi.compact.due(a.messages, a.model.context, a.reserve) {
+            if a.auto_compact && pi.compact.due(a.messages, a.model.context, a.compaction, a.model) {
                 let _ = pi.compact.run(mut a, "threshold", "", io)
                 // What arrived while the summary was written joins this request.
                 a.drain(steer, io)
@@ -494,7 +502,7 @@ fn Agent.recover(mut a: Agent, reply: pi.message.Reply, mut recovered: bool, io:
     let over = same && pi.retry.overflowed(reply, a.model.context)
     let short = same && pi.retry.recoverable_length(reply, a.model.max_output)
     if !over && !short {
-        if pi.compact.due(a.messages, a.model.context, a.reserve) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+        if pi.compact.due(a.messages, a.model.context, a.compaction, a.model) { let _ = pi.compact.run(mut a, "threshold", "", io) }
         return false
     }
     // A reply that succeeded has nothing to run again.
