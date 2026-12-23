@@ -33,6 +33,10 @@ pub struct Client {
     request_ms: u64 = 15000,
     /// How long to wait for another process's refresh.
     lock_ms: u64 = 25000,
+    /// Stops the requests of a sign-in that the user gave up.
+    stop: Option<std.tasks.CancelToken> = .None,
+    /// "" derives it from the redirect URIs.
+    application_type: str = "",
 }
 
 /// The client of a configured server. pi's documents on pi.dev name "pi", so under another name the
@@ -162,22 +166,30 @@ fn query(target: str, name: str) -> str {
 
 struct Reply { status: u16, body: str }
 
-fn call(move req: http.ClientRequest, ms: u64) -> Reply needs { pi.World, std.tasks.Tasks } fails { Refused } {
+fn call(move req: http.ClientRequest, stop: Option<std.tasks.CancelToken>, ms: u64) -> Reply needs { pi.World, std.tasks.Tasks } fails { Refused } {
     let r = req.with_header("accept", "application/json") ?? fail refuse("bad header")
     let timed = r.with_timeout(http.ClientTimeout { headers_ms: ms, total_ms: 0, idle_ms: ms })
     let url = timed.url.clone()
-    let s = try { http.HttpStream.open(timed, pi.mcp.policy(url))? } catch { e => fail Refused { text: e.describe(), code: "network" } }
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    let token = stop ?? never.token()
+    let s = try { http.HttpStream.open_with_cancel(timed, pi.mcp.policy(url), token)? } catch { e => fail lost(stop, e.describe()) }
     defer http.HttpStream.close(move s)
-    let body = try { s.read_all_text()? } catch { e => fail Refused { text: e.describe(), code: "network" } }
+    let body = try { s.read_all_text()? } catch { e => fail lost(stop, e.describe()) }
     Reply { status: s.status(), body }
+}
+
+fn lost(stop: Option<std.tasks.CancelToken>, why: str) -> Refused needs { std.tasks.Tasks } {
+    if stop is .Some(t) && t.is_cancelled() { return Refused { text: "cancelled", code: "cancelled" } }
+    Refused { text: why.clone(), code: "network" }
 }
 
 fn json_of(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
 
-fn get(url: str, ms: u64) -> Reply needs { pi.World, std.tasks.Tasks } fails { Refused } {
+fn get(url: str, cl: Client, ms: u64) -> Reply needs { pi.World, std.tasks.Tasks } fails { Refused } {
     let req = http.ClientRequest.get(url)
     req = http.ClientRequest.with_header(move req, "mcp-protocol-version", "2025-11-25") ?? fail refuse("bad header")
-    call(move req, ms)?
+    call(move req, cl.stop, ms)?
 }
 
 fn miss(status: u16) -> bool { (status >= 400 && status < 500) || status == 502 }
@@ -310,8 +322,8 @@ fn unlock(cl: Client) needs { pi.World, std.tasks.Tasks } { let _ = try std.sys.
 fn resource_metadata(cl: Client, named: str) -> str needs { pi.World, std.tasks.Tasks } fails { Refused } {
     let base = origin(cl.url)
     let path = trimmed(path_of(cl.url))
-    let r = get(if named.is_empty() { "$base/.well-known/oauth-protected-resource$path" } else { named.clone() }, cl.request_ms)?
-    if named.is_empty() && !path.is_empty() && miss(r.status) { r = get("$base/.well-known/oauth-protected-resource", cl.request_ms)? }
+    let r = get(if named.is_empty() { "$base/.well-known/oauth-protected-resource$path" } else { named.clone() }, cl, cl.request_ms)?
+    if named.is_empty() && !path.is_empty() && miss(r.status) { r = get("$base/.well-known/oauth-protected-resource", cl, cl.request_ms)? }
     if r.status < 200 || r.status >= 300 { return "" }
     let v = json_of(r.body)
     if !is_web(pi.tool.text_at(v, "resource")) { return "" }
@@ -328,13 +340,13 @@ fn metadata_of(body: str) -> str fails { Refused } {
 }
 
 /// The metadata of an authorization server, "" when it publishes none.
-fn server_metadata(server: str, ms: u64) -> str needs { pi.World, std.tasks.Tasks } fails { Refused } {
+fn server_metadata(server: str, cl: Client, ms: u64) -> str needs { pi.World, std.tasks.Tasks } fails { Refused } {
     let at = origin(server)
     let path = trimmed(path_of(server))
     let urls: Vec<str> = ["$at/.well-known/oauth-authorization-server$path", "$at/.well-known/openid-configuration$path"]
     if !path.is_empty() { urls.push("$at$path/.well-known/openid-configuration") }
     for url in urls {
-        let r = get(url, ms)?
+        let r = get(url, cl, ms)?
         if r.status < 200 || r.status >= 300 {
             if miss(r.status) { continue }
             fail refuse("HTTP ${r.status} loading authorization server metadata from $url")
@@ -354,14 +366,14 @@ fn discover(cl: Client, named: str) -> str needs { pi.World, std.tasks.Tasks } f
     let metadata = ""
     if !cl.metadata_url.is_empty() {
         let url = secure(cl.metadata_url)?
-        let r = get(url, cl.request_ms)?
+        let r = get(url, cl, cl.request_ms)?
         if r.status < 200 || r.status >= 300 { fail refuse("HTTP ${r.status} loading authorization server metadata from $url") }
         metadata = metadata_of(r.body)?
         server = pi.tool.text_at(json_of(metadata), "issuer")
     } else {
         let servers = pi.tool.strings_at(json_of(resource), "authorization_servers")
         server = if servers.len() > 0 { servers[0].clone() } else { "${origin(cl.url)}/" }
-        metadata = server_metadata(server, cl.request_ms)?
+        metadata = server_metadata(server, cl, cl.request_ms)?
     }
     let out: Vec<str> = ["\"authorizationServerUrl\":${pi.tool.quoted(server)}"]
     if !metadata.is_empty() { out.push("\"authorizationServerMetadata\":$metadata") }
@@ -440,7 +452,7 @@ fn application_type(redirects: Vec<str>) -> str {
 }
 
 /// Dynamic client registration; returns the client information as JSON.
-pub fn register(server: str, metadata: str, name: str, redirects: Vec<str>, secret_method: str, scope: str, ms: u64) -> str needs { pi.World, std.tasks.Tasks } fails { Refused } {
+pub fn register(server: str, metadata: str, name: str, redirects: Vec<str>, secret_method: str, scope: str, cl: Client) -> str needs { pi.World, std.tasks.Tasks } fails { Refused } {
     let v = json_of(metadata)
     let endpoint = pi.tool.text_at(v, "registration_endpoint")
     if !metadata.is_empty() && endpoint.is_empty() { fail refuse("Authorization server does not support dynamic client registration") }
@@ -449,8 +461,8 @@ pub fn register(server: str, metadata: str, name: str, redirects: Vec<str>, secr
     for u in redirects { uris.push(pi.tool.quoted(u)) }
     let named = if name.is_empty() { "" } else { "\"client_name\":${pi.tool.quoted(name)}," }
     let scoped = if scope.is_empty() { "" } else { ",\"scope\":${pi.tool.quoted(scope)}" }
-    let body = "{$named\"redirect_uris\":[${std.text.join(uris, ",")}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"$secret_method\",\"application_type\":\"${application_type(redirects)}\"$scoped}"
-    let r = call(http.ClientRequest.post(url).with_json_body(body), ms)?
+    let body = "{$named\"redirect_uris\":[${std.text.join(uris, ",")}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"$secret_method\",\"application_type\":\"${if cl.application_type.is_empty() { application_type(redirects) } else { cl.application_type.clone() }}\"$scoped}"
+    let r = call(http.ClientRequest.post(url).with_json_body(body), cl.stop, cl.request_ms)?
     if r.status < 200 || r.status >= 300 { fail refuse("OAuth dynamic client registration failed with status ${r.status}: ${r.body}") }
     let got = json_of(r.body)
     if pi.tool.text_at(got, "client_id").is_empty() { fail refuse("Invalid OAuth client information") }
@@ -489,7 +501,7 @@ fn auth_method(who: Identity, supported: Vec<str>) -> str {
     if secret { "client_secret_post" } else { "none" }
 }
 
-struct Ctx { server: str, metadata: str, resource: str, ms: u64 }
+struct Ctx { server: str, metadata: str, resource: str, ms: u64, stop: Option<std.tasks.CancelToken> }
 
 fn token_request(at: Ctx, who: Identity, pairs: Vec<(str, str)>) -> str needs { pi.World, std.tasks.Tasks } fails { Refused } {
     let v = json_of(at.metadata)
@@ -508,7 +520,7 @@ fn token_request(at: Ctx, who: Identity, pairs: Vec<(str, str)>) -> str needs { 
         let pair = std.enc.base64_str("${who.id}:${who.secret}", std.enc.Base64.Standard)
         req = http.ClientRequest.with_header(move req, "authorization", "Basic $pair") ?? fail refuse("bad client secret")
     }
-    let r = call(move req, at.ms)?
+    let r = call(move req, at.stop, at.ms)?
     // Servers report errors with any status, so the body counts first.
     let got = json_of(r.body)
     let error = pi.tool.text_at(got, "error")
@@ -561,7 +573,7 @@ fn run(cl: Client, f: Flow, mut used_client: Vec<str>) -> Outcome needs { pi.Wor
     if found.is_empty() {
         found = discover(cl, f.named)?
     } else if json_of(found).get_view("authorizationServerMetadata").is_none() {
-        let metadata = server_metadata(pi.tool.text_at(json_of(found), "authorizationServerUrl"), cl.request_ms)?
+        let metadata = server_metadata(pi.tool.text_at(json_of(found), "authorizationServerUrl"), cl, cl.request_ms)?
         if !metadata.is_empty() { found = "${found[0..found.len() - 1]},\"authorizationServerMetadata\":$metadata}" }
     }
     if cl.metadata_url.is_empty() {
@@ -578,7 +590,7 @@ fn run(cl: Client, f: Flow, mut used_client: Vec<str>) -> Outcome needs { pi.Wor
         let offered = std.text.join(pi.tool.strings_at(resource_meta, "scopes_supported"), " ")
         if offered.is_empty() { cl.scope.clone() } else { offered }
     }
-    let at = Ctx { server: server.clone(), metadata: metadata.clone(), resource: resource.clone(), ms: cl.request_ms }
+    let at = Ctx { server: server.clone(), metadata: metadata.clone(), resource: resource.clone(), ms: cl.request_ms, stop: cl.stop }
     let stored = stored_identity(cl, s)
     used_client.clear()
     if stored is .Some(x) { used_client.push(x.id.clone()) }
@@ -595,7 +607,7 @@ fn run(cl: Client, f: Flow, mut used_client: Vec<str>) -> Outcome needs { pi.Wor
         if !f.code.is_empty() { fail refuse("OAuth client information is missing during code exchange: the authorization request's client was removed, or the client settings changed") }
         let name = if cl.client_name.is_empty() { cl.app.clone() } else { cl.client_name.clone() }
         let uris: Vec<str> = [redirect.clone()]
-        let info = register(server, metadata, name, uris, if cl.client_secret.is_empty() { "none" } else { "client_secret_post" }, scope, cl.request_ms)?
+        let info = register(server, metadata, name, uris, if cl.client_secret.is_empty() { "none" } else { "client_secret_post" }, scope, cl)?
         s = current(cl)
         s.client = info.clone()
         keep(cl, s)?
@@ -748,7 +760,9 @@ pub fn bearer(cl: Client) -> str needs { pi.World, std.tasks.Tasks } {
 pub struct Start { url: str = "", redirect: str = "", state: str = "", scope: str = "" }
 
 /// Refreshes the tokens, or prepares the authorization request for `redirect`.
-pub fn start(cl: Client, redirect: str, challenge: Challenge, stop: std.tasks.CancelSource) -> Start needs { pi.World, std.tasks.Tasks } fails { Refused } {
+pub fn start(given: Client, redirect: str, challenge: Challenge, stop: std.tasks.CancelSource) -> Start needs { pi.World, std.tasks.Tasks } fails { Refused } {
+    let cl = given.clone()
+    cl.stop = .Some(stop.token())
     if stop.is_cancelled() { fail refuse("cancelled") }
     let step_up = challenge.error == "insufficient_scope"
     if !step_up && lock(cl, stop)? {
@@ -876,6 +890,14 @@ fn listen(port: u64) -> std.os.Fd needs { pi.World, std.tasks.Tasks } fails { st
     std.sys.Net.listen(std.sys.SocketAddr.localhost(std.num.min<u64>(port, 65535).to_u16()), std.sys.ListenOptions {})?
 }
 
+/// What a look for a pasted line means for a waiting sign-in: an empty line or the end of the input gives
+/// up, no line yet keeps waiting.
+pub fn pasted_line(found: Option<Option<str>>) -> Option<str> {
+    let .Some(there) = found else { return .Some("") }
+    let line = there ?? return .None
+    if line.is_empty() { .None } else { .Some(line.clone()) }
+}
+
 /// Waits for the redirect, or for its address pasted by the user. `.None` from `pasted` gives up.
 fn answer(listener: std.os.Fd, pending: Start, wait_s: u64, stop: std.tasks.CancelSource, pasted: || -> Option<str>) -> Response needs { pi.World, std.tasks.Tasks } fails { Refused } {
     let deadline = std.sys.Clock.now() + wait_s * 1000000000
@@ -908,6 +930,7 @@ pub fn sign_in(dir: str, c: pi.mcp.Config, challenge: Challenge, wait_s: u64, st
     let deadline = std.sys.Clock.now() + wait_s * 1000000000
     let done = try {
         let cl = client_of(dir, c)
+        cl.stop = .Some(stop.token())
         cl.request_ms = std.num.min<u64>(cl.request_ms, wait_s * 1000)
         let at = loopback(cl)
         let port = if at.port > 0 { at.port } else { port_of(registered_redirect(current(cl))) }
