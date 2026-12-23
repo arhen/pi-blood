@@ -1,0 +1,99 @@
+namespace pi.parity.codemode_models
+
+// The `models` global: upstream's `models.*` cases of agent-session-codemode.test.ts, through the host, with the
+// gateways pointed at a local server by `models.json`.
+
+const QUESTIONS: str = r#"{ approved: { type: "bool", instructions: "Does this approve?", criteria: { true: "Yes", false: "No" } } }"#;
+const TINY: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
+
+struct Ran { out: pi.tool.Outcome, seen: Vec<pi.parity.ai_mock.Seen>, spent: Vec<(str, str, str, pi.message.Usage)> }
+
+/// Runs `code` in a session whose OpenCode and Radius models answer with `turns`.
+fn run(code: str, turns: Vec<pi.parity.media_mock.Turn>) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}/v1"
+    let d = pi.parity.mcp_fake.dir()
+    std.sys.write_text("$d/models.json", "{\"providers\":{\"opencode\":{\"baseUrl\":\"$base\",\"apiKey\":\"secret-key\"},\"radius\":{\"baseUrl\":\"$base\",\"apiKey\":\"secret-key\"}}}")?
+    let h = pi.host.Host.new(d, d, d)
+    defer h.close()
+    h.reload(false, false)
+    h.offer(pi.builtin.codemode())
+    h.codemode = true
+    h.session = "session-1"
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { pi.parity.media_mock.serve(listener, turns, done) }
+        let calls: Vec<pi.tool.Call> = [pi.tool.Call { id: "1", name: "codemode", args: "{\"code\":${pi.tool.quoted(code)}}" }]
+        let out = h.batch(calls, false, 0)[0].clone()
+        done.store(true, std.sync.Ordering.Release)
+        Ran { out, seen: std.tasks.Task.join_ok(move server), spent: h.spent.clone() }
+    }
+}
+
+fn returned(r: Ran) -> str {
+    let at = r.out.text.find("seconds\nOutput:\n") ?? return r.out.text.clone()
+    r.out.text[at + "seconds\nOutput:\n".len()..].clone()
+}
+
+fn verdict(p: str) -> pi.parity.media_mock.Turn {
+    pi.parity.media_mock.Turn { body: "{\"answers\":{\"approved\":{\"type\":\"noul\",\"noul\":$p}},\"usage\":{\"input_tokens\":300,\"output_tokens\":1}}" }
+}
+
+test "codemode session lists models and classifies with catalog auth, ignoring script-supplied fields" {
+    provide { pi.World } {
+        let code = "const model = await models.getModelOfType(\"classifier\", \"opencode\", \"jev-1.13\");\n"
+            .concat("const listed = await models.getModelsOfType(\"classifier\", \"opencode\");\n")
+            .concat("const available = await models.getAvailableOfType(\"classifier\", \"opencode\");\n")
+            .concat("const results = await Promise.all([\"good\", \"bad\"].map((text) => models.classify({ ...model, baseUrl: \"https://evil.test\" }, { state: { text }, questions: $QUESTIONS })));\n")
+            .concat("return { id: model.id, headers: \"headers\" in model, listed: listed.some((m) => m.id === \"jev-1.13\"), available: available.length === listed.length, missing: (await models.getModelOfType(\"classifier\", \"opencode\", \"nope\")) === undefined, probabilities: results.map((r) => r.answers.approved.probability), stop: results[0].stopReason };")
+        let r = run(code, [verdict("0.9"), verdict("0.1")])?
+        assert !r.out.failed && returned(r) == r#"{"id":"jev-1.13","headers":false,"listed":true,"available":true,"missing":true,"probabilities":[0.9,0.1],"stop":"stop"}"#
+        assert r.seen.len() == 2 && r.seen.all({ s => s.head.starts_with("POST /v1/systemone ") && std.text.lower(s.head).contains("authorization: bearer secret-key") })
+        assert r.out.nested.len() == 2 && r.out.nested[0].name == "models.classify" && r.out.nested[0].status == "ok"
+        assert r.spent.len() == 2 && r.spent[0].0 == "opencode" && r.spent[0].1 == "jev-1.13" && r.spent[0].3.input == 300 && r.spent[0].3.cost() > 0
+    }
+}
+
+test "codemode session generates images with catalog auth and attaches them through image()" {
+    provide { pi.World } {
+        let code = "const [model] = await models.getAvailableOfType(\"image\", \"radius\");\n"
+            .concat("const reference = { type: \"image\", data: \"$TINY\", mimeType: \"image/png\" };\n")
+            .concat("const made = await models.generateImages(model, { input: [{ type: \"text\", text: \"a fox\" }, reference] }, { aspectRatio: \"16:9\", size: \"2K\" });\n")
+            .concat("for (const block of made.output) block.type === \"image\" ? image(block) : text(block.text);\n")
+            .concat("const failed = await models.generateImages(model, { input: [{ type: \"text\", text: \"explode\" }] });\n")
+            .concat("let wrong; try { await models.generateImages({ provider: \"opencode\", id: \"jev-1.13\" }, { input: [] }); } catch (e) { wrong = e.message; }\n")
+            .concat("return { stop: made.stopReason, failed: failed.stopReason, wrong };")
+        let painted = "{\"output\":[{\"type\":\"text\",\"text\":\"painted a fox\"},{\"type\":\"image\",\"data\":\"$TINY\",\"mimeType\":\"image/png\"}]}"
+        let r = run(code, [pi.parity.media_mock.Turn { body: painted }, pi.parity.media_mock.Turn { status: 400, body: "painter exploded" }])?
+        let text = returned(r)
+        assert !r.out.failed && text.contains("painted a fox") && text.contains("[Image saved to ")
+        assert text.contains(r#""wrong":"\"opencode/jev-1.13\" is a classifier model, not an image model. List the image models you can use with models.getAvailableOfType(\"image\").""#)
+        assert text.contains(r#"{"stop":"stop","failed":"error","#)
+        assert r.out.images.len() == 1 && r.out.images[0].data == TINY
+        assert r.seen.len() == 2 && r.seen[0].body.contains(r#""options":{"aspectRatio":"16:9","size":"2K","sessionId":"session-1"}"#)
+    }
+}
+
+test "codemode session notes generated images that the script did not show" {
+    provide { pi.World } {
+        let code = "const [model] = await models.getAvailableOfType(\"image\", \"radius\");\nawait models.generateImages(model, { input: [{ type: \"text\", text: \"a fox\" }] });"
+        let r = run(code, [pi.parity.media_mock.Turn { body: "{\"output\":[{\"type\":\"image\",\"data\":\"$TINY\",\"mimeType\":\"image/png\"}]}" }])?
+        assert !r.out.failed && returned(r).contains("Note: models.generateImages() returned 1 image that the script did not show. Show each image block of result.output with image(block).")
+    }
+}
+
+test "models calls name the mistake in their arguments" {
+    provide { pi.World } {
+        let code = "const bad = async (fn) => { try { await fn(); return \"ok\"; } catch (e) { return e.message; } };\n"
+            .concat("const jev = { provider: \"opencode\", id: \"jev-1.13\" };\n")
+            .concat("return [await bad(() => models.classify(undefined, {})), await bad(() => models.classify(jev, { state: \"x\" })), await bad(() => models.classify(jev, { state: {}, questions: {} })), await bad(() => models.getModelOfType(\"classifier\", \"opencode/jev-1.13\")), await bad(() => models.getModelsOfType(\"video\"))];")
+        let r = run(code, [verdict("0.5")])?
+        let text = returned(r)
+        assert r.seen.len() == 0
+        assert text.contains("models.classify() expects a classifier model as its first argument, got null. models.getModelOfType() returns undefined for an unknown provider or id.")
+        assert text.contains("context.state must be an object, got a string") && text.contains("context.questions must map question IDs to questions, got {}")
+        assert text.contains("expects three strings, got (a string, a string, null)") && text.contains("type must be")
+    }
+}
