@@ -1,0 +1,220 @@
+namespace pi.parity.mcp_command
+
+// `coding-agent/test/mcp-command.test.ts`
+
+fn run(line: str, dir: str) -> pi.admin.Ran needs { pi.World, std.tasks.Tasks } {
+    let args: Vec<str> = []
+    for a in line.split(" ") { args.push(a.clone()) }
+    pi.admin.mcp(args, dir, dir, dir)
+}
+
+fn output(r: pi.admin.Ran) -> str { std.text.join(r.out, "\n") }
+
+fn fixture(dir: str) -> str needs { pi.World } {
+    let script = "{\"log\":${pi.tool.quoted("$dir/log")},\"on\":{\"tools/list\":[{\"result\":{\"tools\":[{\"name\":\"echo\",\"inputSchema\":{\"type\":\"object\"}}]}}]}}"
+    "{\"command\":\"node\",\"args\":[${pi.tool.quoted("${pi.here()}/test/fake-mcp.mjs")},${pi.tool.quoted(script)}]}"
+}
+
+fn servers(dir: str, members: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = try std.sys.Fs.write("$dir/mcp.json", std.bytes.of_str("{\"mcpServers\":{$members}}"))
+}
+
+fn four(dir: str) -> str needs { pi.World } {
+    let f = fixture(dir)
+    "\"fixture\":$f,\"broken\":{\"command\":\"pi-test-missing-mcp-server\"},\"parked\":{${f[1..f.len() - 1]},\"enabled\":false},\"bad\":{\"args\":[\"no command\"]}"
+}
+
+fn read(path: str) -> str needs { pi.World, std.tasks.Tasks } {
+    (std.json.Value.parse(std.sys.Fs.read_text(path) ?? "") ?? std.json.Value.Null).encode()
+}
+
+fn canon(json: str) -> str { (std.json.Value.parse(json) ?? std.json.Value.Null).encode() }
+
+fn at(json: str, path: str) -> str { pi.parity.mcp_fake.at(json, path) }
+
+fn trust(dir: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = pi.settings.put("$dir/settings.json", ["trusted"], "[${pi.tool.quoted(dir)}]")
+}
+
+test "lists servers with their state, tools, and errors, and fails while anything is wrong" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        servers(d, four(d))
+        let r = run("list", d)
+        let out = output(r)
+        assert r.code == 1
+        assert out.contains("fixture: connected, 1 tool (codemode, global)\n")
+        assert out.contains("  tools: echo")
+        assert out.contains("broken: failed (codemode, global)\n  pi-test-missing-mcp-server\n  could not start pi-test-missing-mcp-server")
+        assert out.contains("parked: disabled (codemode, global)")
+        assert out.contains("config error: ")
+        assert out.contains("server \"bad\" needs either \"command\"")
+        servers(d, "\"fixture\":${fixture(d)}")
+        assert run("list", d).code == 0
+    }
+}
+
+test "prints JSON for scripts" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let f = fixture(d)
+        servers(d, "\"fixture\":$f,\"parked\":{${f[1..f.len() - 1]},\"enabled\":false}")
+        let r = run("list --json", d)
+        assert r.code == 0
+        let v = std.json.Value.parse(output(r))?
+        let list = v.get("servers")?
+        assert list.len() == 2
+        let first = list.at(0)?.encode()
+        let second = list.at(1)?.encode()
+        assert at(first, "name") == "\"fixture\"" && at(first, "state") == "\"connected\"" && at(first, "tools") == "[\"echo\"]"
+        assert at(second, "name") == "\"parked\"" && at(second, "state") == "\"disabled\"" && at(second, "tools") == "[]"
+    }
+}
+
+test "rejects unknown servers and servers without OAuth for login and logout" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        servers(d, four(d))
+        let unknown = run("login nope", d)
+        assert unknown.code == 1 && output(unknown) == "No MCP server named \"nope\". Configured: fixture, broken, parked."
+        let plain = run("logout fixture", d)
+        assert plain.code == 1
+        assert output(plain) == "MCP server \"fixture\" does not use OAuth. Only HTTP servers without an Authorization header do."
+        assert run("frobnicate", d).code == 1
+    }
+}
+
+test "suggests a configured server for a mistyped name" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        servers(d, four(d))
+        assert output(run("login fixtures", d)) == "No MCP server named \"fixtures\". Did you mean \"fixture\"? Configured: fixture, broken, parked."
+    }
+}
+
+test "sends the token of the provider named by auth.provider" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, url) = pi.parity.mcp_fake.serve(d, r#""auth":"Bearer tok","on":{"tools/list":[{"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}]}"#)?
+        defer std.sys.IoChild.abort(move child)
+        servers(d, "\"radius\":{\"url\":${pi.tool.quoted(url)},\"auth\":{\"provider\":\"radius\"}}")
+        std.sys.Fs.write("$d/auth.json", std.bytes.of_str(r#"{"radius":{"type":"api_key","key":"tok"}}"#))?
+        let signed = run("list", d)
+        assert signed.code == 0 && output(signed).contains("radius: connected, 1 tool")
+        std.sys.Fs.write("$d/auth.json", std.bytes.of_str("{}"))?
+        let out = run("list", d)
+        assert out.code == 1
+        assert output(out).contains("radius: needs sign-in (codemode, global)")
+        assert output(out).contains("  sign in with: /login radius in pi")
+        for command in ["login", "logout"] {
+            let r = run("$command radius", d)
+            assert r.code == 1
+            assert output(r) == "MCP server \"radius\" uses the credentials of provider \"radius\". Run \"pi auth $command radius\"."
+        }
+    }
+}
+
+test "reports options as typed" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        servers(d, four(d))
+        assert output(run("list -l", d)).contains("Unknown option -l.")
+    }
+}
+
+test "restricts login and logout to project servers with --local" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        servers(d, four(d))
+        let _ = run("add -l local -- node server.js", d)
+        trust(d)
+        let out = run("logout -l local", d)
+        assert out.code == 1 && output(out) == "MCP server \"local\" does not use OAuth. Only HTTP servers without an Authorization header do."
+        let wrong = run("login -l fixture", d)
+        assert wrong.code == 1 && output(wrong) == "MCP server \"fixture\" is defined in $d/mcp.json, not in the project; omit --local."
+    }
+}
+
+test "adds stdio servers and passes options after the command through" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let added = run("add --env A=1 --env B=x=y files -- npx -y server --root .", d)
+        assert added.code == 0 && output(added).contains("Added global MCP server \"files\"")
+        assert read("$d/mcp.json") == canon(r#"{"mcpServers":{"files":{"command":"npx","args":["-y","server","--root","."],"env":{"A":"1","B":"x=y"}}}}"#)
+        let replaced = run("add files node server.js --port 1", d)
+        assert output(replaced).contains("Replaced global MCP server \"files\"")
+        assert read("$d/mcp.json") == canon(r#"{"mcpServers":{"files":{"command":"node","args":["server.js","--port","1"]}}}"#)
+    }
+}
+
+test "adds HTTP servers and keeps other content of the file" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        servers(d, "\"fixture\":{\"command\":\"x\"}")
+        let args: Vec<str> = ["add", "docs", "--url", "https://example.com/mcp", "--bearer-token-env-var", "DOCS_TOKEN", "--header", "X-Team=core", "--exposure", "direct", "--description", "Product docs"]
+        let r = pi.admin.mcp(args, d, d, d)
+        assert r.code == 0 && !output(r).contains("mcp login")
+        let docs = at(read("$d/mcp.json"), "mcpServers docs")
+        assert at(read("$d/mcp.json"), "mcpServers fixture") == r#"{"command":"x"}"#
+        assert at(docs, "url") == "\"https://example.com/mcp\"" && at(docs, "exposure") == "\"direct\"" && at(docs, "description") == "\"Product docs\""
+        assert at(docs, "headers X-Team") == "\"core\"" && at(docs, "headers Authorization") == "\"Bearer $${DOCS_TOKEN}\""
+        let oauth: Vec<str> = ["add", "sentry", "--url", "https://mcp.sentry.dev/mcp", "--oauth-client-id", "pi", "--oauth-client-name", "Claude Code"]
+        assert output(pi.admin.mcp(oauth, d, d, d)).contains("If it requires sign-in: pi mcp login sentry")
+        assert at(read("$d/mcp.json"), "mcpServers sentry") == canon(r#"{"url":"https://mcp.sentry.dev/mcp","oauth":{"clientId":"pi","clientName":"Claude Code"}}"#)
+        let _ = run("add linear --url https://mcp.linear.app/mcp --oauth-client-registration dcr", d)
+        assert at(read("$d/mcp.json"), "mcpServers linear") == canon(r#"{"url":"https://mcp.linear.app/mcp","oauth":{"clientRegistration":"dcr"}}"#)
+    }
+}
+
+test "rejects invalid add invocations without writing" {
+    provide { pi.World } {
+        let cases: Vec<str> = [
+            "add x",
+            "add x --url https://example.com -- cmd",
+            "add x --url ftp://example.com",
+            "add x --env A=1 --url https://example.com",
+            "add x --header A=1 -- cmd",
+            "add x --env NOVALUE -- cmd",
+            "add x --exposure loud -- cmd",
+            "add x --url https://example.com --oauth-client-registration maybe",
+        ]
+        for line in cases {
+            let d = pi.parity.mcp_fake.dir()
+            assert run(line, d).code == 1
+            assert !(std.sys.Fs.exists("$d/mcp.json") ?? true)
+        }
+        let d = pi.parity.mcp_fake.dir()
+        let spaced: Vec<str> = ["add", "bad name", "--", "cmd"]
+        assert pi.admin.mcp(spaced, d, d, d).code == 1
+        assert !(std.sys.Fs.exists("$d/mcp.json") ?? true)
+    }
+}
+
+test "adds and removes project servers" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let added = run("add -l local -- node server.js", d)
+        assert output(added).contains("The project is not trusted")
+        let file = "$d/.pi-blood/mcp.json"
+        assert read(file) == canon(r#"{"mcpServers":{"local":{"command":"node","args":["server.js"]}}}"#)
+        let wrong = run("remove local", d)
+        assert wrong.code == 1 && output(wrong).contains("It is defined in $file; use --local.")
+        let removed = run("remove local --local", d)
+        assert removed.code == 0 && output(removed).contains("Removed project MCP server \"local\"")
+        assert read(file) == canon(r#"{"mcpServers":{}}"#)
+    }
+}
+
+test "removes global servers" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        servers(d, four(d))
+        assert run("remove broken", d).code == 0
+        let v = std.json.Value.parse(read("$d/mcp.json"))?
+        let names: Vec<str> = []
+        if v.get_view("mcpServers") is .Some(.Object { keys, .. }) { for i in 0..keys.len() { names.push(keys[i].clone()) } }
+        assert std.text.join(names, " ") == "fixture parked bad"
+        let missing = run("remove broken", d)
+        assert missing.code == 1 && output(missing).contains("No global MCP server named \"broken\"")
+    }
+}
