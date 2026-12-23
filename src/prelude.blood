@@ -569,115 +569,17 @@ pub const SANDBOX: str = r#"(function (bridge, toolsJson, globalsJson, storeJson
 	};
 })"#;
 
-/// Joins the sandbox to __send/__recv and adds tool discovery. Takes (sandbox, __send, defsJson, storeJson).
-pub const GLUE: str = r#"(function (makePrelude, send, defsJson, storeJson) {
+/// Joins the sandbox to __send/__recv. Takes (sandbox, __send, toolsJson, globalsJson, storeJson, pendingJson).
+pub const GLUE: str = r#"(function (makePrelude, send, tools, globals, store, pending) {
 	"use strict";
 	// Before the sandbox freezes the globals.
 	delete globalThis.__send;
-	const defs = JSON.parse(defsJson);
-	const ident = (name) => {
-		const id = name.replace(/[^A-Za-z0-9_$]/g, "_");
-		return /^[A-Za-z_$]/.test(id) ? id : "_" + id.slice(1);
-	};
-	for (const def of defs) def.jsName = ident(def.name);
-
-	const deref = (schema, root, seen) => {
-		while (schema && typeof schema.$ref === "string" && schema.$ref.startsWith('#/') && !seen.includes(schema.$ref)) {
-			seen = [...seen, schema.$ref];
-			schema = schema.$ref.slice(2).split("/").reduce((at, key) => at?.[key.replace(/~1/g, "/").replace(/~0/g, "~")], root);
-		}
-		return [schema, seen];
-	};
-	function typeOf(given, root, seen, pad) {
-		const [schema, now] = deref(given, root, seen);
-		if (!schema || typeof schema !== "object" || schema.$ref || now.length > 12) return "unknown";
-		if (schema.const !== undefined) return JSON.stringify(schema.const);
-		if (Array.isArray(schema.enum)) return schema.enum.map((value) => JSON.stringify(value)).join(" | ");
-		const union = schema.anyOf ?? schema.oneOf;
-		if (Array.isArray(union)) return union.map((part) => typeOf(part, root, now, pad)).join(" | ");
-		if (Array.isArray(schema.type)) return schema.type.map((type) => typeOf({ ...schema, type }, root, now, pad)).join(" | ");
-		if (schema.type === "array") return "Array<" + typeOf(schema.items, root, now, pad) + ">";
-		if (schema.type === "integer") return "number";
-		if (schema.properties) {
-			const inner = pad + "  ";
-			const lines = Object.entries(schema.properties).map(([key, value]) => {
-				const name = /^[A-Za-z_$][\w$]*$/.test(key) ? key : JSON.stringify(key);
-				const [target] = deref(value, root, now);
-				const note = value?.description ?? target?.description;
-				const optional = schema.required?.includes(key) ? "" : "?";
-				return inner + name + optional + ": " + typeOf(value, root, now, inner) + ";" + (note ? " // " + String(note).replace(/\s+/g, " ") : "");
-			});
-			return lines.length ? "{\n" + lines.join("\n") + "\n" + pad + "}" : "{}";
-		}
-		if (schema.type === "object") return "Record<string, unknown>";
-		return typeof schema.type === "string" ? schema.type : "unknown";
-	}
-	const show = (def) =>
-		"// " + def.description.replace(/\n/g, "\n// ") + "\ntools." + def.jsName + "(args: " + typeOf(def.schema, def.schema, [], "") +
-		"): Promise<" + (def.output ? typeOf(def.output, def.output, [], "") : "string") + ">";
-
-	const words = (text) => (String(text).replace(/([a-z0-9])([A-Z])/g, "$1 $2").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []).map((word) => word.length > 3 ? word.replace(/s$/, "") : word);
-	const STOP = new Set("a an and are as at be by for from in is it of on or that the this to with".split(" "));
-	const spaceOf = (name) => name.includes("__") ? name.slice(0, name.lastIndexOf("__")) : "";
-	const same = (name) => name.toLowerCase().replace(/[^a-z0-9]/g, "");
-	// Okapi BM25 over name and text. More distinct query words matched always wins.
-	function rank(query, list, limit) {
-		const terms = [...new Set(words(query))].filter((word) => !STOP.has(word));
-		const docs = list.map((def) => ({
-			def,
-			name: new Set(words(def.name)),
-			text: words(def.description + " " + Object.entries(def.schema?.properties ?? {}).map(([key, value]) => key + " " + (value?.description ?? "")).join(" ")),
-		}));
-		const average = docs.reduce((sum, doc) => sum + doc.text.length, 0) / docs.length || 1;
-		const has = (doc, term) => doc.name.has(term) || doc.text.includes(term);
-		return docs
-			.map((doc) => {
-				let score = 0, covered = 0;
-				for (const term of terms) {
-					if (!has(doc, term)) continue;
-					covered++;
-					const found = docs.filter((other) => has(other, term)).length;
-					const count = doc.text.filter((word) => word === term).length;
-					score += Math.log(1 + (docs.length - found + 0.5) / (found + 0.5)) *
-						((doc.name.has(term) ? 3 : 0) + (count * 2.2) / (count + 1.2 * (0.25 + (0.75 * doc.text.length) / average)));
-				}
-				return { def: doc.def, score, covered, exact: same(doc.def.name) === same(query) };
-			})
-			.filter((hit) => hit.covered > 0 || hit.exact)
-			.sort((a, b) => b.exact - a.exact || b.covered - a.covered || b.score - a.score)
-			.slice(0, limit)
-			.map((hit) => hit.def);
-	}
-	function lookup(wanted) {
-		if (wanted && typeof wanted === "object") {
-			const under = wanted.namespace ? defs.filter((def) => same(spaceOf(def.name)).endsWith(same(wanted.namespace))) : defs;
-			const hits = wanted.query ? rank(wanted.query, under, wanted.limit ?? 8) : under;
-			return hits.length ? hits.map(show).join("\n\n") : "No tool matches " + JSON.stringify(wanted) + ".";
-		}
-		const key = same(String(wanted).replace(/^tools\./, ""));
-		const exact = defs.filter((def) => same(def.name) === key);
-		if (exact.length) return exact.map(show).join("\n\n");
-		const under = defs.filter((def) => spaceOf(def.name) && same(spaceOf(def.name)).endsWith(key));
-		if (under.length > 12) return under.map((def) => "tools." + def.jsName + " - " + def.description.split("\n")[0].slice(0, 160)).join("\n");
-		if (under.length) return under.map(show).join("\n\n");
-		const close = rank(String(wanted), defs, 8);
-		return close.length ? close.map(show).join("\n\n") : "Nothing is named " + JSON.stringify(wanted) + ".";
-	}
-	const extra = {
-		api: async (...wanted) => (wanted.length ? wanted : [{}]).flat().map(lookup).join("\n\n"),
-		searchTools: async (query, options) => rank(query, options?.namespace ? defs.filter((def) => same(spaceOf(def.name)).endsWith(same(options.namespace))) : defs, options?.limit ?? 8)
-			.map((def) => ({ name: def.jsName, description: def.description })),
-		describeTool: async (name) => lookup(name),
-		describeNamespace: async (name) => lookup({ namespace: name }),
-	};
-
 	const json = JSON.stringify, parse = JSON.parse;
-	const box = makePrelude((...message) => send(json(message)), json(defs.map(({ name, jsName, description }) => ({ name, jsName, description }))), "[]", storeJson, "[]");
-	for (const [name, value] of Object.entries(extra)) Object.defineProperty(globalThis, name, { value, enumerable: true });
+	const box = makePrelude((...message) => send(json(message)), tools, globals, store, pending);
 	Object.defineProperty(globalThis, "__run", { configurable: true, value: (script) => { delete globalThis.__run; box.run(script); } });
 	Object.defineProperty(globalThis, "__recv", {
 		value: (text) => {
-			for (const [id, ok, payload] of parse(text)) box.settle(id, ok, ok ? json(payload) : payload);
+			for (const [id, ok, payload] of parse(text)) box.settle(id, ok, payload === null ? undefined : payload);
 			if (text === "[]") box.stalled();
 		},
 	});
