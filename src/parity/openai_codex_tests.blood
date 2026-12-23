@@ -1,0 +1,321 @@
+namespace pi.parity.openai_codex
+
+fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+fn count(json: str, path: str) -> u64 { pi.parity.openai_support.count(json, path) }
+fn header(list: Vec<(str, str)>, name: str) -> str { pi.parity.openai_support.header(list, name) }
+fn msg(t: str) -> pi.message.Message { pi.parity.openai_support.user(t) }
+
+/// A token whose claims name the account `acc_test`.
+fn token() -> str { "aaa.${std.enc.base64_str(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc_test"}}"#, std.enc.Base64.Standard)}.bbb" }
+
+fn model(id: str, compat: str) -> pi.model.Model {
+    pi.model.Model { provider: "openai-codex", id: id.clone(), name: id.clone(), api: "openai-codex-responses", base: "https://chatgpt.com/backend-api", flags: "r", context: 400000, max_output: 128000, compat: compat.clone() }
+}
+
+fn hello() -> pi.provider.Ask {
+    let q = pi.parity.ai_mock.question([msg("Say hello")])
+    q.system = "You are a helpful assistant."
+    q
+}
+
+fn events(kind: str, response: str) -> Vec<str> {
+    [
+        r#"{"type":"response.output_item.added","item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}"#,
+        r#"{"type":"response.content_part.added","part":{"type":"output_text","text":""}}"#,
+        r#"{"type":"response.output_text.delta","delta":"Hello"}"#,
+        r#"{"type":"response.output_item.done","item":{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"Hello"}]}}"#,
+        "{\"type\":\"$kind\",\"response\":$response}",
+    ]
+}
+
+const USAGE: str = r#""usage":{"input_tokens":5,"output_tokens":3,"total_tokens":8,"input_tokens_details":{"cached_tokens":0}}"#;
+
+fn done() -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse(events("response.completed", "{\"status\":\"completed\",$USAGE}")) } }
+
+fn run(m: pi.model.Model, q: pi.provider.Ask, turn: pi.parity.ai_mock.Turn) -> (pi.message.Reply, pi.parity.ai_mock.Seen) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let keyed = m.clone()
+    keyed.key = token()
+    pi.parity.ai_mock.ask(keyed, q, turn)?
+}
+
+/// One request header as the server saw it.
+fn got(head: str, name: str) -> str {
+    for line in head.split("\r\n") {
+        let at = line.find(":") ?? continue
+        if std.text.lower(line[0..at]) == name { return line[at + 1..].trim() }
+    }
+    ""
+}
+
+test "Codex: a subscription request carries the account and streams the reply" {
+    provide { pi.World } {
+        let (r, seen) = run(model("gpt-5.1-codex", ""), hello(), done())?
+        assert r.error == ""
+        assert r.text() == "Hello"
+        assert r.stop == pi.message.Stop.Stop
+        assert seen.head.starts_with("POST /") && seen.head.contains("/codex/responses ")
+        assert got(seen.head, "authorization") == "Bearer ${token()}"
+        assert got(seen.head, "chatgpt-account-id") == "acc_test"
+        assert got(seen.head, "openai-beta") == "responses=experimental"
+        assert got(seen.head, "originator") == "pi"
+        // The HTTP library adds its own `User-Agent: blood` ahead of this one.
+        assert seen.head.contains("\r\nuser-agent: pi-blood/${pi.VERSION}\r\n")
+        assert got(seen.head, "accept") == "text/event-stream"
+        assert got(seen.head, "x-api-key") == ""
+    }
+}
+
+test "processes a terminal SSE event without a trailing blank line" {
+    provide { pi.World } {
+        let body = pi.parity.ai_mock.sse(events("response.completed", "{\"status\":\"completed\",$USAGE}"))
+        let (r, _) = run(model("gpt-5.1-codex", ""), hello(), pi.parity.ai_mock.Turn { body: body[0..body.len() - 2].clone() })?
+        assert r.stop == pi.message.Stop.Stop
+        assert r.text() == "Hello"
+    }
+}
+
+test "maps response.incomplete to stopReason length even when the SSE body stays open" {
+    provide { pi.World } {
+        let body = pi.parity.ai_mock.sse(events("response.incomplete", "{\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},$USAGE}"))
+        let (r, _) = run(model("gpt-5.1-codex", ""), hello(), pi.parity.ai_mock.Turn { body, hold: true })?
+        assert r.text() == "Hello"
+        assert r.stop == pi.message.Stop.Length
+    }
+}
+
+fn sent(q: pi.provider.Ask) -> Vec<(str, str)> { pi.provider.headers(model("gpt-5.1-codex", ""), q, token(), []) }
+
+fn session(id: str, cache: str) -> pi.provider.Ask {
+    let q = hello()
+    q.session = id.clone()
+    q.cache = cache.clone()
+    q
+}
+
+fn body(m: pi.model.Model, q: pi.provider.Ask) -> str { pi.codex.body(m, q) }
+
+test "sets session-id/x-client-request-id headers and prompt_cache_key when sessionId is provided" {
+    let h = sent(session("test-session-123", ""))
+    assert header(h, "session-id") == "test-session-123"
+    assert header(h, "session_id") == ""
+    assert header(h, "x-client-request-id") == "test-session-123"
+    assert at(body(model("gpt-5.1-codex", ""), session("test-session-123", "")), "prompt_cache_key") == "\"test-session-123\""
+}
+
+test "omits SSE cache affinity when cacheRetention is none" {
+    let h = sent(session("one-off-summary", "none"))
+    assert header(h, "session-id") == ""
+    assert header(h, "x-client-request-id") == ""
+    assert at(body(model("gpt-5.1-codex", ""), session("one-off-summary", "none")), "prompt_cache_key") == ""
+}
+
+test "Codex: clamps prompt_cache_key to OpenAI's 64-character limit" {
+    assert at(body(model("gpt-5.1-codex", ""), session(std.text.repeat("x", 67), "")), "prompt_cache_key") == "\"${std.text.repeat("x", 64)}\""
+}
+
+test "clamps Codex session-id header to 64 characters" {
+    let h = sent(session(std.text.repeat("x", 67), ""))
+    assert header(h, "session-id") == std.text.repeat("x", 64)
+    assert header(h, "x-client-request-id") == std.text.repeat("x", 64)
+}
+
+test "does not set session-id/x-client-request-id headers when sessionId is not provided" {
+    let h = sent(hello())
+    for name in ["session-id", "session_id", "x-client-request-id"] { assert header(h, name) == "" }
+}
+
+test "lets model and caller headers override originator and User-Agent" {
+    let q = hello()
+    q.headers = [("User-Agent", "my-app/1.0"), ("Authorization", "Bearer stolen")]
+    let h = pi.provider.headers(model("gpt-5.1-codex", ""), q, token(), [("originator", "my-app")])
+    assert header(h, "originator") == "my-app"
+    assert header(h, "User-Agent") == "my-app/1.0"
+    assert header(h, "Authorization") == "Bearer ${token()}"
+}
+
+test "preserves gpt-5.5 xhigh reasoning effort from simple options" {
+    let q = hello()
+    q.thinking = "xhigh"
+    let m = pi.parity.openai_support.builtin("openai-codex", "gpt-6.2-sol")
+    m.id = "gpt-5.5"
+    assert at(body(m, q), "reasoning") == r#"{"effort":"xhigh","summary":"auto"}"#
+}
+
+test "Codex: forwards required tool choice" {
+    let q = hello()
+    q.tools = [pi.parity.openai_support.ping()]
+    q.tool_choice = "\"required\""
+    assert at(body(model("gpt-5.5", ""), q), "tool_choice") == "\"required\""
+}
+
+test "sends the system prompt as a leading developer item instead of instructions" {
+    let m = model("gpt-6.2-sol", "")
+    let q = pi.parity.ai_mock.question([msg("Say hello")])
+    q.system = "Be terse."
+    let p = body(m, q)
+    let item = r#"{"role":"user","content":[{"type":"input_text","text":"Say hello"}]}"#
+    assert at(p, "instructions") == ""
+    assert count(p, "input") == 2
+    assert at(p, "input.0") == r#"{"role":"developer","content":"Be terse."}"#
+    assert at(p, "input.1") == item
+    q.system = ""
+    let bare = body(m, q)
+    assert at(bare, "instructions") == ""
+    assert count(bare, "input") == 1 && at(bare, "input.0") == item
+}
+
+const MID: str = r#"{"supportsMidConvoEffort":true}"#;
+
+struct Turn { payload: str, reply: pi.message.Reply }
+
+fn turn(m: pi.model.Model, history: Vec<pi.message.Message>, level: str) -> Turn {
+    let q = pi.parity.openai_support.ask(history)
+    q.thinking = level.clone()
+    let f = pi.parity.openai_responses_support.blank(m)
+    f.r.level = pi.codex.recorded_effort(m, q)
+    for e in events("response.completed", r#"{"status":"completed"}"#) {
+        if (try pi.codex.fold(mut f, e)) is .Err(_) { f.refuse("bad event") }
+    }
+    pi.codex.finish(mut f, "")
+    Turn { payload: pi.codex.body(m, q), reply: f.r.clone() }
+}
+
+fn as_message(r: pi.message.Reply) -> pi.message.Message { pi.message.Message.Assistant { reply: r.clone() } }
+
+/// The input as upstream's test sums it up: the role, or the update with its effort.
+fn summary(p: str) -> str {
+    let out: Vec<str> = []
+    for i in 0..count(p, "input") {
+        let kind = at(p, "input.$i.type")
+        if kind == "\"configuration_update\"" {
+            let e = at(p, "input.$i.reasoning.effort")
+            out.push("configuration_update:${e[1..e.len() - 1]}")
+        } else {
+            let role = at(p, "input.$i.role")
+            out.push(role[1..role.len() - 1].clone())
+        }
+    }
+    std.text.join(out, " ")
+}
+
+fn reasoning(effort: str) -> str { "{\"effort\":\"$effort\",\"summary\":\"auto\"}" }
+
+test "reconstructs the initial request effort and emits only level changes" {
+    let m = model("gpt-6.2-sol", MID)
+    let history: Vec<pi.message.Message> = []
+    let seen: Vec<str> = []
+    for level in ["high", "high", "low", "low"] {
+        history.push(msg("Again"))
+        let t = turn(m, history, level)
+        assert t.reply.level == level
+        assert at(t.payload, "reasoning") == reasoning("high")
+        seen.push(summary(t.payload))
+        history.push(as_message(t.reply))
+    }
+    assert seen[0] == "user"
+    assert seen[1] == "user assistant user"
+    assert seen[2] == "user assistant user assistant user configuration_update:low"
+    assert seen[3] == "user assistant user assistant user configuration_update:low assistant user"
+}
+
+test "uses only retained replies from the requested model to establish the baseline" {
+    let m = model("gpt-6-sol", MID)
+    let first = turn(model("gpt-6-luna", MID), [msg("Again")], "low")
+    let history: Vec<pi.message.Message> = [msg("Again"), as_message(first.reply), msg("Again")]
+    let second = turn(m, history, "high")
+    history.push(as_message(second.reply))
+    history.push(msg("Again"))
+    let resumed: Vec<pi.message.Message> = []
+    for x in history {
+        let out = std.bytes.Bytes.new()
+        x.put(mut out)
+        let v = std.json.Value.parse(out.to_str() ?? "") ?? { assert false; return }
+        resumed.push(pi.message.Message.read(v) ?? { assert false; return })
+    }
+    assert at(first.payload, "reasoning") == reasoning("low")
+    assert at(second.payload, "reasoning") == reasoning("high")
+    assert at(turn(m, resumed, "low").payload, "reasoning") == reasoning("high")
+    assert at(turn(m, [msg("Again")], "low").payload, "reasoning") == reasoning("low")
+}
+
+test "sends the off level, an omitted reasoning option, as the request baseline" {
+    let m = model("gpt-6-sol", r#"{"supportsMidConvoEffort":true,"thinkingLevelMap":{"off":"none"}}"#)
+    let t = turn(m, [msg("Say hello")], "off")
+    assert t.reply.level == "none"
+    assert at(t.payload, "reasoning") == reasoning("none")
+    assert summary(t.payload) == "user"
+}
+
+test "sends thinking levels as reasoning.effort without supportsMidConvoEffort" {
+    let t = turn(model("gpt-5.5", ""), [msg("Say hello")], "high")
+    assert t.reply.level == ""
+    assert at(t.payload, "reasoning") == reasoning("high")
+    assert summary(t.payload) == "user"
+}
+
+test "sends maxTokens as max_output_tokens unless the model opts out" {
+    let q = hello()
+    q.max_tokens = 5000
+    assert at(body(model("gpt-5.5", ""), q), "max_output_tokens") == "5000"
+    q.max_tokens = 8
+    assert at(body(model("gpt-5.5", ""), q), "max_output_tokens") == "16"
+    q.max_tokens = 5000
+    assert at(body(model("gpt-5.5", "{\"supportsMaxOutputTokens\":false}"), q), "max_output_tokens") == ""
+}
+
+test "sets Codex strict mode explicitly and honors constrained sampling" {
+    let q = hello()
+    let schema = r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}"#
+    q.tools = [pi.parity.openai_support.tool("optional", "Optional constrained sampling", schema), pi.tool.Def { name: "strict", about: "Strict constrained sampling", schema, sampling: "prefer" }]
+    let p = body(model("gpt-5.5", ""), q)
+    assert at(p, "tools.0.type") == "\"function\"" && at(p, "tools.0.name") == "\"optional\"" && at(p, "tools.0.strict") == "null"
+    assert at(p, "tools.1.type") == "\"function\"" && at(p, "tools.1.name") == "\"strict\"" && at(p, "tools.1.strict") == "true"
+}
+
+test "clamps %s minimal reasoning effort to low" {
+    for id in ["gpt-5.3-codex", "gpt-5.4", "gpt-5.5"] {
+        let q = hello()
+        q.thinking = "minimal"
+        assert at(body(model(id, "{\"thinkingLevelMap\":{\"minimal\":\"low\"}}"), q), "reasoning") == reasoning("low")
+    }
+}
+
+test "uses the client-sent %s service tier for %s when Codex echoes default" {
+    let table: Vec<(str, str, u64)> = [("gpt-5.1-codex", "flex", 5), ("gpt-5.1-codex", "priority", 20), ("gpt-5.5", "flex", 5), ("gpt-5.5", "priority", 25)]
+    for (id, tier, tenths) in table {
+        let m = model(id, "")
+        m.input = 1000
+        m.output = 2000
+        let f = pi.parity.openai_responses_support.blank(m)
+        f.tier = tier.clone()
+        let response = r#"{"status":"completed","service_tier":"default","usage":{"input_tokens":1000000,"output_tokens":1000000,"total_tokens":2000000,"input_tokens_details":{"cached_tokens":0}}}"#
+        for e in events("response.completed", response) { if (try pi.codex.fold(mut f, e)) is .Err(_) { f.refuse("bad event") } }
+        pi.codex.finish(mut f, tier)
+        let usage = f.r.usage
+        m.price(mut usage)
+        pi.responses.tiered(m, mut usage, f.tier)
+        assert usage.cost_input == 1000000000 * tenths / 10
+        assert usage.cost_output == 2000000000 * tenths / 10
+        assert usage.cost() == 3000000000 * tenths / 10
+    }
+}
+
+test "Codex: a usage limit says the plan and when to come back, and is not retried" {
+    let raw = r#"{"error":{"code":"usage_limit_reached","message":"limit","plan_type":"Plus","resets_at":4000}}"#
+    let said = pi.codex.http_failure(429, raw, 4000000 - 600000)
+    assert said == "You have hit your ChatGPT usage limit (plus plan). Try again in ~10 min."
+    assert !pi.retry.retryable(said)
+    assert pi.codex.http_failure(400, r#"{"error":{"message":"bad request"}}"#, 0) == "bad request"
+}
+
+test "Codex: a failed or broken reply is an error" {
+    provide { pi.World } {
+        let failed = pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse([r#"{"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"}}}"#]) }
+        assert run(model("gpt-5.5", ""), hello(), failed)?.0.error == "boom"
+        let broken = pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse([r#"{"type":"error","code":"bad","message":"no"}"#]) }
+        assert run(model("gpt-5.5", ""), hello(), broken)?.0.error == "Codex error: no"
+        let unknown = model("gpt-5.5", "")
+        unknown.key = "not-a-token"
+        assert pi.parity.ai_mock.ask(unknown, hello(), done())?.0.error == "Failed to extract accountId from token"
+    }
+}
