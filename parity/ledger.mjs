@@ -74,6 +74,10 @@ walk(join(root, "src"));
 let bad = 0;
 const say = (text) => { if (++bad <= 40) console.log("false  " + text); };
 const only = process.argv[3];
+// A rewrite does not run upstream's JavaScript: only model scripts and user extensions get a VM.
+const VM_USERS = new Set(["js.blood", "js_tests.blood", "codemode.blood", "ext.blood", "prelude.blood"]);
+const foreign = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) foreign(p); else if (p.endsWith(".blood") && !VM_USERS.has(relative(join(root, "src"), p)) && /__defProp|js\.Vm\.new|\bvm\.eval\(/.test(readFileSync(p, "utf8"))) say(`${relative(root, p)} runs embedded JavaScript; write it in Blood`); } };
+foreign(join(root, "src"));
 const sum = {};
 for (const lane of lanes) {
 	const t = (sum[lane] = { cases: 0, ported: 0, na: 0, pending: 0 });
