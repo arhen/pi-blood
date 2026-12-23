@@ -27,7 +27,15 @@ enum Item {
 struct Ui {
     cols: u64 = 80,
     rows: u64 = 24,
-    row: u64 = 0,
+    /// The full-screen interface, when the settings ask for it.
+    full: pi.screen.Full = pi.screen.Full.off(),
+    /// Where the live region's part that stays on screen begins.
+    dock_at: u64 = 0,
+    /// The editor's first row below `dock_at`.
+    editor_top: u64 = 0,
+    rewrap: bool = false,
+    /// A run showed an address to open: its sign-in has the copy key, not the last answer.
+    linked: bool = false,
     ready: Vec<str> = [],
     log: Vec<Item> = [],
     /// The last status, still in the live region: the next one replaces it.
@@ -195,13 +203,18 @@ fn Ui.tell(mut u: Ui, sequence: Option<str>) needs { pi.Crew } {
 }
 
 fn Ui.enter(mut u: Ui) -> str needs { pi.Crew } {
-    "\x1b[?2004h${std.text.join(u.term.start(u.status_setting), "")}"
+    let screen = if u.full.active() { u.full.start(pi.now_ms()); u.full.s.take_output() } else { "" }
+    "$screen\x1b[?2004h${std.text.join(u.term.start(u.status_setting), "")}"
 }
 
-fn Ui.leave(mut u: Ui) -> str {
+/// Gives the terminal up. A full screen that is not to be `keep`t prints the conversation behind it.
+fn Ui.leave(mut u: Ui, keep: bool = true) -> str {
     u.progressed = 0
     let off = if u.progress { pi.terminal.PROGRESS_OFF } else { "" }
-    "$off${std.text.join(u.term.stop(), "")}\x1b[?2004l\x1b[?25h"
+    // The keyboard flags are per screen, so they are popped before the full screen is left.
+    let modes = "$off${std.text.join(u.term.stop(), "")}\x1b[?2004l\x1b[?25h"
+    // In the regular mode the cursor first goes below what is drawn.
+    if u.full.inline { "${u.full.stop(keep)}$modes" } else if u.full.on { "$modes${u.full.stop(keep)}" } else { modes }
 }
 
 /// Reads away what still arrives, such as the release of the last key, so that the shell does not.
@@ -246,6 +259,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if line.starts_with("{\"type\":\"agent_end\"") || line.starts_with("{\"type\":\"turn_end\"") { return }
     let v = std.json.Value.parse(line) ?? return
     let kind = pi.tool.text_at(v, "type")
+    if kind == "extension_notice" && line.contains("http") { u.linked = true }
     // A nested call shows on the row of the call that made it.
     if !pi.tool.text_at(v, "parentToolCallId").is_empty() { return }
     u.dirty = true
@@ -407,6 +421,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         tail(lines, 5, mut out)
     }
     if u.busy {
+        u.dock_at = out.len()
         let secs = (std.sys.Clock.now() - u.began) / 1000000000
         let spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
         let at = (std.sys.Clock.now() / 80000000 % 10) * 3
@@ -415,6 +430,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         for q in u.queued { out.push(pi.ansi.fit(u.paint("dim", "  next: ${first_line(q)}"), u.cols - 1)) }
         for q in u.follow { out.push(pi.ansi.fit(u.paint("dim", "  later: ${first_line(q)}"), u.cols - 1)) }
     }
+    if !u.busy { u.dock_at = out.len() }
     if u.resume.is_some() {
         let k = u.resume.take()
         if k is .Some(shown) {
@@ -449,6 +465,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
     let screen = u.editor.render(u.cols)
     let row = out.len() + screen.row
     let col = screen.col
+    u.editor_top = out.len() - u.dock_at
     for l in screen.lines { out.push(l.clone()) }
     // The menu takes the footer's place.
     if !u.editor.showing_menu() { for l in move pi.footer.render(u.facts, u.style.theme, u.cols - 1) { out.push(l) } }
@@ -459,7 +476,7 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
     let size = try std.os.term_winsize(1)
     if size is .Ok(w) {
         let cols = std.num.max<u64>(w.cols.to_u64(), 20)
-        if cols != u.cols { u.cols = cols; u.dirty = true }
+        if cols != u.cols { u.cols = cols; u.dirty = true; u.rewrap = true }
         u.rows = std.num.max<u64>(w.rows.to_u64(), 8)
         u.style.width = u.cols
     } else {
@@ -467,26 +484,20 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
         u.rows = if u.fallback is .Some(f) { f.1 } else { 24 }
         u.style.width = u.cols
     }
-    if !u.dirty && !u.busy { return }
+    u.full.s.resize(u.cols, u.rows)
+    // A new width wraps the conversation again. Not during a run, whose finished blocks are not in the log yet.
+    if u.rewrap && !u.busy { u.rewrap = false; if !u.log.is_empty() { u.redraw() } }
+    if !u.dirty && !u.busy && !(u.full.on && u.full.due() == .Some(0)) { return }
     u.dirty = false
     let (lines, row, col, cursor) = u.live()
-    let out = std.bytes.Bytes.new()
-    // Synchronized output keeps the terminal from showing half a frame.
-    out.push_str("\x1b[?2026h\x1b[?25l\r")
-    if u.wipe { out.push_str("\x1b[2J\x1b[H\x1b[3J"); u.row = 0; u.wipe = false }
-    if u.row > 0 { out.push_str("\x1b[${u.row}A") }
-    out.push_str("\x1b[J")
-    for l in u.ready { out.push_str(l); out.push_str("\r\n") }
+    // Before the terminal is set up there is nowhere to draw.
+    if !u.full.active() { return }
+    let live: Vec<str> = []
+    let dock: Vec<str> = []
+    for i in 0..lines.len() { if i < u.dock_at { live.push(lines[i].clone()) } else { dock.push(lines[i].clone()) } }
+    if u.wipe { u.full.clear(); u.wipe = false }
+    let out = u.full.frame(u.ready, live, move dock, row - std.num.min<u64>(row, u.dock_at), col, cursor, pi.now_ms())
     u.ready.clear()
-    for i in 0..lines.len() { if i > 0 { out.push_str("\r\n") }; out.push_str(lines[i]) }
-    let up = lines.len() - 1 - row
-    if up > 0 { out.push_str("\x1b[${up}A") }
-    out.push_str("\r")
-    if col > 0 { out.push_str("\x1b[${col}C") }
-    // The editor draws a cursor of its own.
-    if cursor { out.push_str("\x1b[?25h") }
-    out.push_str("\x1b[?2026l")
-    u.row = row
     let _ = try std.sys.Stdio.write_out(out)
 }
 
@@ -578,6 +589,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if !history && keys.matches(data, "app.model.cycleForward") { return Act.Cycle { by: 1 } }
     if !history && keys.matches(data, "app.model.cycleBackward") { return Act.Cycle { by: -1 } }
     if keys.matches(data, "app.model.select") { return Act.Model }
+    if !(u.busy && u.linked) && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-key" } }
     if keys.matches(data, "app.tools.expand") {
         u.style.expanded = !u.style.expanded
         u.redraw()
@@ -696,11 +708,83 @@ fn whole(mut raw: std.bytes.Bytes) -> str {
     out
 }
 
+/// `/copy`, or its key, which in the full screen prefers what is selected and confirms with a flash.
+fn Ui.copy_answer(mut u: Ui, last: Option<str>, key: bool) needs { pi.Crew } {
+    if key && u.full.on && !u.full.s.view.copy_on_select && u.full.s.has_selection() {
+        let _ = u.full.s.copy_selection()
+        u.screen_signals()
+        return
+    }
+    let text = last ?? { u.note("No agent messages to copy yet.", "error"); return }
+    let failure = u.to_clipboard(text)
+    if !failure.is_empty() { u.note(failure, "error") }
+    else if key && u.full.on { u.full.s.flash("Copied!"); u.dirty = true }
+    else { u.status_line("Copied last agent message to clipboard") }
+}
+
+/// Returns why nothing was copied, or "".
+fn Ui.to_clipboard(mut u: Ui, text: str) -> str needs { pi.Crew } {
+    let machine = (u.clipboard.clone()) ?? return "Clipboard unavailable"
+    let done = pi.clipboard.copy(machine, text)
+    if !done.osc.is_empty() { write(done.osc) }
+    done.error.clone()
+}
+
+/// A right click pastes into whatever has the focus, the search box too.
+fn Ui.paste_click(mut u: Ui) needs { pi.Crew } {
+    let machine = (u.clipboard.clone()) ?? return
+    let text = pi.clipboard.read_text(machine) ?? return
+    let typed = "\x1b[200~$text\x1b[201~"
+    if u.full.input(typed, false, pi.now_ms()) { let _ = u.press(typed) }
+    u.dirty = true
+}
+
+/// Does what the full screen asked for.
+fn Ui.screen_signals(mut u: Ui) needs { pi.Crew } {
+    while u.full.s.signal() is .Some(asked) {
+        match asked {
+            .Copy { text } => { let failure = u.to_clipboard(text); u.full.s.copied(failure) }
+            .Open { url } => { let _ = pi.clipboard.command(u.full.opener, [url.clone()], .None, 10000, 1000) }
+            .Paste => u.paste_click(),
+        }
+        u.dirty = true
+    }
+}
+
+/// Moves between the two modes while the program runs.
+fn Ui.switch_mode(mut u: Ui, set: pi.settings.Settings, mode: str) needs { pi.World, std.tasks.Tasks } {
+    if (mode == "fullscreen") == u.full.on { return }
+    write(u.leave())
+    if u.full.on { u.go_inline() } else {
+        u.go_full(set)
+        u.full.colors(u.style.theme.fg_code("muted"), u.style.theme.fg_code("text"))
+    }
+    pi.screen.guard(u.full.on)
+    write(u.enter())
+    u.redraw()
+}
+
+/// Lets the full screen take its input first; returns whether the program gets it.
+fn Ui.screen_input(mut u: Ui, data: str) -> bool needs { pi.Crew } {
+    let menu = u.sel.is_some() || u.ext.open.is_some() || u.editor.showing_menu()
+    if u.full.input(data, menu, pi.now_ms()) { return true }
+    u.screen_signals()
+    for (x, y) in u.full.clicks() {
+        if u.sel.is_none() && u.ext.open.is_none() && y >= u.editor_top { let _ = pi.screen.click_editor(mut u.editor, x, y - u.editor_top) }
+    }
+    u.dirty = true
+    false
+}
+
 /// Waits up to `ms` for input and applies it until something needs the caller.
 fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
     loop {
         while u.queue.len() > 0 {
             let next = u.queue.remove(0) ?? break
+            if u.full.on {
+                let typed = match next { .Data { s } => s.clone(), .Paste { s } => "\x1b[200~$s\x1b[201~" }
+                if !u.screen_input(typed) { continue }
+            }
             let act = match next {
                 .Data { s } => { let out = u.term.input(s, std.sys.Clock.now() / 1000000); u.take(out) }
                 .Paste { s } => u.press("\x1b[200~$s\x1b[201~"),
@@ -712,6 +796,7 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
         let now = std.sys.Clock.now() / 1000000
         let wait = if u.input.pending(now) is .Some(left) { std.num.min<u64>(left, ms.to_u64()) } else { ms.to_u64() }
         if u.term.due is .Some(at) { wait = std.num.min<u64>(wait, if at > now { at - now } else { 0 }) }
+        if u.full.on { wait = std.num.min<u64>(wait, u.full.due() ?? wait) }
         let found: Vec<std.sys.PollEvent> = []
         let n = std.sys.Poll.wait(mut p, mut found, .Some(wait * 1000000)) ?? 0
         let later = std.sys.Clock.now() / 1000000
@@ -823,6 +908,7 @@ fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Cha
 fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str, bool) needs { pi.World, std.tasks.Tasks } {
     let u = move ui
     u.busy = true
+    u.linked = false
     u.progress = current_settings(a).show_terminal_progress()
     u.status = status.clone()
     u.began = std.sys.Clock.now()
@@ -1107,7 +1193,12 @@ images.autoResize=Resize large images=true false
 images.blockImages=Block images=false true
 sessionShareDestination=Share destination=auto gist radius
 defaultProjectTrust=Trust of new projects=ask always never
-theme=Theme=";
+theme=Theme=
+tuiMode=TUI mode=fullscreen regular
+fullscreenScrollbar=Fullscreen scrollbar=auto always hidden
+fullscreenCopyOnSelect=Fullscreen copy on select=true false
+fullscreenExitOutput=Fullscreen exit output=transcript resume-hint
+fullscreenWheelScrollLines=Fullscreen wheel lines=auto 1 3 5";
 
 /// The value in effect for one row of `SETTINGS`, and the one choosing it gives ("" when it opens a menu).
 fn setting_cycle(set: pi.settings.Settings, line: str) -> (str, str) {
@@ -1154,10 +1245,14 @@ fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
         let key = lines[i].split("=")[0].clone()
         if key == "theme" { u.theme_menu(a, mut p); continue }
         let value = next[i].clone()
-        let bare = value == "true" || value == "false" || key == "outputPad"
+        let bare = value == "true" || value == "false" || key == "outputPad" || (key == "fullscreenWheelScrollLines" && value != "auto")
         u.save(a, key.split("."), if bare { value.clone() } else { pi.tool.quoted(value) })
         if key == "compaction.enabled" { a.auto_compact = value == "true"; u.facts.auto = a.auto_compact }
         if key == "hideThinkingBlock" { u.style.hide_thinking = value == "true"; u.redraw() }
+        if key == "tuiMode" { u.switch_mode(current_settings(a), value) }
+        if key == "fullscreenScrollbar" { u.full.scrollbar(value) }
+        if key == "fullscreenCopyOnSelect" { u.full.s.view.copy_on_select = value == "true" }
+        if key == "fullscreenWheelScrollLines" { u.full.s.view.wheel.set_lines((try std.num.parse_f64(value)).ok() ?? 0.0) }
         if key == "outputPad" { u.style.pad = if value == "0" { 0 } else { 1 }; u.redraw() }
     }
 }
@@ -1359,16 +1454,7 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
         }
         return true
     }
-    if line == "/copy" {
-        match pi.rpc.last_answer(a.messages) {
-            .Some(text) => {
-                let why = copy(text)
-                if why.is_empty() { u.note("Copied the last answer", "muted") } else { u.note(why, "error") }
-            }
-            .None => u.note("There is no answer to copy", "error"),
-        }
-        return true
-    }
+    if line == "/copy" || line == "/copy-key" { u.copy_answer(pi.rpc.last_answer(a.messages), line == "/copy-key"); return true }
     if line == "/bug" || line.starts_with("/bug ") {
         u.bug(a, mut p, line[4..line.len()].trim())
         return true
@@ -1442,6 +1528,32 @@ alt+enter send after the reply · alt+up take it back · @path names a file · !
 // ---- the program ----
 
 
+fn Ui.go_inline(mut u: Ui) needs { pi.World } {
+    u.full = pi.screen.Full.open_inline(u.cols, u.rows, std.sys.Env.var("TERMUX_VERSION").is_some())
+}
+
+fn Ui.go_full(mut u: Ui, set: pi.settings.Settings) needs { pi.World, std.tasks.Tasks } {
+    // iTerm2 cannot take an image back once it is drawn, so a scrolling screen shows its text instead.
+    if u.caps.images == "iterm2" { u.caps.images = "" }
+    let os = if u.clipboard.clone() is .Some(m) { m.os.clone() } else { "" }
+    let opener = std.sys.Env.var("BROWSER") ?? if std.sys.Fs.exists("/usr/bin/open") ?? false { "/usr/bin/open" } else { "xdg-open" }
+    let remote = std.sys.Env.var("SSH_CONNECTION").is_some() || std.sys.Env.var("SSH_CLIENT").is_some() || std.sys.Env.var("SSH_TTY").is_some()
+    u.full = pi.screen.Full.open(u.cols, u.rows, pi.screen.Setup {
+        scrollbar: set.fullscreen_scrollbar(),
+        copy_on_select: set.fullscreen_copy_on_select(),
+        wheel: if set.wheel_scroll_lines() is .Some(n) { .Some(n.to_f64()) } else { Option.None },
+        multiplexed: pi.screen.multiplexed(std.sys.Env.var("TMUX"), std.sys.Env.var("ZELLIJ"), std.sys.Env.var("STY"), std.sys.Env.var("TERM") ?? ""),
+        // Local macOS terminals accelerate the wheel themselves.
+        accelerate: !(os == "darwin" && !remote),
+        images: u.caps.images.clone(),
+        right_paste: pi.screen.right_click_pastes(os, std.sys.Env.var("TERM_PROGRAM") ?? ""),
+        keys: u.keys.clone(),
+        track: "\x1b[90m",
+        thumb: "\x1b[37m",
+        opener,
+    })
+}
+
 fn resume_of(a: pi.agent.Agent) -> pi.app.Resume {
     let custom = if a.all_sessions == "${a.host.dir}/sessions" { "" } else { a.all_sessions.clone() }
     pi.app.Resume { file: a.session.path.clone(), id: a.session.id.clone(), session_dir: a.sessions.clone(), custom_dir: custom, cwd: a.host.cwd.clone(), dir: a.host.dir.clone(), default_dir: "${a.host.home}/.pi-blood" }
@@ -1492,6 +1604,12 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.apple = (std.sys.Env.var("TERM_PROGRAM") ?? "") == "Apple_Terminal"
     u.status_setting = std.sys.Env.var("PI_PROGRAM_STATUS") ?? ""
     u.fallback = .Some(pi.terminal.fallback_size(std.sys.Env.var("COLUMNS") ?? "", std.sys.Env.var("LINES") ?? ""))
+    let early = current_settings(a)
+    let asked = pi.args.parse(std.os.args()).tui_mode
+    if (if asked.is_empty() { early.tui_mode() } else { asked }) == "fullscreen" {
+        u.go_full(early)
+        pi.screen.guard(true)
+    } else { u.go_inline() }
     write(u.enter())
     let _ = u.colors.ask()
     write(pi.terminal.color_query())
@@ -1576,26 +1694,25 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
                 }
                 .Command { line: command } => if command == "/dequeue" { u.dequeue(); continue } else { line = command.clone() },
                 .Suspend => {
-                    std.sys.Stdio.write_out("\r\n${u.leave()}")?
+                    std.sys.Stdio.write_out(u.leave())?
                     std.sys.Tty.restore(tty, mode)?
                     pi.screen.stop_group()
                     mode = std.sys.Tty.raw_mode(tty)?
                     std.sys.Stdio.write_out(u.enter())?
                     if u.watching { write("\x1b[?2031h") }
                     if !back.token.is_empty() { if back.again(pi.app.program_resume(resume_of(a), flags, a.host.cwd), seconds()) is .Some(s) { std.sys.Stdio.write_out(s)? } }
-                    u.row = 0
-                    u.redraw()
+                                    u.redraw()
                     continue
                 }
                 .External => {
-                    std.sys.Stdio.write_out("\r\n${u.leave()}")?
+                    // The whole conversation is printed for the editor's terminal to scroll back to.
+                    std.sys.Stdio.write_out(u.leave(false))?
                     std.sys.Tty.restore(tty, mode)?
                     let edited = pi.app.external_edit(current_settings(a).external_editor(false), u.editor.expanded_text(), std.sys.temp_dir())
                     mode = std.sys.Tty.raw_mode(tty)?
                     std.sys.Stdio.write_out(u.enter())?
                     if u.watching { write("\x1b[?2031h") }
-                    u.row = 0
-                    u.redraw()
+                                    u.redraw()
                     match edited { .Ok(text) => u.editor.set_text(text), .Err(why) => u.note(why, "warning") }
                     continue
                 }
@@ -1653,7 +1770,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.editor.set_text("")
     u.dirty = true
     u.draw()
-    let out = "\r\n\r\n${u.leave()}"
+    let out = u.leave(current_settings(a).fullscreen_exit_output() == "resume-hint")
     if u.watching { out.push("\x1b[?2031l") }
     if !back.token.is_empty() { if back.clear(seconds()) is .Some(s) { out.push(s) } }
     if pi.app.resume_command(resume_of(a), true) is .Some(command) { out.push("To resume this session: $command\r\n") }
