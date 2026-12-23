@@ -296,3 +296,83 @@ test "reports a sign-in a stateless server requires after rejecting initialize" 
         s.close()
     }
 }
+
+fn listed(mut s: pi.mcp.Server) -> str needs { pi.World, std.tasks.Tasks } { pi.parity.mcp_fake.tool_names(mut s) }
+
+fn give_up(stop: std.tasks.CancelSource) needs { std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(500))
+    stop.cancel()
+}
+
+/// The reply to a call, or why there is none.
+fn called(mut s: pi.mcp.Server, name: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let done = try { let id = s.send("tools/call", pi.mcp.call_params(name, "{}"))?; s.wait(id)? }
+    match done { .Ok(v) => v.encode(), .Err(e) => e.text.clone() }
+}
+
+test "fails only the request whose SSE stream breaks" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, s, why) = open(d, "\"tools/call:broken\":[{\"sse\":[\"data: not json\\n\\n\"]}],\"tools/call:slow\":[{\"delay\":200,\"result\":$HELLO}]")?
+        defer std.sys.IoChild.abort(move child)
+        defer s.close()
+        assert why == ""
+        assert called(mut s, "broken").contains("MCP response stream failed")
+        assert called(mut s, "slow") == HELLO
+        assert s.problems.len() == 1
+    }
+}
+
+test "applies maxMessageBytes to JSON responses" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, s, why) = open(d, "\"tools/list\":[{\"padded\":32},{\"padded\":2048}]")?
+        defer std.sys.IoChild.abort(move child)
+        defer s.close()
+        assert why == ""
+        s.max_message = 512
+        assert listed(mut s) == "echo"
+        assert listed(mut s) == "MCP JSON response exceeds 512 bytes"
+    }
+}
+
+test "cancels a request by closing its response stream, and does not resume streams" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let held = "\"tools/call:wait\":[{\"sse\":[\": waiting\\n\\n\"],\"open\":true}],\"tools/call:dropped\":[{\"sse\":[\"id: 1\\nretry: 5\\ndata:\\n\\n\"]}]"
+        let (child, url) = pi.parity.mcp_fake.serve(d, "\"modern\":true,\"on\":{$held}")?
+        defer std.sys.IoChild.abort(move child)
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
+        defer s.close()
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let began = std.sys.Clock.now()
+        scope {
+            let cancel = fork { give_up(stop) }
+            let sent = try s.send_until("tools/call", pi.mcp.call_params("wait", "{}"), stop.token())
+            assert (match sent { .Ok(_) => "", .Err(e) => e.text.clone() }) == "MCP request aborted"
+            std.tasks.Task.join_ok(move cancel)
+        }
+        assert std.sys.Clock.now() - began < 4000000000
+        assert called(mut s, "dropped") == "MCP response stream failed: stream ended without a response"
+        let log = std.text.join(pi.parity.mcp_fake.received(d), "\n")
+        assert log.contains("\"closed\":\"wait\"")
+        assert !log.contains("\"http\":\"GET\"") && !log.contains("notifications/cancelled")
+    }
+}
+
+// The library only names this failure; the program then starts a new session and sends the request again.
+test "classifies an expired established session" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, s, why) = open(d, "\"tools/list\":[{\"status\":404,\"body\":\"gone\"},$ECHO]")?
+        defer std.sys.IoChild.abort(move child)
+        defer s.close()
+        assert why == ""
+        assert listed(mut s) == "echo"
+        let initialized: u64 = 0
+        for line in pi.parity.mcp_fake.received(d) { if line.contains("\"method\":\"initialize\"") { initialized += 1 } }
+        assert initialized == 2
+    }
+}

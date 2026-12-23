@@ -4,7 +4,8 @@
 // Steps answer in order and the last one repeats. A step may have: result, error, silent, exit, delay, before and
 // after (messages to push, "$id" stands for the request id), echo (answer with that request parameter as text),
 // and over HTTP: status, headers, body, sse (events as text or messages),
-// open (keep the stream), endless (an error body without end), large (a tool result of that many bytes).
+// open (keep the stream), endless (an error body without end), large (a tool result of that many bytes), padded (a tool
+// list whose description is that many bytes, as JSON).
 import { appendFileSync, existsSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 
@@ -75,12 +76,14 @@ if (http) {
 				return res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "x".repeat(step.large) }] } })}\n\n`);
 			}
 			if (step?.sse) {
+				if (step.open) res.on("close", () => record({ closed: message.params?.name ?? message.method }));
 				res.writeHead(200, { "content-type": "text/event-stream", ...headers });
 				for (const event of step.sse) res.write(typeof event === "string" ? event.replaceAll('"$id"', String(message.id)) : `data: ${JSON.stringify(fill(event, message.id))}\n\n`);
 				return step.open ? undefined : res.end();
 			}
 			if (!request) return res.writeHead(202).end();
 			res.writeHead(200, { "content-type": "application/json", ...headers });
+			if (step?.padded) return res.end(JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { tools: [{ name: "echo", description: "x".repeat(step.padded), inputSchema: {} }] } }));
 			res.end(step?.body ?? JSON.stringify(answer(step, message)));
 		});
 	}).listen(0, "127.0.0.1", () => writeFileSync(script.port, `${server.address().port}\n`));
