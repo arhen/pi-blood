@@ -1,0 +1,143 @@
+namespace pi.parity.mcp_auth_provider
+
+// `mcp/test/auth-provider.test.ts`: what a connection does when its token is rejected or about to run out.
+
+fn none() -> pi.oauth.Challenge { pi.oauth.Challenge {} }
+
+fn step_up() -> pi.oauth.Challenge { pi.oauth.Challenge { error: "insufficient_scope", scope: "more" } }
+
+fn route() -> str { pi.parity.mcp_auth.ROUTE.clone() }
+
+/// Signed in, with a step-up sign-in waiting for the browser, which keeps the tokens meanwhile.
+fn pending(a: pi.parity.mcp_auth.Auth) -> (pi.oauth.Client, pi.oauth.Start) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let cl = pi.parity.mcp_auth.client(a)
+    let _ = pi.parity.mcp_auth.sign_in(cl, route(), none())
+    let waiting = pi.parity.mcp_auth.begin(cl, route(), step_up())
+    (cl, waiting)
+}
+
+test "refreshes a rejected token" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, route(), none())
+        assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == ""
+        assert pi.oauth.bearer(cl) == "access-2"
+        assert pi.parity.mcp_auth.each(a, "token", "client_id") == "client-1 client-1"
+    }
+}
+
+test "refreshes a token about to expire through its fetch" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        let _ = pi.parity.mcp_auth.sign_in(cl, route(), none())
+        let s = pi.parity.mcp_auth.stored(cl)
+        s.expires = pi.now_ms()
+        assert pi.oauth.save(cl.dir, cl.name, s) == ""
+        assert pi.oauth.bearer(cl) == "access-2"
+        assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code refresh_token"
+    }
+}
+
+test "leaves a pending sign-in usable when the refresh fails" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let (cl, waiting) = pending(a)
+        let before = pi.parity.mcp_auth.stored(cl)
+        pi.parity.mcp_auth.control(a, "revoke")
+        assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == "required"
+        let after = pi.parity.mcp_auth.stored(cl)
+        assert after.oauth_state == before.oauth_state && after.verifier == before.verifier
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 1
+        assert pi.parity.mcp_auth.finish(cl, route(), waiting, pi.parity.mcp_auth.browse(waiting.url)) == ""
+        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-2"
+    }
+}
+
+test "does not register a client to refresh" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        cl.documents = pi.oauth.Documents { base: "https://app.example/oauth", only: "*" }
+        let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.LOOPBACK, none())
+        assert pi.parity.mcp_auth.stored(cl).client == ""
+        // Without the documents, the tokens have no client to refresh them with.
+        assert pi.parity.mcp_auth.refresh(pi.parity.mcp_auth.client(a), "access-1", none()) == "required"
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 0 && pi.parity.mcp_auth.seen(a, "authorization").len() == 1
+    }
+}
+
+fn refreshes_document(registration: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let (child, a) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+    defer std.sys.IoChild.abort(move child)
+    let cl = pi.parity.mcp_auth.client(a)
+    cl.documents = pi.oauth.Documents { base: "https://app.example/oauth", only: route() }
+    cl.registration = registration.clone()
+    let _ = pi.parity.mcp_auth.sign_in(cl, route(), none())
+    assert pi.parity.mcp_auth.stored(cl).client == ""
+    assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == ""
+    assert pi.oauth.bearer(cl) == "access-2"
+    assert pi.parity.mcp_auth.each(a, "token", "client_id") == "https://app.example/oauth/client.json https://app.example/oauth/client.json"
+    assert pi.parity.mcp_auth.seen(a, "authorization").len() == 1
+}
+
+test "refreshes the tokens of a document that lists only the redirect URI passed" {
+    provide { pi.World } {
+        refreshes_document("auto")?
+        refreshes_document("cimd")?
+    }
+}
+
+test "drops a rejected client and its tokens but keeps the pending sign-in" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let (cl, _) = pending(a)
+        let before = pi.parity.mcp_auth.stored(cl)
+        pi.parity.mcp_auth.control(a, "fail?error=invalid_client")
+        assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == "required"
+        let after = pi.parity.mcp_auth.stored(cl)
+        assert after.oauth_state == before.oauth_state && after.verifier == before.verifier
+        assert after.client == "" && after.tokens == ""
+        assert pi.parity.mcp_auth.seen(a, "registration").len() == 1
+    }
+}
+
+test "keeps a client stored while the rejected refresh ran" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let (cl, _) = pending(a)
+        // Another sign-in completes with a new client while the server rejects the old one.
+        pi.parity.mcp_auth.control(a, "fail?error=invalid_client&store=${pi.oauth.file_of(cl.dir)}&redirect=${route()}")
+        assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == ""
+        assert pi.parity.mcp_auth.client_id_of(cl) == "client-new"
+        assert pi.parity.mcp_auth.each(a, "token", "client_id").ends_with("client-new")
+        assert pi.oauth.bearer(cl) == "access-2"
+    }
+}
+
+fn keeps_after(control: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let (child, a) = pi.parity.mcp_auth.serve("")?
+    defer std.sys.IoChild.abort(move child)
+    let (cl, _) = pending(a)
+    let before = pi.parity.mcp_auth.stored(cl)
+    pi.parity.mcp_auth.control(a, control)
+    assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == "required"
+    let after = pi.parity.mcp_auth.stored(cl)
+    assert after.oauth_state == before.oauth_state && after.verifier == before.verifier
+    assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-1"
+}
+
+test "keeps the tokens and the pending sign-in after a server error" {
+    provide { pi.World } { keeps_after("fail?error=server_error")? }
+}
+
+test "keeps the tokens and the pending sign-in after a network error" {
+    provide { pi.World } { keeps_after("drop?path=/token")? }
+}
