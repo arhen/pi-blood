@@ -1,0 +1,181 @@
+namespace pi.parity.mcp_stream
+
+// `mcp/test/streamable-http.test.ts`, the GET stream; `pipe.test.ts`, the close timeout; and
+// `coding-agent/test/mcp-extension.test.ts`, the retry wait. pi-blood reads the GET stream when asked.
+
+const CHANGED: str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#;
+
+/// A stream step of one event that says the tools changed.
+fn step(id: str, more: str) -> str { "{\"sse\":[${pi.tool.quoted("id: $id\ndata: $CHANGED\n\n")}]$more}" }
+
+/// A connected server of the fake with a hub of its own, which `run` uses and closes.
+fn with_server(on: str, which: u64) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let d = pi.parity.mcp_fake.dir()
+    let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{$on}")?
+    defer std.sys.IoChild.abort(move child)
+    let orders = std.sync.Channel.new<pi.mcp.Order>(0)
+    scope {
+        let hub = fork { pi.mcp.hub(orders) }
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
+        s.listener.push_linear(orders.sink())
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        match which {
+            0 => first_open(mut s, d),
+            1 => reconnects(mut s, d),
+            _ => subscribes(mut s, d),
+        }
+        s.close()
+        std.sync.Channel.close(orders)
+        std.tasks.Task.join_ok(move hub)
+    }
+    pi.mcp.close_hub(move orders)
+}
+
+/// Waits for the server's news of changed tools.
+fn changed(mut s: pi.mcp.Server) -> bool needs { pi.World, std.tasks.Tasks } {
+    for _ in 0..500 {
+        s.poll()
+        if s.stale { s.stale = false; return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// The HTTP method of each request, or its message's method, with the resumed event id.
+fn requests(d: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<(str, str)> = []
+    for line in pi.parity.mcp_fake.received(d) {
+        if pi.parity.mcp_fake.at(line, "http").is_empty() { continue }
+        let method = pi.parity.mcp_fake.at(line, "message method")
+        let shown = if method.is_empty() { pi.parity.mcp_fake.at(line, "http") } else { method }
+        out.push((shown[1..shown.len() - 1].clone(), pi.parity.mcp_fake.at(line, "headers last-event-id")))
+    }
+    out
+}
+
+fn first_open(mut server: pi.mcp.Server, d: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let _ = pi.parity.mcp_fake.tool_names(mut server)
+    std.sys.Clock.sleep(std.time.millis(300))
+    server.stop()
+    let order: Vec<str> = []
+    for (method, resumed) in requests(d) {
+        order.push(method.clone())
+        assert resumed == ""
+    }
+    let get = order.find_index({ m => m == "GET" }) ?? 0
+    assert get > (order.find_index({ m => m == "notifications/initialized" }) ?? order.len())
+}
+
+fn reconnects(mut server: pi.mcp.Server, d: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    assert changed(mut server)
+    assert changed(mut server)
+    server.stop()
+    let gets: Vec<str> = []
+    for (method, resumed) in requests(d) { if method == "GET" { gets.push(resumed.clone()) } }
+    assert gets == ["", "\"g1\""]
+}
+
+fn subscribes(mut server: pi.mcp.Server, d: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    assert changed(mut server)
+    server.stop()
+    let log = ""
+    for _ in 0..100 {
+        log = std.sys.Fs.read_text("$d/log") ?? ""
+        if log.contains("\"closed\"") { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert log.contains("{\"closed\":\"subscriptions/listen\"}")
+    assert !log.contains("notifications/cancelled") && log.contains("\"mcp-method\":\"subscriptions/listen\"")
+}
+
+test "opens the GET stream after initialization and sends Last-Event-ID only when resuming" {
+    provide { pi.World } {
+        with_server("\"tools/list\":[{\"result\":{\"tools\":[]}}]", 0)?
+    }
+}
+
+test "reconnects the GET stream after it drops" {
+    provide { pi.World } {
+        with_server("\"GET\":[${step("g1", "")},${step("g2", ",\"open\":true")}]", 1)?
+    }
+}
+
+const STATELESS: str = r#""initialize":[{"error":{"code":-32022,"message":"Unsupported protocol version"}}],"server/discover":[{"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}}}}]"#;
+
+test "keeps a subscription on its response stream and ends it by closing the stream" {
+    provide { pi.World } {
+        let ack = r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{"toolsListChanged":true}}}"#
+        let listen = "\"subscriptions/listen\":[{\"sse\":[${pi.tool.quoted("data: $ack\n\ndata: $CHANGED\n\n")}],\"open\":true}]"
+        with_server("$STATELESS,$listen", 2)?
+    }
+}
+
+test "kills a program only after closeTimeoutMs" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let script = "const fs = require('fs'); fs.writeFileSync('$d/pid', String(process.pid)); process.stdin.on('end', () => fs.writeFileSync('$d/closed', 'x')); setInterval(() => {}, 1000); require('readline').createInterface({ input: process.stdin }).on('line', (line) => { const m = JSON.parse(line); if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-11-25', capabilities: {}, serverInfo: { name: 's', version: '1' } } }) + '\\n'); });"
+        let s = pi.mcp.Server.new(pi.mcp.Config { name: "s", command: "node", args: ["-e", script.clone()], timeout_ms: 5000 }, "/", "")
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        s.close_ms = 1000
+        let began = std.sys.Clock.now()
+        s.close()
+        // It saw its input close, and was not killed before the time was up.
+        assert (std.sys.Fs.exists("$d/closed") ?? false) && std.sys.Clock.now() - began >= 1000000000
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", "kill -0 ${std.sys.Fs.read_text("$d/pid") ?? "0"}"]
+        let out = std.sys.run_bytes(cmd, 1000)?
+        assert out.status != std.sys.Exit.Code { code: 0 }
+    }
+}
+
+fn cancel_after(stop: std.tasks.CancelSource, ms: i64) needs { std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    stop.cancel()
+}
+
+test "stops waiting to retry a connection when closed" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{\"initialize\":[{\"status\":503}]}")?
+        defer std.sys.IoChild.abort(move child)
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let why = ""
+        scope {
+            let later = fork { cancel_after(stop, 100) }
+            let done = try { let id = s.begin("/")?; s.finish_until(id, "/", stop.token())? }
+            if done is .Err(e) { why = e.text.clone() }
+            std.tasks.Task.join_ok(move later)
+        }
+        s.close()
+        assert why.contains("status 503")
+        // The first retry was still waiting.
+        let tried: Vec<str> = []
+        for (method, _) in requests(d) { if method != "DELETE" { tried.push(method.clone()) } }
+        assert tried == ["initialize"]
+    }
+}
+
+// `coding-agent/test/suite/regressions/10285-mcp-tool-renderers.test.ts`: nothing registers these tools.
+
+test "renders calls to MCP tools that are not registered" {
+    provide { pi.World } {
+        let st = pi.view.Style { theme: pi.theme.system(pi.theme.Terminal {}, 1.0, "", true) }
+        let line = pi.ansi.clean(pi.tool_row.title_line("mcp__my_docs__search", r#"{"query":"pi"}"#, "", st))
+        assert line.contains("my_docs/search query=\"pi\"")
+        let other = pi.ansi.clean(pi.tool_row.title_line("not_mcp", r#"{"query":"pi"}"#, "", st))
+        assert other.starts_with("not_mcp ")
+        assert pi.ansi.clean(pi.tool_row.title_line("read", r#"{"path":"a.txt"}"#, "", st)) == "read a.txt"
+    }
+}
+
+test "renders them in HTML exports too" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = pi.session.Session.new("", d, "", "")
+        let _ = s.add_message(pi.message.Message.User { text: "search", images: [], at_ms: 1 })
+        let _ = s.add("message", r#""message":{"role":"assistant","content":[{"type":"toolCall","id":"call-1","name":"mcp__my_docs__search","arguments":{"query":"pi"}}],"api":"anthropic-messages","provider":"anthropic","model":"test","stopReason":"toolUse","timestamp":2}"#)
+        assert pi.export_html.page(s, "", []).contains("my_docs/search query=")
+    }
+}

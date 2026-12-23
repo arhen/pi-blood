@@ -1,4 +1,4 @@
-"""Drives ./pi in a pseudo-terminal and prints the screen after each step. Usage: tui.py <base-url> <home> <step>...
+"""Drives ./pi in a pseudo-terminal and prints the screen after each step. Usage: tui.py <base-url or - for no key> <home> <step>...
 A step is text to type (escapes like \\r allowed), @seconds to wait, or ? to print the screen now."""
 import os, pty, select, signal, sys, time, struct, fcntl, termios
 base, home, steps = sys.argv[1], sys.argv[2], sys.argv[3:]
@@ -6,7 +6,10 @@ ROWS, COLS = 30, 90
 pid, fd = pty.fork()
 if pid == 0:
     os.chdir(home + "/work")
-    os.environ.update(HOME=home, ANTHROPIC_API_KEY="k", ANTHROPIC_BASE_URL=base, TERM="xterm-256color", PWD=home + "/work")
+    os.environ.update(HOME=home, TERM="xterm-256color", PWD=home + "/work")
+    if base == "-":
+        os.execv(os.environ["PI"], ["pi"])
+    os.environ.update(ANTHROPIC_API_KEY="k", ANTHROPIC_BASE_URL=base)
     run = lambda: os.execv(os.environ["PI"], ["pi", "--model", "anthropic/claude-opus-5-5"])
     if not os.environ.get("JOB"): run()
     # A shell with job control: ctrl+z stops pi only when something can continue it.
