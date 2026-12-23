@@ -1,15 +1,17 @@
 namespace pi.editor
 
-// Interface for the app lane. `input` takes one terminal sequence (a key, or a whole bracketed paste).
+// The prompt editor. `input` takes one terminal sequence (a key, or a whole bracketed paste).
 // Completion is pulled: after `input`, when `request` is set, the caller gets suggestions for it
 // (pi.autocomplete.suggest) and hands them to `answer`. A stale answer is dropped.
+// Positions are bytes; `cursor` gives UTF-16 columns, as upstream reports them.
 
 @derive(Eq, Show)
 pub enum Event { None, Submit { text: str } }
 
 pub struct Item { value: str, label: str = "", about: str = "", trigger: str = "" }
 
-pub struct Suggestions { items: Vec<Item>, prefix: str = "" }
+/// `plain` items replace the prefix with their value and nothing else.
+pub struct Suggestions { items: Vec<Item>, prefix: str = "", plain: bool = false }
 
 @derive(Eq)
 pub struct Request { id: u64, lines: Vec<str>, line: u64, col: u64, force: bool = false, tab: bool = false }
@@ -17,30 +19,1233 @@ pub struct Request { id: u64, lines: Vec<str>, line: u64, col: u64, force: bool 
 /// What to draw: the rows, and the row and column of the cursor in them.
 pub struct Screen { lines: Vec<str>, row: u64 = 0, col: u64 = 0 }
 
+/// One wrapped piece of a line.
+pub struct Chunk { text: str, start: u64, end: u64 }
+
+const UNDO_LIMIT: u64 = 1000;
+const HISTORY_LIMIT: u64 = 100;
+
+/// At most `UNDO_LIMIT` snapshots, the oldest dropped first.
+pub struct Undo<T> { items: Vec<T> = [] }
+
+pub fn Undo.push<T>(mut u: Undo<T>, move x: T) {
+    if u.items.len() >= UNDO_LIMIT { let _ = try u.items.remove(0) }
+    u.items.push(move x)
+}
+
+pub fn Undo.pop<T>(mut u: Undo<T>) -> Option<T> {
+    if u.items.len() == 0 { return .None }
+    let x = u.items.pop() ?? return .None
+    .Some(move x)
+}
+
+pub fn Undo.len<T>(u: Undo<T>) -> u64 { u.items.len() }
+
+/// Killed text. Kills in a row make one entry.
+pub struct KillRing { ring: Vec<str> = [] }
+
+pub fn KillRing.push(mut k: KillRing, text: str, before: bool, join: bool) {
+    if text.is_empty() { return }
+    if join && k.ring.len() > 0 {
+        let last = std.Vec.pop(mut k.ring) ?? ""
+        k.ring.push(if before { "$text$last" } else { "$last$text" })
+    } else { k.ring.push(text.clone()) }
+}
+
+pub fn KillRing.peek(k: KillRing) -> Option<str> { if k.ring.len() == 0 { .None } else { .Some(k.ring[k.ring.len() - 1].clone()) } }
+
+pub fn KillRing.rotate(mut k: KillRing) {
+    if k.ring.len() < 2 { return }
+    let last = std.Vec.pop(mut k.ring) ?? ""
+    let next: Vec<str> = [last]
+    for x in k.ring { next.push(x.clone()) }
+    k.ring = next
+}
+
+struct Text { lines: Vec<str>, line: u64 = 0, col: u64 = 0 }
+
+struct Snapshot { text: Text, pastes: Vec<(u64, str)>, counter: u64 }
+
+struct Menu {
+    list: pi.select.List,
+    prefix: str,
+    forced: bool,
+    plain: bool,
+    /// The token the list was made for: its line, its start, what was before it and what it was.
+    line: u64,
+    start: u64,
+    before: str,
+    token: str,
+}
+
+/// A trigger (the `@` of a file search) that a completion left out of the text.
+struct Removed { trigger: str, line: u64, col: u64, before: str, inserted: str }
+
+struct Pending { request: Request, text: str, line: u64, col: u64 }
+
+struct Row { line: u64, start: u64, len: u64 }
+
+/// How one line wrapped, kept until the line changes.
+struct Wrapped { line: str, parts: Vec<(u64, u64)> }
+
 pub struct Editor {
     /// Terminal height; the editor shows at most 30% of it.
     rows: u64 = 24,
     lines: Vec<str> = [""],
     line: u64 = 0,
     col: u64 = 0,
+    /// History, newest first.
     past: Vec<str> = [],
+    padding: u64 = 0,
+    menu_rows: u64 = 5,
+    disable_submit: bool = false,
+    /// Characters that open completion at the start of a word, besides `@` and `#`.
+    triggers: str = "",
+    keys: pi.keybindings.Bindings = pi.keybindings.Bindings {},
+    border: str = "\x1b[2m",
+    accent: str = "",
+    dim: str = "",
+    past_at: Option<u64> = Option.None,
+    draft: Option<Text> = Option.None,
+    kills: KillRing = KillRing {},
+    /// What the last key did: 1 kill, 2 yank, 3 typed a word.
+    did: u8 = 0,
+    /// Waiting for the character to jump to: 1 forward, 2 backward.
+    jump: u8 = 0,
+    /// The column that up and down try to keep.
+    goal: Option<u64> = Option.None,
+    /// Where the cursor would be, had it not snapped to the start of a paste marker.
+    snapped: Option<u64> = Option.None,
+    undone: Undo<Snapshot> = Undo { items: [] },
+    pastes: Vec<(u64, str)> = [],
+    paste_count: u64 = 0,
+    pasting: bool = false,
+    paste_part: str = "",
+    scroll: u64 = 0,
+    width: u64 = 80,
+    pending: Option<Pending> = Option.None,
+    requests: u64 = 0,
+    menu: Option<Menu> = Option.None,
+    removed: Option<Removed> = Option.None,
+    wrapped: Vec<Wrapped> = [],
+    /// The width and paste ids `wrapped` was made for.
+    wrapped_for: str = "",
 }
 
-pub fn Editor.input(mut e: Editor, data: str) -> Event { .None }
+// ---- paste markers and wrapping ----
+
+fn digits_end(s: str, at: u64) -> u64 { let i = at; while i < s.len() && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1 }; i }
+
+fn read_number(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if n < 1000000000 { n = n * 10 + (s.byte(i) - '0').to_u64() } }
+    n
+}
+
+/// The marker at `at`, as (end, id).
+fn marker_at(s: str, at: u64) -> Option<(u64, u64)> {
+    if at + 8 >= s.len() || s.byte(at) != '[' || !s[at..].starts_with("[paste #") { return .None }
+    let from = at + 8
+    let i = digits_end(s, from)
+    if i == from || i >= s.len() { return .None }
+    let id = read_number(s[from..i].clone())
+    if s.byte(i) == ' ' {
+        let plus = i + 1 < s.len() && s.byte(i + 1) == '+'
+        let start = if plus { i + 2 } else { i + 1 }
+        let end = digits_end(s, start)
+        let word = if plus { " lines" } else { " chars" }
+        if end == start || !s[end..].starts_with(word) { return .None }
+        i = end + word.len()
+    }
+    if i >= s.len() || s.byte(i) != ']' { return .None }
+    .Some((i + 1, id))
+}
+
+fn markers(s: str, pastes: Vec<(u64, str)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if pastes.len() == 0 || !s.contains("[paste #") { return out }
+    let at: u64 = 0
+    while at < s.len() {
+        if marker_at(s, at) is .Some((end, id)) {
+            if pastes.find_index({ p => p.0 == id }) is .Some(_) { out.push((at, end)); at = end; continue }
+        }
+        at += 1
+    }
+    out
+}
+
+/// Graphemes, with each paste marker as one.
+fn spans(s: str, atoms: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    let next_atom: u64 = 0
+    while at < s.len() {
+        while next_atom < atoms.len() && atoms[next_atom].1 <= at { next_atom += 1 }
+        let end = if next_atom < atoms.len() && atoms[next_atom].0 == at { atoms[next_atom].1 } else { std.text.next_grapheme(s, at) }
+        out.push((at, end))
+        at = end
+    }
+    out
+}
+
+fn is_marker(s: str) -> bool { marker_at(s, 0) is .Some((end, _)) && end == s.len() }
+
+fn chunk(line: str, from: u64, to: u64) -> Chunk { Chunk { text: line[from..to].clone(), start: from, end: to } }
+
+/// Splits a line into pieces of at most `width` cells, at word boundaries where it can.
+pub fn wrap_line(line: str, width: u64, atoms: Vec<(u64, u64)> = []) -> Vec<Chunk> {
+    let out: Vec<Chunk> = []
+    if line.is_empty() || width == 0 { out.push(Chunk { text: "", start: 0, end: 0 }); return out }
+    if pi.ansi.width(line) <= width { out.push(chunk(line, 0, line.len())); return out }
+    let segs = spans(line, atoms)
+    let used: u64 = 0
+    let start: u64 = 0
+    let opening: Option<u64> = Option.None
+    let opening_width: u64 = 0
+    for i in 0..segs.len() {
+        let (at, end) = segs[i]
+        let g = line[at..end].clone()
+        let w = pi.ansi.width(g)
+        let marker = is_marker(g)
+        let blank = !marker && pi.words.space(pi.words.char_at(g, 0).0)
+        if used + w > width {
+            if opening is .Some(o) && used - opening_width + w <= width {
+                out.push(chunk(line, start, o))
+                start = o
+                used -= opening_width
+            } else if start < at {
+                out.push(chunk(line, start, at))
+                start = at
+                used = 0
+            }
+            opening = .None
+        }
+        if w > width {
+            // One unit wider than the line is split for display only.
+            let parts = if marker { wrap_line(g, width) } else { let one: Vec<Chunk> = [chunk(g, 0, g.len())]; one }
+            for k in 0..parts.len() - 1 { out.push(Chunk { text: parts[k].text.clone(), start: at + parts[k].start, end: at + parts[k].end }) }
+            let last = parts.len() - 1
+            start = at + parts[last].start
+            used = pi.ansi.width(parts[last].text)
+            opening = .None
+            continue
+        }
+        used += w
+        if i + 1 < segs.len() {
+            let (next, next_end) = segs[i + 1]
+            let n = line[next..next_end].clone()
+            let next_marker = is_marker(n)
+            let next_blank = pi.words.space(pi.words.char_at(n, 0).0)
+            let cjk = (!marker && pi.words.cjk(pi.words.char_at(g, 0).0)) || (!next_marker && pi.words.cjk(pi.words.char_at(n, 0).0))
+            if (blank && (next_marker || !next_blank)) || (!blank && !next_blank && cjk) {
+                opening = .Some(next)
+                opening_width = used
+            }
+        }
+    }
+    out.push(chunk(line, start, line.len()))
+    out
+}
+
+fn units(s: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    let at = from
+    while at < to {
+        let (c, len) = pi.words.char_at(s, at)
+        n += if c >= 65536 { 2 } else { 1 }
+        at += len
+    }
+    n
+}
+
+/// The byte position `n` UTF-16 units after `from`.
+fn at_units(s: str, from: u64, n: u64) -> u64 {
+    let left = n
+    let at = from
+    while at < s.len() {
+        let (c, len) = pi.words.char_at(s, at)
+        let u: u64 = if c >= 65536 { 2 } else { 1 }
+        if u > left { break }
+        left -= u
+        at += len
+    }
+    at
+}
+
+fn Editor.layout(mut e: Editor, width: u64) -> Vec<Row> {
+    let key = "$width"
+    for p in e.pastes { key.push(" ${p.0}") }
+    if key != e.wrapped_for { e.wrapped.clear(); e.wrapped_for = key }
+    let rows: Vec<Row> = []
+    for i in 0..e.lines.len() {
+        if i >= e.wrapped.len() || e.wrapped[i].line != e.lines[i] {
+            let line = e.lines[i].clone()
+            let parts: Vec<(u64, u64)> = []
+            for c in wrap_line(line, width, markers(line, e.pastes)) { parts.push((c.start, c.end)) }
+            let w = Wrapped { line, parts }
+            if i < e.wrapped.len() { e.wrapped[i] = move w } else { e.wrapped.push(move w) }
+        }
+        for p in e.wrapped[i].parts { rows.push(Row { line: i, start: p.0, len: p.1 - p.0 }) }
+    }
+    rows
+}
+
+fn row_of(rows: Vec<Row>, line: u64, col: u64) -> u64 {
+    let found: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i].line > line { break }
+        if rows[i].line < line || rows[i].start <= col { found = i }
+    }
+    found
+}
+
+fn Editor.row(mut e: Editor) -> (u64, u64) {
+    let rows = e.layout(e.width)
+    (row_of(rows, e.line, e.col), rows.len())
+}
+
+// ---- reading ----
 
 pub fn Editor.text(e: Editor) -> str { std.text.join(e.lines, "\n") }
 
 /// The text with large pastes back in place of their markers.
-pub fn Editor.expanded_text(e: Editor) -> str { e.text() }
+pub fn Editor.expanded_text(e: Editor) -> str {
+    let text = e.text()
+    if e.pastes.len() == 0 { return text }
+    let out = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at < text.len() {
+        if marker_at(text, at) is .Some((end, id)) {
+            if e.pastes.find_index({ p => p.0 == id }) is .Some(k) {
+                out.push(text[from..at].clone())
+                out.push(e.pastes[k].1.clone())
+                at = end
+                from = end
+                continue
+            }
+        }
+        at += 1
+    }
+    out.push(text[from..].clone())
+    out
+}
 
-pub fn Editor.set_text(mut e: Editor, text: str) { e.lines = ["${text}"]; e.line = 0; e.col = text.len() }
+/// (line, column in UTF-16 units).
+pub fn Editor.cursor(e: Editor) -> (u64, u64) { (e.line, units(e.lines[e.line], 0, std.num.min<u64>(e.col, e.lines[e.line].len()))) }
 
-pub fn Editor.insert(mut e: Editor, text: str) { e.set_text("${e.text()}$text") }
+pub fn Editor.showing_menu(e: Editor) -> bool { e.menu is .Some(_) }
 
-pub fn Editor.remember(mut e: Editor, text: str) { e.past.push(text.clone()) }
+/// The open menu's items and the selected one.
+pub fn Editor.menu_items(e: Editor) -> (Vec<str>, u64) {
+    let out: Vec<str> = []
+    let .Some(m) = e.menu else { return (out, 0) }
+    for i in m.list.items { out.push(i.value.clone()) }
+    (out, m.list.at)
+}
 
-pub fn Editor.request(e: Editor) -> Option<Request> { .None }
+// ---- changing ----
 
-pub fn Editor.answer(mut e: Editor, id: u64, found: Option<Suggestions>) {}
+fn Editor.to(mut e: Editor, col: u64) {
+    e.col = col
+    e.goal = .None
+    e.snapped = .None
+}
 
-pub fn Editor.render(mut e: Editor, width: u64) -> Screen { Screen { lines: e.lines.clone() } }
+fn Editor.save(mut e: Editor) {
+    let s = Snapshot { text: Text { lines: e.lines.clone(), line: e.line, col: e.col }, pastes: e.pastes.clone(), counter: e.paste_count }
+    e.undone.push(move s)
+}
+
+fn Editor.leave_history(mut e: Editor) { e.past_at = .None; e.draft = .None }
+
+fn normalize(text: str) -> str { std.text.replace(std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n"), "\t", "    ") }
+
+fn Editor.put_text(mut e: Editor, text: str, at_start: bool) {
+    e.removed = .None
+    e.lines = text.split("\n")
+    if e.lines.len() == 0 { e.lines = [""] }
+    e.line = if at_start { 0 } else { e.lines.len() - 1 }
+    e.to(if at_start { 0 } else { e.lines[e.line].len() })
+    e.scroll = 0
+}
+
+pub fn Editor.set_text(mut e: Editor, text: str) {
+    e.close_menu()
+    e.did = 0
+    e.leave_history()
+    let clean = normalize(text)
+    if e.text() != clean { e.save() }
+    e.pastes.clear()
+    e.paste_count = 0
+    e.put_text(clean, false)
+}
+
+/// Inserts at the cursor without touching undo or completion.
+fn Editor.splice(mut e: Editor, text: str) {
+    if text.is_empty() { return }
+    let added = normalize(text).split("\n")
+    let line = e.lines[e.line].clone()
+    let head = line[0..e.col].clone()
+    let tail = line[e.col..].clone()
+    if added.len() == 1 {
+        e.lines[e.line] = "$head${added[0]}$tail"
+        e.to(e.col + added[0].len())
+        return
+    }
+    let lines: Vec<str> = []
+    for i in 0..e.line { lines.push(e.lines[i].clone()) }
+    lines.push("$head${added[0]}")
+    for i in 1..added.len() - 1 { lines.push(added[i].clone()) }
+    let last = added[added.len() - 1].clone()
+    lines.push("$last$tail")
+    for i in e.line + 1..e.lines.len() { lines.push(e.lines[i].clone()) }
+    e.lines = lines
+    e.line += added.len() - 1
+    e.to(last.len())
+}
+
+/// Inserts `text` at the cursor as one undo step.
+pub fn Editor.insert(mut e: Editor, text: str) {
+    if text.is_empty() { return }
+    e.close_menu()
+    e.save()
+    e.did = 0
+    e.leave_history()
+    e.splice(text)
+}
+
+/// Adds a prompt to the history; one that is there already moves to the front.
+pub fn Editor.remember(mut e: Editor, text: str) {
+    let t = text.trim()
+    if t.is_empty() { return }
+    if e.past.find_index({ p => p == t }) is .Some(i) { let _ = try e.past.remove(i) }
+    let next: Vec<str> = [t]
+    for p in e.past { if next.len() < HISTORY_LIMIT { next.push(p.clone()) } }
+    e.past = next
+}
+
+/// `older` is up.
+fn Editor.browse(mut e: Editor, older: bool) {
+    e.did = 0
+    let n = e.past.len()
+    let next: Option<u64> = if older {
+        match e.past_at { .None => if n == 0 { return } else { .Some(0) }, .Some(i) => if i + 1 >= n { return } else { .Some(i + 1) } }
+    } else {
+        match e.past_at { .None => return, .Some(i) => if i == 0 { .None } else { .Some(i - 1) } }
+    }
+    if e.past_at is .None {
+        e.save()
+        e.draft = .Some(Text { lines: e.lines.clone(), line: e.line, col: e.col })
+    }
+    e.past_at = next
+    if next is .Some(i) { let t = e.past[i].clone(); e.put_text(t, older); return }
+    let .Some(d) = e.draft else { e.put_text("", false); return }
+    e.lines = d.lines.clone()
+    e.line = d.line
+    let col = d.col
+    e.draft = .None
+    e.to(col)
+    e.scroll = 0
+}
+
+fn whitespace(s: str) -> bool { !s.is_empty() && pi.words.space(pi.words.char_at(s, 0).0) }
+
+fn Editor.type_text(mut e: Editor, s: str) {
+    e.leave_history()
+    if whitespace(s) || e.did != 3 { e.save() }
+    e.did = 3
+    let line = e.lines[e.line].clone()
+    e.lines[e.line] = "${line[0..e.col]}$s${line[e.col..]}"
+    e.to(e.col + s.len())
+    if e.menu is .Some(_) { e.update_menu(); return }
+    let first = pi.words.char_at(s, 0).0
+    if s == "/" && e.at_start() { e.ask(false, false) }
+    else if s.len() == 1 && e.is_trigger(s.byte(0)) { if e.in_trigger() { e.ask(false, false) } }
+    else if s.len() == 1 && (std.text.is_ascii_alpha(s.byte(0)) || (s.byte(0) >= '0' && s.byte(0) <= '9') || s == "." || s == "-" || s == "_") || pi.words.cjk(first) {
+        e.complete_here()
+    }
+}
+
+fn Editor.complete_here(mut e: Editor) {
+    if e.in_slash() || e.in_trigger() { e.ask(false, false) }
+}
+
+fn Editor.paste(mut e: Editor, pasted: str) {
+    e.close_menu()
+    e.leave_history()
+    e.did = 0
+    e.save()
+    // Some terminals send the control bytes in a paste as `CSI code;5u`.
+    let decoded = ""
+    let at: u64 = 0
+    let from: u64 = 0
+    while at + 1 < pasted.len() {
+        if pasted.byte(at) == 0x1b && pasted.byte(at + 1) == '[' {
+            let end = digits_end(pasted, at + 2)
+            if end > at + 2 && pasted[end..].starts_with(";5u") {
+                let code = read_number(pasted[at + 2..end].clone())
+                if (code >= 97 && code <= 122) || (code >= 65 && code <= 90) {
+                    decoded.push(pasted[from..at].clone())
+                    decoded.push(std.text.from_scalar((code & 31).to_u32()))
+                    at = end + 3
+                    from = at
+                    continue
+                }
+            }
+        }
+        at += 1
+    }
+    decoded.push(pasted[from..].clone())
+    let clean = normalize(decoded)
+    let out = std.bytes.Bytes.new()
+    for i in 0..clean.len() { let c = clean.byte(i); if c == '\n' || c >= 32 { out.push_byte(c) } }
+    let text = out.to_str() ?? ""
+    // A pasted path does not stick to the word before it.
+    if !text.is_empty() && (text.byte(0) == '/' || text.byte(0) == '~' || text.byte(0) == '.') && e.col > 0 {
+        let c = e.lines[e.line].byte(e.col - 1)
+        if std.text.is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '_' { text = " $text" }
+    }
+    let count = text.split("\n").len()
+    let chars = units(text, 0, text.len())
+    if count > 10 || chars > 1000 {
+        e.paste_count += 1
+        let id = e.paste_count
+        e.pastes.push((id, text.clone()))
+        e.splice(if count > 10 { "[paste #$id +$count lines]" } else { "[paste #$id $chars chars]" })
+        return
+    }
+    e.splice(text)
+}
+
+fn Editor.newline(mut e: Editor) {
+    e.close_menu()
+    e.leave_history()
+    e.did = 0
+    e.save()
+    e.splice("\n")
+}
+
+fn Editor.submit(mut e: Editor) -> Event {
+    e.close_menu()
+    e.removed = .None
+    let result = e.expanded_text().trim()
+    e.lines = [""]
+    e.line = 0
+    e.to(0)
+    e.pastes.clear()
+    e.paste_count = 0
+    e.leave_history()
+    e.scroll = 0
+    e.undone = Undo { items: [] }
+    e.did = 0
+    Event.Submit { text: result }
+}
+
+/// Where the grapheme or marker before the cursor starts.
+fn Editor.before(e: Editor) -> u64 {
+    let head = e.lines[e.line][0..e.col].clone()
+    let s = spans(head, markers(head, e.pastes))
+    if s.len() == 0 { 0 } else { s[s.len() - 1].0 }
+}
+
+fn Editor.after(e: Editor) -> u64 {
+    let tail = e.lines[e.line][e.col..].clone()
+    let atoms = markers(tail, e.pastes)
+    e.col + if atoms.len() > 0 && atoms[0].0 == 0 { atoms[0].1 } else { std.text.next_grapheme(tail, 0) }
+}
+
+/// Forgets paste `target` and gives the later ones its number and on.
+fn Editor.drop_paste(mut e: Editor, target: u64) {
+    let kept: Vec<(u64, str)> = []
+    for p in e.pastes { if p.0 != target { kept.push((if p.0 > target { p.0 - 1 } else { p.0 }, p.1.clone())) } }
+    e.pastes = kept
+    if e.paste_count > 0 { e.paste_count -= 1 }
+    for i in 0..e.lines.len() {
+        let line = e.lines[i].clone()
+        let out = ""
+        let at: u64 = 0
+        let from: u64 = 0
+        while at < line.len() {
+            if marker_at(line, at) is .Some((end, id)) {
+                if id > target {
+                    let rest = line[digits_end(line, at + 8)..end].clone()
+                    out.push("${line[from..at]}[paste #${id - 1}$rest")
+                    from = end
+                }
+                at = end
+                continue
+            }
+            at += 1
+        }
+        out.push(line[from..].clone())
+        e.lines[i] = out
+    }
+}
+
+fn Editor.join_with_next(mut e: Editor, i: u64) {
+    let joined = "${e.lines[i]}${e.lines[i + 1]}"
+    e.lines[i] = joined
+    let _ = try e.lines.remove(i + 1)
+}
+
+fn Editor.backspace(mut e: Editor) {
+    e.leave_history()
+    e.did = 0
+    if e.col > 0 {
+        e.save()
+        let from = e.before()
+        let piece = e.lines[e.line][from..e.col].clone()
+        let width = e.col - from
+        if marker_at(piece, 0) is .Some((end, id)) && end == piece.len() { e.drop_paste(id) }
+        let line = e.lines[e.line].clone()
+        let at = line.floor_char_boundary(std.num.min<u64>(e.col, line.len()))
+        e.lines[e.line] = "${line[0..line.floor_char_boundary(at - width)]}${line[at..]}"
+        e.to(line.floor_char_boundary(at - width))
+    } else if e.line > 0 {
+        e.save()
+        let at = e.lines[e.line - 1].len()
+        e.join_with_next(e.line - 1)
+        e.line -= 1
+        e.to(at)
+    }
+    e.recomplete()
+}
+
+fn Editor.delete(mut e: Editor) {
+    e.leave_history()
+    e.did = 0
+    if e.col < e.lines[e.line].len() {
+        e.save()
+        let to = e.after()
+        let line = e.lines[e.line].clone()
+        e.lines[e.line] = "${line[0..e.col]}${line[to..]}"
+    } else if e.line + 1 < e.lines.len() {
+        e.save()
+        e.join_with_next(e.line)
+    }
+    e.recomplete()
+}
+
+fn Editor.recomplete(mut e: Editor) { if e.menu is .Some(_) { e.update_menu() } else { e.complete_here() } }
+
+fn Editor.kill(mut e: Editor, text: str, before: bool, joined: bool) {
+    e.kills.push(text, before, joined)
+    e.did = 1
+}
+
+fn Editor.kill_to_start(mut e: Editor) {
+    e.leave_history()
+    let line = e.lines[e.line].clone()
+    if e.col > 0 {
+        e.save()
+        e.kill(line[0..e.col].clone(), true, e.did == 1)
+        e.lines[e.line] = line[e.col..].clone()
+        e.to(0)
+    } else if e.line > 0 {
+        e.save()
+        e.kill("\n", true, e.did == 1)
+        let at = e.lines[e.line - 1].len()
+        e.join_with_next(e.line - 1)
+        e.line -= 1
+        e.to(at)
+    }
+}
+
+fn Editor.kill_to_end(mut e: Editor) {
+    e.leave_history()
+    let line = e.lines[e.line].clone()
+    if e.col < line.len() {
+        e.save()
+        e.kill(line[e.col..].clone(), false, e.did == 1)
+        e.lines[e.line] = line[0..e.col].clone()
+    } else if e.line + 1 < e.lines.len() {
+        e.save()
+        e.kill("\n", false, e.did == 1)
+        e.join_with_next(e.line)
+    }
+}
+
+fn Editor.word_left(mut e: Editor) {
+    e.did = 0
+    if e.col == 0 {
+        if e.line > 0 { e.line -= 1; e.to(e.lines[e.line].len()) }
+        return
+    }
+    let line = e.lines[e.line].clone()
+    e.to(pi.words.backward(line, e.col, markers(line[0..e.col].clone(), e.pastes)))
+}
+
+fn Editor.word_right(mut e: Editor) {
+    e.did = 0
+    let line = e.lines[e.line].clone()
+    if e.col >= line.len() {
+        if e.line + 1 < e.lines.len() { e.line += 1; e.to(0) }
+        return
+    }
+    e.to(pi.words.forward(line, e.col, markers(line, e.pastes)))
+}
+
+fn Editor.kill_word_left(mut e: Editor) {
+    e.leave_history()
+    if e.col == 0 {
+        if e.line > 0 { e.kill_to_start() }
+        return
+    }
+    e.save()
+    let joined = e.did == 1
+    let old = e.col
+    e.word_left()
+    let from = e.col
+    let line = e.lines[e.line].clone()
+    e.kill(line[from..old].clone(), true, joined)
+    e.lines[e.line] = "${line[0..from]}${line[old..]}"
+    e.to(from)
+}
+
+fn Editor.kill_word_right(mut e: Editor) {
+    e.leave_history()
+    if e.col >= e.lines[e.line].len() {
+        if e.line + 1 < e.lines.len() { e.kill_to_end() }
+        return
+    }
+    e.save()
+    let joined = e.did == 1
+    let old = e.col
+    e.word_right()
+    let to = e.col
+    let line = e.lines[e.line].clone()
+    e.to(old)
+    e.kill(line[old..to].clone(), false, joined)
+    e.lines[e.line] = "${line[0..old]}${line[to..]}"
+}
+
+fn Editor.insert_yank(mut e: Editor) {
+    let text = e.kills.peek() ?? return
+    e.leave_history()
+    e.splice(text)
+}
+
+fn Editor.yank(mut e: Editor) {
+    if e.kills.ring.len() == 0 { return }
+    e.save()
+    e.insert_yank()
+    e.did = 2
+}
+
+fn Editor.yank_pop(mut e: Editor) {
+    if e.did != 2 || e.kills.ring.len() <= 1 { return }
+    e.save()
+    let last = e.kills.peek() ?? return
+    let parts = last.split("\n")
+    if parts.len() == 1 {
+        let line = e.lines[e.line].clone()
+        e.lines[e.line] = "${line[0..e.col - last.len()]}${line[e.col..]}"
+        e.to(e.col - last.len())
+    } else {
+        let start = e.line - (parts.len() - 1)
+        let col = e.lines[start].len() - parts[0].len()
+        let tail = e.lines[e.line][e.col..].clone()
+        let merged = "${e.lines[start][0..col]}$tail"
+        for _ in 1..parts.len() { let _ = try e.lines.remove(start + 1) }
+        e.lines[start] = merged
+        e.line = start
+        e.to(col)
+    }
+    e.kills.rotate()
+    e.insert_yank()
+    e.did = 2
+}
+
+fn Editor.undo(mut e: Editor) {
+    e.leave_history()
+    let .Some(s) = e.undone.pop() else { return }
+    e.removed = .None
+    e.lines = s.text.lines.clone()
+    e.line = s.text.line
+    e.col = s.text.col
+    e.pastes = s.pastes.clone()
+    e.paste_count = s.counter
+    e.did = 0
+    e.goal = .None
+}
+
+// ---- moving ----
+
+/// The column to go to on the target row, keeping the column wanted across shorter rows.
+fn Editor.goal_column(mut e: Editor, now: u64, most: u64, target: u64) -> u64 {
+    let goal = e.goal
+    if goal is .None || now < most {
+        if target < now { e.goal = .Some(now); return target }
+        e.goal = .None
+        return now
+    }
+    let want = goal ?? 0
+    if target < now || target < want { return target }
+    e.goal = .None
+    want
+}
+
+fn last_of_line(rows: Vec<Row>, i: u64) -> bool { i + 1 == rows.len() || rows[i + 1].line != rows[i].line }
+
+fn Editor.to_row(mut e: Editor, rows: Vec<Row>, from: u64, to: u64) {
+    let src = rows[from].line
+    let src_start = rows[from].start
+    let src_line = e.lines[src].clone()
+    let now = if e.snapped is .Some(c) {
+        let v = row_of(rows, src, c)
+        units(src_line, rows[v].start, c)
+    } else { units(src_line, src_start, e.col) }
+    let len = units(src_line, src_start, src_start + rows[from].len)
+    let most = if last_of_line(rows, from) { len } else if len > 0 { len - 1 } else { 0 }
+    let line = rows[to].line
+    let start = rows[to].start
+    let text = e.lines[line].clone()
+    let tlen = units(text, start, start + rows[to].len)
+    let tmost = if last_of_line(rows, to) { tlen } else if tlen > 0 { tlen - 1 } else { 0 }
+    let column = e.goal_column(now, most, tmost)
+    e.line = line
+    e.col = at_units(text, start, column)
+    // Never inside a paste marker or a grapheme.
+    for (a, b) in spans(text, markers(text, e.pastes)) {
+        if a > e.col { break }
+        if e.col >= b || e.col == a { continue }
+        if a < start && to > from {
+            let next = to + 1
+            while next < rows.len() && rows[next].line == line && rows[next].start < b { next += 1 }
+            if next < rows.len() { e.to_row(rows, from, next); return }
+        }
+        e.snapped = .Some(e.col)
+        e.col = a
+        return
+    }
+    e.snapped = .None
+}
+
+fn Editor.vertical(mut e: Editor, down: bool, by: u64) {
+    e.did = 0
+    let rows = e.layout(e.width)
+    let at = row_of(rows, e.line, e.col)
+    let to = if down { std.num.min<u64>(rows.len() - 1, at + by) } else if at > by { at - by } else { 0 }
+    if to != at { e.to_row(rows, at, to) }
+    if e.menu is .Some(_) { e.update_menu() }
+}
+
+fn Editor.left(mut e: Editor) {
+    e.did = 0
+    if e.col > 0 { e.to(e.before()) } else if e.line > 0 { e.line -= 1; e.to(e.lines[e.line].len()) }
+    if e.menu is .Some(_) { e.update_menu() }
+}
+
+fn Editor.right(mut e: Editor) {
+    e.did = 0
+    if e.col < e.lines[e.line].len() { e.to(e.after()) }
+    else if e.line + 1 < e.lines.len() { e.line += 1; e.to(0) }
+    else {
+        let rows = e.layout(e.width)
+        let at = row_of(rows, e.line, e.col)
+        e.goal = .Some(units(e.lines[e.line], rows[at].start, e.col))
+    }
+    if e.menu is .Some(_) { e.update_menu() }
+}
+
+/// Moves to the next `c` after the cursor, or the one before it.
+fn Editor.jump_to(mut e: Editor, c: str, forward: bool) {
+    e.did = 0
+    let i = e.line
+    loop {
+        let line = e.lines[i].clone()
+        let found: Option<u64> = Option.None
+        if forward {
+            let from = if i != e.line { 0 } else if e.col < line.len() { e.col + pi.words.char_at(line, e.col).1 } else { line.len() }
+            if line[from..].contains(c) { found = .Some(from + (line[from..].find(c) ?? 0)) }
+        } else {
+            let at = if i != e.line { line.len() } else { e.col }
+            while at > 0 {
+                at = pi.words.before(line, at)
+                if line[at..].starts_with(c) { found = .Some(at); break }
+            }
+        }
+        if found is .Some(col) { e.line = i; e.to(col); return }
+        if forward { i += 1; if i >= e.lines.len() { return } }
+        else { if i == 0 { return }; i -= 1 }
+    }
+}
+
+// ---- completion ----
+
+fn Editor.is_trigger(e: Editor, c: u8) -> bool {
+    if c == '@' || c == '#' { return true }
+    if c == '/' || c == ' ' { return false }
+    for i in 0..e.triggers.len() { if e.triggers.byte(i) == c { return true } }
+    false
+}
+
+fn Editor.at_start(e: Editor) -> bool {
+    if e.line != 0 { return false }
+    let t = e.lines[0][0..e.col].trim()
+    t.is_empty() || t == "/"
+}
+
+fn Editor.before_cursor(mut e: Editor) -> str {
+    let (lines, col, _) = e.view()
+    lines[e.line][0..col].clone()
+}
+
+fn Editor.in_slash(mut e: Editor) -> bool {
+    e.line == 0 && e.lines[0][0..e.col].trim_start().starts_with("/")
+}
+
+fn Editor.in_slash_name(mut e: Editor) -> bool {
+    let t = e.before_cursor().trim_start()
+    e.line == 0 && t.starts_with("/") && !t.contains(" ")
+}
+
+fn wrapper(c: u8) -> bool { c == '(' || c == '[' || c == '{' || c == '<' || c == '`' }
+
+/// Whether `at` starts a word of prose, past any opening brackets.
+fn starts_token(s: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && wrapper(s.byte(i - 1)) { i -= 1 }
+    i == 0 || pi.words.separator(pi.words.char_at(s, pi.words.before(s, i)).0)
+}
+
+fn Editor.in_trigger(mut e: Editor) -> bool {
+    let text = e.before_cursor()
+    // An open quoted @ path.
+    let at = text.len()
+    while at >= 2 {
+        at -= 1
+        if text.byte(at) == '"' {
+            if text.byte(at - 1) == '@' && starts_token(text, at - 1) { return true }
+            break
+        }
+    }
+    let i = text.len()
+    while i > 0 && !pi.words.separator(pi.words.char_at(text, pi.words.before(text, i)).0) { i = pi.words.before(text, i) }
+    while i < text.len() && wrapper(text.byte(i)) { i += 1 }
+    i < text.len() && e.is_trigger(text.byte(i))
+}
+
+/// The lines the provider sees: with a removed trigger back in place while the cursor stays in its token.
+fn Editor.view(mut e: Editor) -> (Vec<str>, u64, u64) {
+    let lines = e.lines.clone()
+    let .Some(t) = e.removed else { return (lines, e.col, 0) }
+    let line = e.lines[e.line].clone()
+    let ok = t.line == e.line && e.col >= t.col && line.starts_with(t.before) && line[t.col..e.col].starts_with(t.inserted)
+        && token_continues(line[t.col..e.col].clone())
+    if !ok { e.removed = .None; return (lines, e.col, 0) }
+    let trigger = t.trigger.clone()
+    let before = t.before.clone()
+    let col = t.col
+    lines[e.line] = "$before$trigger${line[col..]}"
+    (lines, e.col + trigger.len(), trigger.len())
+}
+
+fn token_continues(token: str) -> bool {
+    if token.starts_with("\"") { return !token[1..].contains("\"") }
+    let at: u64 = 0
+    while at < token.len() {
+        let (c, len) = pi.words.char_at(token, at)
+        if pi.words.separator(c) { return false }
+        at += len
+    }
+    true
+}
+
+fn Editor.ask(mut e: Editor, force: bool, tab: bool) {
+    let (lines, col, _) = e.view()
+    // Tab does not offer files while a command name is being typed.
+    let t = lines[e.line][0..col].trim()
+    if force && t.starts_with("/") && !t.contains(" ") { return }
+    e.requests += 1
+    let request = Request { id: e.requests, lines, line: e.line, col, force, tab }
+    e.pending = .Some(Pending { request, text: e.text(), line: e.line, col: e.col })
+}
+
+fn Editor.update_menu(mut e: Editor) {
+    let .Some(m) = e.menu else { return }
+    let forced = m.forced
+    e.ask(forced, false)
+}
+
+fn Editor.close_menu(mut e: Editor) {
+    e.pending = .None
+    e.menu = .None
+}
+
+/// The completion the caller should look up, if any.
+pub fn Editor.request(e: Editor) -> Option<Request> {
+    let .Some(p) = e.pending else { return .None }
+    let r = p.request.clone()
+    .Some(move r)
+}
+
+fn best(items: Vec<Item>, prefix: str) -> u64 {
+    if prefix.is_empty() { return 0 }
+    for i in 0..items.len() { if items[i].value == prefix { return i } }
+    for i in 0..items.len() { if items[i].value.starts_with(prefix) { return i } }
+    0
+}
+
+pub fn Editor.answer(mut e: Editor, id: u64, found: Option<Suggestions>) {
+    let .Some(p) = e.pending else { return }
+    if p.request.id != id || p.text != e.text() || p.line != e.line || p.col != e.col { return }
+    let force = p.request.force
+    let tab = p.request.tab
+    e.pending = .None
+    let .Some(s) = found else { e.close_menu(); return }
+    if s.items.len() == 0 { e.close_menu(); return }
+    if force && tab && s.items.len() == 1 {
+        let item = s.items[0].clone()
+        e.complete(item, s.prefix, s.plain)
+        return
+    }
+    let (lines, col, _) = e.view()
+    let line = lines[e.line].clone()
+    let start = line.floor_char_boundary(if col > s.prefix.len() { col - s.prefix.len() } else { 0 })
+    let slash = s.prefix.starts_with("/")
+    let list = pi.select.List {
+        items: s.items.clone(), at: best(s.items, s.prefix), visible: std.num.min<u64>(20, std.num.max<u64>(3, e.menu_rows)),
+        min_column: if slash { 12 } else { 32 }, selected_style: e.accent.clone(), note_style: e.dim.clone(),
+    }
+    e.menu = .Some(Menu { list: move list, prefix: s.prefix.clone(), forced: force, plain: s.plain, line: e.line, start,
+        before: line[0..start].clone(), token: line[start..col].clone() })
+}
+
+/// Applies an item to the text, replacing `prefix` before the cursor.
+fn Editor.complete(mut e: Editor, item: Item, prefix: str, plain: bool) {
+    e.save()
+    e.did = 0
+    let (view, vcol, shown) = e.view()
+    let shown_col = if e.removed is .Some(t) { t.col } else { 0 }
+    let at = e.line
+    let done = pi.autocomplete.apply(view, at, vcol, item, prefix, plain)
+    e.lines = done.lines.clone()
+    e.line = done.line
+    e.to(done.col)
+    e.removed = .None
+    // The provider keeps what is before the prefix; if it did more there is nothing to map back.
+    if vcol < prefix.len() { return }
+    let start = vcol - prefix.len()
+    let line = done.lines[at].clone()
+    let col = done.col
+    if done.line != at || !line.starts_with(view[at][0..view[at].floor_char_boundary(start)]) { return }
+    if shown > 0 && shown_col < start {
+        line = "${line[0..shown_col]}${line[shown_col + shown..]}"
+        start -= shown
+        col -= shown
+    }
+    let trigger = item.trigger.clone()
+    if !trigger.is_empty() && item.value.starts_with(trigger) && line[start..].starts_with(trigger) && col >= start + trigger.len() {
+        line = "${line[0..start]}${line[start + trigger.len()..]}"
+        col -= trigger.len()
+        let end = line.floor_char_boundary(std.num.min<u64>(col, start + item.value.len() - trigger.len()))
+        e.removed = .Some(Removed { trigger, line: at, col: start, before: line[0..start].clone(), inserted: line[start..end].clone() })
+    }
+    e.lines[at] = line
+    e.to(col)
+}
+
+/// The prefix for the token as it is now; the list may be a key behind.
+fn Editor.current_prefix(mut e: Editor) -> Option<str> {
+    let .Some(m) = e.menu else { return .None }
+    let start = m.start
+    let before = m.before.clone()
+    let token = m.token.clone()
+    let prefix = m.prefix.clone()
+    if e.line != m.line { return .None }
+    let (lines, col, _) = e.view()
+    let line = lines[e.line].clone()
+    if col < start || !line.starts_with(before) { return .None }
+    let now = line[start..col].clone()
+    .Some(if now == token { prefix } else { now })
+}
+
+/// Inserts the selected item and closes the menu: 0 nothing selected, 1 inserted, 2 the list was stale.
+fn Editor.accept(mut e: Editor) -> u8 {
+    let .Some(m) = e.menu else { return 0 }
+    let .Some(item) = m.list.selected() else { return 0 }
+    let plain = m.plain
+    let prefix = e.current_prefix()
+    let done: u8 = 2
+    if prefix is .Some(p) { e.complete(item, p, plain); done = 1 }
+    e.close_menu()
+    done
+}
+
+// ---- input ----
+
+pub fn Editor.input(mut e: Editor, data: str) -> Event {
+    let keys = e.keys.clone()
+    if e.jump != 0 {
+        if keys.matches(data, "tui.editor.jumpForward") || keys.matches(data, "tui.editor.jumpBackward") { e.jump = 0; return .None }
+        let c = pi.keys.printable(data) ?? (if !data.is_empty() && data.byte(0) >= 32 { data.clone() } else { "" })
+        let forward = e.jump == 1
+        e.jump = 0
+        if !c.is_empty() { e.jump_to(c, forward); return .None }
+    }
+    let data = data.clone()
+    if data.contains("\x1b[200~") {
+        e.pasting = true
+        e.paste_part = ""
+        data = std.text.replace(data, "\x1b[200~", "")
+    }
+    if e.pasting {
+        e.paste_part.push(data)
+        if !e.paste_part.contains("\x1b[201~") { return .None }
+        let end = e.paste_part.find("\x1b[201~") ?? return .None
+        let content = e.paste_part[0..end].clone()
+        let rest = e.paste_part[end + 6..].clone()
+        e.pasting = false
+        e.paste_part = ""
+        if !content.is_empty() { e.paste(content) }
+        return if rest.is_empty() { .None } else { e.input(rest) }
+    }
+    if keys.matches(data, "tui.input.copy") { return .None }
+    if keys.matches(data, "tui.editor.undo") { e.undo(); return .None }
+    if e.menu is .Some(_) {
+        if keys.matches(data, "tui.select.cancel") { e.close_menu(); return .None }
+        if keys.matches(data, "tui.select.up") || keys.matches(data, "tui.select.down") || keys.matches(data, "tui.select.pageUp") || keys.matches(data, "tui.select.pageDown") {
+            if e.menu is .Some(m) { let _ = m.list.input(data, keys) }
+            return .None
+        }
+        if keys.matches(data, "tui.input.tab") { let _ = e.accept(); return .None }
+        if keys.matches(data, "tui.select.confirm") {
+            // Only the menu of command names sends the prompt: path and argument menus may also start with "/".
+            let slash = false
+            if e.menu is .Some(m) { slash = m.prefix.starts_with("/") }
+            let submits = slash && e.in_slash_name()
+            let done = e.accept()
+            if done == 2 || (done == 1 && !submits) { return .None }
+        }
+    }
+    if keys.matches(data, "tui.input.tab") && e.menu is .None {
+        if e.in_slash_name() { e.ask(false, true) } else { e.ask(true, true) }
+        return .None
+    }
+    if keys.matches(data, "tui.editor.deleteToLineEnd") { e.kill_to_end() }
+    else if keys.matches(data, "tui.editor.deleteToLineStart") { e.kill_to_start() }
+    else if keys.matches(data, "tui.editor.deleteWordBackward") { e.kill_word_left() }
+    else if keys.matches(data, "tui.editor.deleteWordForward") { e.kill_word_right() }
+    else if keys.matches(data, "tui.editor.deleteCharBackward") || pi.keys.matches(data, "shift+backspace", keys.mode) { e.backspace() }
+    else if keys.matches(data, "tui.editor.deleteCharForward") || pi.keys.matches(data, "shift+delete", keys.mode) { e.delete() }
+    else if keys.matches(data, "tui.editor.yank") { e.yank() }
+    else if keys.matches(data, "tui.editor.yankPop") { e.yank_pop() }
+    else if keys.matches(data, "tui.editor.historyPrevious") { e.close_menu(); e.browse(true) }
+    else if keys.matches(data, "tui.editor.historyNext") { e.close_menu(); e.browse(false) }
+    else if keys.matches(data, "tui.editor.cursorLineStart") { e.did = 0; e.to(0) }
+    else if keys.matches(data, "tui.editor.cursorLineEnd") { e.did = 0; e.to(e.lines[e.line].len()) }
+    else if keys.matches(data, "tui.editor.cursorWordLeft") { e.word_left() }
+    else if keys.matches(data, "tui.editor.cursorWordRight") { e.word_right() }
+    else if keys.matches(data, "tui.input.newLine") || (data.len() > 1 && data.byte(0) == 10) || data == "\x1b\r" || data == "\x1b[13;2~" || (data.len() > 1 && data.contains("\x1b") && data.contains("\r")) || data == "\n" {
+        if e.backslash_submits(data) { e.backspace(); return e.submit() }
+        e.newline()
+    }
+    else if keys.matches(data, "tui.input.submit") {
+        if e.disable_submit { return .None }
+        // For terminals without shift+enter: backslash then enter is a new line.
+        if e.col > 0 && e.lines[e.line].byte(e.col - 1) == '\\' { e.backspace(); e.newline(); return .None }
+        return e.submit()
+    }
+    else if keys.matches(data, "tui.editor.cursorUp") {
+        let (at, _) = e.row()
+        if at == 0 && ((e.lines.len() == 1 && e.lines[0].is_empty()) || e.past_at is .Some(_) || e.col == 0) { e.browse(true) }
+        else if at == 0 { e.did = 0; e.to(0) }
+        else { e.vertical(false, 1) }
+    }
+    else if keys.matches(data, "tui.editor.cursorDown") {
+        let (at, n) = e.row()
+        if e.past_at is .Some(_) && at + 1 == n { e.browse(false) }
+        else if at + 1 == n { e.did = 0; e.to(e.lines[e.line].len()) }
+        else { e.vertical(true, 1) }
+    }
+    else if keys.matches(data, "tui.editor.cursorRight") { e.right() }
+    else if keys.matches(data, "tui.editor.cursorLeft") { e.left() }
+    else if keys.matches(data, "tui.editor.pageUp") { e.vertical(false, std.num.max<u64>(5, e.rows * 3 / 10)) }
+    else if keys.matches(data, "tui.editor.pageDown") { e.vertical(true, std.num.max<u64>(5, e.rows * 3 / 10)) }
+    else if keys.matches(data, "tui.editor.jumpForward") { e.jump = 1 }
+    else if keys.matches(data, "tui.editor.jumpBackward") { e.jump = 2 }
+    else if pi.keys.matches(data, "shift+space", keys.mode) { e.type_text(" ") }
+    else if pi.keys.printable(data) is .Some(c) { e.type_text(c) }
+    else if !data.is_empty() && data.byte(0) >= 32 && data.byte(0) != 127 { e.type_text(data) }
+    .None
+}
+
+fn Editor.backslash_submits(e: Editor, data: str) -> bool {
+    if e.disable_submit || !pi.keys.matches(data, "enter", e.keys.mode) { return false }
+    let keys = e.keys.keys("tui.input.submit")
+    if !keys.contains("shift+enter") && !keys.contains("shift+return") { return false }
+    e.col > 0 && e.lines[e.line].byte(e.col - 1) == '\\'
+}
+
+// ---- drawing ----
+
+fn scroll_border(mark: str, hidden: u64, width: u64) -> str {
+    let label = " $mark $hidden more "
+    let w = pi.ansi.width(label)
+    if w + 2 <= width {
+        let left = (width - w) / 2
+        return "${"─".repeat(left)}$label${"─".repeat(width - left - w)}"
+    }
+    let short = "─── $mark $hidden more "
+    let sw = pi.ansi.width(short)
+    if sw <= width { return "$short${"─".repeat(width - sw)}" }
+    let dots = std.num.min<u64>(3, width)
+    "${pi.select.cut(short, width - dots)}${"..."[0..dots]}"
+}
+
+fn Editor.border_line(e: Editor, mark: str, hidden: u64, width: u64) -> str {
+    let line = if hidden > 0 { scroll_border(mark, hidden, width) } else { "─".repeat(width) }
+    if e.border.is_empty() { line } else { "${e.border}$line${pi.ansi.RESET}" }
+}
+
+pub fn Editor.render(mut e: Editor, width: u64) -> Screen {
+    let max_pad = if width > 0 { (width - 1) / 2 } else { 0 }
+    let pad = std.num.min<u64>(e.padding, max_pad)
+    let content = std.num.max<u64>(1, width - pad * 2)
+    // Without padding one column is kept for the cursor.
+    let room = std.num.max<u64>(1, content - if pad > 0 { 0 } else { 1 })
+    e.width = room
+    let rows = e.layout(room)
+    let most = std.num.max<u64>(5, e.rows * 3 / 10)
+    let at = row_of(rows, e.line, e.col)
+    if at < e.scroll { e.scroll = at } else if at >= e.scroll + most { e.scroll = at - most + 1 }
+    e.scroll = std.num.min<u64>(e.scroll, if rows.len() > most { rows.len() - most } else { 0 })
+    let shown = std.num.min<u64>(most, rows.len() - e.scroll)
+    let out: Vec<str> = [e.border_line("↑", e.scroll, width)]
+    let row: u64 = 0
+    let col: u64 = 0
+    let left = " ".repeat(pad)
+    for i in e.scroll..e.scroll + shown {
+        let text = e.lines[rows[i].line][rows[i].start..rows[i].start + rows[i].len].clone()
+        let used = pi.ansi.width(text)
+        let over = false
+        if i == at {
+            let pos = text.floor_char_boundary(std.num.min<u64>(if e.col > rows[i].start { e.col - rows[i].start } else { 0 }, text.len()))
+            row = out.len()
+            col = pad + pi.ansi.width(text[0..pos].clone())
+            let head = text[0..pos].clone()
+            if pos < text.len() {
+                let tail = text[pos..].clone()
+                let atoms = markers(tail, e.pastes)
+                let end = if atoms.len() > 0 && atoms[0].0 == 0 { atoms[0].1 } else { std.text.next_grapheme(tail, 0) }
+                text = "$head\x1b[7m${tail[0..end]}\x1b[27m${tail[end..]}"
+            } else {
+                text = "$head\x1b[7m \x1b[27m"
+                used += 1
+                over = used > content && pad > 0
+            }
+        }
+        let fill = " ".repeat(if content > used { content - used } else { 0 })
+        out.push("$left$text$fill${if over { " ".repeat(pad - 1) } else { left.clone() }}")
+    }
+    out.push(e.border_line("↓", rows.len() - (e.scroll + shown), width))
+    if e.menu is .Some(m) {
+        for line in m.list.render(content) {
+            let w = pi.ansi.width(line)
+            out.push("$left$line${" ".repeat(if content > w { content - w } else { 0 })}$left")
+        }
+    }
+    Screen { lines: out, row, col }
+}
