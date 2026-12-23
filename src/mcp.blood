@@ -9,9 +9,6 @@ const MAX_ROUNDS: u64 = 16;
 const MAX_LOG: u64 = 5242880;
 const MAX_ERROR_BODY: u64 = 8192;
 const MAX_RESUMES: u64 = 3;
-// How long a GET stream may be silent before it counts as read, and how long it may take to open.
-const QUIET_MS: u64 = 100;
-const QUIET_HEADERS_MS: u64 = 2000;
 // A server that already rejected `initialize` must not hold up that error for long.
 const DISCOVER_MS: u64 = 10000;
 
@@ -110,9 +107,9 @@ pub linear struct Server {
     /// pi's own directory: sign-in tokens and `mcp.log`.
     dir: str,
     bearer: str,
-    /// The GET stream: the last event id seen, and whether the server has none.
-    notify_id: str,
-    notify_off: bool,
+    /// Starts streams, when the program runs a hub for them; and the one held open.
+    listener: Vec<std.sync.Sink<Order>>,
+    stream: Vec<Held>,
     /// How long a stdio server has to exit once its input is closed.
     close_ms: u64,
     /// The configured headers with their values resolved, at each connect.
@@ -283,7 +280,7 @@ pub fn Server.new(move config: Config, cwd: str, dir: str) -> Server {
     Server {
         config, state: State.Idle, error: "", instructions: "", caps: "", server_name: "", server_version: "",
         resources: false, kids: Vec.new_linear<std.sys.IoChild>(), inbox: std.bytes.Bytes.new(), dropping: false, progressed: 0, errors: "",
-        session: "", version: "", notify_id: "", notify_off: false, close_ms: 2000, sent: [], next_id: 1, replies: Map.new<u64, str>(), asked: Map.new<u64, Sent>(),
+        session: "", version: "", listener: Vec.new_linear<std.sync.Sink<Order>>(), stream: Vec.new_linear<Held>(), close_ms: 2000, sent: [], next_id: 1, replies: Map.new<u64, str>(), asked: Map.new<u64, Sent>(),
         bindings: [], excluded: [], stale: false, listen: 0, challenge: "", listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "", pending: .None, started: 0, max_message: MAX_MESSAGE,
     }
 }
@@ -309,15 +306,16 @@ pub fn Server.stop(mut s: Server) needs { pi.World, std.tasks.Tasks } {
     s.replies.clear()
     s.asked.clear()
     s.pending = .None
-    s.notify_id = ""
-    s.notify_off = false
+    while s.stream.len_linear() > 0 { let h = s.stream.pop_linear() ?? break; h.end() }
     if s.state == State.Ready { s.state = State.Idle }
 }
 
 pub fn Server.close(move s: Server) needs { pi.World, std.tasks.Tasks } {
     s.stop()
-    let Server { kids, .. } = move s
+    let Server { kids, listener, stream, .. } = move s
     kids.drain_with { move k => std.sys.IoChild.abort(move k) }
+    stream.drain_with { move h => h.end() }
+    listener.drain_with { move l => std.sync.Sink.release(move l) }
 }
 
 fn is_local(url: str) -> bool {
@@ -747,31 +745,49 @@ pub fn Server.poll(mut s: Server) needs { pi.World, std.tasks.Tasks } {
     if !s.kids.is_empty_linear() { let _ = s.pump(1000000) } else { s.drain_stream() }
 }
 
-/// Reads what an HTTP server pushed on its GET stream. A fork cannot hold a TLS stream open, so it is
-/// opened when asked, read until it is quiet for a moment, and resumed by event id the next time.
+/// Opens the stream an HTTP server pushes on, once, and takes in what has arrived on it.
 fn Server.drain_stream(mut s: Server) needs { pi.World, std.tasks.Tasks } {
-    if s.config.url.is_empty() || s.version == STATELESS || s.notify_off || !s.config.open_stream { return }
-    let req = head(s, http.ClientRequest.get(s.config.url)) ?? return
-    if !s.notify_id.is_empty() { req = http.ClientRequest.with_header(move req, "last-event-id", s.notify_id) ?? return }
-    req = req.with_timeout(http.ClientTimeout { headers_ms: std.num.min<u64>(s.config.timeout_ms, QUIET_HEADERS_MS), total_ms: 1000, idle_ms: QUIET_MS })
-    let opened = try http.HttpStream.open(req, policy(s.config.url))
-    let .Ok(r) = opened else { return }
-    defer http.HttpStream.close(move r)
-    if !r.is_ok() { s.notify_off = r.status() < 500; return }
-    let events = Events {}
+    if s.config.url.is_empty() || s.listener.len_linear() == 0 || !s.config.open_stream { return }
+    if s.stream.len_linear() == 0 { s.hold_stream(); return }
+    let none: Vec<(str, str)> = []
     loop {
-        let next = try { r.next_chunk()? } catch { _ => break }
-        let .Some(chunk) = next else { break }
-        let fed = try events.feed(chunk)
-        let .Ok(list) = fed else { break }
-        for ev in list {
-            if ev.data.is_empty() { continue }
-            let answer = s.take(ev.data)
-            let none: Vec<(str, str)> = []
-            if !answer.is_empty() { let _ = try s.post(answer, 0, none, .None) }
-        }
+        let got = s.stream[0].events.try_recv()
+        let .Ok(data) = got else { break }
+        let answer = s.take(data)
+        if !answer.is_empty() { let _ = try s.post(answer, 0, none, .None) }
     }
-    if !events.last_id.is_empty() { s.notify_id = events.last_id.clone() }
+}
+
+/// A stateless server pushes on the response of a subscription, an older one on a GET stream.
+fn Server.hold_stream(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    let headers: Vec<(str, str)> = []
+    for (name, value) in s.sent { headers.push((name.clone(), value.clone())) }
+    if !s.bearer.is_empty() { headers.push(("authorization", "Bearer ${s.bearer}")) }
+    headers.push(("accept", "application/json, text/event-stream"))
+    if !s.version.is_empty() { headers.push(("mcp-protocol-version", s.version.clone())) }
+    let body = ""
+    if s.version == STATELESS {
+        let caps = std.json.Value.parse(s.caps) ?? return
+        let .Some(tools) = caps.get_view("tools") else { return }
+        if !pi.tool.flag_at(tools, "listChanged", false) { return }
+        let id = s.next_id
+        s.next_id += 1
+        let params = "{\"notifications\":{\"toolsListChanged\":true},\"_meta\":{${s.meta(id, "subscriptions/listen")}}}"
+        body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"subscriptions/listen\",\"params\":$params}"
+        for (name, value) in s.mirrored("subscriptions/listen", params) { headers.push((name.clone(), value.clone())) }
+    } else if !s.session.is_empty() { headers.push(("mcp-session-id", s.session.clone())) }
+    let events = std.sync.Channel.new<str>(0)
+    let stop = std.tasks.CancelSource.new()
+    let order = Order { want: Wanted { url: s.config.url.clone(), body, headers }, events: events.sink(), stop: stop.share() }
+    let sent = s.listener[0].try_send(move order)
+    match move sent {
+        .Ok(_) => (),
+        .Err(e) => match move e {
+            .Full { item } => item.drop_order(),
+            .Closed { item } => item.drop_order(),
+        },
+    }
+    s.stream.push_linear(move Held { events, stop })
 }
 
 /// The reply to request `id`, as the server sent it.
@@ -1175,6 +1191,8 @@ pub fn Server.finish_until(mut s: Server, id: u64, home: str, stop: std.tasks.Ca
 
 fn Server.ready(mut s: Server) needs { pi.World, std.tasks.Tasks } fails { Failure } {
     s.state = State.Ready
+    // A new session needs a new stream.
+    while s.stream.len_linear() > 0 { let h = s.stream.pop_linear() ?? break; h.end() }
     s.drain_stream()
     // Stateless servers report tool changes only on a subscription.
     // ponytail: stdio only; an HTTP stream would need a reader of its own.

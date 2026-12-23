@@ -8,11 +8,37 @@ const CHANGED: str = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_chan
 /// A stream step of one event that says the tools changed.
 fn step(id: str, more: str) -> str { "{\"sse\":[${pi.tool.quoted("id: $id\ndata: $CHANGED\n\n")}]$more}" }
 
-fn open(d: str, on: str) -> (std.sys.IoChild, pi.mcp.Server) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+/// A connected server of the fake with a hub of its own, which `run` uses and closes.
+fn with_server(on: str, which: u64) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let d = pi.parity.mcp_fake.dir()
     let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{$on}")?
-    let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
-    assert pi.parity.mcp_fake.connect(mut s) == ""
-    (child, s)
+    defer std.sys.IoChild.abort(move child)
+    let orders = std.sync.Channel.new<pi.mcp.Order>(0)
+    scope {
+        let hub = fork { pi.mcp.hub(orders) }
+        let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
+        s.listener.push_linear(orders.sink())
+        assert pi.parity.mcp_fake.connect(mut s) == ""
+        match which {
+            0 => first_open(mut s, d),
+            1 => reconnects(mut s, d),
+            _ => subscribes(mut s, d),
+        }
+        s.close()
+        std.sync.Channel.close(orders)
+        std.tasks.Task.join_ok(move hub)
+    }
+    pi.mcp.close_hub(move orders)
+}
+
+/// Waits for the server's news of changed tools.
+fn changed(mut s: pi.mcp.Server) -> bool needs { pi.World, std.tasks.Tasks } {
+    for _ in 0..500 {
+        s.poll()
+        if s.stale { s.stale = false; return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
 }
 
 /// The HTTP method of each request, or its message's method, with the resumed event id.
@@ -27,36 +53,60 @@ fn requests(d: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
     out
 }
 
+fn first_open(mut server: pi.mcp.Server, d: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let _ = pi.parity.mcp_fake.tool_names(mut server)
+    std.sys.Clock.sleep(std.time.millis(300))
+    server.stop()
+    let order: Vec<str> = []
+    for (method, resumed) in requests(d) {
+        order.push(method.clone())
+        assert resumed == ""
+    }
+    let get = order.find_index({ m => m == "GET" }) ?? 0
+    assert get > (order.find_index({ m => m == "notifications/initialized" }) ?? order.len())
+}
+
+fn reconnects(mut server: pi.mcp.Server, d: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    assert changed(mut server)
+    assert changed(mut server)
+    server.stop()
+    let gets: Vec<str> = []
+    for (method, resumed) in requests(d) { if method == "GET" { gets.push(resumed.clone()) } }
+    assert gets == ["", "\"g1\""]
+}
+
+fn subscribes(mut server: pi.mcp.Server, d: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    assert changed(mut server)
+    server.stop()
+    let log = ""
+    for _ in 0..100 {
+        log = std.sys.Fs.read_text("$d/log") ?? ""
+        if log.contains("\"closed\"") { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    assert log.contains("{\"closed\":\"subscriptions/listen\"}")
+    assert !log.contains("notifications/cancelled") && log.contains("\"mcp-method\":\"subscriptions/listen\"")
+}
+
 test "opens the GET stream after initialization and sends Last-Event-ID only when resuming" {
     provide { pi.World } {
-        let d = pi.parity.mcp_fake.dir()
-        let (child, s) = open(d, "\"tools/list\":[{\"result\":{\"tools\":[]}}]")?
-        defer std.sys.IoChild.abort(move child)
-        let _ = pi.parity.mcp_fake.tool_names(mut s)
-        s.close()
-        let order: Vec<str> = []
-        for (method, resumed) in requests(d) {
-            order.push(method.clone())
-            assert resumed == ""
-        }
-        let get = order.find_index({ m => m == "GET" }) ?? 0
-        assert get > (order.find_index({ m => m == "notifications/initialized" }) ?? order.len())
+        with_server("\"tools/list\":[{\"result\":{\"tools\":[]}}]", 0)?
     }
 }
 
 test "reconnects the GET stream after it drops" {
     provide { pi.World } {
-        let d = pi.parity.mcp_fake.dir()
-        let (child, s) = open(d, "\"GET\":[${step("g1", "")},${step("g2", ",\"open\":true")}]")?
-        defer std.sys.IoChild.abort(move child)
-        assert s.stale
-        s.stale = false
-        s.poll()
-        assert s.stale
-        s.close()
-        let gets: Vec<str> = []
-        for (method, resumed) in requests(d) { if method == "GET" { gets.push(resumed.clone()) } }
-        assert gets == ["", "\"g1\""]
+        with_server("\"GET\":[${step("g1", "")},${step("g2", ",\"open\":true")}]", 1)?
+    }
+}
+
+const STATELESS: str = r#""initialize":[{"error":{"code":-32022,"message":"Unsupported protocol version"}}],"server/discover":[{"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{"listChanged":true}}}}]"#;
+
+test "keeps a subscription on its response stream and ends it by closing the stream" {
+    provide { pi.World } {
+        let ack = r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"notifications":{"toolsListChanged":true}}}"#
+        let listen = "\"subscriptions/listen\":[{\"sse\":[${pi.tool.quoted("data: $ack\n\ndata: $CHANGED\n\n")}],\"open\":true}]"
+        with_server("$STATELESS,$listen", 2)?
     }
 }
 
