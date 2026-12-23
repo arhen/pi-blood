@@ -8,6 +8,8 @@ before=$(git rev-parse HEAD)
 for b in $(git branch --list 'subagents/*' --format '%(refname:short)' --sort=committerdate); do
 	l=${b##*/}
 	[ $# = 0 ] || [[ " $* " == *" $l "* ]] || continue
+	# A lane that was restarted continues on its newest branch.
+	[ "$b" = "$(git branch --list "subagents/*/$l" --sort=-creatordate --format '%(refname:short)' | grep -m1 run_mxzwh || echo "$b")" ] || continue
 	# What the harness saved in the middle of an edit is not finished work.
 	[[ $(git log -1 --format=%s "$b") == *"recovered after interrupted"* ]] && b=$b~1
 	n=$(git rev-list --count main.."$b"); [ "$n" = 0 ] && continue
