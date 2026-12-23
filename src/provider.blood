@@ -18,6 +18,9 @@ pub struct Ask {
     headers: Vec<(str, str)> = [],
     /// Sampling temperature as JSON number text.
     temperature: str = "",
+    /// `messages` carry the system messages, which then are the prompt and tools; `system` is not read and
+    /// `tools` are those the run can execute.
+    transcript: bool = false,
     /// The key is a Sign in with ChatGPT token.
     signed_in: bool = false,
     /// OpenAI's `service_tier`.
@@ -45,15 +48,63 @@ pub struct Ask {
     header_ms: u64 = 600000,
 }
 
+/// A request laid out for one wire API: `q.system` is the leading prompt, `q.tools` the request's own tool list
+/// and `q.messages` the rest. A later system message keeps only the tool changes it has to say in place.
+pub struct Laid {
+    q: Ask,
+    /// The leading tools that are declared in place instead of in the request's list.
+    first: Vec<pi.tool.Def> = [],
+    /// Every tool the transcript declares, to read the calls in the history by.
+    declared: Vec<pi.tool.Def> = [],
+}
+
+/// `native`: the model takes system messages mid-conversation.
+pub fn lay(q: Ask, native: bool, support: pi.transcript.Support) -> Laid {
+    let all = if q.transcript { q.messages.clone() } else { pi.transcript.lead(q.system, q.tools, q.messages) }
+    if !native { all = pi.transcript.collapse(all) }
+    let split = pi.transcript.split(all, support)
+    let out = q.clone()
+    out.transcript = false
+    out.system = ""
+    out.tools = split.tools.clone()
+    out.messages = []
+    let laid = Laid { q: out, declared: pi.transcript.declared(all) }
+    let k: u64 = 0
+    for i in 0..all.len() {
+        if all[i] is .System { change, at_ms } {
+            let c = change.clone()
+            let folded = k < split.folded
+            k += 1
+            if i == 0 {
+                laid.q.system = c.render()
+                if !folded { laid.first = c.added.clone() }
+                continue
+            }
+            if folded { c.added = []; c.removed = [] }
+            laid.q.messages.push(pi.message.Message.System { change: c, at_ms })
+        } else { laid.q.messages.push(all[i].clone()) }
+    }
+    laid
+}
+
 /// Providers reject a tool call without its result, which an abort or crash can leave behind.
 pub fn repair(messages: Vec<pi.message.Message>) -> Vec<pi.message.Message> {
     let out: Vec<pi.message.Message> = []
     let open: Vec<pi.tool.Call> = []
+    // A system message between a call and its result waits until the results are there.
+    let held: Vec<pi.message.Message> = []
     for m in messages {
+        if m is .System { .. } && !open.is_empty() { held.push(m.clone()); continue }
         if m is .Result { call, .. } {
             if open.find_index({ c => c.id == call }).is_none() { continue }
             open.retain({ c => c.id != call })
-        } else { fill(mut out, mut open) }
+            out.push(m.clone())
+            if open.is_empty() { for h in held { out.push(h.clone()) }; held.clear() }
+            continue
+        }
+        fill(mut out, mut open)
+        for h in held { out.push(h.clone()) }
+        held.clear()
         if m is .Assistant { reply } {
             if reply.stop == pi.message.Stop.Error || reply.stop == pi.message.Stop.Aborted { continue }
             open = reply.calls()
@@ -71,6 +122,7 @@ pub fn repair(messages: Vec<pi.message.Message>) -> Vec<pi.message.Message> {
         out.push(m.clone())
     }
     fill(mut out, mut open)
+    for h in held { out.push(h.clone()) }
     out
 }
 
@@ -149,7 +201,18 @@ pub fn payload(m: pi.model.Model, q: Ask, key: str) -> (str, str) needs { pi.Wor
         else if m.api == "google-vertex" { (vertex_url(m, key), pi.google.body(m, a)) }
         else if m.api == "pi-messages" { ("$base/messages", pi.pi_messages.body(m, a)) }
         else { ("$base/chat/completions", pi.openai.body(m, a)) }
-    (url, if q.payload.is_empty() { body } else { q.payload.clone() })
+    // An extension that replaced the request may not take streaming away: only a stream is read.
+    let sent = if q.payload.is_empty() { body } else if m.api == "anthropic-messages" { streaming(q.payload) } else { q.payload.clone() }
+    (url, sent)
+}
+
+fn streaming(body: str) -> str {
+    let v = std.json.Value.parse(body) ?? return body.clone()
+    let out: Vec<str> = ["\"stream\":true"]
+    if v is .Object { keys, values } {
+        for i in 0..values.len() { if keys[i] != "stream" { out.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") } }
+    }
+    "{${std.text.join(out, ",")}}"
 }
 
 fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> needs { pi.World, std.tasks.Tasks } {
@@ -329,7 +392,7 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
             let parser = http.SseParser.new()
             loop {
                 let .Some(ev) = s.next_sse_with_cancel(mut parser, token)? else { break }
-                if q.observe { f.r.raw.push(ev.data.clone()) }
+                if q.observe && ev.data != "[DONE]" { f.r.raw.push(ev.data.clone()) }
                 if m.api == "anthropic-messages" { pi.anthropic.feed(mut f, ev.event, ev.data)? }
                 else if m.api == "openai-responses" { pi.responses.fold(mut f, ev.data)? }
                 else if codex { pi.codex.fold(mut f, ev.data)? }
