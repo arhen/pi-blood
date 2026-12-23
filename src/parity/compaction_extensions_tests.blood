@@ -1,0 +1,332 @@
+/// `coding-agent/test/compaction-extensions.test.ts`, the extension cases of
+/// `suite/agent-session-compaction.test.ts`, and the 5217, 9340, 8989 and pre-prompt regressions.
+/// The extension writes down what it saw as custom entries.
+namespace pi.parity.compaction_extensions
+
+const SMALL: str = "{\"compaction\":{\"keepRecentTokens\":1},\"retry\":{\"enabled\":false}}";
+
+/// Records each compaction event; `answer` is what `session_before_compact` returns.
+fn recorder(answer: str) -> str {
+    "export default (pi) => {\n  pi.on(\"session_before_compact\", (e) => { const p = e.preparation; pi.appendEntry(\"seen\", { type: e.type, reason: e.reason, willRetry: e.willRetry, keys: Object.keys(p).join(\",\"), split: typeof p.isSplitTurn, tokens: typeof p.tokensBefore, lists: Array.isArray(p.messagesToSummarize) && Array.isArray(p.turnPrefixMessages), branch: e.branchEntries.length, settings: p.settings, kept: p.firstKeptEntryId }); $answer });\n  pi.on(\"session_compact\", (e) => { pi.appendEntry(\"seen\", { type: e.type, reason: e.reason, willRetry: e.willRetry, summary: e.compactionEntry.summary, tokensBefore: e.compactionEntry.tokensBefore, fromExtension: e.fromExtension }) });\n  pi.on(\"session_compact_failed\", (e) => { pi.appendEntry(\"seen\", e) });\n}"
+}
+
+/// Returns this summary for what pi prepared.
+fn gives(summary: str, more: str) -> str { "return { compaction: { summary: \"$summary\", firstKeptEntryId: p.firstKeptEntryId, tokensBefore: p.tokensBefore$more } };" }
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+struct Case {
+    extension: str = "",
+    turns: Vec<pi.parity.ai_mock.Turn> = [],
+    prompts: Vec<str> = ["What is 2+2?", "What is 3+3?"],
+    compact: bool = true,
+    settings: str = "{\"compaction\":{\"keepRecentTokens\":1},\"retry\":{\"enabled\":false}}",
+    session: str = "",
+    context: u64 = 200000,
+}
+
+fn run(c: Case) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let turns: Vec<pi.parity.ai_mock.Turn> = []
+    if c.turns.len() > 0 { turns = c.turns.clone() } else { turns = [text("four"), text("six"), text("history summary"), text("turn summary"), text("spare")] }
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: c.extension.clone(), turns, prompts: c.prompts.clone(), compact: c.compact, settings: c.settings.clone(), session: c.session.clone(), context: c.context })?
+}
+
+fn seen(r: pi.parity.loop_kit.Ran) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for raw in r.entries {
+        let v = std.json.Value.parse(raw) ?? continue
+        if pi.tool.text_at(v, "type") == "custom" && pi.tool.text_at(v, "customType") == "seen" { out.push(v.get_view("data").map({ move d => d.to_owned() }) ?? std.json.Value.Null) }
+    }
+    out
+}
+
+fn of(r: pi.parity.loop_kit.Ran, type_: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for v in seen(r) { if pi.tool.text_at(v, "type") == type_ { out.push(v.clone()) } }
+    out
+}
+
+fn first(all: Vec<std.json.Value>) -> std.json.Value { if all.len() > 0 { all[0].clone() } else { std.json.Value.Null } }
+
+fn str_at(v: std.json.Value, key: str) -> str { pi.tool.text_at(v, key) }
+
+fn raw(v: std.json.Value, key: str) -> str { pi.tool.raw_at(v, key) }
+
+/// The type, reason and willRetry of each event.
+fn reasons(r: pi.parity.loop_kit.Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in seen(r) { out.push("${str_at(v, "type")} ${str_at(v, "reason")} ${raw(v, "willRetry")}") }
+    out
+}
+
+fn compactions(r: pi.parity.loop_kit.Ran) -> u64 {
+    let n: u64 = 0
+    for e in r.entries { if e.contains("\"type\":\"compaction\"") && !e.contains("\"customType\"") { n += 1 } }
+    n
+}
+
+fn end(r: pi.parity.loop_kit.Ran) -> std.json.Value {
+    let all = pi.parity.loop_kit.of(r, "compaction_end")
+    if all.len() > 0 { all[all.len() - 1].clone() } else { std.json.Value.Null }
+}
+
+fn result(r: pi.parity.loop_kit.Ran) -> std.json.Value { end(r).get_view("result").map({ move v => v.to_owned() }) ?? std.json.Value.Null }
+
+test "should emit before_compact and compact events" {
+    provide { pi.World } {
+        let r = run(Case { extension: recorder("") })?
+        assert of(r, "session_before_compact").len() == 1 && of(r, "session_compact").len() == 1
+        let before = first(of(r, "session_before_compact"))
+        assert raw(before, "lists") == "true" && str_at(before, "split") == "boolean" && str_at(before, "tokens") == "number"
+        assert pi.tool.count_at(before, "branch", 0) > 0
+        let after = first(of(r, "session_compact"))
+        assert !str_at(after, "summary").is_empty() && raw(after, "fromExtension") == "false"
+    }
+}
+
+test "should allow extensions to cancel compaction" {
+    provide { pi.World } {
+        let r = run(Case { extension: recorder("return { cancel: true };"), prompts: ["What is 2+2?"], turns: [text("four")] })?
+        assert r.problem == "Compaction cancelled"
+        assert of(r, "session_compact").len() == 0 && compactions(r) == 0
+    }
+}
+
+test "should allow extensions to provide custom compaction" {
+    provide { pi.World } {
+        let r = run(Case { extension: recorder(gives("Custom summary from extension", "")) })?
+        assert str_at(result(r), "summary") == "Custom summary from extension"
+        assert of(r, "session_compact").len() == 1
+        let after = first(of(r, "session_compact"))
+        assert str_at(after, "summary") == "Custom summary from extension" && raw(after, "fromExtension") == "true"
+    }
+}
+
+test "should include entries in compact event after compaction is saved" {
+    provide { pi.World } {
+        let r = run(Case { extension: recorder(""), prompts: ["What is 2+2?"] })?
+        assert of(r, "session_compact").len() == 1 && compactions(r) == 1
+    }
+}
+
+test "should continue with default compaction if extension throws error" {
+    provide { pi.World } {
+        let r = run(Case { extension: recorder("throw new Error(\"Extension intentionally throws\");"), prompts: ["What is 2+2?"], turns: [text("four"), text("default summary")] })?
+        assert str_at(result(r), "summary").contains("default summary")
+        assert of(r, "session_compact").len() == 1 && raw(first(of(r, "session_compact")), "fromExtension") == "false"
+    }
+}
+
+test "should call multiple extensions in order" {
+    provide { pi.World } {
+        let one = "export default (pi) => { for (const n of [\"extension1\", \"extension2\"]) { pi.on(\"session_before_compact\", () => { pi.appendEntry(\"seen\", { type: n + \"-before\" }) }); pi.on(\"session_compact\", () => { pi.appendEntry(\"seen\", { type: n + \"-after\" }) }) } }"
+        let r = run(Case { extension: one })?
+        let order: Vec<str> = []
+        for v in seen(r) { order.push(str_at(v, "type")) }
+        assert order == ["extension1-before", "extension2-before", "extension1-after", "extension2-after"]
+    }
+}
+
+test "should pass correct data in before_compact event" {
+    provide { pi.World } {
+        let r = run(Case { extension: recorder("") })?
+        let event = first(of(r, "session_before_compact"))
+        assert str_at(event, "split") == "boolean" && !str_at(event, "kept").is_empty() && raw(event, "lists") == "true"
+        assert str_at(event, "tokens") == "number" && pi.tool.count_at(event, "branch", 0) > 0 && r.entries.len() > 0
+    }
+}
+
+test "should use extension compaction even with different values" {
+    provide { pi.World } {
+        let r = run(Case { extension: recorder("return { compaction: { summary: \"Custom summary with modified values\", firstKeptEntryId: p.firstKeptEntryId, tokensBefore: 999 } };"), prompts: ["What is 2+2?"] })?
+        assert str_at(result(r), "summary") == "Custom summary with modified values"
+        assert pi.tool.count_at(result(r), "tokensBefore", 0) == 999
+    }
+}
+
+test "reports manual reason for compact()" {
+    provide { pi.World } {
+        let r = run(Case { extension: recorder("") })?
+        assert reasons(r) == ["session_before_compact manual false", "session_compact manual false"]
+    }
+}
+
+test "reports threshold reason for auto-compaction" {
+    provide { pi.World } {
+        let full = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "two", input: 190000 })
+        let r = run(Case { extension: recorder(gives("auto", "")), turns: [text("one"), full], compact: false })?
+        assert reasons(r) == ["session_before_compact threshold false", "session_compact threshold false"]
+    }
+}
+
+test "reports overflow reason and willRetry for overflow recovery" {
+    provide { pi.World } {
+        let long = pi.parity.ai_mock.failure(400, "prompt is too long")
+        let r = run(Case { extension: recorder(gives("over", "")), turns: [text("one"), long, text("two")], compact: false })?
+        assert reasons(r) == ["session_before_compact overflow true", "session_compact overflow true"]
+    }
+}
+
+const USAGE: str = ", usage: { input: 10, output: 20, cacheRead: 30, cacheWrite: 40, totalTokens: 100, cost: { input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0.4, total: 1 } }, details: { source: \"extension\" }";
+
+test "manually compacts using an extension-provided summary" {
+    provide { pi.World } {
+        let r = run(Case { extension: recorder(gives("summary from extension", USAGE)) })?
+        let made = result(r)
+        assert str_at(made, "summary") == "summary from extension"
+        let used = pi.message.Usage.read(made.get_view("usage") ?? std.json.Value.Null)
+        assert used.input == 10 && used.output == 20 && used.cache_read == 30 && used.cache_write == 40 && used.cost() == 1000000000
+        let after: u64 = 0
+        for m in r.messages { after += pi.compact.weigh(m) }
+        assert pi.tool.count_at(made, "estimatedTokensAfter", 0) == after
+        assert compactions(r) == 1
+        let n = std.json.Value.parse(r.stats) ?? std.json.Value.Null
+        let t = n.get_view("tokens") ?? std.json.Value.Null
+        // The two replies count 10 in and 5 out each.
+        assert pi.tool.count_at(t, "input", 0) == 30 && pi.tool.count_at(t, "output", 0) == 30 && pi.tool.count_at(t, "cacheRead", 0) == 30 && pi.tool.count_at(t, "cacheWrite", 0) == 40
+        assert raw(n, "cost") == "1"
+        assert r.messages[0] is .User { .. }
+        assert pi.parity.loop_kit.said(r)[0] == "user:${pi.session.summary_text("summary from extension")}"
+    }
+}
+
+test "allows a queued prompt to start when manual compaction ends" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: recorder(gives("manual compacted", "")), turns: [text("four"), text("queued response")], prompts: ["seed"], compact: true, then: ["queued after compaction"], settings: SMALL })?
+        let said = pi.parity.loop_kit.said(r)
+        assert said.contains("user:queued after compaction")
+        assert said[said.len() - 1] == "assistant:queued response"
+    }
+}
+
+test "notifies extensions when auto-compaction fails" {
+    provide { pi.World } {
+        let full = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "two", input: 190000 })
+        let r = run(Case { extension: recorder(""), turns: [text("one"), full, pi.parity.ai_mock.failure(400, "summary generator blew up"), pi.parity.ai_mock.failure(400, "summary generator blew up")], compact: false })?
+        let last = end(r)
+        assert str_at(last, "reason") == "threshold" && raw(last, "aborted") == "false" && raw(last, "willRetry") == "false"
+        assert str_at(last, "errorMessage").starts_with("Auto-compaction failed: ") && str_at(last, "errorMessage").contains("summary generator blew up")
+        let failed = of(r, "session_compact_failed")
+        assert failed.len() == 1
+        let event = first(failed)
+        assert str_at(event, "reason") == "threshold" && raw(event, "aborted") == "false" && raw(event, "willRetry") == "false" && raw(event, "fromExtension") == "false"
+        assert str_at(event, "errorMessage") == str_at(last, "errorMessage")
+    }
+}
+
+test "does not compact after a terminating tool result" {
+    provide { pi.World } {
+        let tool = "export default (pi) => { pi.registerTool({ name: \"big\", description: \"Big\", parameters: { type: \"object\", properties: {} }, execute: () => ({ content: [{ type: \"text\", text: \"large-tool-result:\" + \"x\".repeat(6800) }], terminate: true }) }); pi.on(\"session_before_compact\", () => { pi.appendEntry(\"seen\", { type: \"compaction\" }) }) }"
+        let call = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("t1", "big", "{}")] })
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: tool, turns: [call], prompts: ["run it"], context: 2600, settings: "{\"compaction\":{\"reserveTokens\":400,\"keepRecentTokens\":1750}}" })?
+        assert r.requests.len() == 1 && seen(r).len() == 0 && compactions(r) == 0
+    }
+}
+
+fn held() -> Vec<pi.parity.ai_mock.Turn> { [text("four"), pi.parity.ai_mock.stall("anthropic-messages", pi.parity.ai_mock.Say { text: "summary" }, 1), text("continued")] }
+
+test "cancels in-progress manual compaction when abortCompaction is called" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: held(), prompts: ["seed"], compact: true, settings: SMALL, stop_after_ms: 400 })?
+        assert r.problem == "Compaction cancelled"
+    }
+}
+
+test "aborts an in-progress manual compaction and waits until the session is idle" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: held(), prompts: ["seed"], compact: true, settings: SMALL, stop_after_ms: 400 })?
+        let last = end(r)
+        assert str_at(last, "reason") == "manual" && raw(last, "aborted") == "true"
+        assert compactions(r) == 0
+    }
+}
+
+test "reports extension cancellation as aborted" {
+    provide { pi.World } {
+        let full = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "two", input: 190000 })
+        let r = run(Case { extension: recorder("return { cancel: true };"), turns: [text("one"), full], compact: false })?
+        assert raw(end(r), "aborted") == "true"
+    }
+}
+
+test "does not start post-run auto-compaction after abort" {
+    provide { pi.World } {
+        let stopping = "export default (pi) => { pi.on(\"session_before_compact\", () => ({ cancel: true })); pi.on(\"message_end\", (e, ctx) => { if (e.message.role === \"assistant\") ctx.abort() }) }"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: stopping, turns: [pi.parity.ai_mock.failure(400, "Synthetic network failure")], prompts: [std.text.repeat("z", 1000)], context: 200, settings: "{\"compaction\":{\"enabled\":true,\"reserveTokens\":50,\"keepRecentTokens\":1},\"retry\":{\"enabled\":false}}" })?
+        assert pi.parity.loop_kit.of(r, "compaction_start").len() == 0
+    }
+}
+
+fn spoke(id: str, parent: str, t: str, stop: str, tokens: u64) -> str {
+    pi.parity.session_kit.line("message", id, parent, "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$t\"}],\"api\":\"anthropic-messages\",\"provider\":\"mock\",\"model\":\"mock-model\",\"usage\":{\"input\":$tokens,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"stopReason\":\"$stop\",\"timestamp\":2}")
+}
+
+test "compacts length-stop overflow before a new prompt without continuing from an assistant message" {
+    provide { pi.World } {
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "previous prompt"), spoke("a1", "u1", "length-stop assistant response", "length", 100)])
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: recorder(gives("pre-prompt summary", "")), session: past, turns: [text("answered next prompt")], prompts: ["next prompt"], context: 100, settings: "{\"compaction\":{\"enabled\":true,\"keepRecentTokens\":1,\"reserveTokens\":0}}" })?
+        let last = pi.parity.loop_kit.of(r, "compaction_end")[0].clone()
+        assert str_at(last, "reason") == "overflow" && raw(last, "aborted") == "false" && raw(last, "willRetry") == "true"
+        assert pi.parity.loop_kit.said(r).contains("user:next prompt")
+        assert r.requests.len() == 1
+    }
+}
+
+test "preserves compaction context when a fork removes the boundary label" {
+    provide { pi.World } {
+        let s = pi.parity.session_kit.mem()
+        let old = pi.parity.session_kit.say(mut s, "old")
+        let label = s.set_label(old, "checkpoint")
+        let kept = pi.parity.session_kit.say(mut s, "kept")
+        let id = s.add_compaction("summary", label, 100, "")
+        let leaf = pi.parity.session_kit.say(mut s, "after")
+        let n = s.branched(leaf, "") ?? s.copy_to("", "/", "")
+        assert pi.tool.text_at(n.value(n.at(id) ?? 0), "firstKeptEntryId") == kept
+        assert pi.parity.session_kit.told(n.context()) == [pi.parity.session_kit.compacted("summary"), "u:kept", "u:after"]
+    }
+}
+
+test "reports a summarization failure that reads like a cancellation as a failure" {
+    provide { pi.World } {
+        for message in ["Compaction cancelled", "auth failed"] {
+            let full = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "two", input: 190000 })
+            let bad = pi.parity.ai_mock.failure(401, message)
+            let r = run(Case { turns: [text("one"), full, bad], compact: false })?
+            assert raw(end(r), "aborted") == "false"
+            assert str_at(end(r), "errorMessage").contains(message)
+        }
+    }
+}
+
+fn exchange(at: u64, chars: u64) -> Vec<str> {
+    [pi.parity.session_kit.user("u$at", if at == 1 { "" } else { "a${at - 1}" }, std.text.repeat("u", chars)), spoke("a$at", "u$at", std.text.repeat("a", chars), "stop", 100)]
+}
+
+fn history(chars: u64) -> str {
+    let lines = exchange(1, chars)
+    for l in exchange(2, chars) { lines.push(l.clone()) }
+    pi.parity.session_kit.file(lines)
+}
+
+test "uses model token settings for every compaction path" {
+    provide { pi.World } {
+        for path in ["manual", "pre-prompt", "post-run", "overflow"] {
+            let manual = path == "manual"
+            let settings = "{\"compaction\":{\"enabled\":${!manual},\"reserveTokens\":10,\"keepRecentTokens\":20000,\"modelOverrides\":{\"mock/mock-model\":{\"reserveTokens\":2000,\"keepRecentTokens\":150}}},\"retry\":{\"enabled\":false}}"
+            let turns: Vec<pi.parity.ai_mock.Turn> = []
+            if path == "overflow" { turns = [pi.parity.ai_mock.failure(400, "prompt is too long"), text("recovered")] }
+            else if path == "post-run" { turns = [pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: std.text.repeat("z", 8000), input: 2100 })] }
+            else { turns = [text("done")] }
+            let past = if path == "pre-prompt" { pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", std.text.repeat("u", 2500)), spoke("a1", "u1", std.text.repeat("a", 2500), "stop", 2500), pi.parity.session_kit.user("u2", "a1", std.text.repeat("r", 2500))]) } else { history(400) }
+            let r = run(Case { extension: recorder(gives("compacted history", "")), session: past, turns: turns.clone(), prompts: if manual { [] } else { ["continue"] }, compact: manual, settings, context: 4000 })?
+            let before = of(r, "session_before_compact")
+            assert before.len() == 1
+            assert raw(before[0], "settings") == "{\"enabled\":${!manual},\"reserveTokens\":2000,\"keepRecentTokens\":150}"
+            assert str_at(before[0], "reason") == (if manual { "manual" } else if path == "overflow" { "overflow" } else { "threshold" })
+            if manual { assert str_at(before[0], "kept") == "u2" }
+            assert pi.parity.loop_kit.of(r, "compaction_end").len() == 1
+            assert raw(end(r), "aborted") == "false" && raw(end(r), "willRetry") == "${path == "overflow"}"
+            assert str_at(result(r), "summary") == "compacted history"
+        }
+    }
+}
