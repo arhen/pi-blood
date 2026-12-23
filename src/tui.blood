@@ -11,6 +11,7 @@ enum Item {
     User { text: str },
     Reply { reply: pi.message.Reply },
     Tool { name: str, args: str, shown: str, text: str, failed: bool, ms: u64 },
+    Shell { text: str },
     Summary { kind: str, text: str },
     Note { text: str, token: str },
     Line { text: str },
@@ -24,6 +25,8 @@ struct Ui {
     row: u64 = 0,
     ready: Vec<str> = [],
     log: Vec<Item> = [],
+    /// The last status, still in the live region: the next one replaces it.
+    passing: str = "",
     /// Clear the screen and its history before the next frame.
     wipe: bool = false,
     style: pi.view.Style,
@@ -79,13 +82,31 @@ enum Act {
     Shortcut { key: str },
 }
 
-fn Ui.say(mut u: Ui, line: str) { u.ready.push(line.clone()); u.dirty = true }
+fn Ui.say(mut u: Ui, line: str) {
+    if !u.passing.is_empty() { u.keep_status() }
+    u.ready.push(line.clone())
+    u.dirty = true
+}
+
+fn Ui.keep_status(mut u: Ui) {
+    let item = Item.Note { text: u.passing.clone(), token: "muted" }
+    u.passing = ""
+    for l in move u.draws(item) { u.ready.push(l) }
+    u.log.push(move item)
+}
+
+/// Says how things are now. Nothing else in between, the next status takes its place.
+fn Ui.status_line(mut u: Ui, text: str) {
+    u.passing = text.clone()
+    u.dirty = true
+}
 
 fn Ui.draws(u: Ui, item: Item) -> Vec<str> {
     match item {
         .User { text } => pi.view.user(text, u.style),
         .Reply { reply } => pi.view.assistant(reply, u.style),
         .Tool { name, args, shown, text, failed, ms } => pi.view.tool(name, args, shown, text, failed, ms, u.style),
+        .Shell { text } => pi.view.shell(text, u.style),
         .Summary { kind, text } => pi.view.summary(kind, text, u.style),
         .Note { text, token } => pi.view.note(text, token, u.style),
         .Line { text } => [text.clone()],
@@ -101,6 +122,7 @@ fn Ui.add(mut u: Ui, move item: Item) {
 fn Ui.redraw(mut u: Ui) {
     u.wipe = true
     u.ready.clear()
+    u.passing = ""
     for i in 0..u.log.len() {
         let lines = u.draws(u.log[i])
         for l in move lines { u.ready.push(l) }
@@ -253,6 +275,7 @@ pub fn put_field(f: pi.keys.Field, sign: str, cols: u64, most: u64, mut out: Vec
 /// The live region, the cursor's place in it and whether the terminal's cursor shows.
 fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
     let out: Vec<str> = []
+    if !u.passing.is_empty() { for l in move pi.view.note(u.passing, "muted", u.style) { out.push(l) } }
     let room = if u.rows > 12 { u.rows - 10 } else { 3 }
     if !u.thought.is_empty() && !u.style.hide_thinking {
         let lines: Vec<str> = []
@@ -376,7 +399,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         if now - u.armed < TWICE * 3 { return Act.Quit }
         u.armed = now
         if u.busy { return Act.Abort }
-        u.note("Press ctrl+c again to quit", "muted")
+        u.status_line("Press ctrl+c again to quit")
         return Act.None
     }
     if keys.matches(data, "app.exit") && empty { return Act.Quit }
@@ -397,7 +420,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if keys.matches(data, "app.thinking.toggle") {
         u.style.hide_thinking = !u.style.hide_thinking
         u.redraw()
-        u.note("Thinking blocks: ${if u.style.hide_thinking { "hidden" } else { "visible" }}", "muted")
+        u.status_line("Thinking blocks: ${if u.style.hide_thinking { "hidden" } else { "visible" }}")
         return Act.Command { line: "/hide-thinking ${u.style.hide_thinking}" }
     }
     if keys.matches(data, "app.message.followUp") && !u.editor.showing_menu() {
@@ -591,6 +614,12 @@ fn Ui.dequeue(mut u: Ui) {
     u.dirty = true
 }
 
+/// What was typed while the program started is sent once it is ready.
+fn Ui.hold_early(mut u: Ui) {
+    for q in u.queued { u.follow.push(q.clone()) }
+    u.queued.clear()
+}
+
 /// Work the agent does while the screen stays live.
 enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Start, Stop }
 
@@ -634,6 +663,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     let back: Vec<Ui> = []
     let answers = a.host.post.share()
     a.host.screen.push_linear(move pi.agent.Io.queued(events, stop))
+    let starting = job is .Start
     scope {
         let screen = fork { attend(hand.recv() ?? blank(), events, answers, steer, stop, busy, quit) }
         answer = perform(mut a, job, io, steer)
@@ -648,6 +678,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     done.busy = false
     done.dirty = true
     done.tools.clear()
+    if starting { done.hold_early() }
     // Prompts typed too late to join the run go back to the editor.
     if done.queued.len() > 0 { let late = done.queued.clone(); done.queued.clear(); let keep = done.follow.clone(); done.follow.clear(); for l in late { done.queued.push(l.clone()) }; done.dequeue(); for k in keep { done.follow.push(k.clone()) } }
     let left = quit.load(std.sync.Ordering.Acquire)
@@ -985,8 +1016,10 @@ fn Ui.open_session(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, path
         chosen = next.clone()
         said = text
     }
+    if !a.allowed("session_before_switch", ",\"reason\":\"resume\",\"targetSessionFile\":${pi.tool.quoted(chosen.path)}") { u.note("Cancelled by an extension", "muted"); return }
     a.session = chosen
     a.replay()
+    a.switched("resume")
     a.name = a.session.name()
     u.log.clear()
     u.redraw()
@@ -1057,7 +1090,7 @@ fn Ui.use_model(mut u: Ui, mut a: pi.agent.Agent, m: pi.model.Model) needs { pi.
     let l = a.thinking.clone()
     a.thinking = a.model.clamp(l)
     u.refresh(a)
-    u.note("Model: ${m.provider}/${m.id}", "muted")
+    u.status_line("Model: ${m.provider}/${m.id}")
 }
 
 fn Ui.thinking_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
@@ -1075,7 +1108,7 @@ fn Ui.thinking_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
     }
     a.set_thinking(all[at])
     u.refresh(a)
-    u.note("Thinking: ${a.thinking}", "muted")
+    u.status_line("Thinking: ${a.thinking}")
 }
 
 /// The user messages of the session, with whether each is on the current branch.
@@ -1137,7 +1170,8 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     if line == "/resume" { u.resume_menu(mut a, mut p); return true }
     if line.starts_with("/hide-thinking ") { u.save(a, ["hideThinkingBlock"], line[15..].clone()); return true }
     if line.starts_with("/import ") {
-        let .Some(path) = pi.app.path_argument(line, "/import") else { return false }
+        let path = pi.share.path_argument(line[8..].clone())
+        if path.is_empty() { return false }
         let k = u.choose(mut p, "Replace current session with $path?", plain_rows(["Yes", "No"]))
         if (k ?? 1) != 0 { u.note("Import cancelled", "muted"); return true }
         let stop = std.tasks.CancelSource.new()
@@ -1167,9 +1201,11 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
         let parent = a.session.entries[i].parent.clone()
         if line == "/tree" { if !a.go_to(parent) { u.note("Cancelled by an extension", "muted"); return true } }
         else {
+            if !a.allowed("session_before_fork", ",\"entryId\":${pi.tool.quoted(a.session.entries[i].id)},\"position\":\"before\"") { u.note("Cancelled by an extension", "muted"); return true }
             let dir = if a.session.path.is_empty() { "" } else { a.sessions.clone() }
             a.session = a.session.branched(parent, dir) ?? pi.session.Session.new(dir, a.host.cwd, "", a.session.path)
             a.replay()
+            a.switched("fork")
         }
         u.went_back(a, text)
         u.note(if line == "/tree" { "Went back" } else { "Forked to new session" }, "muted")
@@ -1277,7 +1313,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
                 .Thinking => {
                     let all = levels(a.model)
                     let k = all.find_index({ l => l == a.thinking }) ?? 0
-                    if all.len() > 1 { a.set_thinking(all[(k + 1) % all.len()]) } else { u.note("The model does not support thinking", "muted") }
+                    if all.len() > 1 { a.set_thinking(all[(k + 1) % all.len()]) } else { u.status_line("The model does not support thinking") }
                     continue
                 }
                 .Model => line = "/model",
@@ -1291,7 +1327,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
                     let own: Vec<pi.model.Model> = []
                     for m in a.models.all() { if model_key(a, m) { own.push(m.clone()) } }
                     let n = own.len()
-                    if n < 2 { u.note("Only one model available", "muted"); continue }
+                    if n < 2 { u.status_line("Only one model available"); continue }
                     let k = own.find_index({ m => m.provider == a.model.provider && m.id == a.model.id }) ?? 0
                     let next = if by > 0 { (k + 1) % n } else { (k + n - 1) % n }
                     u.use_model(mut a, own[next])
@@ -1352,7 +1388,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         }
         let (after, answer, left) = during(mut a, move u, job, status)
         u = move after
-        if !answer.is_empty() { u.note(answer, if job is .Shell { .. } { "toolOutput" } else { "muted" }) }
+        if !answer.is_empty() { if job is .Shell { .. } { u.add(Item.Shell { text: answer.clone() }) } else { u.note(answer, "muted") } }
         if job is .Command { .. } { u.account(a) }
         if job is .Prompt { .. } && a.messages.len() > 0 {
             if a.messages[a.messages.len() - 1] is .Assistant { reply } { if pi.bug.suggests(reply.stop, reply.error) { u.note(pi.bug.HINT, "muted") } }
