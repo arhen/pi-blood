@@ -1,0 +1,654 @@
+namespace pi.parity.sandbox
+
+// upstream packages/codemode/test/sandbox.test.ts, run through pi-blood's script engine with stand-in tools.
+
+const PNG: str = "iVBORw0KGgo=";
+
+fn tools(names: Vec<str>) -> Vec<pi.codemode.Declared> {
+    let out: Vec<pi.codemode.Declared> = []
+    for n in names { out.push(pi.codemode.Declared { name: n.clone() }) }
+    out
+}
+
+fn globals(names: Vec<str>) -> Vec<pi.codemode.Global> {
+    let out: Vec<pi.codemode.Global> = []
+    for n in names { out.push(pi.codemode.Global { name: n.clone() }) }
+    out
+}
+
+fn ok(id: u64, value: str) -> pi.codemode.Answer { pi.codemode.Answer { id, value: value.clone() } }
+
+fn no(id: u64, message: str) -> pi.codemode.Answer { pi.codemode.Answer { id, ok: false, value: message.clone() } }
+
+/// Echoes the argument.
+fn echo(a: pi.codemode.Ask) -> pi.codemode.Answer { ok(a.id, a.args) }
+
+fn drive(setup: pi.codemode.Setup, code: str, limit_ms: u64, reply: pi.codemode.Ask -> pi.codemode.Answer) -> pi.codemode.Report needs { pi.World, std.tasks.Tasks } {
+    let s = pi.codemode.Script.start(setup, code, limit_ms)
+    defer s.close()
+    loop {
+        let asks = s.next()
+        if asks.len() == 0 { break }
+        let answers: Vec<pi.codemode.Answer> = []
+        for a in asks { answers.push(reply(a)) }
+        s.answer(answers)
+    }
+    std.mem.replace(mut s.report, pi.codemode.Report {})
+}
+
+fn run(code: str) -> pi.codemode.Report needs { pi.World, std.tasks.Tasks } {
+    drive(pi.codemode.Setup {}, code, 10000, { a => echo(a) })
+}
+
+fn with_tools(names: Vec<str>, code: str) -> pi.codemode.Report needs { pi.World, std.tasks.Tasks } {
+    drive(pi.codemode.Setup { tools: tools(names) }, code, 10000, { a => echo(a) })
+}
+
+fn value(r: pi.codemode.Report, want: str) {
+    if r.value != want || !r.failure.kind.is_empty() { dbg("value ${r.value}; failure ${r.failure.message}") }
+    assert r.failure.kind.is_empty()
+    assert r.value == want
+}
+
+fn says(code: str, want: str) needs { pi.World, std.tasks.Tasks } { value(run(code), want) }
+
+/// The message of the error a script ended with.
+fn message(r: pi.codemode.Report) -> str {
+    if r.failure.kind.is_empty() { "no failure" } else { r.failure.message.clone() }
+}
+
+fn equal(got: str, want: str) {
+    if got != want { dbg("got $got") }
+    assert got == want
+}
+
+fn output(r: pi.codemode.Report) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in r.items { out.push("${i.kind}|${i.text}${if i.mime.is_empty() { "" } else { "|${i.mime}" }}") }
+    out
+}
+
+fn called(r: pi.codemode.Report) -> str {
+    let out: Vec<str> = []
+    for c in r.calls { out.push("${c.name}:${c.status}") }
+    std.text.join(out, ",")
+}
+
+fn attempt(expression: str) -> pi.codemode.Report needs { pi.World, std.tasks.Tasks } {
+    with_tools(["echo", "e-cho", "web-search"], "return $expression;")
+}
+
+fn dotted(code: str) -> pi.codemode.Report needs { pi.World, std.tasks.Tasks } {
+    drive(pi.codemode.Setup { tools: tools(["mcp__radius__members_list", "mcp__radius__orgs_list"]) }, code, 10000, { a => radius(a) })
+}
+
+fn under(code: str, pending: Vec<str>) -> pi.codemode.Report needs { pi.World, std.tasks.Tasks } {
+    let setup = pi.codemode.Setup { tools: tools(["mcp__radius__members_list", "mcp__docs__list"]), pending: pending.clone() }
+    drive(setup, code, 10000, { a => waiting(a) })
+}
+
+test "sandbox embedded sources parse as JavaScript" {
+    provide { pi.World } { says("return 1", "1") }
+}
+
+test "sandbox returns the script's return value after a JSON round trip" {
+    provide { pi.World } {
+        says("return { a: 1, b: [true, 'x'] }", r#"{"a":1,"b":[true,"x"]}"#)
+        says("return 'plain'", "\"plain\"")
+        let empty = run("")
+        value(empty, "")
+        assert empty.items.len() == 0
+        assert empty.calls.len() == 0
+    }
+}
+
+test "sandbox supports top-level await" {
+    provide { pi.World } { says("const x = await Promise.resolve(41); return x + 1", "42") }
+}
+
+test "sandbox allows a local declaration of a global's name" {
+    provide { pi.World } {
+        let cases: Vec<(str, str)> = [("const", "tools"), ("let", "tools"), ("const", "console"), ("let", "console")]
+        for (declaration, name) in cases {
+            let r = with_tools(["echo"], "$declaration $name = await globalThis.tools.echo(\"local\");\ntext($name);\nglobalThis.console.log(\"global\");\nreturn await globalThis.tools.echo(\"global\");")
+            value(r, "\"global\"")
+            equal(std.text.join(output(r), ";"), "text|local;console|global")
+            equal(called(r), "echo:ok,echo:ok")
+        }
+    }
+}
+
+test "sandbox collects text(), image(), and console output in order" {
+    provide { pi.World } {
+        let r = run("console.log(\"hello\", 1, { a: 1 });\ntext({ json: true });\ntext(undefined);\ntext(7);\nimage(\"data:image/png;base64,$PNG\");\nimage({ image_url: \"data:image/jpeg;base64,/9j/4A==\" });\nimage({ type: \"image\", data: \"R0lGODlh\", mimeType: \"image/gif\" });\nimage(\"data:image/png;base64,UklGRgAAAABXRUJQ\");\nimage({ type: \"image\", data: \"$PNG\" });\nconsole.error(new Error(\"bad\"));\nreturn null;")
+        assert r.failure.kind.is_empty()
+        let got = output(r)
+        let want: Vec<str> = [
+            "console|hello 1 {\"a\":1}", "text|{\"json\":true}", "text|undefined", "text|7",
+            "image|$PNG|image/png", "image|/9j/4A==|image/jpeg", "image|R0lGODlh|image/gif",
+            "image|UklGRgAAAABXRUJQ|image/webp", "image|$PNG|image/png",
+        ]
+        assert got.len() == want.len() + 1
+        for i in 0..want.len() { equal(got[i], want[i]) }
+        assert got[want.len()].starts_with("console|Error: bad")
+    }
+}
+
+test "sandbox prints non-finite numbers in console output and thrown values like text()" {
+    provide { pi.World } {
+        let logged = run("console.log(\"avg\", 0 / 0, 1 / 0, -1 / 0, { a: 1 }); text(0 / 0);")
+        equal(std.text.join(output(logged), ";"), "console|avg NaN Infinity -Infinity {\"a\":1};text|NaN")
+        let thrown = run("throw NaN")
+        assert thrown.failure.kind == "script"
+        equal(thrown.failure.message, "NaN")
+    }
+}
+
+const BAD_IMAGES: str = r#"const errors = [];
+const circular = {};
+circular.self = circular;
+for (const run of [
+    () => text(circular),
+    () => image(""),
+    () => image("https://example.com/a.png"),
+    () => image("data:image/png,raw"),
+    () => image({ type: "text", text: "x" }),
+    () => image({ type: "image", data: "" }),
+    () => image(42),
+    () => image("data:image/png;base64,AAAA!"),
+    () => image("data:image/png;base64,AAAAA"),
+    () => image("data:image/png;base64,AA=A"),
+    () => image("data:image/png;base64,"),
+    () => image("data:image/png;base64,AAAA\n[Output truncated]"),
+    () => image({ type: "image", data: "AAAA!", mimeType: "image/png" }),
+    () => image("data:image/png;base64,AAAA"),
+    () => image("data:image/png;base64,QUJD"),
+    () => image("data:image/jpeg;base64,/9j/9w=="),
+]) {
+    try { run(); errors.push("no error"); } catch (error) { errors.push(error.name + ": " + error.message); }
+}
+return errors;"#;
+
+test "sandbox rejects invalid text() and image() arguments" {
+    provide { pi.World } {
+        let r = run(BAD_IMAGES)
+        assert r.failure.kind.is_empty()
+        assert r.items.len() == 0
+        let errors = std.json.Value.parse(r.value) ?? std.json.Value.Null
+        let got: Vec<str> = []
+        for i in 0..errors.len() { got.push(pi.schema.item(errors, i).as_str() ?? "") }
+        let empty = "TypeError: image expects a non-empty image URL string, an object with image_url, or an image block { type: \"image\", data, mimeType }"
+        let base64 = "TypeError: invalid image output. The image data is not valid base64 (truncated or corrupted?)"
+        let format = "TypeError: invalid image output. The image data is not a PNG, JPEG, GIF, or WebP image"
+        let want: Vec<str> = [
+            empty.clone(), "TypeError: remote image URLs are not supported in tool outputs. Pass a base64 data URI instead",
+            "TypeError: invalid image output. Pass a base64 data URI instead", "TypeError: image only accepts image blocks, got \"text\"",
+            "TypeError: image expected image block data", empty.clone(),
+        ]
+        for i in 0..6 { want.push(base64.clone()) }
+        for i in 0..3 { want.push(format.clone()) }
+        assert got.len() == want.len() + 1
+        assert got[0].starts_with("TypeError: ") && got[0].contains("circular")
+        for i in 0..want.len() { equal(got[i + 1], want[i]) }
+    }
+}
+
+test "sandbox accepts wrapped and large base64 image data" {
+    provide { pi.World } {
+        let large = "iVBORw0KGgoA${std.text.repeat("QUJD", 256 * 1024)}"
+        let r = run("image(\"data:image/png;base64,iVBORw0K\\r\\nGgo=\\n\");\nimage(\"data:image/png;base64,$large\");")
+        assert r.failure.kind.is_empty()
+        assert r.items.len() == 2
+        assert r.items[0].text == PNG && r.items[0].mime == "image/png"
+        assert r.items[1].text == large && r.items[1].mime == "image/png"
+    }
+}
+
+test "sandbox ends the script successfully on exit(), keeping output and store writes" {
+    provide { pi.World } {
+        let r = with_tools(["echo"], "text(\"before\");\nstore(\"k\", 1);\nawait tools.echo(1);\ntry { exit(); } catch {}\ntext(\"after\");\nreturn \"unreachable\";")
+        value(r, "")
+        equal(std.text.join(output(r), ";"), "text|before")
+        equal(r.writes, "[[\"k\",\"1\"]]")
+    }
+}
+
+test "sandbox keeps output produced before a failure" {
+    provide { pi.World } {
+        let r = run("text(\"partial\");\nthrow new Error(\"boom\")")
+        assert r.failure.kind == "script"
+        equal(std.text.join(output(r), ";"), "text|partial")
+    }
+}
+
+test "sandbox reports syntax errors with the script's line number" {
+    provide { pi.World } {
+        let r = run("const a = 1;\nconst b = ;\nreturn a")
+        assert r.failure.kind == "script"
+        equal(r.failure.name, "SyntaxError")
+        assert r.failure.stack.contains("codemode.js:2")
+    }
+}
+
+test "sandbox reports thrown errors with the script's line number" {
+    provide { pi.World } {
+        let r = run("const a = 1;\nthrow new TypeError('boom ' + a)")
+        assert r.failure.kind == "script"
+        equal(r.failure.name, "TypeError")
+        equal(r.failure.message, "boom 1")
+        assert r.failure.stack.contains("codemode.js:2")
+    }
+}
+
+test "sandbox formats stacks like V8 without prelude frames" {
+    provide { pi.World } {
+        let r = run("console.log(new Error('inner'));\nthrow new RangeError('outer')")
+        assert r.failure.stack.starts_with("RangeError: outer\n    at ")
+        assert r.failure.stack.contains("codemode.js:2")
+        assert !r.failure.stack.contains("codemode-prelude.js")
+        assert r.items[0].text.starts_with("Error: inner\n    at ")
+        assert r.items[0].text.contains("codemode.js:1")
+        assert !r.items[0].text.contains("codemode-prelude.js")
+    }
+}
+
+test "sandbox reports non-Error throws" {
+    provide { pi.World } {
+        let r = run("throw { code: 7 }")
+        assert r.failure.kind == "script"
+        equal(r.failure.message, "{\"code\":7}")
+    }
+}
+
+test "sandbox reports a non-serializable return value as a script error" {
+    provide { pi.World } {
+        let r = run("return 10n")
+        assert r.failure.kind == "script"
+        equal(r.failure.name, "TypeError")
+    }
+}
+
+fn adds(a: pi.codemode.Ask) -> pi.codemode.Answer {
+    let v = std.json.Value.parse(a.args) ?? std.json.Value.Null
+    ok(a.id, "{\"sum\":${pi.tool.count_at(v, "a", 0) + pi.tool.count_at(v, "b", 0)}}")
+}
+
+test "sandbox exposes tools as async functions and records calls" {
+    provide { pi.World } {
+        let setup = pi.codemode.Setup { tools: tools(["add"]) }
+        let r = drive(setup, "const first = await tools.add({ a: 1, b: 2 });\nconst second = await tools.add({ a: first.sum, b: 10 });\nreturn second.sum;", 10000, { a => adds(a) })
+        value(r, "13")
+        equal(called(r), "add:ok,add:ok")
+    }
+}
+
+test "sandbox runs concurrent calls and lists tool names" {
+    provide { pi.World } {
+        let r = with_tools(["echo", "delay"], "const [a, b, c] = await Promise.all([tools.delay(1), tools.delay(2), tools.echo(3)]);\nreturn { values: [a, b, c], names: Object.keys(tools) };")
+        value(r, r#"{"values":[1,2,3],"names":["echo","delay"]}"#)
+    }
+}
+
+fn by_name(a: pi.codemode.Ask) -> pi.codemode.Answer {
+    ok(a.id, if a.name == "my-tool" { "\"dash\"" } else if a.name == "my_tool" { "\"underscore\"" } else { "\"mcp\"" })
+}
+
+test "sandbox exposes tools under normalized identifiers and lists them in ALL_TOOLS" {
+    provide { pi.World } {
+        let list: Vec<pi.codemode.Declared> = [
+            pi.codemode.Declared { name: "my-tool", about: "Dashes" },
+            pi.codemode.Declared { name: "my_tool", about: "Shadowed" },
+            pi.codemode.Declared { name: "mcp__docs__search" },
+        ]
+        let r = drive(pi.codemode.Setup { tools: list }, "try { ALL_TOOLS.push({}); } catch {}\nreturn { all: ALL_TOOLS, calls: [await tools.my_tool(), await tools[\"my-tool\"](), await tools.mcp__docs__search()] };", 10000, { a => by_name(a) })
+        value(r, r#"{"all":[{"name":"my_tool","description":"Dashes"},{"name":"mcp__docs__search","description":""}],"calls":["dash","dash","mcp"]}"#)
+    }
+}
+
+test "sandbox passes undefined arguments and results through" {
+    provide { pi.World } { value(with_tools(["noop"], "return [await tools.noop(), await tools.noop(null)]"), "[null,null]") }
+}
+
+test "sandbox turns tool errors into catchable Errors in the script" {
+    provide { pi.World } {
+        let setup = pi.codemode.Setup { tools: tools(["fail"]) }
+        let r = drive(setup, "try { await tools.fail(); return \"no error\"; } catch (error) { return { isError: error instanceof Error, message: error.message }; }", 10000, { a => no(a.id, "tool exploded") })
+        value(r, r#"{"isError":true,"message":"tool exploded"}"#)
+        equal(called(r), "fail:error")
+    }
+}
+
+test "sandbox rejects calls to unknown tools" {
+    provide { pi.World } {
+        let r = run("return await tools.missing()")
+        assert r.failure.kind == "script"
+        equal(r.failure.name, "TypeError")
+    }
+}
+
+test "sandbox aborts unawaited calls when the script returns" {
+    provide { pi.World } {
+        let r = with_tools(["slow"], "tools.slow(); return 'early'")
+        value(r, "\"early\"")
+        equal(called(r), "slow:cancelled")
+    }
+}
+
+test "sandbox calls the one tool a member names but for case and punctuation" {
+    provide { pi.World } {
+        let r = drive(pi.codemode.Setup { tools: tools(["echo", "web-search"]) }, "return [tools.Echo === tools.echo, await tools.WebSearch({})];", 10000, { a => ok(a.id, "\"found\"") })
+        value(r, "[true,\"found\"]")
+        let member = drive(pi.codemode.Setup { tools: tools(["mcp__radius__members_list"]) }, "return await tools.mcp__radius.MembersList();", 10000, { a => ok(a.id, "\"members\"") })
+        value(member, "\"members\"")
+        let models = drive(pi.codemode.Setup { globals: globals(["models.classify"]) }, "return await models.Classify();", 10000, { a => ok(a.id, "\"classified\"") })
+        value(models, "\"classified\"")
+    }
+}
+
+test "sandbox names close matches when a script reads a tool that does not exist" {
+    provide { pi.World } {
+        equal(message(attempt("tools.Echo")), "tools.Echo does not exist. Did you mean tools.echo, tools.e_cho? ALL_TOOLS lists every tool. Check for a member with \"Echo\" in tools.")
+        assert message(attempt("tools.search")).contains("Did you mean tools.web_search?")
+        let with_api = pi.codemode.Setup { tools: tools(["echo"]), globals: globals(["api"]) }
+        let missing = drive(with_api, "return tools.billing;", 10000, { a => echo(a) })
+        assert message(missing).contains("await api(\"billing\") shows the APIs it may mean.")
+        assert message(attempt("tools.nothing")).contains("Available: echo, e_cho, web_search.")
+        value(attempt("['echo' in tools, 'nothing' in tools, String(tools.toString), JSON.stringify(tools)]"), "[true,false,\"undefined\",\"{}\"]")
+    }
+}
+
+test "sandbox says when the script's own declaration hides a global" {
+    provide { pi.World } {
+        equal(message(run("const text = text(\"a\"); return text;")), "text is not initialized: the script declares its own text, which hides the global text; name the variable differently")
+        equal(message(run("const value = later; const later = 1; return value;")), "later is not initialized")
+    }
+}
+
+fn radius(a: pi.codemode.Ask) -> pi.codemode.Answer {
+    ok(a.id, if a.name.ends_with("members_list") { "\"members\"" } else { "\"orgs\"" })
+}
+
+test "sandbox reads a dotted namespace as the flat tool names below it" {
+    provide { pi.World } {
+        value(dotted("return { calls: [await tools.mcp__radius.members_list(), await tools.mcp.radius.orgs_list(), await tools.mcp.radius__orgs_list()], truthy: Boolean(tools.mcp__radius), same: tools.mcp__radius === tools.mcp.radius, listed: ['mcp__radius' in tools, Object.keys(tools)], members: Object.keys(tools.mcp__radius) };"),
+            r#"{"calls":["members","orgs","orgs"],"truthy":true,"same":true,"listed":[false,["mcp__radius__members_list","mcp__radius__orgs_list"]],"members":["members_list","orgs_list"]}"#)
+        equal(message(dotted("return tools.mcp__radius.member_list;")), "tools.mcp__radius.member_list does not exist. Available: members_list, orgs_list. ALL_TOOLS lists every tool. Check for a member with \"member_list\" in tools.mcp__radius.")
+        equal(message(dotted("return await tools.mcp__radius({ query: \"members\" });")), "tools.mcp__radius is a namespace, not a tool: call one of its tools, tools.mcp__radius.members_list(args). ALL_TOOLS lists every tool.")
+        assert message(dotted("return tools.mcp__radiu;")).contains("tools.mcp__radiu does not exist.")
+    }
+}
+
+/// A tool already there answers itself; a call under a pending namespace echoes its name and argument.
+fn waiting(a: pi.codemode.Ask) -> pi.codemode.Answer {
+    if a.name == "mcp__radius__members_list" { return ok(a.id, "\"members\"") }
+    if a.name == "mcp__docs__list" { return ok(a.id, "\"listed\"") }
+    ok(a.id, "{\"name\":${pi.tool.quoted(a.name)}${if a.args.is_empty() { "" } else { ",\"args\":${a.args}" }}}")
+}
+
+const SPELLINGS: str = r#"return [
+    await tools.mcp__docs__search({ q: 1 }),
+    await tools.mcp__docs.search({ q: 2 }),
+    await tools.mcp.docs.search({ q: 3 }),
+    await tools.MCP.Docs.Search({ q: 4 }),
+    await tools.MCP__Docs__Search({ q: 5 }),
+    await tools.mcp.docs.List(),
+    await tools.MCP.Radius.members_list(),
+    await tools.mcp.docs.deep.x({ q: 6 }),
+    await tools.mcp.docs.a.b({ q: 7 }),
+    "mcp__docs__search" in tools,
+];"#;
+
+test "sandbox calls a pending namespace's tools by name, however the script spells them" {
+    provide { pi.World } {
+        let pending: Vec<str> = ["mcp__docs", "mcp__docs__deep"]
+        let r = under(SPELLINGS, pending)
+        value(r, r#"[{"name":"mcp__docs__search","args":{"q":1}},{"name":"mcp__docs__search","args":{"q":2}},{"name":"mcp__docs__search","args":{"q":3}},{"name":"mcp__docs__Search","args":{"q":4}},{"name":"mcp__docs__Search","args":{"q":5}},"listed","members",{"name":"mcp__docs__deep__x","args":{"q":6}},{"name":"mcp__docs__a__b","args":{"q":7}},false]"#)
+        assert r.calls.len() == 9
+        value(under("return await tools.mcp__docs__deep({});", pending), r#"{"name":"mcp__docs__deep","args":{}}"#)
+        assert message(under("return await tools.mcp({});", pending)).contains("tools.mcp is a namespace, not a tool")
+        assert message(under("return tools.mcp__other__search;", pending)).contains("tools.mcp__other__search does not exist.")
+        assert message(under("return tools.mcp__docs__search;", [])).contains("tools.mcp__docs__search does not exist.")
+    }
+}
+
+test "sandbox matches a namespace's members in any spelling once its tools are there" {
+    provide { pi.World } {
+        let r = drive(pi.codemode.Setup { tools: tools(["mcp__docs__search"]) }, "return [await tools.MCP.Docs.Search(), await tools.mcp.DOCS.search()];", 10000, { a => ok(a.id, "\"found\"") })
+        value(r, "[\"found\",\"found\"]")
+    }
+}
+
+fn stored(store: str, code: str) -> pi.codemode.Report needs { pi.World, std.tasks.Tasks } {
+    drive(pi.codemode.Setup { store: store.clone() }, code, 10000, { a => echo(a) })
+}
+
+test "sandbox store and load reads the snapshot and reports writes" {
+    provide { pi.World } {
+        let r = stored(r#"{"counter":"41","old":"\"x\""}"#, "const seen = load(\"counter\");\nstore(\"counter\", seen + 1);\nstore(\"list\", [1, { a: null }]);\nstore(\"old\", undefined);\nreturn [seen, load(\"counter\"), load(\"missing\"), load(\"old\")];")
+        value(r, "[41,42,null,null]")
+        equal(r.writes, r#"[["counter","42"],["list","[1,{\"a\":null}]"],["old"]]"#)
+    }
+}
+
+test "sandbox store and load returns copies" {
+    provide { pi.World } {
+        let r = stored(r#"{"obj":"{\"a\":1}"}"#, "const value = load(\"obj\"); value.a = 2; const kept = { b: 1 }; store(\"kept\", kept); kept.b = 2;\nreturn [load(\"obj\").a, load(\"kept\").b];")
+        value(r, "[1,1]")
+        equal(r.writes, r#"[["kept","{\"b\":1}"]]"#)
+    }
+}
+
+test "sandbox store and load rejects invalid keys, values, and oversized writes inside the script" {
+    provide { pi.World } {
+        says("const attempt = (fn) => { try { fn(); return \"ok\"; } catch (error) { return error.name; } };\nreturn [attempt(() => store(1, \"x\")), attempt(() => load({})), attempt(() => store(\"fn\", () => 1)), attempt(() => store(\"big\", \"x\".repeat(300 * 1024))), attempt(() => { for (let i = 0; i < 8; i++) store(\"k\" + i, \"x\".repeat(200 * 1024)); })];",
+            r#"["TypeError","TypeError","TypeError","RangeError","RangeError"]"#)
+    }
+}
+
+test "sandbox store and load explains oversized writes" {
+    provide { pi.World } {
+        let m = message(run("store(\"img\", \"x\".repeat(300 * 1024));"))
+        assert m.contains("store(\"img\") value has 307202 characters of JSON")
+        assert m.contains("Show images with image()")
+    }
+}
+
+test "sandbox exposes globals as top-level functions without recording them as calls" {
+    provide { pi.World } {
+        let setup = pi.codemode.Setup { tools: tools(["echo"]), globals: [pi.codemode.Global { name: "attach", spread: false }] }
+        let s = pi.codemode.Script.start(setup, "await attach({ ref: 1 });\nattach(\"not awaited\");\nreturn [typeof attach, typeof globalThis.attach, await tools.echo(2)];", 10000)
+        defer s.close()
+        let seen: Vec<str> = []
+        loop {
+            let asks = s.next()
+            if asks.len() == 0 { break }
+            let answers: Vec<pi.codemode.Answer> = []
+            for a in asks {
+                if a.global { seen.push(a.args.clone()) }
+                answers.push(echo(a))
+            }
+            s.answer(answers)
+        }
+        value(s.report, r#"["function","function",2]"#)
+        equal(called(s.report), "echo:ok")
+        equal(std.text.join(seen, ";"), r#"{"ref":1};"not awaited""#)
+    }
+}
+
+test "sandbox groups namespaced globals and spreads arguments on request" {
+    provide { pi.World } {
+        let setup = pi.codemode.Setup { globals: [pi.codemode.Global { name: "models.list" }, pi.codemode.Global { name: "models.first", spread: false }] }
+        let s = pi.codemode.Script.start(setup, "await models.list(\"classifier\", undefined, 3);\nawait models.list();\ntry { models.extra = 1; } catch {}\nreturn [Object.keys(models), await models.first(\"a\", \"ignored\"), \"extra\" in models];", 10000)
+        defer s.close()
+        let seen: Vec<str> = []
+        loop {
+            let asks = s.next()
+            if asks.len() == 0 { break }
+            let answers: Vec<pi.codemode.Answer> = []
+            for a in asks {
+                if a.name == "models.list" { seen.push(a.args.clone()) }
+                answers.push(echo(a))
+            }
+            s.answer(answers)
+        }
+        value(s.report, r#"[["list","first"],"a",false]"#)
+        equal(std.text.join(seen, ";"), r#"["classifier",null,3];[]"#)
+    }
+}
+
+test "sandbox names the members of a namespace when a script reads one that does not exist" {
+    provide { pi.World } {
+        let setup = pi.codemode.Setup { globals: globals(["models.classify", "models.generateImages"]) }
+        let r = drive(setup, "await models.generateImage();", 10000, { a => echo(a) })
+        equal(message(r), "models.generateImage does not exist. Did you mean models.generateImages? Check for a member with \"generateImage\" in models.")
+    }
+}
+
+test "sandbox terminates a synchronous infinite loop on timeout" {
+    provide { pi.World } {
+        let began = std.sys.Clock.now()
+        let r = drive(pi.codemode.Setup {}, "while (true) {}", 200, { a => echo(a) })
+        equal(r.failure.kind, "timeout")
+        assert std.sys.Clock.now() - began < 5000000000
+    }
+}
+
+test "sandbox runs without a deadline when there is no timeout" {
+    provide { pi.World } {
+        let r = drive(pi.codemode.Setup { tools: tools(["wait"]) }, "return await tools.wait()", 0, { a => ok(a.id, "\"late\"") })
+        value(r, "\"late\"")
+    }
+}
+
+test "sandbox fails a script that waits on a promise nothing can settle" {
+    provide { pi.World } {
+        let r = drive(pi.codemode.Setup { tools: tools(["echo"]) }, "await tools.echo(1); await new Promise(() => {}); return 'never'", 0, { a => echo(a) })
+        assert r.failure.kind == "script"
+        assert r.failure.message.contains("can never settle")
+        value(drive(pi.codemode.Setup { tools: tools(["echo"]) }, "tools.echo(2); return 'early'", 0, { a => echo(a) }), "\"early\"")
+    }
+}
+
+test "sandbox terminates a microtask-spinning loop on timeout" {
+    provide { pi.World } {
+        let r = drive(pi.codemode.Setup {}, "while (true) await null", 200, { a => echo(a) })
+        equal(r.failure.kind, "timeout")
+    }
+}
+
+fn stopped_after(ms: u64, code: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let h = pi.host.Host.new("/tmp", "/", "/nonexistent")
+    defer h.close()
+    h.reload(false, false)
+    let stop = h.stop.share()
+    defer std.tasks.CancelSource.close(move stop)
+    let text = ""
+    scope {
+        let timer = fork { std.sys.Clock.sleep(std.time.millis(ms.to_i64())); stop.cancel() }
+        text = pi.codemode.run(mut h, code).text
+        std.tasks.Task.join_ok(move timer)
+    }
+    text
+}
+
+test "sandbox aborts via signal and cancels in-flight calls" {
+    provide { pi.World } {
+        let began = std.sys.Clock.now()
+        let hanging = stopped_after(200, "await tools.bash({ command: 'sleep 5' }); return 'never'")
+        assert hanging.contains("Script aborted: Execution aborted")
+        assert hanging.contains("bash (")
+        assert stopped_after(200, "for (;;) {}").contains("Script aborted: Execution aborted")
+        assert std.sys.Clock.now() - began < 4000000000
+    }
+}
+
+test "sandbox fails a script whose output passes the limits, even if it catches the error" {
+    provide { pi.World } {
+        let prints: Vec<str> = ["text(s)", "console.log(s)", "image(\"data:image/png;base64,\" + p)"]
+        for print in prints {
+            let r = drive(pi.codemode.Setup {}, "const s = \"x\".repeat(1 << 20);\nconst p = \"iVBORw0KGgoA\" + \"A\".repeat(1 << 20);\nfor (;;) { try { $print; } catch {} }", 60000, { a => echo(a) })
+            assert r.failure.kind == "script"
+            equal(r.failure.name, "RangeError")
+            assert r.failure.message.contains("script output exceeded")
+            let chars: u64 = 0
+            for i in r.items { chars += i.text.len() }
+            assert chars <= 16777216
+            assert chars > 16777216 - (2 << 20)
+        }
+        let empty = drive(pi.codemode.Setup {}, "for (;;) text(\"\");", 60000, { a => echo(a) })
+        equal(empty.failure.name, "RangeError")
+        assert empty.items.len() == 100000
+    }
+}
+
+test "sandbox runs executions in parallel without sharing state" {
+    provide { pi.World } {
+        says("globalThis.shared = 'a'; await null; return globalThis.shared", "\"a\"")
+        says("globalThis.shared = 'b'; await null; return globalThis.shared", "\"b\"")
+        says("return typeof globalThis.shared", "\"undefined\"")
+    }
+}
+
+test "sandbox turns deep recursion into a catchable RangeError" {
+    provide { pi.World } {
+        says("let depth = 0;\nfunction dive() { depth++; dive(); }\ntry { dive(); } catch (error) { return [error.name, depth > 1000]; }", "[\"RangeError\",true]")
+    }
+}
+
+test "sandbox has no host globals" {
+    provide { pi.World } {
+        says("return [typeof process, typeof require, typeof module, typeof setTimeout, typeof fetch, typeof WebAssembly, typeof std, typeof os, typeof globalThis.constructor]",
+            r#"["undefined","undefined","undefined","undefined","undefined","undefined","undefined","undefined","function"]"#)
+    }
+}
+
+test "sandbox keeps eval and Function inside the VM" {
+    provide { pi.World } {
+        value(with_tools(["echo"], "return [eval(\"typeof process\"), new Function(\"return typeof process\")(), tools.echo.constructor(\"return typeof require\")(), (async () => {}).constructor(\"return typeof setTimeout\")() instanceof Promise];"),
+            r#"["undefined","undefined","undefined",true]"#)
+    }
+}
+
+test "sandbox rejects dynamic import" {
+    provide { pi.World } {
+        let r = run("try { await import(\"node:fs\"); return \"imported\"; } catch (error) { return error.constructor.name; }")
+        assert r.failure.kind.is_empty()
+        assert r.value != "\"imported\""
+    }
+}
+
+test "sandbox ignores patches to built-ins and built-in globals" {
+    provide { pi.World } {
+        let r = with_tools(["echo"], "Array.prototype.toJSON = () => null;\nObject.prototype.toJSON = () => 5;\nPromise.prototype.then = () => {};\nMap.prototype.get = () => undefined;\nglobalThis.JSON = { stringify: () => \"x\", parse: () => \"x\" };\nstore(\"k\", [1]);\nreturn [await tools.echo([2]), JSON.stringify({ a: 1 })];")
+        value(r, r#"[[2],"{\"a\":1}"]"#)
+        equal(r.writes, r#"[["k","[1]"]]"#)
+    }
+}
+
+test "sandbox freezes intrinsics that are only reachable from instances" {
+    provide { pi.World } {
+        says("return [Object.getPrototypeOf(function* () {}).prototype, Object.getPrototypeOf(async function () {}), Object.getPrototypeOf(Int8Array).prototype, Object.getPrototypeOf([][Symbol.iterator]()), Object.getPrototypeOf(Object.getPrototypeOf([][Symbol.iterator]())), Object.getPrototypeOf(new Map()[Symbol.iterator]()), Object.getPrototypeOf(/a/[Symbol.matchAll](\"\"))].every((object) => Object.isFrozen(object));", "true")
+    }
+}
+
+test "sandbox still lets instances override properties of frozen prototypes" {
+    provide { pi.World } {
+        says("const object = {};\nobject.toString = () => \"custom\";\nfunction Legacy() {}\nLegacy.prototype = Object.create(Error.prototype);\nLegacy.prototype.constructor = Legacy;\nconst bare = new Error();\nbare.message = \"set later\";\nclass MyError extends Error { constructor(message) { super(message); this.name = \"MyError\"; } }\nlet patched = \"silent\";\ntry { Error.prototype.name = \"Patched\"; } catch (error) { patched = error.constructor.name; }\nreturn [String(object), new Legacy().constructor === Legacy, bare.message, new MyError(\"x\").name, Error.prototype.name, patched];",
+            r#"["custom",true,"set later","MyError","Error","TypeError"]"#)
+    }
+}
+
+test "sandbox reports errors whose name or message is not a string" {
+    provide { pi.World } {
+        let r = run("const error = new Error('x'); error.message = 42; throw error;")
+        assert r.failure.kind == "script"
+        equal(r.failure.name, "Error")
+        equal(r.failure.message, "42")
+    }
+}
+
+test "sandbox keeps tools and console frozen" {
+    provide { pi.World } {
+        value(with_tools(["echo"], "try { tools.echo = () => 'nope'; } catch {}\ntry { tools.extra = () => 'nope'; } catch {}\ntry { globalThis.tools = null; } catch {}\nreturn [\"extra\" in tools, await tools.echo('still')];"), "[false,\"still\"]")
+    }
+}

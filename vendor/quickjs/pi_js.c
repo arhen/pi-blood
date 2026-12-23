@@ -53,6 +53,12 @@ static JSValue js_send(JSContext *ctx, JSValueConst self, int argc, JSValueConst
     size_t len;
     const char *s = argc ? JS_ToCStringLen(ctx, &len, argv[0]) : NULL;
     if (!s) return JS_EXCEPTION;
+    /* A lone NUL ends the script: whatever it still runs is interrupted. */
+    if (len == 1 && !s[0]) {
+        atomic_store(&((Vm *)JS_GetContextOpaque(ctx))->aborted, 1);
+        JS_FreeCString(ctx, s);
+        return JS_UNDEFINED;
+    }
     int bad = push(JS_GetContextOpaque(ctx), s, len);
     JS_FreeCString(ctx, s);
     if (bad) return JS_ThrowRangeError(ctx, "output limit exceeded");
@@ -118,8 +124,8 @@ uint64_t pi_js_new(uint64_t memory, uint64_t max_queued) {
         return 0;
     }
     JS_SetMemoryLimit(vm->rt, memory);
-    /* Pool threads have small stacks; stay well inside them. */
-    JS_SetMaxStackSize(vm->rt, 256 * 1024);
+    /* Stay well inside a thread's stack. */
+    JS_SetMaxStackSize(vm->rt, 4 * 1024 * 1024);
     JS_SetInterruptHandler(vm->rt, on_interrupt, vm);
     JS_SetContextOpaque(vm->ctx, vm);
     JSValue g = JS_GetGlobalObject(vm->ctx);
