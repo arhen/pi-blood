@@ -1,0 +1,181 @@
+/// Upstream's `classifier-models.test.ts` and `images-models.test.ts`, where a user can see the behavior.
+namespace pi.parity.classifier_models
+
+const CONTEXT: str = r#"{"state":{"text":"yes"},"questions":{"approved":{"type":"bool","instructions":"Does this express approval?","criteria":{"true":"Approval","false":"No approval"}}}}"#;
+const IMAGE_CONTEXT: str = r#"{"state":{"text":"yes"},"images":[{"type":"image","data":"aW1hZ2U=","mimeType":"image/png"}],"questions":{"approved":{"type":"bool","instructions":"Does this express approval?","criteria":{"true":"Approval","false":"No approval"}}}}"#;
+const DRAW: str = r#"{"input":[{"type":"text","text":"a red circle"}]}"#;
+const PREDICATE: str = r#"{"answers":[{"type":"predicate","name":"approved","probability":0.8}]}"#;
+
+fn served(body: str) -> pi.parity.media_mock.Turn { pi.parity.media_mock.Turn { body: body.clone() } }
+
+fn found(kind: str, provider: str, id: str) -> pi.model.Model {
+    pi.classify.find(kind, provider, id) ?? pi.model.Model { provider: "", id: "", name: "", api: "", base: "" }
+}
+
+fn run(m: pi.model.Model, ctx: str, reply: str) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    pi.parity.media_mock.run(m, ctx, pi.parity.media_mock.keyed(), [served(reply)], false)?
+}
+
+/// A registry over an agent directory that holds only `auth`.
+fn registry(dir: str, auth: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.write_text("$dir/auth.json", auth)?
+    pi.model.Registry.load(dir)
+}
+
+fn scratch() -> std.test.TempDir needs { pi.World } fails { std.sys.IoError } { std.test.TempDir.with_prefix("pi-classify")? }
+
+fn ids(list: Vec<pi.model.Model>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in list { out.push(m.id.clone()) }
+    out
+}
+
+test "keeps chat and classifier entries with the same provider and id separate" {
+    provide { pi.World } {
+        let chat = pi.model.builtin("openai", "gpt-6-luna") ?? return
+        let classifier = found("classifier", "openai", "gpt-6-luna")
+        assert chat.api == "openai-responses" && classifier.api == "openai-decisions"
+        assert ids(pi.classify.models("classifier", "openai")) == ["gpt-6-luna"]
+        let r = run(classifier, CONTEXT, PREDICATE)?
+        assert r.out.answers == r#"{"approved":{"type":"bool","probability":0.8}}"#
+    }
+}
+
+test "rejects chat models at the classifier entry point at runtime" {
+    provide { pi.World } {
+        let chat = pi.model.builtin("openai", "gpt-6-luna") ?? return
+        let r = run(chat, CONTEXT, PREDICATE)?
+        assert r.seen.len() == 0 && r.out.stop == pi.message.Stop.Error && r.out.error.contains("is not a classifier model")
+    }
+}
+
+test "routes typesafe-ai/jev and the other catalog entries to their TypeSafe-compatible endpoint" {
+    provide { pi.World } {
+        for (provider, id, path) in [
+            ("vercel-ai-gateway", "typesafe-ai/jev", "https://ai-gateway.vercel.sh/typesafe/v1"),
+            ("opencode", "jev-1.13", "https://opencode.ai/inference/systemone/v1"),
+            ("opencode-go", "jev-1.14", "https://opencode.ai/inference/go/systemone/v1"),
+            ("baseten", "decision-models/baseten-elephant-9b-latest", "https://inference.baseten.co/v1"),
+        ] {
+            let m = found("classifier", provider, id)
+            assert m.api == "typesafe-system-one" && m.base == path && pi.model.builtin(provider, id).is_none()
+            let r = run(m, CONTEXT, r#"{"answers":{"approved":{"type":"noul","noul":0.8}}}"#)?
+            assert r.seen.len() == 1 && r.seen[0].head.starts_with("POST ${path[path.find_from("/", 8) ?? return..]}/systemone ")
+            assert r.seen[0].body.starts_with("{\"model\":${pi.tool.quoted(id)},\"state\":{\"text\":\"yes\"},")
+            assert pi.parity.media_mock.head(r).contains("authorization: bearer secret")
+            assert r.out.stop == pi.message.Stop.Stop && r.out.answers == r#"{"approved":{"type":"bool","probability":0.8}}"#
+        }
+    }
+}
+
+test "rejects images for classifier models without image input before calling the provider" {
+    provide { pi.World } {
+        let m = found("classifier", "openai", "gpt-6-luna")
+        m.flags = ""
+        let r = run(m, IMAGE_CONTEXT, PREDICATE)?
+        assert r.seen.len() == 0 && r.out.stop == pi.message.Stop.Error && r.out.error == "Model openai/gpt-6-luna does not accept image input"
+        let plain = run(m, r#"{"state":{"text":"yes"},"images":[],"questions":{"approved":{"type":"bool","instructions":"Is it?","criteria":{"true":"Yes","false":"No"}}}}"#, PREDICATE)?
+        assert plain.out.stop == pi.message.Stop.Stop && plain.seen.len() == 1
+    }
+}
+
+test "routes OpenAI GPT-6 Luna through the Decisions API with images" {
+    provide { pi.World } {
+        let luna = found("classifier", "openai", "gpt-6-luna")
+        assert luna.api == "openai-decisions" && luna.has("i") && luna.context == 922000
+        assert luna.base == "https://api.openai.com/v1"
+        assert pi.model.builtin("openai", "gpt-6-luna") is .Some(c) && c.api == "openai-responses"
+        let r = run(luna, IMAGE_CONTEXT, PREDICATE)?
+        assert r.seen.len() == 1 && r.seen[0].head.starts_with("POST /v1/decisions ")
+        assert r.seen[0].body == r#"{"model":"gpt-6-luna","input":[{"role":"user","content":[{"type":"input_text","text":"{\"text\":\"yes\"}"},{"type":"input_image","image_url":"data:image/png;base64,aW1hZ2U="}]}],"questions":[{"type":"predicate","name":"approved","instructions":"Does this express approval?\n\nTrue means: Approval\nFalse means: No approval"}]}"#
+        assert r.out.stop == pi.message.Stop.Stop && r.out.answers == r#"{"approved":{"type":"bool","probability":0.8}}"#
+    }
+}
+
+test "lists OpenAI Decisions models only for API key credentials" {
+    provide { pi.World } {
+        let dir = scratch()?
+        let with_key = registry(dir.path(), r#"{"openai":{"type":"api_key","key":"sk-secret"}}"#)?
+        assert ids(pi.classify.available(with_key, "classifier", "openai")) == ["gpt-6-luna"]
+        let signed_in = registry(dir.path(), r#"{"openai":{"type":"oauth","access":"access","refresh":"refresh","expires":99999999999999}}"#)?
+        assert pi.classify.available(signed_in, "classifier", "openai").len() == 0
+        let chat = pi.model.builtin("openai", "gpt-6-luna") ?? return
+        assert !signed_in.key(chat).is_empty()
+        dir.close()?
+    }
+}
+
+test "lists chat, image, and all models through typed accessors" {
+    let images = pi.classify.models("image", "radius")
+    assert images.len() > 0 && images.all({ m => m.api == "pi-image" && m.provider == "radius" })
+    assert pi.classify.models("image", "").len() >= images.len()
+    let first = images[0].id.clone()
+    assert pi.classify.find("image", "radius", first) is .Some(m) && m.id == first
+    assert pi.classify.find("classifier", "radius", first).is_none() && pi.model.builtin("radius", first).is_none()
+    assert pi.classify.find("image", "openai", "gpt-6-luna").is_none()
+}
+
+test "splits available models by type" {
+    provide { pi.World } {
+        let dir = scratch()?
+        let r = registry(dir.path(), r#"{"radius":{"type":"api_key","key":"k"}}"#)?
+        let images = pi.classify.available(r, "image", "")
+        let classifiers = pi.classify.available(r, "classifier", "radius")
+        assert images.len() > 0 && images.all({ m => m.api == "pi-image" && m.provider == "radius" })
+        assert classifiers.len() > 0 && classifiers.all({ m => m.api == "pi-decision" })
+        dir.close()?
+    }
+}
+
+test "resolves auth through the provider and merges it into image requests; explicit options win" {
+    provide { pi.World } {
+        let dir = scratch()?
+        let r = registry(dir.path(), r#"{"radius":{"type":"api_key","key":"stored-key"}}"#)?
+        let m = pi.classify.models("image", "radius")[0].clone()
+        let empty = pi.classify.Options { max_retries: 0 }
+        let stored = pi.classify.authorized(r, m, empty)
+        assert stored.api_key == "stored-key"
+        let explicit = pi.classify.authorized(r, m, pi.classify.Options { api_key: "explicit", max_retries: 0 })
+        assert explicit.api_key == "explicit"
+        for o in [stored, explicit] {
+            let done = pi.parity.media_mock.run(m, DRAW, o, [served(r#"{"output":[]}"#)], true)?
+            assert done.out.stop == pi.message.Stop.Stop && pi.parity.media_mock.head(done).contains("authorization: bearer ${o.api_key}")
+        }
+        dir.close()?
+    }
+}
+
+test "rejects chat models at the image entry point at runtime" {
+    provide { pi.World } {
+        let chat = pi.model.builtin("openai", "gpt-6-luna") ?? return
+        let r = pi.parity.media_mock.run(chat, DRAW, pi.parity.media_mock.keyed(), [served("{}")], true)?
+        assert r.seen.len() == 0 && r.out.stop == pi.message.Stop.Error && r.out.error.contains("is not an image model")
+    }
+}
+
+test "rejects image models at the stream entry points at runtime" {
+    provide { pi.World } {
+        let m = pi.classify.models("image", "radius")[0].clone()
+        let (r, _) = pi.parity.ai_mock.ask(m, pi.parity.ai_mock.question([]), pi.parity.ai_mock.Turn {})?
+        assert r.stop == pi.message.Stop.Error && r.error.contains("is not a chat model")
+    }
+}
+
+test "keeps existing built-in and compat model reads chat-only" {
+    provide { pi.World } {
+        let dir = scratch()?
+        let all = registry(dir.path(), "{}")?.all()
+        assert all.len() > 0 && all.all({ m => !["pi-image", "pi-decision", "typesafe-system-one", "openai-decisions"].contains(m.api) && m.context > 0 })
+        dir.close()?
+    }
+}
+
+test "treats models without a type as chat models" {
+    provide { pi.World } {
+        let dir = scratch()?
+        std.sys.write_text("${dir.path()}/models.json", r#"{"providers":{"p":{"baseUrl":"http://x/v1","api":"openai-completions","models":[{"id":"c"},{"id":"d","type":"chat"},{"id":"i","type":"image"}]}}}"#)?
+        let r = registry(dir.path(), "{}")?
+        assert ids(r.all().filter_cloned({ m => m.provider == "p" })) == ["c", "d"]
+        dir.close()?
+    }
+}

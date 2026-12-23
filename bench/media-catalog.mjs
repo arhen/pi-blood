@@ -3,7 +3,7 @@ import {homedir} from "node:os";
 // Usage: node bench/media-catalog.mjs <pi-ai 1.11.0>/dist/providers/data/
 const d=(process.argv[2]??homedir()+"/.pi/agent/install/releases/1.11.0/node_modules/@earendil-works/pi-ai/dist/providers/data")+"/";
 const rows=[];const n=(x)=>Math.round((x??0)*1000);
-for(const p of ["opencode","opencode-go","openai","radius"])
+for(const p of ["opencode","opencode-go","openai","radius","vercel-ai-gateway","baseten"])
  for(const ms of Object.values(JSON.parse(readFileSync(d+p+".json"))))for(const m of Object.values(ms)){
   if(m.type!=="classifier"&&m.type!=="image")continue;
   const compat={...m.compat,...(m.cost?.tiers?{tiers:m.cost.tiers}:{})};
