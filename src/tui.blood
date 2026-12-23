@@ -58,6 +58,14 @@ struct Ui {
     status: str = "",
     began: u64 = 0,
     busy: bool = false,
+    pacer: pi.pacer.Pacer = pi.pacer.Pacer {},
+    /// What has happened since the last frame.
+    typed: bool = false,
+    viewed: bool = false,
+    /// Where full redraws are logged; "" for nowhere.
+    redraw_log: str = "",
+    /// The regular mode's screen, kept while the full screen has the terminal.
+    inline_state: Option<pi.screen.Inline> = Option.None,
     queued: Vec<str> = [],
     /// Prompts to send once the run ends.
     follow: Vec<str> = [],
@@ -513,7 +521,12 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
     // A new width wraps the conversation again. Not during a run, whose finished blocks are not in the log yet.
     if u.rewrap && !u.busy { u.rewrap = false; if !u.log.is_empty() { u.redraw() } }
     if !u.dirty && !u.busy && !(u.full.on && u.full.due() == .Some(0)) { return }
+    let began = pi.now_ms()
+    let why = u.why()
+    if u.busy && u.pacer.wait(why, began) > 0 { return }
     u.dirty = false
+    u.typed = false
+    u.viewed = false
     let (lines, row, col, cursor) = u.live()
     // Before the terminal is set up there is nowhere to draw.
     if !u.full.active() { return }
@@ -524,7 +537,11 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
     let out = u.full.frame(u.ready, live, move dock, row - std.num.min<u64>(row, u.dock_at), col, cursor, pi.now_ms())
     u.ready.clear()
     let _ = try std.sys.Stdio.write_out(out)
+    u.pacer.drew(began, pi.now_ms() - began, why)
+    if !u.redraw_log.is_empty() { pi.screen.log_redraws(u.redraw_log, u.full.s.take_redraws()) }
 }
+
+fn Ui.why(u: Ui) -> pi.pacer.Why { if u.typed { .Input } else if u.viewed { .View } else { .Content } }
 
 // ---- input ----
 
@@ -781,12 +798,18 @@ fn Ui.switch_mode(mut u: Ui, set: pi.settings.Settings, mode: str) needs { pi.Wo
     if (mode == "fullscreen") == u.full.on { return }
     write(u.leave())
     if u.full.on { u.go_inline() } else {
+        u.inline_state = .Some(u.full.s.render_state())
         u.go_full(set)
         u.full.colors(u.style.theme.fg_code("muted"), u.style.theme.fg_code("text"))
     }
     pi.screen.guard(u.full.on)
     write(u.enter())
     u.redraw()
+    // The regular mode goes on where it stopped, so that the conversation is not printed twice.
+    if !u.full.on && u.inline_state.is_some() {
+        if u.inline_state.take() is .Some(state) { u.full.s.restore_render_state(state) }
+        u.wipe = false
+    }
 }
 
 /// Lets the full screen take its input first; returns whether the program gets it.
@@ -809,18 +832,21 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
             let next = u.queue.remove(0) ?? break
             if u.full.on {
                 let typed = match next { .Data { s } => s.clone(), .Paste { s } => "\x1b[200~$s\x1b[201~" }
-                if !u.screen_input(typed) { continue }
+                if !u.screen_input(typed) { u.viewed = true; continue }
             }
             let act = match next {
                 .Data { s } => { let out = u.term.input(s, std.sys.Clock.now() / 1000000); u.take(out) }
                 .Paste { s } => u.press("\x1b[200~$s\x1b[201~"),
             }
+            u.typed = true
             if act is .Paste { u.paste(); continue }
             if !(act is .None) { return act }
         }
-        if u.dirty { return Act.None }
+        let paced = if u.dirty && u.busy { u.pacer.wait(u.why(), pi.now_ms()) } else { 0 }
+        if u.dirty && paced == 0 { return Act.None }
         let now = std.sys.Clock.now() / 1000000
         let wait = if u.input.pending(now) is .Some(left) { std.num.min<u64>(left, ms.to_u64()) } else { ms.to_u64() }
+        if paced > 0 { wait = std.num.min<u64>(wait, paced) }
         if u.term.due is .Some(at) { wait = std.num.min<u64>(wait, if at > now { at - now } else { 0 }) }
         if u.full.on { wait = std.num.min<u64>(wait, u.full.due() ?? wait) }
         let found: Vec<std.sys.PollEvent> = []
@@ -1688,6 +1714,7 @@ alt+enter send after the reply · alt+up take it back · @path names a file · !
 
 fn Ui.go_inline(mut u: Ui) needs { pi.World } {
     u.full = pi.screen.Full.open_inline(u.cols, u.rows, std.sys.Env.var("TERMUX_VERSION").is_some())
+    u.full.s.inline.debug = !u.redraw_log.is_empty()
 }
 
 fn Ui.go_full(mut u: Ui, set: pi.settings.Settings) needs { pi.World, std.tasks.Tasks } {
@@ -1762,6 +1789,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.apple = (std.sys.Env.var("TERM_PROGRAM") ?? "") == "Apple_Terminal"
     u.status_setting = std.sys.Env.var("PI_PROGRAM_STATUS") ?? ""
     u.fallback = .Some(pi.terminal.fallback_size(std.sys.Env.var("COLUMNS") ?? "", std.sys.Env.var("LINES") ?? ""))
+    if std.sys.Env.var("PI_TUI_DEBUG_REDRAW") == .Some("1") { u.redraw_log = a.host.dir.clone() }
     let early = current_settings(a)
     let asked = pi.args.parse(std.os.args()).tui_mode
     if (if asked.is_empty() { early.tui_mode() } else { asked }) == "fullscreen" {
