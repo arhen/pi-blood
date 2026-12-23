@@ -1,0 +1,118 @@
+namespace pi.parity.anthropic_effort
+
+fn managed() -> pi.model.Model {
+    pi.model.Model { provider: "anthropic", id: "claude-fable-5-1", name: "Claude Fable 5.1", api: "anthropic-messages", base: "http://127.0.0.1:9", flags: "r", max_output: 32000, context: 200000, compat: "{\"forceAdaptiveThinking\":true,\"supportsMidConvoEffort\":true,\"thinkingLevelMap\":{\"off\":null,\"minimal\":\"low\",\"low\":\"low\",\"medium\":\"medium\",\"high\":\"high\",\"max\":\"max\",\"xhigh\":\"xhigh\"}}" }
+}
+
+fn assistant(provider: str, level: str) -> pi.message.Message {
+    pi.message.Message.Assistant { reply: pi.message.Reply { api: "anthropic-messages", provider: provider.clone(), model: "claude-fable-5-1", level: level.clone(), stop: pi.message.Stop.Stop,
+        blocks: [pi.message.Block.Thinking { text: "reasoning", signature: "signature" }, pi.message.Block.Text { text: "answer" }] } }
+}
+
+fn request(m: pi.model.Model, messages: Vec<pi.message.Message>, thinking: str) -> std.json.Value {
+    pi.aag.payload_with(m, pi.aag.ask(messages, thinking), pi.anthropic.Options { retention: "none" })
+}
+
+fn markers(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = pi.aag.at(v, "messages")
+    for i in 0..list.len() {
+        if pi.aag.at(list, "$i.role").as_str() == .Some("system") { out.push(pi.aag.at(list, "$i.output_config.effort").as_str() ?? "") }
+    }
+    out
+}
+
+fn last(v: std.json.Value) -> std.json.Value {
+    let list = pi.aag.at(v, "messages")
+    pi.aag.at(list, "${list.len() - 1}")
+}
+
+fn marker(level: str) -> str { "{\"role\":\"system\",\"content\":[],\"output_config\":{\"effort\":\"$level\"}}" }
+
+test "reconstructs an exact historical marker prefix and appends the current marker" {
+    let m = managed()
+    let first = request(m, [pi.aag.user("one")], "low")
+    let second = request(m, [pi.aag.user("one"), assistant("anthropic", "low"), pi.aag.user("two")], "high")
+    assert pi.aag.eq(pi.aag.at(first, "messages"), "[{\"role\":\"user\",\"content\":\"one\"},${marker("low")}]")
+    assert pi.aag.same(pi.aag.at(second, "messages.0"), pi.aag.at(first, "messages.0"))
+    assert pi.aag.same(pi.aag.at(second, "messages.1"), pi.aag.at(first, "messages.1"))
+    assert pi.aag.eq(last(second), marker("high"))
+    assert pi.aag.eq(pi.aag.at(first, "output_config"), "{\"effort\":\"low\"}")
+    assert pi.aag.eq(pi.aag.at(second, "output_config"), "{\"effort\":\"low\"}")
+    assert pi.aag.eq(pi.aag.at(second, "thinking"), "{\"type\":\"adaptive\",\"display\":\"summarized\",\"block_binding\":{\"prefix_mismatch_behavior\":\"drop_block\"}}")
+    assert pi.anthropic.reply_effort(m, pi.aag.hello("low")) == "low"
+}
+
+test "preserves native effort in markers and on the reply" {
+    for level in ["low", "medium", "high", "xhigh", "max"] {
+        let v = request(managed(), [pi.aag.user("one")], level)
+        assert markers(v).len() == 1 && markers(v)[0] == level
+        assert pi.anthropic.reply_effort(managed(), pi.aag.hello(level)) == level
+    }
+}
+
+test "does not invent markers for legacy or other-provider assistants" {
+    let v = request(managed(), [pi.aag.user("one"), assistant("anthropic", ""), pi.aag.user("two"), assistant("other-provider", "low"), pi.aag.user("three")], "medium")
+    assert markers(v).len() == 1 && markers(v)[0] == "medium"
+}
+
+test "sends plain disabled thinking without effort when off is supported" {
+    let m = managed()
+    m.compat = "{\"forceAdaptiveThinking\":true,\"supportsMidConvoEffort\":true,\"thinkingLevelMap\":{\"minimal\":null,\"low\":\"low\",\"medium\":\"medium\",\"high\":\"high\",\"max\":\"max\"}}"
+    let v = request(m, [pi.aag.user("one"), assistant("anthropic", "low"), pi.aag.user("two"), assistant("anthropic", "medium"), pi.aag.user("three")], "off")
+    assert pi.aag.eq(pi.aag.at(v, "thinking"), "{\"type\":\"disabled\"}") && pi.aag.absent(v, "output_config")
+    assert markers(v).len() == 0
+    assert pi.anthropic.reply_effort(m, pi.aag.hello("off")) == ""
+}
+
+test "keeps adaptive thinking when off is unsupported" {
+    let v = request(managed(), [pi.aag.user("one")], "off")
+    assert pi.aag.at(v, "thinking.type").as_str() == .Some("adaptive")
+    assert markers(v).len() == 1 && markers(v)[0] == "high"
+    assert pi.anthropic.reply_effort(managed(), pi.aag.hello("off")) == "high"
+}
+
+test "leaves unsupported models on top-level effort" {
+    let m = managed()
+    m.compat = "{\"forceAdaptiveThinking\":true}"
+    let v = request(m, [pi.aag.user("one")], "low")
+    assert pi.aag.eq(pi.aag.at(v, "messages"), "[{\"role\":\"user\",\"content\":\"one\"}]")
+    assert pi.aag.eq(pi.aag.at(v, "output_config"), "{\"effort\":\"low\"}")
+    assert pi.aag.eq(pi.aag.at(v, "thinking"), "{\"type\":\"adaptive\",\"display\":\"summarized\"}")
+    assert pi.anthropic.reply_effort(m, pi.aag.hello("low")) == ""
+}
+
+test "sends the effort and binding beta headers" {
+    let beta = ""
+    for (name, value) in pi.anthropic.headers(managed(), pi.aag.hello("high"), pi.anthropic.Options { retention: "none" }, "test-key") {
+        if name == "anthropic-beta" { beta = (value ?? "").clone() }
+    }
+    assert beta.contains("mid-conversation-output-config-2026-07-01") && beta.contains("thinking-binding-controls-2026-08-01")
+}
+
+fn flag(provider: str, id: str) -> bool { pi.anthropic.quirk(pi.aag.catalog(provider, id), "supportsMidConvoEffort", false) }
+
+fn no_off(provider: str, id: str) -> bool { pi.aag.catalog(provider, id).mapped("off") == .Some("") }
+
+test "generates exact model and transport gates" {
+    let router = pi.aag.catalog("openrouter", "anthropic/claude-fable-5.1")
+    assert flag("anthropic", "claude-fable-5-1") && no_off("anthropic", "claude-fable-5-1")
+    assert router.api == "anthropic-messages" && router.base == "https://openrouter.ai/api" && flag("openrouter", "anthropic/claude-fable-5.1")
+    assert pi.anthropic.quirk_value(pi.aag.catalog("anthropic", "claude-opus-4-8"), "supportsMidConvoEffort").is_none()
+    assert pi.anthropic.quirk_value(pi.aag.catalog("openrouter", "anthropic/claude-opus-5"), "supportsMidConvoEffort").is_none()
+    assert pi.anthropic.quirk_value(pi.aag.catalog("anthropic", "claude-opus-5"), "allowedFallbackModels").is_none()
+}
+
+test "supports off only on managed models that accept disabled thinking" {
+    for id in ["claude-opus-5", "claude-haiku-5-5"] { assert flag("anthropic", id) && !no_off("anthropic", id) }
+    for id in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1", "claude-fable-5-2"] { assert no_off("anthropic", id) }
+}
+
+test "gates Fable 5.2 like Fable 5.1 and keeps only fallbacks that accept per-message effort" {
+    let m = pi.aag.catalog("anthropic", "claude-fable-5-2")
+    assert flag("anthropic", "claude-fable-5-2") && pi.anthropic.quirk(m, "supportsMidConvoSystemMessages", false)
+    assert m.mapped("xhigh") == .Some("xhigh") && m.mapped("max") == .Some("max")
+    let spare = pi.anthropic.quirk_value(m, "allowedFallbackModels") ?? std.json.Value.Null
+    assert spare.len() == 1 && pi.aag.at(spare, "0.model").as_str() == .Some("claude-opus-5")
+    assert flag("openrouter", "anthropic/claude-fable-5.2")
+}

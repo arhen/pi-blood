@@ -1,0 +1,194 @@
+namespace pi.parity.anthropic_stream
+
+fn start(usage: str) -> (str, str) { ("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"usage\":$usage}}") }
+
+fn block(index: u64, content: str) -> (str, str) { ("content_block_start", "{\"type\":\"content_block_start\",\"index\":$index,\"content_block\":$content}") }
+
+fn delta(index: u64, d: str) -> (str, str) { ("content_block_delta", "{\"type\":\"content_block_delta\",\"index\":$index,\"delta\":$d}") }
+
+fn stop(index: u64) -> (str, str) { ("content_block_stop", "{\"type\":\"content_block_stop\",\"index\":$index}") }
+
+fn ending(rest: str) -> (str, str) { ("message_delta", "{\"type\":\"message_delta\",\"delta\":$rest}") }
+
+fn done() -> (str, str) { ("message_stop", "{\"type\":\"message_stop\"}") }
+
+fn streamed(m: pi.model.Model, events: Vec<(str, str)>) -> pi.message.Reply fails { std.json.Bad } {
+    let f = pi.aag.fold_of(m)
+    pi.aag.play(m, events, mut f)?
+    f.r.clone()
+}
+
+fn minimal() -> Vec<(str, str)> {
+    [
+        start("{\"input_tokens\":12,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}"),
+        block(0, "{\"type\":\"text\",\"text\":\"\"}"),
+        delta(0, "{\"type\":\"text_delta\",\"text\":\"Hello\"}"),
+        stop(0),
+        ending("{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":5,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}"),
+        done(),
+    ]
+}
+
+fn haiku() -> pi.model.Model { pi.aag.catalog("anthropic", "claude-haiku-4-5") }
+
+fn written(cache: str) -> pi.message.Usage fails { std.json.Bad } {
+    let events = minimal()
+    events[0] = start("{\"input_tokens\":100,\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":1000000$cache}")
+    events[4] = ending("{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":5,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":1000000}")
+    streamed(pi.aag.catalog("anthropic", "claude-opus-4-8"), events)?.usage
+}
+
+test "prices the 1h portion at 2x input and the rest at the 5m rate" {
+    let u = written(",\"cache_creation\":{\"ephemeral_5m_input_tokens\":600000,\"ephemeral_1h_input_tokens\":400000}")?
+    assert u.cache_write == 1000000 && u.cache_write_1h == 400000
+    assert u.cost_write == 7750000000
+}
+
+test "prices 1h cache writes reported only in message_delta" {
+    let m = pi.aag.catalog("vercel-ai-gateway", "anthropic/claude-haiku-4.5")
+    let u = streamed(m, [
+        start("{\"input_tokens\":0,\"output_tokens\":0}"),
+        ending("{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":3,\"output_tokens\":4,\"cache_creation_input_tokens\":6535,\"cache_creation\":{\"ephemeral_5m_input_tokens\":0,\"ephemeral_1h_input_tokens\":6535}}"),
+        done(),
+    ])?.usage
+    assert u.cache_write == 6535 && u.cache_write_1h == 6535
+    assert u.cost_write == 6535 * m.input * 2
+}
+
+test "falls back to the 5m rate when no breakdown is reported" {
+    let u = written("")?
+    assert u.cache_write == 1000000 && u.cache_write_1h == 0 && u.cost_write == 6250000000
+}
+
+test "uses the total reported by OpenRouter's Anthropic Messages endpoint" {
+    let events = minimal()
+    events[4] = ending("{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":12,\"output_tokens\":5,\"cost\":0.004,\"is_byok\":false,\"cost_details\":{\"upstream_inference_cost\":0.003}}")
+    let m = pi.aag.catalog("openrouter", "anthropic/claude-haiku-4.5")
+    m.provider = "openrouter-work"
+    let u = streamed(m, events)?.usage
+    assert u.cost() == 4000000
+    assert u.cost_reported == 4000000
+    assert u.cost_input + u.cost_output + u.cost_read + u.cost_write != u.cost()
+}
+
+/// A reply answered by `served` with one block.
+fn served(served: str, content: str) -> Vec<(str, str)> {
+    [
+        ("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_response_model\",\"model\":\"$served\",\"usage\":{\"input_tokens\":100,\"output_tokens\":0}}}"),
+        block(0, content),
+        stop(0),
+        ending("{\"stop_reason\":\"end_turn\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":20}"),
+        done(),
+    ]
+}
+
+test "keeps signed thinking replayable when a proxy relabels the model" {
+    let m = pi.aag.catalog("anthropic", "claude-opus-5")
+    let first = streamed(m, served("kimi-for-coding", "{\"type\":\"thinking\",\"thinking\":\"reasoning\",\"signature\":\"signature\"}"))?
+    assert first.model == m.id && first.response_model == "kimi-for-coding"
+    let q = pi.aag.ask([pi.aag.user("Hello"), pi.message.Message.Assistant { reply: first }], "off")
+    let replayed = pi.aag.at(pi.aag.payload(m, q), "messages")
+    assert pi.aag.eq(pi.aag.at(replayed, "1.content"), "[{\"type\":\"thinking\",\"thinking\":\"reasoning\",\"signature\":\"signature\"}]")
+}
+
+test "uses a returned fallback model for cost attribution" {
+    let m = pi.aag.catalog("anthropic", "claude-opus-5")
+    m.compat = "{\"allowedFallbackModels\":[{\"provider\":\"anthropic\",\"model\":\"fallback-model\",\"cost\":{\"input\":3,\"output\":5,\"cacheRead\":0,\"cacheWrite\":0}}]}"
+    let r = streamed(m, served("fallback-model", "{\"type\":\"text\",\"text\":\"done\"}"))?
+    assert r.model == m.id && r.response_model == "fallback-model"
+    assert r.usage.cost_input == 300000 && r.usage.cost_output == 100000
+}
+
+test "fails safely when Anthropic falls back after output begins" {
+    let r = streamed(pi.aag.catalog("anthropic", "claude-opus-5"), [
+        start("{\"input_tokens\":1,\"output_tokens\":0}"),
+        block(0, "{\"type\":\"text\",\"text\":\"partial\"}"),
+        stop(0),
+        block(1, "{\"type\":\"fallback\",\"from\":{\"model\":\"claude-opus-5\"},\"to\":{\"model\":\"claude-opus-4-8\"}}"),
+    ])?
+    assert r.stop == pi.message.Stop.Error
+    assert r.error.contains("unsupported mid-output model fallback")
+}
+
+test "omits the interleaved-thinking beta when thinking is disabled" {
+    let m = pi.aag.catalog("openrouter", "anthropic/claude-haiku-4.5")
+    assert !pi.anthropic.betas(m, pi.aag.hello("off"), pi.anthropic.Options {}).contains("interleaved-thinking-2025-05-14")
+}
+
+test "passes managed beta features to injected clients" {
+    let betas = pi.anthropic.betas(pi.aag.catalog("anthropic", "claude-fable-5-1"), pi.aag.hello("off"), pi.anthropic.Options {})
+    assert betas.contains("mid-conversation-output-config-2026-07-01")
+    assert betas.contains("thinking-binding-controls-2026-08-01")
+}
+
+test "uses the serving model input transformations from the final stream event" {
+    let events = minimal()
+    events[0] = ("message_start", "{\"type\":\"message_start\",\"message\":{\"id\":\"msg_transformations\",\"model\":\"claude-fable-5-1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":0},\"input_transformations\":[{\"type\":\"thinking_dropped\",\"path\":\"messages.1.content.0\",\"reason\":\"prefix_binding_mismatch\"}]}}")
+    events[4] = ending("{\"stop_reason\":\"end_turn\"},\"input_transformations\":[{\"type\":\"thinking_dropped\",\"path\":\"messages.3.content.0\",\"reason\":\"model_binding_mismatch\"}]")
+    let r = streamed(pi.aag.catalog("anthropic", "claude-fable-5-1"), events)?
+    assert r.diagnostics.len() == 1
+    assert pi.aag.eq(std.json.Value.parse(r.diagnostics[0])?, "{\"type\":\"anthropic_input_transformations\",\"details\":{\"transformations\":[{\"type\":\"thinking_dropped\",\"path\":\"messages.3.content.0\",\"reason\":\"model_binding_mismatch\"}]}}")
+}
+
+test "repairs malformed SSE JSON and malformed streamed tool JSON" {
+    let broken = r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"A\H\",\"text\":\"col1	col2\"}"}}"#
+    let events = minimal()
+    events[1] = block(0, "{\"type\":\"tool_use\",\"id\":\"toolu_test\",\"name\":\"edit\",\"input\":{}}")
+    events[2] = ("content_block_delta", broken.clone())
+    events[4] = ending("{\"stop_reason\":\"tool_use\"}")
+    let r = streamed(haiku(), events)?
+    assert r.stop == pi.message.Stop.ToolUse && r.error == ""
+    let args = std.json.Value.parse(r.calls()[0].args)?
+    assert pi.aag.eq(args, "{\"path\":\"A\\\\H\",\"text\":\"col1\\tcol2\"}")
+}
+
+test "preserves content from content_block_start events" {
+    let r = streamed(haiku(), [
+        start("{\"input_tokens\":12,\"output_tokens\":0}"),
+        block(0, "{\"type\":\"text\",\"text\":\"Initial text\"}"),
+        delta(0, "{\"type\":\"text_delta\",\"text\":\" plus delta\"}"),
+        stop(0),
+        block(1, "{\"type\":\"thinking\",\"thinking\":\"Initial thinking\",\"signature\":\"initial signature\"}"),
+        delta(1, "{\"type\":\"thinking_delta\",\"thinking\":\" plus delta\"}"),
+        delta(1, "{\"type\":\"signature_delta\",\"signature\":\" plus delta\"}"),
+        stop(1),
+        ending("{\"stop_reason\":\"end_turn\"}"),
+        done(),
+    ])?
+    assert r.blocks.len() == 2
+    let out = std.bytes.Bytes.new()
+    r.put(mut out)
+    let v = std.json.Value.parse(out.to_str() ?? "")?
+    assert pi.aag.eq(pi.aag.at(v, "content"), "[{\"type\":\"text\",\"text\":\"Initial text plus delta\"},{\"type\":\"thinking\",\"thinking\":\"Initial thinking plus delta\",\"thinkingSignature\":\"initial signature plus delta\"}]")
+}
+
+test "preserves refusal stop details from message_delta" {
+    let explanation = "This request triggered restrictions on violative cyber content and was blocked under Anthropic's Usage Policy. To learn more, provide feedback, or request an exemption based on how you use Claude, visit our help center: https://support.claude.com/en/articles/14604842-real-time-cyber-safeguards-on-claude."
+    let r = streamed(pi.aag.catalog("anthropic", "claude-fable-5"), [
+        start("{\"input_tokens\":412,\"output_tokens\":0}"),
+        ending("{\"stop_reason\":\"refusal\",\"stop_details\":{\"type\":\"refusal\",\"category\":\"cyber\",\"explanation\":\"$explanation\"}}"),
+        done(),
+    ])?
+    assert r.stop == pi.message.Stop.Error && r.raw_stop == "refusal" && r.error == explanation
+}
+
+test "preserves sensitive stop reasons with a descriptive error message" {
+    let r = streamed(haiku(), [start("{\"input_tokens\":12,\"output_tokens\":0}"), ending("{\"stop_reason\":\"sensitive\"}"), done()])?
+    assert r.stop == pi.message.Stop.Error && r.raw_stop == "sensitive" && r.error == "Provider stopped with: sensitive"
+}
+
+test "treats message_delta without usage as a no-op for usage accumulation" {
+    let events = minimal()
+    events[4] = ending("{\"stop_reason\":\"end_turn\"}")
+    let r = streamed(haiku(), events)?
+    assert r.stop == pi.message.Stop.Stop && r.error == "" && r.text() == "Hello"
+    assert r.usage.input == 12 && r.usage.total() == 12
+}
+
+test "ignores unknown SSE events after message_stop" {
+    let events = minimal()
+    events.push(("done", "[DONE]"))
+    events.push(("proxy.stats", "not json"))
+    let r = streamed(haiku(), events)?
+    assert r.stop == pi.message.Stop.Stop && r.error == "" && r.text() == "Hello"
+}
