@@ -46,12 +46,38 @@ pub fn Model.resize(m: Model) -> str {
     pi.tool.raw_at(images.to_owned(), "resize")
 }
 
+/// Dollars per million tokens as billionths per token.
+fn rate(tier: std.json.Value, key: str) -> u64 {
+    let .Some(x) = tier.get_view(key) else { return 0 }
+    ((x.as_f64() ?? 0.0) * 1000.0 + 0.5).to_u64()
+}
+
+/// The catalog's price, at the highest tier of `compat` the whole input passes.
 pub fn Model.price(m: Model, mut u: pi.message.Usage) {
-    u.cost_input = u.input * m.input
-    u.cost_output = u.output * m.output
-    u.cost_read = u.cache_read * m.cache_read
+    let input = m.input
+    let output = m.output
+    let read = m.cache_read
+    let write = m.cache_write
+    let tiers = if m.compat.contains("\"tiers\"") { std.json.Value.parse(m.compat) ?? std.json.Value.Null } else { std.json.Value.Null }
+    if tiers.get_view("tiers") is .Some(list) {
+        let above: u64 = 0
+        for i in 0..list.len() {
+            let .Some(found) = list.at_view(i) else { break }
+            let tier = found.to_owned()
+            let limit = pi.tool.count_at(tier.clone(), "inputTokensAbove", 0)
+            if u.input + u.cache_read + u.cache_write <= limit || limit < above { continue }
+            above = limit
+            input = rate(tier.clone(), "input")
+            output = rate(tier.clone(), "output")
+            read = rate(tier.clone(), "cacheRead")
+            write = rate(tier, "cacheWrite")
+        }
+    }
+    u.cost_input = u.input * input
+    u.cost_output = u.output * output
+    u.cost_read = u.cache_read * read
     let long = std.num.min<u64>(u.cache_write_1h, u.cache_write)
-    u.cost_write = (u.cache_write - long) * m.cache_write + long * m.input * 2
+    u.cost_write = (u.cache_write - long) * write + long * input * 2
 }
 
 /// What the provider calls thinking level `level`; "" for off without a name of its own.
@@ -168,7 +194,9 @@ pub fn env_key(provider: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(found[0]) ?? ""
 }
 
-pub struct Registry { custom: Vec<Model>, auth: std.json.Value, problems: Vec<str>, override_key: str, dir: str = "", listed_radius: bool = false, registered: Vec<(str, str)> = [], replaced: Vec<str> = [] }
+pub struct Registry { custom: Vec<Model>, auth: std.json.Value, problems: Vec<str>, override_key: str, dir: str = "", listed_radius: bool = false, registered: Vec<(str, str)> = [], replaced: Vec<str> = [],
+    /// The one provider `--api-key` belongs to; "" until a model is chosen.
+    override_provider: str = "" }
 
 fn rows_of(provider: str) -> Vec<Model> {
     let out: Vec<Model> = []
@@ -241,6 +269,7 @@ pub fn add_provider(mut r: Registry, provider: str, config: std.json.Value) need
 pub fn Registry.reloaded(r: Registry) -> Registry needs { pi.World, std.tasks.Tasks } {
     let fresh = Registry.load(r.dir)
     fresh.override_key = r.override_key.clone()
+    fresh.override_provider = r.override_provider.clone()
     for (provider, config) in r.registered { add_provider(mut fresh, provider, std.json.Value.parse(config) ?? continue) }
     fresh
 }
@@ -265,9 +294,13 @@ fn Registry.stored(r: Registry, provider: str) -> Option<std.json.Value> {
     .Some(found.to_owned())
 }
 
+fn Registry.overrides(r: Registry, provider: str) -> bool {
+    !r.override_key.is_empty() && (r.override_provider.is_empty() || r.override_provider == provider)
+}
+
 /// The key for `m`, or "" when none is configured. A key given on the command line wins.
 pub fn Registry.key(r: Registry, m: Model) -> str needs { pi.World, std.tasks.Tasks } {
-    if !r.override_key.is_empty() { return r.override_key.clone() }
+    if r.overrides(m.provider) { return r.override_key.clone() }
     if r.stored(m.provider) is .Some(a) {
         if pi.tool.text_at(a, "type") == "oauth" {
             return match pi.login.token(r.dir, m.provider, "") {
@@ -313,6 +346,7 @@ fn Registry.radius_choice(r: Registry) -> Option<Model> needs { pi.World, std.ta
     // The refresh may have changed the list.
     let now = Registry.load(r.dir)
     now.override_key = r.override_key.clone()
+    now.override_provider = r.override_provider.clone()
     let all = now.all()
     all.retain({ m => m.provider == "radius" })
     if all.len() == 0 || now.key(all[0]).is_empty() { return .None }
@@ -362,7 +396,7 @@ pub struct Status { configured: bool, source: str = "", label: str = "" }
 
 /// Reads credentials only: no command runs and no token is refreshed.
 pub fn Registry.status(r: Registry, provider: str) -> Status needs { pi.World, std.tasks.Tasks } {
-    if !r.override_key.is_empty() { return Status { configured: true, source: "runtime" } }
+    if r.overrides(provider) { return Status { configured: true, source: "runtime" } }
     if r.stored(provider) is .Some(a) {
         let raw = pi.tool.text_at(a, "key")
         let own = if a.get_view("env") is .Some(e) { e.to_owned() } else { std.json.Value.Null }

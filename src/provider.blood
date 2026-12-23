@@ -35,6 +35,8 @@ pub struct Ask {
     retried: u64 = 0,
     /// Sends `strict: "prefer"` tools non-strict, after Anthropic rejected them.
     loose_strict: bool = false,
+    /// Anthropic message threads: "create" or "none" to resend a request whose thread was refused.
+    thread: str = "",
     /// Codex only (`pi.codex_ws`): "auto", "websocket", "websocket-cached" or "sse", and its time limits.
     transport: str = "auto",
     connect_ms: u64 = 15000,
@@ -154,7 +156,8 @@ fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> ne
     let a = prepare(q)
     a.signed_in = pi.responses.signed_in(m, key)
     let own = pi.model.headers_of(m, key)
-    let (url, body) = payload(m, q, key)
+    let (url, full) = payload(m, q, key)
+    let body = pi.anthropic_threads.apply(m, q, full)
     try {
         let r = http.ClientRequest.post(url).with_json_body(body).with_header("accept", "text/event-stream")?
         for (name, value) in headers(m, a, key, own) {
@@ -230,6 +233,15 @@ fn after(earlier: pi.message.Reply, later: pi.message.Reply) -> pi.message.Reply
 /// Streams one reply. `on_event` gets each `assistantMessageEvent` with the usage so far. Returns the
 /// reply and whether trying again may help.
 pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    let there = m.clone()
+    // What a model can do depends on where it really is.
+    if m.api == "anthropic-messages" { there.base = base_of(m) }
+    let (reply, retryable) = answer(there, q, key, io)
+    reply.duration_ms = .Some(pi.now_ms() - reply.at_ms)
+    (reply, retryable)
+}
+
+fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
     let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() } }
     if "pi-image pi-decision typesafe-system-one openai-decisions".split(" ").contains(m.api) { f.refuse("${m.provider}/${m.id} is not a chat model"); return (f.r.clone(), false) }
     let chat = m.api == "openai-completions"
@@ -242,6 +254,11 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     // A plain-http server is a local one, which needs no key.
     if key.is_empty() && m.api != "pi-messages" && m.api != "google-vertex" && !m.base.starts_with("http://") && !has_auth(headers(m, q, key, pi.model.headers_of(m, key))) {
         f.refuse("No API key for provider: ${m.provider}")
+        return (f.r.clone(), false)
+    }
+    // Azure's Responses API goes out as Chat Completions until that provider is ported.
+    if !"anthropic-messages openai-completions openai-responses openai-codex-responses google-generative-ai google-vertex pi-messages azure-openai-responses".split(" ").contains(m.api) {
+        f.refuse("Provider ${m.provider} has no API implementation for \"${m.api}\"")
         return (f.r.clone(), false)
     }
     if responses {
@@ -267,6 +284,15 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     }
     if m.api == "pi-messages" && key.is_empty() { f.refuse("No API key provided for provider \"${m.provider}\""); return (f.r.clone(), false) }
     let auth = key.clone()
+    if key == pi.federation.MARKER {
+        auth = ""
+        if !has_auth(headers(m, q, "", pi.model.headers_of(m, ""))) {
+            match pi.federation.token(base_of(m)) {
+                .Ok(token) => auth = "${pi.federation.TOKEN}$token"
+                .Err(why) => { f.refuse(why.clone()); return (f.r.clone(), false) }
+            }
+        }
+    }
     if m.api == "google-vertex" {
         if pi.vertex.url(m, key, pi.vertex.env_setup()) is .Err(why) { f.refuse(why.clone()); return (f.r.clone(), false) }
         if pi.vertex.api_key(key).is_empty() {
@@ -281,6 +307,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     let stopped = false
     let refused: Option<pi.provider_retry.Failure> = .None
     let loosened = ""
+    let rethread = ("", "", "")
     // Only the user can configure a cleartext provider, so it is one they run themselves.
     let plain = req.url.starts_with("http://")
     let local = http.StreamConfig { allow_http: plain, allow_private_ips: plain }
@@ -294,6 +321,10 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
             else { f.refuse(if codex { pi.codex.http_failure(s.status(), raw, pi.now_ms()) } else if chat || responses { pi.error_body.refused(m, s.status(), raw) } else { http_failure(s.status(), raw) }) }
             refused = .Some(pi.provider_retry.failure(s.status(), f.r.error, s))
             if m.api == "anthropic-messages" { loosened = pi.anthropic.retry_loose(m, q, s.status(), raw) }
+            if q.thread.is_empty() && pi.anthropic_threads.threaded(m, q) {
+                let (mode, reason) = pi.anthropic_threads.refused(s.status(), raw)
+                if !mode.is_empty() { rethread = (mode.clone(), reason.clone(), error_text(raw)) }
+            }
         } else {
             let parser = http.SseParser.new()
             loop {
@@ -343,6 +374,14 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         http.ClientError.Response { method, url, status, headers, body, kind } => "Connection error: ${http.ClientError.Response { method, url, status, headers, body, kind }.describe()}",
     }
     if !problem.is_empty() { f.settle(); f.refuse(problem) }
+    if !rethread.0.is_empty() && !io.stop.is_cancelled() {
+        let again = q.clone()
+        again.thread = rethread.0.clone()
+        let (reply, retry) = stream(m, again, key, io)
+        let out = after(f.r, reply)
+        out.diagnostics.push(pi.anthropic_threads.diagnostic(rethread.1, rethread.2, pi.now_ms()))
+        return (out, retry)
+    }
     if !loosened.is_empty() && !io.stop.is_cancelled() {
         let again = q.clone()
         again.loose_strict = true
@@ -355,6 +394,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     if m.api == "anthropic-messages" && f.r.error.contains("(schema_enforcement_failed)") && pi.anthropic.preferred_strict(m, q) {
         f.r.diagnostics.push(pi.anthropic.fallback("schema_enforcement_failed", ""))
     }
+    if key == pi.federation.MARKER { if refused is .Some(why) { if why.status == 401 { pi.federation.forget() } } }
     if refused is .Some(why) && !io.stop.is_cancelled() {
         let policy = pi.provider_retry.Policy { max_retries: q.max_retries, max_delay_ms: q.max_retry_delay_ms, base_ms: if codex { 1000 } else { 500 } }
         match pi.provider_retry.next(policy, why, q.retried, token) {
@@ -375,5 +415,6 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     // A gateway reports its own costs.
     if m.api == "anthropic-messages" { pi.anthropic.price(m, mut f.r) } else if m.api != "pi-messages" { m.price(mut f.r.usage) }
     if responses || codex { pi.responses.tiered(m, mut f.r.usage, f.tier) }
+    if pi.anthropic_threads.threaded(m, q) { f.r.thread = pi.anthropic_threads.record(m, q, payload(m, q, key).1, f.r) }
     (f.r.clone(), f.r.stop == pi.message.Stop.Error && pi.retry.retryable(f.r.error))
 }
