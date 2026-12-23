@@ -44,13 +44,35 @@ refresh for all of them, on the callback server and PKCE code that `src/oauth.bl
 - `ported`: a Blood test asserts the same behavior. Column 4 is its exact name. Several upstream cases may share one
   table-driven Blood test only if every case's own input and expectation is in it.
 - `na`: cannot apply. The note starts with one of `js-runtime`, `js-api`, `live`, `windows`, `repo`, `user-dropped`,
-  then `: ` and why. `ledger.mjs` defines them. "pi-blood does not have this" is never a reason.
+  then `: ` and why. `ledger.mjs` defines them. "pi-blood does not have this" is never a reason. Neither is an SDK-shaped test: ask what a user would see if
+  the behavior were missing (a lost sign-in, an empty list, a frozen screen). If there is anything, port that.
 - `pending`: everything else. Leave honest pending rows, with a note on what is missing. A pending row is fine;
   a false `ported` or `na` is not. Your rows will be spot-checked against the upstream source.
 
 Where pi-blood differs on purpose, test the pi-blood form of the same behavior: `~/.pi-blood` instead of
 `~/.pi/agent`, `.pi-blood/` instead of `.pi/`, plain JavaScript extensions with the API in `src/docs.blood`
 instead of TypeScript ones. `durable` and `chord` are out of scope.
+
+## Who owns which shared file
+
+Change a file you do not own only by a few lines, and put new features in new files: large edits to one file by two
+agents cost more time than they save.
+
+| Lane | Owns |
+|---|---|
+| session | agent, session, compact, rpc, estimate, retry |
+| settings | settings, context, the argument parsing in main |
+| packages | new `package.blood`: installing, listing, loading resources of packages |
+| models | model, catalog, `--list-models`; login belongs to ai-anthropic-google |
+| extensions | ext, docs (the extension API pi-blood reads to know itself; keep it exact) |
+| files | tools, builtin, search, edit, truncate |
+| editor | keys, new `editor.blood` (text field, undo, kill ring, history, autocomplete, fuzzy, keybindings) |
+| render | ansi, markdown, new files for LaTeX, Mermaid, images, overlays and the alternate screen |
+| app | tui, commands: puts what editor and render make on the screen; themes, selectors, status, resume |
+| media | new files: image resizing, clipboard, HTML export and sharing, bug report, crash log |
+| ai-extra | new files: classifiers, image generation, telemetry |
+
+Commit small, `git merge main` often, and commit an interface others wait for before the rest.
 
 ## Differential checks
 
@@ -63,7 +85,7 @@ The installed build is `~/.pi/agent/install/releases/1.11.0/node_modules/@earend
 
 You are in your own git worktree. Before anything else:
 
-    export PATH=$HOME/.blood/bin:$PATH
+    export PATH=$HOME/Code/personal/pi-blood/parity/bin:$HOME/.blood/bin:$PATH    # `blood` waits its turn
     [ -d .blood ] || cp -cR ~/Code/personal/pi-blood/.blood .blood     # a free clone; never download again
 
 - `blood check` (whole package, fast), `blood test -k '<substring>'`, `blood test`.
@@ -73,7 +95,12 @@ You are in your own git worktree. Before anything else:
   `~/.pi`, `~/.pi-blood` or upstream. Other lanes work at the same time: keep changes to shared files small and
   local, do not reformat or reorganize, and put new features in new files where that is natural.
 - No network calls to real providers, no real credentials, no global installs. Tests use local mock servers,
-  a fresh directory under `/tmp`, and clean up after themselves. Never launch a browser.
+  a fresh directory under `/tmp`, and clean up after themselves. Never launch a browser: export
+  `BROWSER=/usr/bin/true` in your shell, since sign-in code opens the system browser otherwise.
+- About 15 agents share 10 cores and 16 GB. `parity/bin/blood` lets four compiler runs go at a time and queues the
+  rest, so never call `~/.blood/bin/blood` directly. While you wait for a slot, nothing else is lost: batch your edits,
+  use `blood check` and `blood test -k <your files>` while working, and the full test, build and e2e only before a commit.
+- When `.blood` passes 1 GB, `rm -rf .blood/store-main` in your worktree; it is only the build cache.
 - Do not add dependencies.
 - The machine is shared: no `blood test` in a loop, one build at a time.
 
