@@ -63,6 +63,10 @@ struct Ui {
     reports: bool = false,
     background: str = "",
     dirty: bool = true,
+    /// The full-screen interface, when the settings ask for it.
+    full: pi.screen.Full = pi.screen.Full.off(),
+    /// Where the live region's part that stays on screen begins.
+    dock_at: u64 = 0,
 }
 
 enum Act {
@@ -298,6 +302,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         for l in pi.ansi.clean(t.partial).trim_end().split("\n") { lines.push(u.paint("dim", pi.ansi.fit("  $l", u.cols - 1))) }
         tail(lines, 5, mut out)
     }
+    u.dock_at = out.len()
     if u.busy {
         let secs = (std.sys.Clock.now() - u.began) / 1000000000
         let spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -341,13 +346,24 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
     let size = try std.os.term_winsize(1)
     if size is .Ok(w) {
         let cols = std.num.max<u64>(w.cols.to_u64(), 20)
-        if cols != u.cols { u.cols = cols; u.dirty = true }
+        if cols != u.cols { u.cols = cols; u.dirty = true; if u.full.on { u.redraw() } }
         u.rows = std.num.max<u64>(w.rows.to_u64(), 8)
         u.style.width = u.cols
+        if u.full.on { u.full.s.resize(cols, u.rows) }
     }
-    if !u.dirty && !u.busy { return }
+    if !u.dirty && !u.busy && !(u.full.on && u.full.due() == .Some(0)) { return }
     u.dirty = false
     let (lines, row, col, cursor) = u.live()
+    if u.full.on {
+        let live: Vec<str> = []
+        let dock: Vec<str> = []
+        for i in 0..lines.len() { if i < u.dock_at { live.push(lines[i].clone()) } else { dock.push(lines[i].clone()) } }
+        if u.wipe { u.full.clear(); u.wipe = false }
+        let out = u.full.frame(u.ready, live, move dock, row - std.num.min<u64>(row, u.dock_at), col, cursor, pi.now_ms())
+        u.ready.clear()
+        let _ = try std.sys.Stdio.write_out(out)
+        return
+    }
     let out = std.bytes.Bytes.new()
     // Synchronized output keeps the terminal from showing half a frame.
     out.push_str("\x1b[?2026h\x1b[?25l\r")
@@ -544,12 +560,36 @@ fn whole(mut raw: std.bytes.Bytes) -> str {
     out
 }
 
+/// Lets the full screen take its input first; returns whether the program gets it.
+fn Ui.screen_input(mut u: Ui, data: str) -> bool needs { pi.Crew } {
+    let menu = u.sel.is_some() || u.ext.open.is_some() || u.editor.showing_menu()
+    if u.full.input(data, menu, pi.now_ms()) { return true }
+    while u.full.s.signal() is .Some(asked) {
+        match asked {
+            .Copy { text } => {
+                let failure = ""
+                if u.clipboard.clone() is .Some(m) {
+                    let done = pi.clipboard.copy(m, text)
+                    if !done.osc.is_empty() { let _ = try std.sys.Stdio.write_out(done.osc) }
+                    failure = done.error.clone()
+                }
+                u.full.s.copied(failure)
+            }
+            .Open { url } => { let _ = pi.clipboard.command(u.full.opener, [url.clone()], .None, 10000, 1000) }
+            .Paste => u.paste(),
+        }
+    }
+    u.dirty = true
+    false
+}
+
 /// Waits up to `ms` for input and applies it until something needs the caller.
 fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
     loop {
         while u.queue.len() > 0 {
             let next = u.queue.remove(0) ?? break
             let data = match next { .Data { s } => s.clone(), .Paste { s } => "\x1b[200~$s\x1b[201~" }
+            if u.full.on && !u.screen_input(data) { continue }
             let act = u.press(data)
             if act is .Paste { u.paste(); continue }
             if !(act is .None) { return act }
@@ -557,6 +597,7 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
         if u.dirty { return Act.None }
         let now = std.sys.Clock.now() / 1000000
         let wait = if u.input.pending(now) is .Some(left) { std.num.min<u64>(left, ms.to_u64()) } else { ms.to_u64() }
+        if u.full.on { wait = std.num.min<u64>(wait, u.full.due() ?? wait) }
         let found: Vec<std.sys.PollEvent> = []
         let n = std.sys.Poll.wait(mut p, mut found, .Some(wait * 1000000)) ?? 0
         let later = std.sys.Clock.now() / 1000000
@@ -1252,6 +1293,38 @@ fn attached(text: str, cwd: str, home: str, shrink: bool, limits: pi.images.Limi
 const ENTER_SCREEN: str = "\x1b[?2004h\x1b[>1u";
 const LEAVE_SCREEN: str = "\x1b[?25h\x1b[<u\x1b[?2004l";
 
+/// What gives the terminal to another program, and what takes it back.
+fn Ui.leave(mut u: Ui) -> str {
+    if !u.full.on { return "\r\n$LEAVE_SCREEN" }
+    "\x1b[<u${u.full.stop(true)}$LEAVE_SCREEN"
+}
+
+fn Ui.enter(mut u: Ui) -> str needs { pi.Crew } {
+    if !u.full.on { return ENTER_SCREEN.clone() }
+    u.full.start(pi.now_ms())
+    "${u.full.s.take_output()}$ENTER_SCREEN"
+}
+
+fn Ui.go_full(mut u: Ui, set: pi.settings.Settings) needs { pi.World, std.tasks.Tasks } {
+    let os = if u.clipboard.clone() is .Some(m) { m.os.clone() } else { "" }
+    let opener = std.sys.Env.var("BROWSER") ?? if std.sys.Fs.exists("/usr/bin/open") ?? false { "/usr/bin/open" } else { "xdg-open" }
+    let remote = std.sys.Env.var("SSH_CONNECTION").is_some() || std.sys.Env.var("SSH_CLIENT").is_some() || std.sys.Env.var("SSH_TTY").is_some()
+    u.full = pi.screen.Full.open(u.cols, u.rows, pi.screen.Setup {
+        scrollbar: set.fullscreen_scrollbar(),
+        copy_on_select: set.fullscreen_copy_on_select(),
+        wheel: if set.wheel_scroll_lines() is .Some(n) { .Some(n.to_f64()) } else { Option.None },
+        multiplexed: pi.screen.multiplexed(std.sys.Env.var("TMUX"), std.sys.Env.var("ZELLIJ"), std.sys.Env.var("STY"), std.sys.Env.var("TERM") ?? ""),
+        // Local macOS terminals accelerate the wheel themselves.
+        accelerate: !(os == "darwin" && !remote),
+        right_paste: pi.screen.right_click_pastes(os, std.sys.Env.var("TERM_PROGRAM") ?? ""),
+        keys: u.keys.clone(),
+        track: u.style.theme.fg_code("muted"),
+        thumb: u.style.theme.fg_code("text"),
+        opener,
+    })
+    let _ = try std.sys.Stdio.write_out(u.enter())
+}
+
 fn resume_of(a: pi.agent.Agent) -> pi.app.Resume {
     let custom = if a.all_sessions == "${a.host.dir}/sessions" { "" } else { a.all_sessions.clone() }
     pi.app.Resume { file: a.session.path.clone(), id: a.session.id.clone(), session_dir: a.sessions.clone(), custom_dir: custom, cwd: a.host.cwd.clone(), dir: a.host.dir.clone(), default_dir: "${a.host.home}/.pi-blood" }
@@ -1269,7 +1342,7 @@ fn Ui.announce(mut u: Ui, a: pi.agent.Agent, mut back: pi.program.Resume, flags:
 }
 
 /// The interactive terminal: one prompt at a time, with the agent on this task.
-pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool, tui_mode: str = "") -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move tty)
     let mode = std.sys.Tty.raw_mode(tty)?
@@ -1292,6 +1365,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.use_theme(a.host.dir, set.theme_setting() ?? pi.theme.SYSTEM)
     u.style.pad = set.output_pad()
     u.style.hide_thinking = set.hide_thinking()
+    if (if tui_mode.is_empty() { set.tui_mode() } else { tui_mode.clone() }) == "fullscreen" { u.go_full(set) }
     u.draw()
     u.add(Item.Line { text: "${pi.ansi.BOLD}${u.paint("accent", "pi-blood")}\x1b[22m ${u.paint("muted", "${pi.VERSION} · /help shows commands and keys")}" })
     for f in a.res.files { u.note("Read ${f.0}", "muted") }
@@ -1347,22 +1421,22 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
                 }
                 .Command { line: command } => if command == "/dequeue" { u.dequeue(); continue } else { line = command.clone() },
                 .Suspend => {
-                    std.sys.Stdio.write_out("\r\n$LEAVE_SCREEN")?
+                    std.sys.Stdio.write_out(u.leave())?
                     std.sys.Tty.restore(tty, mode)?
                     let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTSTP)
                     mode = std.sys.Tty.raw_mode(tty)?
-                    std.sys.Stdio.write_out(ENTER_SCREEN)?
+                    std.sys.Stdio.write_out(u.enter())?
                     if !back.token.is_empty() { if back.again(pi.app.program_resume(resume_of(a), flags, a.host.cwd), seconds()) is .Some(s) { std.sys.Stdio.write_out(s)? } }
                     u.row = 0
                     u.redraw()
                     continue
                 }
                 .External => {
-                    std.sys.Stdio.write_out("\r\n$LEAVE_SCREEN")?
+                    std.sys.Stdio.write_out(u.leave())?
                     std.sys.Tty.restore(tty, mode)?
                     let edited = pi.app.external_edit(current_settings(a).external_editor(false), u.editor.expanded_text(), std.sys.temp_dir())
                     mode = std.sys.Tty.raw_mode(tty)?
-                    std.sys.Stdio.write_out(ENTER_SCREEN)?
+                    std.sys.Stdio.write_out(u.enter())?
                     u.row = 0
                     u.redraw()
                     match edited { .Ok(text) => u.editor.set_text(text), .Err(why) => u.note(why, "warning") }
@@ -1417,6 +1491,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.dirty = true
     u.draw()
     let out = "\r\n\r\n$LEAVE_SCREEN"
+    if u.full.on { out = "\x1b[<u${u.full.stop(current_settings(a).fullscreen_exit_output() == "resume-hint")}$LEAVE_SCREEN" }
     if !back.token.is_empty() { if back.clear(seconds()) is .Some(s) { out.push(s) } }
     if u.reports { out.push(pi.program.status_report(pi.program.Status { state: "clear" })) }
     if pi.app.resume_command(resume_of(a), true) is .Some(command) { out.push("To resume this session: $command\r\n") }
