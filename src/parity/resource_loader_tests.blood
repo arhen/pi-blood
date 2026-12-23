@@ -398,3 +398,222 @@ test "should disable built-in extensions with noExtensions unless loaded with -e
         assert builtins(t, "", "", pi.pkg.Flags { no_extensions: true, extensions: ["builtin:mcp", "builtin:missing"] }) == "builtin:mcp Unknown built-in extension: builtin:missing"
     }
 }
+
+test "should prefer AGENTS.override.md within each directory while preserving ancestor layering" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/AGENTS.md", "global instructions")
+        write("$t/agent/AGENTS.override.md", "global override")
+        write("$t/project/AGENTS.md", "project instructions")
+        write("$t/project/service/AGENTS.md", "service instructions")
+        write("$t/project/service/AGENTS.override.md", "service override")
+        assert std.text.join(context(t, "project/service", true), "|") == "agent/AGENTS.override.md=global override|project/AGENTS.md=project instructions|project/service/AGENTS.override.md=service override"
+    }
+}
+
+test "should ignore context file candidates that are directories" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        pi.parity.pkg.mkdir("$t/project/AGENTS.override.md")
+        pi.parity.pkg.mkdir("$t/project/AGENTS.md")
+        write("$t/project/CLAUDE.md", "Fallback instructions")
+        assert context(t, "project", true).contains("project/CLAUDE.md=Fallback instructions")
+    }
+}
+
+test "should load the global context once when the agent dir is a symlink to an ancestor" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/shared/AGENTS.md", "shared instructions")
+        pi.parity.pkg.mkdir("$t/shared/project")
+        pi.parity.pkg.link("$t/shared", "$t/agent-link")
+        let r = pi.context.load("$t/shared/project", "$t/home", "$t/agent-link", true, pi.context.Wanted {})
+        let paths: Vec<str> = []
+        for (path, _) in r.files { if path.starts_with(t) { paths.push(path.clone()) } }
+        assert paths == ["$t/agent-link/AGENTS.md"]
+    }
+}
+
+test "should load an ancestor context once when it symlinks to the global file" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/AGENTS.md", "global instructions")
+        pi.parity.pkg.link("$t/agent/AGENTS.md", "$t/project/AGENTS.md")
+        assert std.text.join(context(t, "project", true), "|") == "agent/AGENTS.md=global instructions"
+    }
+}
+
+test "should keep distinct files with identical content" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/AGENTS.md", "same instructions")
+        write("$t/project/AGENTS.md", "same instructions")
+        assert std.text.join(context(t, "project", true), "|") == "agent/AGENTS.md=same instructions|project/AGENTS.md=same instructions"
+    }
+}
+
+/// `$t/outer/main` with a linked worktree at `main/worktrees/feat`, as git writes them.
+fn link_worktree(t: str, main: str, worktree: str, name: str) needs { pi.World, std.tasks.Tasks } {
+    let git = "$t/$main/.git/worktrees/$name"
+    write("$t/$main/.git/HEAD", "ref: refs/heads/main\n")
+    write("$git/HEAD", "ref: refs/heads/feat\n")
+    write("$git/commondir", "../..")
+    write("$t/$worktree/.git", "gitdir: $git\n")
+}
+
+/// The context texts seen from `cwd`, given files and the nested worktree.
+fn nested(t: str, files: Vec<(str, str)>, cwd: str) -> str needs { pi.World, std.tasks.Tasks } {
+    pi.parity.pkg.mkdir("$t/outer/main/worktrees/feat/src")
+    link_worktree(t, "outer/main", "outer/main/worktrees/feat", "feat")
+    for (path, text) in files { write("$t/$path", text) }
+    texts(context(t, cwd, true))
+}
+
+fn texts(files: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for f in files { out.push(f[(f.find("=") ?? 0) + 1..].clone()) }
+    std.text.join(out, "|")
+}
+
+const SRC: str = "outer/main/worktrees/feat/src";
+
+test "should skip the main repo's duplicate when the worktree root has its own context" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        assert nested(t, [("outer/main/AGENTS.md", "main repo instructions"), ("outer/main/worktrees/feat/AGENTS.md", "worktree instructions")], SRC) == "worktree instructions"
+    }
+}
+
+fn worktree_path(t: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for f in context(t, SRC, true) { out.push(f[0..f.find("=") ?? f.len()].clone()) }
+    out
+}
+
+test "should load the worktree's context once when it symlinks to the main repo's file" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let _ = nested(t, [("outer/main/AGENTS.md", "main repo instructions")], SRC)
+        pi.parity.pkg.link("$t/outer/main/AGENTS.md", "$t/outer/main/worktrees/feat/AGENTS.md")
+        assert std.text.join(worktree_path(t), "|") == "outer/main/worktrees/feat/AGENTS.md"
+    }
+}
+
+test "should skip the main repo's duplicate when the main repo's file is a symlink" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let _ = nested(t, [("outer/shared-agents.md", "shared instructions")], SRC)
+        for place in ["outer/main/AGENTS.md", "outer/main/worktrees/feat/AGENTS.md"] { pi.parity.pkg.link("$t/outer/shared-agents.md", "$t/$place") }
+        assert std.text.join(worktree_path(t), "|") == "outer/main/worktrees/feat/AGENTS.md"
+    }
+}
+
+test "should still inherit the main repo's context when the worktree root has none" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        assert nested(t, [("outer/main/AGENTS.md", "main repo instructions")], SRC) == "main repo instructions"
+    }
+}
+
+test "should only skip the same filename, not a differently named context file" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        assert nested(t, [("outer/main/CLAUDE.md", "main repo instructions"), ("outer/main/worktrees/feat/AGENTS.md", "worktree instructions")], SRC) == "main repo instructions|worktree instructions"
+    }
+}
+
+test "should keep loading ancestors above the main repo" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        assert nested(t, [("outer/AGENTS.md", "outer instructions"), ("outer/main/AGENTS.md", "main repo instructions"), ("outer/main/worktrees/feat/AGENTS.md", "worktree instructions")], SRC) == "outer instructions|worktree instructions"
+    }
+}
+
+test "should NOT skip the container's context in a bare layout (proj/.bare + proj/main)" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let git = "$t/proj/.bare/worktrees/main"
+        write("$t/proj/.bare/HEAD", "ref: refs/heads/main\n")
+        write("$git/HEAD", "ref: refs/heads/main\n")
+        write("$git/commondir", "../..")
+        write("$t/proj/main/.git", "gitdir: $git\n")
+        write("$t/proj/AGENTS.md", "container instructions")
+        write("$t/proj/main/AGENTS.md", "worktree instructions")
+        assert texts(context(t, "proj/main", true)) == "container instructions|worktree instructions"
+    }
+}
+
+test "should NOT skip anything for a sibling worktree (main repo is not an ancestor)" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        pi.parity.pkg.mkdir("$t/outer/sib-feat/src")
+        pi.parity.pkg.mkdir("$t/outer/main")
+        link_worktree(t, "outer/main", "outer/sib-feat", "sib")
+        write("$t/outer/AGENTS.md", "outer instructions")
+        write("$t/outer/sib-feat/AGENTS.md", "sibling worktree instructions")
+        assert texts(context(t, "outer/sib-feat/src", true)) == "outer instructions|sibling worktree instructions"
+    }
+}
+
+test "should NOT skip the superproject's context from inside a submodule" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        pi.parity.pkg.mkdir("$t/super/vendor/lib/src")
+        write("$t/super/AGENTS.md", "superproject instructions")
+        write("$t/super/vendor/lib/AGENTS.md", "submodule instructions")
+        write("$t/super/.git/modules/vendor/lib/HEAD", "ref: refs/heads/main\n")
+        write("$t/super/vendor/lib/.git", "gitdir: $t/super/.git/modules/vendor/lib\n")
+        assert texts(context(t, "super/vendor/lib/src", true)) == "superproject instructions|submodule instructions"
+    }
+}
+
+test "should keep climbing past an ordinary repo root" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/outer/repo/.git/HEAD", "ref: refs/heads/main\n")
+        write("$t/outer/AGENTS.md", "outer instructions")
+        write("$t/outer/repo/AGENTS.md", "repo instructions")
+        write("$t/outer/repo/src/AGENTS.md", "leaf instructions")
+        assert texts(context(t, "outer/repo/src", true)) == "outer instructions|repo instructions|leaf instructions"
+    }
+}
+
+test "should climb normally when the gitdir: target does not exist" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/corrupt/.git", "gitdir: /nonexistent/path/worktrees/feat\n")
+        write("$t/corrupt/AGENTS.md", "repo instructions")
+        write("$t/corrupt/src/AGENTS.md", "src instructions")
+        assert texts(context(t, "corrupt/src", true)) == "repo instructions|src instructions"
+    }
+}
+
+// pi-blood's own: a skill or an extension linked into a directory loads like any other.
+test "loads skills and extensions that are symlinks" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/elsewhere/linked/SKILL.md", front("linked", "Linked"))
+        write("$t/elsewhere/ext.js", "export default function() {}")
+        pi.parity.pkg.link("$t/elsewhere/linked", "$t/agent/skills/linked")
+        pi.parity.pkg.link("$t/elsewhere/ext.js", "$t/agent/extensions/ext.js")
+        let s = plain(t)
+        assert skill_path(s, "linked") != "" && s.found.extensions.contains("$t/agent/extensions/ext.js")
+    }
+}
