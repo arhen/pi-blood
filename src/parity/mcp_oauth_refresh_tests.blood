@@ -1,0 +1,226 @@
+namespace pi.parity.mcp_oauth_refresh
+
+// `coding-agent/test/mcp-oauth-refresh.test.ts` and the cancellation and refresh cases of `mcp/test`.
+
+fn none() -> pi.oauth.Challenge { pi.oauth.Challenge {} }
+
+fn signed_in(cl: pi.oauth.Client) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let _ = pi.parity.mcp_auth.sign_in(cl, pi.parity.mcp_auth.LOOPBACK, none())
+}
+
+fn refreshes(a: pi.parity.mcp_auth.Auth) -> u64 needs { pi.World, std.tasks.Tasks } {
+    let n: u64 = 0
+    for line in pi.parity.mcp_auth.seen(a, "token") { if line.contains("\"grant_type\":\"refresh_token\"") { n += 1 } }
+    n
+}
+
+fn locked(cl: pi.oauth.Client) -> bool needs { pi.World, std.tasks.Tasks } { std.sys.Fs.exists(pi.oauth.lock_path(cl)) ?? false }
+
+fn hold(cl: pi.oauth.Client) needs { pi.World, std.tasks.Tasks } {
+    let _ = try pi.write_private(pi.oauth.lock_path(cl), std.bytes.of_str("${pi.now_ms()}"))
+}
+
+/// Another process holds the lock, saves newer tokens after a moment and lets go.
+fn other_process(dir: str, lock: str) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(300))
+    let file = "$dir/mcp-auth.json"
+    let text = std.sys.Fs.read_text(file) ?? ""
+    let _ = try std.sys.Fs.write(file, std.bytes.of_str(std.text.replace(std.text.replace(text, "access-1", "access-other"), "refresh-1", "refresh-other")))
+    let _ = try std.sys.Fs.remove_tree(lock)
+}
+
+/// `access-1` was rejected here while another process already refreshes it.
+fn joins(a: pi.parity.mcp_auth.Auth, cl: pi.oauth.Client) -> str needs { pi.World, std.tasks.Tasks } {
+    hold(cl)
+    let why = ""
+    scope {
+        let dir = a.dir.clone()
+        let lock = pi.oauth.lock_path(cl)
+        let other = fork { other_process(dir, lock) }
+        why = pi.parity.mcp_auth.refresh(cl, "access-1", none())
+        std.tasks.Task.join_ok(move other)
+    }
+    why
+}
+
+/// Gives up the sign-in after `ms`.
+fn cancel_after(stop: std.tasks.CancelSource, ms: u64) needs { std.sys.Clock, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(ms.to_i64()))
+    stop.cancel()
+}
+
+/// Starts a sign-in, gives up once its request hangs, and answers why it ended and how soon.
+fn abandoned(cl: pi.oauth.Client) -> str needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let began = std.sys.Clock.now()
+    let why = ""
+    scope {
+        let cancel = fork { cancel_after(stop, 500) }
+        let tried = try pi.oauth.start(cl, pi.parity.mcp_auth.LOOPBACK, none(), stop)
+        why = match tried { .Ok(s) => "started ${s.url}", .Err(e) => e.text.clone() }
+        std.tasks.Task.join_ok(move cancel)
+    }
+    if std.sys.Clock.now() - began > 8000000000 { "too slow: $why" } else { why }
+}
+
+fn hung(a: pi.parity.mcp_auth.Auth, path: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    std.text.join(pi.parity.mcp_auth.seen(a, "stalled"), " ").contains(path)
+}
+
+test "refreshes once when several processes find the same token rejected" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        signed_in(cl)
+        // The server rotates refresh tokens: a second refresh with refresh-1 would fail with invalid_grant.
+        for _ in 0..3 { assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == "" }
+        assert refreshes(a) == 1
+        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-2"
+        assert !locked(cl)
+        // One that arrives while another process refreshes takes what that one saves.
+        let (other, b) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move other)
+        let next = pi.parity.mcp_auth.client(b)
+        signed_in(next)
+        assert joins(b, next) == ""
+        assert refreshes(b) == 0 && pi.parity.mcp_auth.token_of(next, "access_token") == "access-other" && !locked(next)
+    }
+}
+
+test "cancels a sign-in that waits for another process's refresh" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        signed_in(cl)
+        hold(cl)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let began = std.sys.Clock.now()
+        scope {
+            let cancel = fork { cancel_after(stop, 200) }
+            let tried = try pi.oauth.start(cl, pi.parity.mcp_auth.LOOPBACK, none(), stop)
+            assert (match tried { .Ok(_) => "", .Err(e) => e.text.clone() }) == "cancelled"
+            std.tasks.Task.join_ok(move cancel)
+        }
+        assert std.sys.Clock.now() - began < 5000000000
+        let _ = try std.sys.Fs.remove_tree(pi.oauth.lock_path(cl))
+        assert refreshes(a) == 0 && !locked(cl)
+        assert pi.parity.mcp_auth.seen(a, "authorization").len() == 1
+    }
+}
+
+test "waits for a running refresh to save the new tokens" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        signed_in(cl)
+        assert joins(a, cl) == ""
+        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-other"
+    }
+}
+
+test "shares one refresh between concurrent 401s when refresh tokens rotate" {
+    provide { pi.World } {
+        // Invalid resource metadata falls back to the server origin instead of failing discovery.
+        let (child, a) = pi.parity.mcp_auth.serve("\"badServers\":true")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        signed_in(cl)
+        for _ in 0..2 { assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == "" }
+        assert refreshes(a) == 1
+        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-2"
+        assert pi.parity.mcp_auth.token_of(cl, "refresh_token") == "refresh-2"
+    }
+}
+
+test "cancels a start whose request does not answer" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("\"stall\":[\"/register\"]")?
+        defer std.sys.IoChild.abort(move child)
+        assert abandoned(pi.parity.mcp_auth.client(a)) == "cancelled" && hung(a, "/register")
+    }
+}
+
+test "cancels a completion whose token request does not answer" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        let pending = pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.LOOPBACK, none())
+        let location = pi.parity.mcp_auth.browse(pending.url)
+        pi.parity.mcp_auth.control(a, "stall?path=/token")
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        cl.stop = .Some(stop.token())
+        scope {
+            let cancel = fork { cancel_after(stop, 500) }
+            assert pi.parity.mcp_auth.finish(cl, pi.parity.mcp_auth.LOOPBACK, pending, location) == "cancelled"
+            std.tasks.Task.join_ok(move cancel)
+        }
+        assert hung(a, "/token")
+    }
+}
+
+test "stops when its signal aborts, without falling back to a redirect" {
+    provide { pi.World } {
+        // Discovery.
+        let (child, a) = pi.parity.mcp_auth.serve("\"stall\":[\"/.well-known/oauth-protected-resource/mcp\"]")?
+        defer std.sys.IoChild.abort(move child)
+        assert abandoned(pi.parity.mcp_auth.client(a)) == "cancelled" && hung(a, "/.well-known/oauth-protected-resource/mcp")
+        // A failed refresh otherwise falls back to a new authorization.
+        let (other, b) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move other)
+        let cl = pi.parity.mcp_auth.client(b)
+        signed_in(cl)
+        pi.parity.mcp_auth.control(b, "stall?path=/token")
+        assert abandoned(cl) == "cancelled" && hung(b, "/token")
+        assert pi.parity.mcp_auth.seen(b, "authorization").len() == 1
+    }
+}
+
+test "registers with an application_type derived from the redirect URIs unless one is set" {
+    provide { pi.World } {
+        let (child, a) = pi.parity.mcp_auth.serve("")?
+        defer std.sys.IoChild.abort(move child)
+        let cl = pi.parity.mcp_auth.client(a)
+        for (uri, kind) in [("http://127.0.0.1:1234/callback", ""), ("http://[::1]/callback", ""), ("com.example.app:/callback", ""), ("https://app.example/callback", ""), ("http://localhost/callback", "web")] {
+            cl.application_type = kind.clone()
+            let uris: Vec<str> = [uri.clone()]
+            let tried = try pi.oauth.register(a.origin, "", "app", uris, "none", "", cl)
+            assert tried is .Ok(_)
+        }
+        assert pi.parity.mcp_auth.each(a, "registration", "application_type") == "native native native web web"
+    }
+}
+
+/// The response or error of a sign-in that the browser never answers.
+fn waited(pasted: str, redirect_has_state: str, give_up: bool) -> str needs { pi.World, std.tasks.Tasks } {
+    let opened = try std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})
+    let listener = match opened { .Ok(l) => move l, .Err(_) => return "no listener" }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    if give_up { stop.cancel() }
+    let pending = pi.oauth.Start { url: "https://auth.example/", redirect: "http://127.0.0.1:9/callback", state: redirect_has_state.clone() }
+    let line = pasted.clone()
+    let tried = try pi.oauth.answer(listener, pending, 5, stop, { => pi.oauth.pasted_line(.Some(.Some(line.clone()))) })
+    match tried { .Ok(r) => "code=${r.code} state=${r.state}", .Err(e) => e.text.clone() }
+}
+
+test "takes a pasted redirect URL while waiting for the callback" {
+    provide { pi.World } {
+        assert waited("http://127.0.0.1:9/callback?code=pasted&state=state-1", "state-1", false) == "code=pasted state=state-1"
+    }
+}
+
+test "cancels the wait, and an empty paste cancels too" {
+    provide { pi.World } {
+        assert waited("", "state-1", true) == "cancelled"
+        assert waited("", "state-2", false) == "cancelled"
+    }
+}
