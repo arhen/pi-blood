@@ -83,6 +83,10 @@ pub linear struct Agent {
     loose_session: str = "",
     mcp: bool,
     extensions: bool,
+    /// The system prompt of the latest run.
+    system: str = "",
+    /// A run is under way, for `ctx.isIdle()`.
+    running: bool = false,
     /// The screen is not up yet: `session_start` waits for it, so that handlers can ask the user.
     defer_start: bool = false,
     /// The model patterns of `--models` or the `enabledModels` setting.
@@ -187,7 +191,7 @@ pub fn Agent.record_bash(mut a: Agent, command: str, o: pi.tool.Outcome, exclude
 }
 
 /// Saves what scripts and extensions asked to keep in the session.
-fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+pub fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
     for w in a.host.writes { let _ = a.session.add_custom("codemode-store", w) }
     a.host.writes.clear()
     for (provider, model, usage, numbers) in a.host.spent {
@@ -198,6 +202,8 @@ fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
     a.apply(io)
     for n in a.host.ext.notices { io.emit("{\"type\":\"extension_notice\",\"text\":${pi.tool.quoted(n)}}") }
     a.host.ext.notices.clear()
+    for e in a.host.ext.errors { io.emit(e) }
+    a.host.ext.errors.clear()
 }
 
 fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
@@ -208,6 +214,7 @@ fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.W
     // 0 disables a limit.
     let connect_ms = match set.websocket_connect_ms() { .Ok(.Some(ms)) => if ms == 0 { 3600000 } else { ms }, _ => 15000 }
     let idle_ms = match set.http_idle_ms() { .Ok(ms) => ms, .Err(_) => 300000 }
+    let header_ms = set.count(["retry", "provider", "timeoutMs"], if idle_ms == 0 { 600000 } else { idle_ms })
     let policy = a.retry
     let window = a.model.context
     let loose = !a.loose_session.is_empty() && a.loose_session == a.session.id
@@ -220,7 +227,7 @@ fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.W
                     system: system.clone(), tools: tools.clone(), messages: if a.block_images { pi.images.block(sent) } else { sent.clone() },
                     max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context(system, tools, a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
                     max_retries: retries, max_retry_delay_ms: longest,
-                    loose_strict: loose, transport: transport.clone(), connect_ms, idle_ms,
+                    loose_strict: loose, transport: transport.clone(), connect_ms, idle_ms, header_ms,
                 }
                 a.provider_hooks(mut q)
                 reply.at_ms = pi.now_ms()
@@ -251,10 +258,10 @@ fn put_result(mut out: std.bytes.Bytes, o: pi.tool.Outcome) {
         pi.message.put_field(mut out, "mimeType", i.mime)
         out.push_byte('}')
     }
-    out.push_str("],\"details\":{}}")
+    out.push_str("],\"details\":{}${if o.terminate { ",\"terminate\":true" } else { "" }}}")
 }
 
-fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut turn: std.bytes.Bytes) needs { pi.World, std.tasks.Tasks } {
+fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut turn: std.bytes.Bytes) -> bool needs { pi.World, std.tasks.Tasks } {
     for c in calls {
         let head = std.bytes.Bytes.new()
         head.push_str("{\"type\":\"tool_execution_start\"")
@@ -275,6 +282,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         a.host.session = a.session.id.clone()
         got = a.host.batch(calls, false, 0)
     }
+    let stop = calls.len() > 0 && got.all({ o => o.terminate })
     for i in 0..calls.len() {
         let c = calls[i]
         let o = got[i].clone()
@@ -296,6 +304,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         m.put(mut turn)
         a.push(move m)
     }
+    stop
 }
 
 /// Runs one prompt until the model is done, and any prompts that arrive in `steer` meanwhile.
@@ -305,10 +314,32 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     let text = a.res.expand(prompt)
     if !a.input(mut text, mut images, "") { a.flush(io); return }
     a.host.connect(true)
+    a.running = true
+    let aborted = a.answer(from, move text, move images, io, steer)
+    // What a handler queued at the end of the run is part of it: the run settles once.
+    while !aborted && a.host.ext.say.len() > 0 {
+        let next = a.host.ext.say.remove(0) ?? break
+        let said = a.res.expand(next)
+        let none: Vec<pi.tool.Image> = []
+        if !a.input(mut said, mut none, "followUp") { a.flush(io); continue }
+        let at = a.messages.len()
+        aborted = a.answer(at, move said, move none, io, steer)
+    }
+    a.running = false
+    a.tell(io, "{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
+    a.flush(io)
+}
+
+/// Answers one user message, from `agent_start` to `agent_end`. Returns whether it was aborted.
+fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>) -> bool needs { pi.World, std.tasks.Tasks } {
     a.tell(io, "{\"type\":\"agent_start\"}")
     a.tell(io, "{\"type\":\"turn_start\"}")
     let system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
+    a.system = system.clone()
     let added = a.before_start(text, images, mut system)
+    // What a handler wrote stays for the whole run; our own prompt follows the tools.
+    let written = system != a.system
+    a.system = system.clone()
     if pi.compact.due(a.messages, a.model.context, a.compaction, a.model) && a.auto_compact { let _ = pi.compact.run(mut a, "threshold", "", io) }
     let user = pi.message.Message.User { text, images, at_ms: pi.now_ms() }
     a.message_event(io, "message_start", user)
@@ -319,12 +350,12 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     let shrunk = false
     loop {
         let reply = a.ask(system, io)
-        a.usage.add(reply.usage)
-        let calls = reply.calls()
+                let calls = reply.calls()
         let stop = reply.stop
         let too_long = pi.retry.overflowed(reply, a.model.context)
         let answer = pi.message.Message.Assistant { reply: move reply }
         answer = a.message_end(io, move answer)
+        if answer is .Assistant { reply } { a.usage.add(reply.usage) }
         let turn = std.bytes.Bytes.new()
         turn.push_str("{\"type\":\"turn_end\",\"message\":")
         answer.put(mut turn)
@@ -332,7 +363,7 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
         a.push(move answer)
         let failed = stop == pi.message.Stop.Error || stop == pi.message.Stop.Aborted
         aborted = stop == pi.message.Stop.Aborted
-        if !failed { a.tools(calls, stop == pi.message.Stop.Length, io, mut turn) }
+        let ended = !failed && a.tools(calls, stop == pi.message.Stop.Length, io, mut turn)
         turn.push_str("]}")
         let done = turn.to_str() ?? "{}"
         io.emit(done)
@@ -353,8 +384,12 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
             a.message_event(io, "message_end", m)
             a.push(move m)
         }
-        if calls.len() == 0 && !more { break }
+        if (calls.len() == 0 || ended) && !more { break }
         if a.auto_compact && pi.compact.due(a.messages, a.model.context, a.compaction, a.model) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+        if !written {
+            system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
+            a.system = system.clone()
+        }
         a.tell(io, "{\"type\":\"turn_start\"}")
     }
     let out = std.bytes.Bytes.new()
@@ -368,6 +403,5 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     io.emit(end)
     let _ = a.host.emit("agent_end", end)
     a.flush(io)
-    a.tell(io, "{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
-    a.flush(io)
+    aborted
 }
