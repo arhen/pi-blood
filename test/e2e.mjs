@@ -154,7 +154,7 @@ const tests = {
 			const code = `const t = Date.now();
 const all = await Promise.all([tools.mcp__my_calc__add({ a: 1, b: 2 }), tools.mcp__web__add({ a: 3, b: 4 }), tools.mcp__modern__add({ a: 5, b: 6 }), tools.mcp__my_calc__get_env({}), tools.mcp__my_calc__boom({}), tools.mcp__my_calc__slow({}), tools.mcp__my_calc__slow({})]);
 const note = await tools.read_mcp_resource({ server: "my-calc", uri: "note://1" });
-return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].content[0].text, failed: all[4].isError, note, quick: Date.now() - t < 1500, api: (await api("mcp__my_calc")).includes("tools.mcp__my_calc__add(args: {\\n  a: number;") };`;
+return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].content[0].text, failed: all[4].isError, note, quick: Date.now() - t < 1500, api: (await api("mcp__my_calc")).includes("tools.mcp__my_calc__add(args: { a: number") };`;
 			plays({ calls: [["codemode", { code }]] }, { text: "ok" });
 			const r = await run(at, ["-p", ...M, "go"], { env: { WORD: "tok" } });
 			const text = lastResult()[0];
@@ -288,7 +288,7 @@ export default function (pi) {
 		plays({ calls: [["codemode", { code: "store('k', [1, 2])" }]] }, { text: "a" }, { calls: [["codemode", { code: "return load('k').length" }]] }, { text: "b" });
 		await run(at, ["-p", ...M, "x"]);
 		await run(at, ["-p", "-c", "y"]);
-		assert.match(lastResult(3)[0], /Output:\n2\n/);
+		assert.match(lastResult(3)[0], /Output:\n2$/);
 	},
 	async "a long conversation is compacted"() {
 		const at = setup({ ".pi-blood/models.json": { providers: { mine: { baseUrl: base, api: "anthropic-messages", apiKey: "k", models: [{ id: "small", contextWindow: 60000, maxTokens: 4000 }] } } } });
