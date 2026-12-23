@@ -105,11 +105,15 @@ fn show_models(r: pi.model.Registry, search: str) needs { World, std.tasks.Tasks
 }
 
 /// Opens the session the options ask for, or an error text. `dir` holds this project's sessions.
-fn open_session(a: pi.args.Args, dir: str, root: str, cwd: str) -> Result<pi.session.Session, str> needs { World, std.tasks.Tasks } {
+fn open_session(a: pi.args.Args, dir: str, root: str, cwd: str, mut notes: Vec<str>) -> Result<pi.session.Session, str> needs { World, std.tasks.Tasks } {
     let id = a.session_id.clone()
     let saved_in = if a.no_session { "" } else { dir.clone() }
     if !id.is_empty() && !pi.session.valid_id(id) { return .Err("Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character") }
+    // A directory of the user's own can hold several projects.
+    let ours = if a.session_dir.is_empty() { "" } else { cwd.clone() }
+    let taken = if id.is_empty() || a.no_session { "" } else { pi.session.by_id(dir, ours, id) }
     let want = if a.fork_of.is_empty() { a.session.clone() } else { a.fork_of.clone() }
+    if !a.fork_of.is_empty() && !taken.is_empty() { return .Err("Session already exists with id '$id'") }
     if !want.is_empty() {
         let path = pi.session.locate(dir, root, want)
         if path.is_empty() { return .Err("no session matches $want") }
@@ -118,14 +122,13 @@ fn open_session(a: pi.args.Args, dir: str, root: str, cwd: str) -> Result<pi.ses
         }
         return .Ok(if a.fork_of.is_empty() { s } else { s.copy_to(saved_in, cwd, id) })
     }
-    // A directory of the user's own can hold several projects.
-    let ours = if a.session_dir.is_empty() { "" } else { cwd.clone() }
     if a.cont {
         let path = pi.session.most_recent(dir, ours)
         if !path.is_empty() { if pi.session.Session.open(path) is .Some(s) { return .Ok(s.clone()) } }
     }
-    if !id.is_empty() {
-        for f in pi.session.list(dir, ours) { if f.id == id { if pi.session.Session.open(f.path) is .Some(s) { return .Ok(s.clone()) } } }
+    if !id.is_empty() && !a.no_session {
+        if !taken.is_empty() { if pi.session.Session.open(taken) is .Some(s) { return .Ok(s.clone()) } }
+        notes.push("Warning: No project session found with id '$id'; creating a new session with that id.")
     }
     .Ok(pi.session.Session.new(saved_in, cwd, id, ""))
 }
@@ -262,8 +265,14 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     a.session_dir = custom
     let root = if a.session_dir.is_empty() { "$dir/sessions" } else { pi.tools.resolve(a.session_dir, cwd, home) }
     let here_dir = if a.session_dir.is_empty() { pi.session.dir_for(root, cwd) } else { root.clone() }
-    let opened = open_session(a, here_dir, root, cwd)
+    let notes: Vec<str> = []
+    let opened = open_session(a, here_dir, root, cwd, mut notes)
     let session = match opened { .Ok(s) => s, .Err(text) => return refuse(text) }
+    for n in notes { std.sys.Stdio.eprintln(n) }
+    // Named before anything can refuse the run.
+    if a.name is .Some(n) { let _ = session.set_name(n.trim()) }
+    // A stored session is worked on in its own directory.
+    let work = if !session.cwd.is_empty() && (std.sys.Fs.exists(session.cwd) ?? false) { session.cwd.clone() } else { cwd.clone() }
     let past = session.context()
 
     let all = models.all()
@@ -285,6 +294,8 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
     let mode = if a.mode.is_empty() { "text" } else { a.mode.clone() }
     let ui = tty && !a.print && mode == "text"
+    // The terminal asks what to do; without one the run cannot go on somewhere else unasked.
+    if !ui && pi.session.missing_cwd(session, cwd) is .Some(why) { return refuse(why) }
     let model = match picked {
         .Some(m) => m,
         // The terminal session starts, so that /login can choose one.
@@ -301,9 +312,10 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     if level.is_empty() { level = if cli.model is .None { first_choice.level.clone() } else { set.thinking_for(model.provider, model.id) } }
     if level.is_empty() { level = "medium" }
 
-    let host = pi.host.Host.new(cwd, home, dir)
-    host.trusted = trusted
-    host.ask_trust = decided.is_none()
+    let host = pi.host.Host.new(work, home, dir)
+    let allowed = if work == cwd { decided } else { pi.trust.decide(dir, work, home, a.trust, set.default_trust()) }
+    host.trusted = allowed ?? false
+    host.ask_trust = allowed.is_none()
     for p in a.extensions { if !p.starts_with("builtin:") { host.extra_extensions.push(pi.tools.resolve(p, cwd, home)) } }
     host.listener.push_linear(listener.share())
     choose_tools(mut host, a)
@@ -325,11 +337,10 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     defer agent.close()
     agent.replay()
     agent.ui_mode = if mode == "rpc" { "rpc" } else if ui { "tui" } else if mode == "json" { "json" } else { "print" }
-    agent.defer_start = ui || mode == "rpc"
+    agent.defer_start = ui || mode == "rpc" || mode == "json"
     agent.reload()
     if !model.is_none() && (past.model != model.id || past.provider != model.provider) { agent.set_model(model) }
     if !past.thought || past.thinking != agent.thinking { let l = agent.thinking.clone(); agent.set_thinking(l) }
-    if a.name is .Some(n) { let _ = agent.session.set_name(n.trim()); agent.name = agent.session.name() }
     for w in warnings { agent.host.notes.push("Warning: $w") }
     if decided.is_none() && !ui { agent.host.notes.push("This project has its own settings or resources, which are not loaded. --approve loads them.") }
     if mode == "rpc" {
@@ -366,27 +377,9 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     defer std.sync.Channel.release(move steer)
     let io = pi.agent.Io.new(if mode == "json" { pi.agent.Out.Stdout } else { pi.agent.Out.None }, stop)
     defer io.close()
-    if mode == "json" { io.emit(agent.session.header) }
-    for i in 0..prompts.len() {
-        let mine: Vec<pi.tool.Image> = []
-        if i == 0 { mine = images.clone() }
-        if pi.commands.scripted(mut agent, prompts[i], io) is .Some(o) {
-            if o.failed { return refuse(o.text) }
-            if mode != "json" && !o.text.is_empty() { std.sys.Stdio.write_out("${o.text}\n")? }
-        } else { agent.run(prompts[i].clone(), mine, io, steer) }
-        while agent.host.ext.say.len() > 0 { let more = agent.host.ext.say.remove(0) ?? break; agent.run(more, [], io, steer) }
-        if agent.host.ext.quit { break }
-    }
-    agent.shutdown_event("quit")
-    agent.flush(io)
-    let k = agent.messages.len()
-    while k > 0 {
-        k -= 1
-        let .Assistant { reply } = agent.messages[k] else { continue }
-        if reply.stop == pi.message.Stop.Error { return refuse(reply.error) }
-        if mode == "text" { std.sys.Stdio.write_out("${reply.text()}\n")? }
-        break
-    }
+    let done = pi.print_mode.run(mut agent, prompts, images, mode == "json", io, steer)
+    if !done.out.is_empty() { std.sys.Stdio.write_out(done.out)? }
+    if !done.error.is_empty() { return refuse(done.error) }
     pi.radius.keep_fresh(dir)
     0
 }
