@@ -1,0 +1,155 @@
+namespace pi.parity.faux_provider
+
+// The cases of upstream's faux provider that say how a reply streams, against a mock of the wire. pi writes
+// `message_start` and `message_end` around these events in place of upstream's `start`, `done` and `error`.
+
+fn model() -> pi.model.Model { pi.parity.ai_mock.model("anthropic", "claude-haiku-4-5", "anthropic-messages") }
+
+fn hi() -> pi.provider.Ask { pi.parity.ai_mock.question([pi.parity.ai_mock.user("hi")]) }
+
+fn kinds(events: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events { out.push(pi.tool.text_at(std.json.Value.parse(e) ?? std.json.Value.Null, "type")) }
+    out
+}
+
+fn heard(turn: pi.parity.ai_mock.Turn) -> (pi.message.Reply, Vec<str>) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (reply, _, events) = pi.parity.ai_mock.listen(model(), hi(), turn)?
+    (reply, events)
+}
+
+fn said(s: pi.parity.ai_mock.Say) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.say("anthropic-messages", s) }
+
+test "streams thinking, text, and partial tool call deltas" {
+    provide { pi.World } {
+        let (reply, events) = heard(said(pi.parity.ai_mock.Say { thinking: "thinking text", text: "answer text", calls: [("tool-1", "echo", r#"{"text":"hi","count":12}"#)] }))?
+        assert reply.stop == pi.message.Stop.ToolUse
+        let seen = kinds(events)
+        for kind in "thinking_start thinking_delta text_start text_delta toolcall_start toolcall_delta toolcall_end".split(" ") { assert seen.contains(kind) }
+        let deltas: u64 = 0
+        let args = ""
+        for e in events {
+            let v = std.json.Value.parse(e) ?? std.json.Value.Null
+            if pi.tool.text_at(v, "type") == "toolcall_delta" { deltas += 1; args.push(pi.tool.text_at(v, "delta")) }
+        }
+        assert deltas > 1 && args == r#"{"text":"hi","count":12}"#
+    }
+}
+
+test "streams an exact event order for fixed-size chunks" {
+    provide { pi.World } {
+        let events: Vec<str> = [
+            r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+            r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"go"}}"#,
+            r#"{"type":"content_block_stop","index":0}"#,
+            r#"{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+            r#"{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ok"}}"#,
+            r#"{"type":"content_block_stop","index":1}"#,
+            r#"{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"tool-1","name":"echo","input":{}}}"#,
+            r#"{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{}"}}"#,
+            r#"{"type":"content_block_stop","index":2}"#,
+            r#"{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}"#,
+            r#"{"type":"message_stop"}"#,
+        ]
+        let (reply, got) = heard(pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse(events) })?
+        assert reply.stop == pi.message.Stop.ToolUse
+        assert std.text.join(kinds(got), " ") == "thinking_start thinking_delta thinking_end text_start text_delta text_end toolcall_start toolcall_delta toolcall_end"
+    }
+}
+
+test "streams multiple tool calls in one message" {
+    provide { pi.World } {
+        let (_, events) = heard(said(pi.parity.ai_mock.Say { calls: [("tool-1", "echo", r#"{"text":"one"}"#), ("tool-2", "echo", r#"{"text":"two"}"#)] }))?
+        let seen = kinds(events)
+        let started: u64 = 0
+        let ended: u64 = 0
+        for k in seen { if k == "toolcall_start" { started += 1 } else if k == "toolcall_end" { ended += 1 } }
+        assert started == 2 && ended == 2
+    }
+}
+
+/// A reply that says "partial" and then ends as `last` says.
+fn partial_then(last: str) -> pi.parity.ai_mock.Turn {
+    pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse([
+        r#"{"type":"message_start","message":{"id":"m","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"#,
+        r#"{"type":"content_block_stop","index":0}"#,
+        last.clone(),
+    ]) }
+}
+
+test "streams an explicit assistant error message as a terminal error" {
+    provide { pi.World } {
+        let (reply, events) = heard(partial_then(r#"{"type":"error","error":{"type":"api_error","message":"upstream failed"}}"#))?
+        assert std.text.join(kinds(events), " ") == "text_start text_delta text_end"
+        assert reply.stop == pi.message.Stop.Error && reply.error.contains("upstream failed") && reply.text() == "partial"
+    }
+}
+
+test "supports aborting before the first chunk" {
+    provide { pi.World } {
+        let r = pi.parity.ai_mock.abort_first(model(), hi())?
+        assert r.stop == pi.message.Stop.Aborted && r.blocks.len() == 0
+    }
+}
+
+test "sets durationMs on the final done or error message of a response it saw start" {
+    provide { pi.World } {
+        for turn in [said(pi.parity.ai_mock.Say { text: "hi" }), pi.parity.ai_mock.failure(400, "no")] {
+            let (reply, _) = heard(turn)?
+            let line = std.bytes.Bytes.new()
+            pi.message.Message.Assistant { reply }.put(mut line)
+            let back = pi.message.Message.read(std.json.Value.parse(line.to_str() ?? "") ?? std.json.Value.Null) ?? return
+            if back is .Assistant { reply } { assert reply.duration_ms is .Some(ms) && ms < 60000 }
+        }
+    }
+}
+
+/// The events of a reply stopped at its first delta: `turn` leaves the block open.
+fn stopped(turn: pi.parity.ai_mock.Turn) -> (pi.message.Reply, Vec<str>) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stop = std.tasks.CancelSource.new()
+    let lines = std.sync.Channel.new<str>(0)
+    let io = pi.agent.Io.queued(lines, stop)
+    let got = scope {
+        let canceller = fork {
+            let seen: Vec<str> = []
+            while (try lines.recv()) is .Ok(e) {
+                seen.push(pi.tool.raw_at(std.json.Value.parse(e) ?? std.json.Value.Null, "assistantMessageEvent"))
+                if e.contains("_delta\"") { stop.cancel() }
+            }
+            seen
+        }
+        let r = try pi.parity.ai_mock.exchange(model(), hi(), turn, io)
+        io.close()
+        (r, std.tasks.Task.join_ok(move canceller))
+    }
+    std.sync.Channel.release(move lines)
+    std.tasks.CancelSource.close(move stop)
+    let (r, seen) = got
+    let (reply, _) = r?
+    (reply, seen)
+}
+
+fn open_block(s: pi.parity.ai_mock.Say) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.stall("anthropic-messages", s, 3) }
+
+fn holds(kind: str, turn: pi.parity.ai_mock.Turn) -> bool needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (reply, events) = stopped(turn)?
+    let seen = kinds(events)
+    let deltas: u64 = 0
+    for k in seen { if k == "${kind}_delta" { deltas += 1 } }
+    reply.stop == pi.message.Stop.Aborted && seen.contains("${kind}_start") && deltas == 1 && !seen.contains("${kind}_end")
+}
+
+test "supports aborting mid-text stream when paced" {
+    provide { pi.World } { assert holds("text", open_block(pi.parity.ai_mock.Say { text: "abcdefghijklmnopqrstuvwxyz" }))? }
+}
+
+test "supports aborting mid-thinking stream when paced" {
+    provide { pi.World } { assert holds("thinking", open_block(pi.parity.ai_mock.Say { thinking: "abcdefghijklmnopqrstuvwxyz" }))? }
+}
+
+test "supports aborting mid-toolcall stream when paced" {
+    provide { pi.World } { assert holds("toolcall", open_block(pi.parity.ai_mock.Say { calls: [("tool-1", "echo", r#"{"text":"abcdefghijklmnopqrstuvwxyz","count":123456789}"#)] }))? }
+}
