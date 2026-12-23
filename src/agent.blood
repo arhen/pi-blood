@@ -62,6 +62,9 @@ pub linear struct Agent {
     wanted: pi.context.Wanted,
     session: pi.session.Session,
     messages: Vec<pi.message.Message>,
+    /// The directory of this project's sessions, and the one that holds all projects'.
+    sessions: str,
+    all_sessions: str,
     /// The session entry each message is stored in.
     ids: Vec<str>,
     usage: pi.message.Usage,
@@ -69,9 +72,9 @@ pub linear struct Agent {
     custom: str,
     appended: str,
     auto_compact: bool,
+    retry: pi.retry.Policy,
     mcp: bool,
     extensions: bool,
-    sessions: str,
     /// The `images.blockImages` setting.
     block_images: bool = false,
 }
@@ -80,7 +83,7 @@ pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.m
     Agent {
         host: move host, models: models.clone(), model: model.clone(), thinking: thinking.clone(), res: pi.context.Resources {},
         wanted: pi.context.Wanted {}, session: session.clone(), messages: [], ids: [], usage: pi.message.Usage {}, name: "", custom: "",
-        appended: "", auto_compact: true, mcp: true, extensions: true, sessions: "",
+        appended: "", auto_compact: true, retry: pi.retry.Policy {}, mcp: true, extensions: true, sessions: "", all_sessions: "",
     }
 }
 
@@ -104,6 +107,7 @@ pub fn Agent.replay(mut a: Agent) {
 /// instructions and models. The conversation stays.
 pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     pi.docs.install(a.host.dir)
+    pi.configure(mut a)
     a.host.reload(a.mcp, a.extensions)
     a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, a.wanted)
     let key = a.models.override_key.clone()
@@ -116,12 +120,12 @@ pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
 pub fn Agent.set_model(mut a: Agent, m: pi.model.Model) needs { pi.World, std.tasks.Tasks } {
     a.model = m.clone()
     a.host.limits = pi.images.Limits.read(m.resize)
-    let _ = a.session.add("model_change", "\"provider\":${pi.tool.quoted(m.provider)},\"modelId\":${pi.tool.quoted(m.id)}")
+    let _ = a.session.add_model(m.provider, m.id)
 }
 
 pub fn Agent.set_thinking(mut a: Agent, level: str) needs { pi.World, std.tasks.Tasks } {
     a.thinking = a.model.clamp(level)
-    let _ = a.session.add("thinking_level_change", "\"thinkingLevel\":\"${a.thinking}\"")
+    let _ = a.session.add_thinking(a.thinking)
 }
 
 fn Agent.push(mut a: Agent, move m: pi.message.Message) needs { pi.World, std.tasks.Tasks } {
@@ -130,11 +134,24 @@ fn Agent.push(mut a: Agent, move m: pi.message.Message) needs { pi.World, std.ta
     a.messages.push(move m)
 }
 
+/// Records a command the user ran. `excluded` keeps it from the model.
+pub fn Agent.record_bash(mut a: Agent, command: str, o: pi.tool.Outcome, excluded: bool) needs { pi.World, std.tasks.Tasks } {
+    let r = std.json.Value.parse(o.structured) ?? std.json.Value.Null
+    let code = pi.tool.count_at(r, "exit_code", 0)
+    let status = "\n\nCommand exited with code $code"
+    let output = if code != 0 && o.text.ends_with(status) { o.text[0..o.text.len() - status.len()].clone() } else { o.text.clone() }
+    if output == "(no output)" { output = "" }
+    let raw = "{\"role\":\"bashExecution\",\"command\":${pi.tool.quoted(command)},\"output\":${pi.tool.quoted(output)},\"exitCode\":$code,\"cancelled\":${o.text.ends_with("Command aborted")},\"truncated\":false,\"timestamp\":${pi.now_ms()}${if excluded { ",\"excludeFromContext\":true" } else { "" }}}"
+    let id = a.session.add("message", "\"message\":$raw")
+    let v = std.json.Value.parse(raw) ?? std.json.Value.Null
+    if pi.message.Message.read(v) is .Some(m) { a.ids.push(id); a.messages.push(m.clone()) }
+}
+
 /// Saves what scripts and extensions asked to keep in the session.
 fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
-    for w in a.host.writes { let _ = a.session.add("custom", "\"customType\":\"codemode-store\",\"data\":$w") }
+    for w in a.host.writes { let _ = a.session.add_custom("codemode-store", w) }
     a.host.writes.clear()
-    for (kind, data) in a.host.ext.entries { let _ = a.session.add("custom", "\"customType\":${pi.tool.quoted(kind)},\"data\":$data") }
+    for (kind, data) in a.host.ext.entries { let _ = a.session.add_custom(kind, data) }
     a.host.ext.entries.clear()
     for n in a.host.ext.notices { io.emit("{\"type\":\"extension_notice\",\"text\":${pi.tool.quoted(n)}}") }
     a.host.ext.notices.clear()
@@ -142,7 +159,7 @@ fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
 
 fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
     let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone() }
-    pi.retry.run(pi.retry.Policy {}, a.model.context, blank, { step, mut reply =>
+    pi.retry.run(a.retry, a.model.context, blank, { step, mut reply =>
         match step {
             .Call => {
                 let tools = a.host.declared()

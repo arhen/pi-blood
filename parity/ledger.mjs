@@ -16,7 +16,7 @@ const REASONS = {
 	live: "needs a real provider account",
 	windows: "Windows only",
 	repo: "tests upstream's own repository, docs, generators or release files",
-	"user-dropped": "belongs to something the user excluded (durable, chord)",
+	"user-dropped": "belongs to something the user excluded (durable, chord, signing in with a Claude account)",
 };
 const R = (s) => new RegExp(s);
 // First match wins.
@@ -98,6 +98,8 @@ const dispatch = readFileSync(join(root, "src/provider.blood"), "utf8");
 const VM_USERS = new Set(["js.blood", "js_tests.blood", "codemode.blood", "ext.blood", "prelude.blood"]);
 const foreign = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) foreign(p); else if (p.endsWith(".blood") && !VM_USERS.has(relative(join(root, "src"), p)) && /__defProp|js\.Vm\.new|\bvm\.eval\(/.test(readFileSync(p, "utf8"))) say(`${relative(root, p)} runs embedded JavaScript; write it in Blood`); } };
 foreign(join(root, "src"));
+// Anything in src/parity without the suffix is compiled into the program.
+if (existsSync(join(root, "src/parity"))) for (const f of readdirSync(join(root, "src/parity"))) if (!f.endsWith("_tests.blood")) say(`src/parity/${f} must end in _tests.blood`);
 const sum = {};
 for (const lane of lanes) {
 	const t = (sum[lane] = { cases: 0, ported: 0, na: 0, pending: 0 });
