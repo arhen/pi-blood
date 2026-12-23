@@ -1,0 +1,564 @@
+namespace pi.session_picker
+
+// The `/resume` list: search, sort, the tree of forks, scope, rename and delete. It reads no files: the caller loads
+// the scopes it asks for, deletes and renames.
+
+/// How many rows of sessions show at once.
+const VISIBLE: u64 = 10;
+/// Tiers dominate fuzzy scores, so an exact hit anywhere beats a scattered one in a short field.
+const TIER: f64 = 1000000.0;
+
+@derive(Copy, Eq)
+pub enum Sort { Threaded, Recent, Relevance }
+
+struct Token { phrase: bool, value: str }
+
+enum Query {
+    All { tokens: Vec<Token> },
+    Regex { pattern: str },
+    Bad,
+}
+
+fn squashed(text: str) -> str {
+    let out = ""
+    let space = false
+    for c in std.text.chars(std.text.lower(text)) {
+        let code: u32 = c
+        if code == 32 || (code >= 9 && code <= 13) || code == 160 { space = !out.is_empty(); continue }
+        if space { out.push(" "); space = false }
+        out.push_char(c)
+    }
+    out
+}
+
+fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in squashed_case(text).split(" ") { if !w.is_empty() { out.push(w.clone()) } }
+    out
+}
+
+fn squashed_case(text: str) -> str { std.text.replace(std.text.replace(std.text.replace(text, "\t", " "), "\n", " "), "\r", " ") }
+
+fn parse(query: str) -> Query {
+    let q = query.trim()
+    if q.starts_with("re:") {
+        let pattern = q[3..].trim()
+        if pattern.is_empty() { return .Bad }
+        return .Regex { pattern: pattern.clone() }
+    }
+    let tokens: Vec<Token> = []
+    let buf = ""
+    let quoted = false
+    for c in std.text.chars(q) {
+        let code: u32 = c
+        let space = code == 32 || (code >= 9 && code <= 13)
+        if code == 34 || (!quoted && space) {
+            let v = buf.trim()
+            if !v.is_empty() { tokens.push(Token { phrase: quoted, value: v.clone() }) }
+            buf = ""
+            if code == 34 { quoted = !quoted }
+            continue
+        }
+        buf.push_char(c)
+    }
+    if quoted {
+        let plain: Vec<Token> = []
+        for w in words(q) { plain.push(Token { phrase: false, value: w.clone() }) }
+        return .All { tokens: plain }
+    }
+    let v = buf.trim()
+    if !v.is_empty() { tokens.push(Token { phrase: false, value: v.clone() }) }
+    .All { tokens }
+}
+
+fn literal(f: pi.session.Found, value: str, name: str) -> Option<f64> {
+    if name.contains(value) { return .Some(pi.fuzzy.score_of(value, name).score) }
+    if std.text.lower(f.id).contains(value) { return .Some(TIER) }
+    .None
+}
+
+fn token_score(f: pi.session.Found, t: Token) -> Option<f64> {
+    if t.phrase {
+        let phrase = squashed(t.value)
+        if phrase.is_empty() { return .Some(0.0) }
+        if literal(f, phrase, squashed(f.name)) is .Some(s) { return .Some(s) }
+        if squashed(f.all).contains(phrase) || squashed(f.cwd).contains(phrase) { return .Some(TIER) }
+        return .None
+    }
+    let value = std.text.lower(t.value)
+    if literal(f, value, std.text.lower(f.name)) is .Some(s) { return .Some(s) }
+    if std.text.lower(f.all).contains(value) || std.text.lower(f.cwd).contains(value) { return .Some(TIER) }
+    let best: Option<f64> = .None
+    for field in [f.name.clone(), f.cwd.clone()] {
+        let m = pi.fuzzy.score_of(t.value, field)
+        if m.matches && m.score < (best ?? TIER) { best = .Some(m.score) }
+    }
+    let s = best ?? return .None
+    .Some(2.0 * TIER + s)
+}
+
+/// The score of a session, lower is better, or `.None` when it does not match.
+fn score(f: pi.session.Found, query: Query) -> Option<f64> {
+    match query {
+        .Bad => .None,
+        .Regex { pattern } => {
+            let m = regex.Matcher.compile("(?i)$pattern", regex.CompileOptions {}) ?? return .None
+            if !f.name.is_empty() && m.is_match_bytes_at(f.name, 0) { return .Some(0.0) }
+            if m.is_match_bytes_at(f.id, 0) || m.is_match_bytes_at(f.all, 0) || m.is_match_bytes_at(f.cwd, 0) { .Some(TIER) } else { .None }
+        }
+        .All { tokens } => {
+            let total = 0.0
+            for t in tokens { total += token_score(f, t) ?? return .None }
+            .Some(total)
+        }
+    }
+}
+
+pub fn named(f: pi.session.Found) -> bool { !f.name.trim().is_empty() }
+
+/// The indices of the sessions to show. `Recent` keeps the order given; the other sorts put the best match first,
+/// and the later one first among equals. Without a query the order given stays.
+pub fn search(found: Vec<pi.session.Found>, query: str, sort: Sort, named_only: bool) -> Vec<u64> {
+    let kept: Vec<u64> = []
+    for i in 0..found.len() { if !named_only || named(found[i]) { kept.push(i) } }
+    if query.trim().is_empty() { return kept }
+    let parsed = parse(query)
+    let hits: Vec<(f64, u64, u64)> = []
+    for i in kept {
+        let s = score(found[i], parsed) ?? continue
+        hits.push((if sort == Sort.Recent { 0.0 } else { s }, if sort == Sort.Recent { 0 } else { found[i].modified }, i))
+    }
+    hits.sort_by({ (a: (f64, u64, u64), b: (f64, u64, u64)) -> std.Ordering => if a.0 < b.0 { std.Ordering.Less } else if a.0 > b.0 { std.Ordering.Greater } else if a.1 != b.1 { b.1.cmp(a.1) } else { a.2.cmp(b.2) } })
+    let out: Vec<u64> = []
+    for (_, _, i) in hits { out.push(i) }
+    out
+}
+
+/// One row: a session, and where it hangs in the tree of forks.
+struct Node {
+    at: u64,
+    depth: u64 = 0,
+    last: bool = true,
+    /// For each ancestor level, whether more of its siblings follow.
+    continues: Vec<bool> = [],
+}
+
+fn latest(found: Vec<pi.session.Found>, children: Vec<Vec<u64>>, i: u64, mut activity: Vec<u64>) -> u64 {
+    let out = found[i].modified
+    for c in children[i] { out = std.num.max<u64>(out, latest(found, children, c, mut activity)) }
+    activity[i] = out
+    out
+}
+
+fn by_activity(mut ids: Vec<u64>, activity: Vec<u64>) {
+    ids.sort_by({ (a: u64, b: u64) -> std.Ordering => if activity[a] != activity[b] { activity[b].cmp(activity[a]) } else { a.cmp(b) } })
+}
+
+fn walk(children: Vec<Vec<u64>>, activity: Vec<u64>, at: u64, depth: u64, continues: Vec<bool>, last: bool, mut out: Vec<Node>) {
+    out.push(Node { at, depth, last, continues: continues.clone() })
+    let kids = children[at].clone()
+    by_activity(mut kids, activity)
+    for i in 0..kids.len() {
+        let next = continues.clone()
+        next.push(depth > 0 && !last)
+        walk(children, activity, kids[i], depth + 1, next, i + 1 == kids.len(), mut out)
+    }
+}
+
+/// The sessions of `kept` as trees of forks, the subtree with the latest activity first.
+fn threaded(found: Vec<pi.session.Found>, kept: Vec<u64>) -> Vec<Node> needs { pi.Crew } {
+    let by_path: Map<str, u64> = Map.new<str, u64>()
+    for i in kept { by_path.insert(pi.paths.canonical(found[i].path), i) }
+    let children: Vec<Vec<u64>> = []
+    let activity: Vec<u64> = []
+    for _ in 0..found.len() { children.push([]); activity.push(0) }
+    let roots: Vec<u64> = []
+    for i in kept {
+        let above = if found[i].parent.is_empty() { "" } else { pi.paths.canonical(found[i].parent) }
+        let parent = by_path.lookup_str(above)
+        if parent is .Some(p) && p != i { children[p].push(i) } else { roots.push(i) }
+    }
+    for r in roots { let _ = latest(found, children, r, mut activity) }
+    by_activity(mut roots, activity)
+    let out: Vec<Node> = []
+    for i in 0..roots.len() { walk(children, activity, roots[i], 0, [], i + 1 == roots.len(), mut out) }
+    out
+}
+
+/// What one of the two lists holds.
+struct List {
+    sessions: Vec<pi.session.Found> = [],
+    loaded: bool = false,
+    loading: bool = false,
+}
+
+pub struct Picker {
+    current: List = List {},
+    all: List = List {},
+    everywhere: bool = false,
+    sort: Sort = Sort.Threaded,
+    named_only: bool = false,
+    show_path: bool = false,
+    query: pi.input.Input = pi.input.Input {},
+    keys: pi.keybindings.Bindings = pi.keybindings.Bindings {},
+    /// The session in use, as the file it really is.
+    in_use: str = "",
+    home: str = "",
+    rename_hint: bool = true,
+    can_rename: bool = true,
+    rows: Vec<Node> = [],
+    at: u64 = 0,
+    /// Whether the user chose a row; until then the top row stays selected.
+    touched: bool = false,
+    /// The session to select once a reload has it.
+    wanted: str = "",
+    /// The path of the session a delete asks about.
+    confirming: str = "",
+    renaming: Option<pi.input.Input> = .None,
+    renaming_path: str = "",
+    status: str = "",
+    status_error: bool = false,
+    /// When the status goes away, in milliseconds.
+    status_until: u64 = 0,
+    progress: str = "",
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    None,
+    Cancel,
+    Chosen { path: str },
+    /// The caller loads this scope and calls `loaded`.
+    Load { all: bool },
+    /// The caller deletes the file and calls `deleted`.
+    Delete { path: str },
+    /// The caller names the session and calls `renamed`.
+    Rename { path: str, name: str },
+}
+
+/// A picker that asks for the sessions of the current directory: the caller loads them next.
+pub fn Picker.new(in_use: str, home: str, keys: pi.keybindings.Bindings = pi.keybindings.Bindings {}, can_rename: bool = true) -> Picker needs { pi.Crew } {
+    let p = Picker {
+        keys: keys.clone(), in_use: if in_use.is_empty() { "" } else { pi.paths.canonical(in_use) }, home: home.clone(),
+        rename_hint: can_rename, can_rename,
+    }
+    p.query.keys = keys.clone()
+    p.current.loading = true
+    p
+}
+
+fn Picker.shown(p: Picker) -> Vec<pi.session.Found> { if p.everywhere { p.all.sessions.clone() } else { p.current.sessions.clone() } }
+
+pub fn Picker.selected(p: Picker) -> Option<str> {
+    if p.at >= p.rows.len() { return .None }
+    let i = p.rows[p.at].at
+    .Some(if p.everywhere { p.all.sessions[i].path.clone() } else { p.current.sessions[i].path.clone() })
+}
+
+fn Picker.arrange(mut p: Picker) needs { pi.Crew } {
+    let found = p.shown()
+    let query = p.query.value.clone()
+    if p.sort == Sort.Threaded && query.trim().is_empty() {
+        p.rows = threaded(found, search(found, "", p.sort, p.named_only))
+    } else {
+        let rows: Vec<Node> = []
+        for at in search(found, query, p.sort, p.named_only) { rows.push(Node { at }) }
+        p.rows = rows
+    }
+    p.at = std.num.min<u64>(p.at, if p.rows.len() == 0 { 0 } else { p.rows.len() - 1 })
+}
+
+fn Picker.path_of(p: Picker, row: u64) -> str {
+    let i = p.rows[row].at
+    if p.everywhere { p.all.sessions[i].path.clone() } else { p.current.sessions[i].path.clone() }
+}
+
+/// Puts the list on screen again, keeping the row the user chose. With `partial` a chosen session that is not there
+/// yet stays the one to select.
+fn Picker.refill(mut p: Picker, partial: bool) needs { pi.Crew } {
+    let chosen = if !p.touched { "" } else if !p.wanted.is_empty() { p.wanted.clone() } else { p.selected() ?? "" }
+    p.arrange()
+    if !p.touched { p.at = 0; return }
+    if chosen.is_empty() { return }
+    for i in 0..p.rows.len() { if p.path_of(i) == chosen { p.at = i; p.wanted = ""; return } }
+    p.wanted = if partial { chosen } else { "" }
+}
+
+/// Takes the sessions of one scope. `partial` when more are still coming: `done` of `total` files were read.
+pub fn Picker.loaded(mut p: Picker, all: bool, move sessions: Vec<pi.session.Found>, partial: bool = false, done: u64 = 0, total: u64 = 0) needs { pi.Crew } {
+    // The list on screen must hold the old sessions until the new ones are placed.
+    let here = all == p.everywhere
+    let chosen = if !here || !p.touched { "" } else if !p.wanted.is_empty() { p.wanted.clone() } else { p.selected() ?? "" }
+    let list = List { sessions: move sessions, loaded: !partial, loading: partial }
+    if all { p.all = move list } else { p.current = move list }
+    if !here { return }
+    p.progress = if partial && total > 0 { "$done/$total" } else { "" }
+    p.wanted = chosen
+    p.rows = []
+    p.refill(partial)
+}
+
+/// The load of a scope failed.
+pub fn Picker.failed(mut p: Picker, all: bool, why: str, now: u64) needs { pi.Crew } {
+    if all { p.all = List {} } else { p.current = List {} }
+    if all != p.everywhere { return }
+    p.tell("Failed to load sessions: $why", true, now + 4000)
+    p.refill(false)
+}
+
+fn Picker.tell(mut p: Picker, text: str, error: bool, until: u64) {
+    p.status = text.clone()
+    p.status_error = error
+    p.status_until = until
+}
+
+fn Picker.reload(mut p: Picker) -> Event needs { pi.Crew } {
+    let sessions = p.shown()
+    p.current = List {}
+    p.all = List {}
+    // The rows on screen stay until the reload brings its first sessions.
+    if p.everywhere { p.all = List { sessions, loading: true } } else { p.current = List { sessions, loading: true } }
+    Event.Load { all: p.everywhere }
+}
+
+/// The caller deleted `path`, into the trash or for good; `why` says why it could not.
+pub fn Picker.deleted(mut p: Picker, path: str, trashed: bool, why: str, now: u64) -> Event needs { pi.Crew } {
+    if !why.is_empty() { p.tell("Failed to delete: $why", true, now + 3000); return Event.None }
+    let chosen = p.selected() ?? ""
+    let kept: Vec<pi.session.Found> = []
+    for f in p.shown() { if f.path != path { kept.push(f.clone()) } }
+    // The row after the deleted one takes its place.
+    let at = p.at
+    let all = p.everywhere
+    p.touched = false
+    p.loaded(all, move kept)
+    p.at = std.num.min<u64>(at, if p.rows.len() == 0 { 0 } else { p.rows.len() - 1 })
+    p.touched = !chosen.is_empty()
+    p.tell(if trashed { "Session moved to trash" } else { "Session deleted" }, false, now + 2000)
+    p.reload()
+}
+
+pub fn Picker.renamed(mut p: Picker) -> Event needs { pi.Crew } {
+    p.renaming = .None
+    p.reload()
+}
+
+fn Picker.toggle_scope(mut p: Picker) -> Event needs { pi.Crew } {
+    let chosen = if !p.touched { "" } else if !p.wanted.is_empty() { p.wanted.clone() } else { p.selected() ?? "" }
+    p.everywhere = !p.everywhere
+    let loaded = if p.everywhere { p.all.loaded } else { p.current.loaded }
+    let loading = if p.everywhere { p.all.loading } else { p.current.loading }
+    p.progress = ""
+    p.wanted = chosen
+    p.rows = []
+    p.refill(loading || !loaded)
+    if loaded || loading { return Event.None }
+    if p.everywhere { p.all.loading = true } else { p.current.loading = true }
+    Event.Load { all: p.everywhere }
+}
+
+fn Picker.ask_delete(mut p: Picker, now: u64) needs { pi.Crew } {
+    let path = p.selected() ?? return
+    if !p.in_use.is_empty() && pi.paths.canonical(path) == p.in_use { p.tell("Cannot delete the currently active session", true, now + 3000); return }
+    p.confirming = path
+}
+
+fn Picker.search_input(mut p: Picker, data: str) needs { pi.Crew } {
+    let before = p.query.value.clone()
+    let _ = p.query.input(data)
+    if p.query.value == before { return }
+    p.arrange()
+    if p.query.value.trim().is_empty() { return }
+    // A changed query selects the best match.
+    p.at = 0
+    p.touched = false
+    p.wanted = ""
+}
+
+fn Picker.move_to(mut p: Picker, row: u64) {
+    p.touched = true
+    p.wanted = ""
+    p.at = std.num.min<u64>(row, if p.rows.len() == 0 { 0 } else { p.rows.len() - 1 })
+}
+
+/// Takes one terminal sequence. `now` is in milliseconds.
+pub fn Picker.input(mut p: Picker, data: str, now: u64 = 0) -> Event needs { pi.Crew } {
+    let keys = p.keys.clone()
+    if p.renaming.is_some() {
+        if keys.matches(data, "tui.select.cancel") { p.renaming = .None; return Event.None }
+        let field = p.renaming.take() ?? return Event.None
+        let what = field.input(data)
+        p.renaming = .Some(move field)
+        let .Submit { text } = what else { return Event.None }
+        let name = text.trim()
+        if name.is_empty() { return Event.None }
+        return Event.Rename { path: p.renaming_path.clone(), name: name.clone() }
+    }
+    if !p.confirming.is_empty() {
+        if keys.matches(data, "tui.select.confirm") {
+            let path = p.confirming.clone()
+            p.confirming = ""
+            return Event.Delete { path }
+        }
+        if keys.matches(data, "tui.select.cancel") { p.confirming = "" }
+        return Event.None
+    }
+    if keys.matches(data, "tui.input.tab") { return p.toggle_scope() }
+    if keys.matches(data, "app.session.toggleSort") {
+        p.sort = match p.sort { .Threaded => Sort.Recent, .Recent => Sort.Relevance, .Relevance => Sort.Threaded }
+        p.arrange()
+        return Event.None
+    }
+    if keys.matches(data, "app.session.toggleNamedFilter") { p.named_only = !p.named_only; p.arrange(); return Event.None }
+    if keys.matches(data, "app.session.togglePath") { p.show_path = !p.show_path; return Event.None }
+    if keys.matches(data, "app.session.delete") { p.ask_delete(now); return Event.None }
+    if keys.matches(data, "app.session.rename") {
+        if !p.can_rename || (if p.everywhere { p.all.loading } else { p.current.loading }) { return Event.None }
+        let path = p.selected() ?? return Event.None
+        let field = pi.input.Input { keys: keys.clone() }
+        for f in p.shown() { if f.path == path { field.set_value(f.name) } }
+        p.renaming_path = path
+        p.renaming = .Some(move field)
+        return Event.None
+    }
+    if keys.matches(data, "app.session.deleteNoninvasive") {
+        if p.query.value.is_empty() { p.ask_delete(now) } else { p.search_input(data) }
+        return Event.None
+    }
+    if keys.matches(data, "tui.select.up") { p.move_to(if p.at == 0 { 0 } else { p.at - 1 }) }
+    else if keys.matches(data, "tui.select.down") { p.move_to(p.at + 1) }
+    else if keys.matches(data, "tui.select.pageUp") { p.move_to(if p.at > VISIBLE { p.at - VISIBLE } else { 0 }) }
+    else if keys.matches(data, "tui.select.pageDown") { p.move_to(p.at + VISIBLE) }
+    else if keys.matches(data, "tui.select.confirm") || keys.matches(data, "tui.input.submit") {
+        p.move_to(p.at)
+        if p.selected() is .Some(path) { return Event.Chosen { path: path.clone() } }
+    } else if keys.matches(data, "tui.select.cancel") { return Event.Cancel }
+    else { p.search_input(data) }
+    Event.None
+}
+
+pub fn age(then: u64, now: u64) -> str {
+    let mins = if now > then { (now - then) / 60000 } else { 0 }
+    let days = mins / 1440
+    if mins < 1 { "now" } else if mins < 60 { "${mins}m" } else if mins < 1440 { "${mins / 60}h" }
+    else if days < 7 { "${days}d" } else if days < 30 { "${days / 7}w" } else if days < 365 { "${days / 30}mo" } else { "${days / 365}y" }
+}
+
+fn key_text(keys: pi.keybindings.Bindings, id: str) -> str { std.text.join(keys.keys(id), "/") }
+
+fn hint(t: pi.theme.Theme, keys: pi.keybindings.Bindings, id: str, what: str) -> str {
+    "${t.fg("dim", key_text(keys, id))}${t.fg("muted", " $what")}"
+}
+
+fn Picker.header(p: Picker, t: pi.theme.Theme, width: u64) -> Vec<str> {
+    let title = "${pi.ansi.BOLD}${if p.everywhere { "Resume Session (All)" } else { "Resume Session (Current Folder)" }}\x1b[22m"
+    let sort = match p.sort { .Threaded => "Threaded", .Recent => "Recent", .Relevance => "Fuzzy" }
+    let loading = if p.everywhere { p.all.loading } else { p.current.loading }
+    let scope = if loading { "${t.fg("muted", "○ Current Folder | ")}${t.fg("accent", "Loading ${if p.progress.is_empty() { "..." } else { p.progress.clone() }}")}" }
+        else if !p.everywhere { "${t.fg("accent", "◉ Current Folder")}${t.fg("muted", " | ○ All")}" }
+        else { "${t.fg("muted", "○ Current Folder | ")}${t.fg("accent", "◉ All")}" }
+    let right = pi.ansi.truncate("$scope  ${t.fg("muted", "Name: ")}${t.fg("accent", if p.named_only { "Named" } else { "All" })}  ${t.fg("muted", "Sort: ")}${t.fg("accent", sort)}", width, "", false)
+    let taken = pi.ansi.width(right)
+    let left = pi.ansi.truncate(title, if width > taken + 1 { width - taken - 1 } else { 0 }, "", false)
+    let used = pi.ansi.width(left) + taken
+    let first = "$left${" ".repeat(if width > used { width - used } else { 0 })}$right"
+    let one = ""
+    let two = ""
+    let keys = p.keys.clone()
+    if !p.confirming.is_empty() {
+        one = t.fg("error", pi.ansi.truncate("Delete session? ${hint(t, keys, "tui.select.confirm", "confirm")} · ${hint(t, keys, "tui.select.cancel", "cancel")}", width, "…", false))
+    } else if !p.status.is_empty() {
+        one = t.fg(if p.status_error { "error" } else { "accent" }, pi.ansi.truncate(p.status, width, "…", false))
+    } else {
+        let sep = t.fg("muted", " · ")
+        one = pi.ansi.fit("${hint(t, keys, "tui.input.tab", "scope")}$sep${t.fg("muted", "re:<pattern> regex · \"phrase\" exact")}", width)
+        let parts: Vec<str> = [
+            hint(t, keys, "app.session.toggleSort", "sort"), hint(t, keys, "app.session.toggleNamedFilter", "named"),
+            hint(t, keys, "app.session.delete", "delete"), hint(t, keys, "app.session.togglePath", "path ${if p.show_path { "(on)" } else { "(off)" }}"),
+        ]
+        if p.rename_hint { parts.push(hint(t, keys, "app.session.rename", "rename")) }
+        two = pi.ansi.fit(std.text.join(parts, sep), width)
+    }
+    [first, one, two]
+}
+
+fn prefix(n: Node) -> str {
+    if n.depth == 0 { return "" }
+    let out = ""
+    for c in n.continues { out.push(if c { "│  " } else { "   " }) }
+    out.push(if n.last { "└─ " } else { "├─ " })
+    out
+}
+
+fn printable(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(text) { let code: u32 = c; if code < 32 || code == 127 { out.push(" ") } else { out.push_char(c) } }
+    out.trim().clone()
+}
+
+fn Picker.list(p: Picker, t: pi.theme.Theme, width: u64, now: u64) -> Vec<str> needs { pi.Crew } {
+    let out: Vec<str> = [p.query.render(width), ""]
+    if p.rows.len() == 0 {
+        let toggle = key_text(p.keys, "app.session.toggleNamedFilter")
+        let tab = key_text(p.keys, "tui.input.tab")
+        let empty = if p.named_only && p.everywhere { "  No named sessions found. Press $toggle to show all." }
+            else if p.named_only { "  No named sessions in current folder. Press $toggle to show all, or $tab to view all." }
+            else if p.everywhere { "  No sessions found" }
+            else { "  No sessions in current folder. Press $tab to view all." }
+        out.push(t.fg("muted", pi.ansi.fit(empty, width)))
+        return out
+    }
+    let found = p.shown()
+    let half = VISIBLE / 2
+    let from = if p.at > half { p.at - half } else { 0 }
+    let most = if p.rows.len() > VISIBLE { p.rows.len() - VISIBLE } else { 0 }
+    from = std.num.min<u64>(from, most)
+    let to = std.num.min<u64>(from + VISIBLE, p.rows.len())
+    for i in from..to {
+        let node = p.rows[i].clone()
+        let f = found[node.at].clone()
+        let selected = i == p.at
+        let doomed = f.path == p.confirming
+        let tree = prefix(node)
+        let right = "${f.count} ${age(f.modified, now)}"
+        if p.everywhere && !f.cwd.is_empty() { right = "${pi.paths.shorten_home(f.cwd, p.home)} $right" }
+        if p.show_path { right = "${pi.paths.shorten_home(f.path, p.home)} $right" }
+        let used = pi.ansi.width(tree) + pi.ansi.width(right) + 4
+        let text = pi.ansi.truncate(printable(if f.name.is_empty() { f.first.clone() } else { f.name.clone() }), std.num.max<u64>(10, if width > used { width - used } else { 0 }), "…", false)
+        let token = if doomed { "error" } else if !p.in_use.is_empty() && pi.paths.canonical(f.path) == p.in_use { "accent" } else if !f.name.is_empty() { "warning" } else { "" }
+        let styled = if token.is_empty() { text } else { t.fg(token, text) }
+        if selected { styled = "${pi.ansi.BOLD}$styled\x1b[22m" }
+        let left = "${if selected { t.fg("accent", "› ") } else { "  " }}${t.fg("dim", tree)}$styled"
+        let wide = pi.ansi.width(left) + pi.ansi.width(right)
+        let line = "$left${" ".repeat(if width > wide + 1 { width - wide } else { 1 })}${t.fg(if doomed { "error" } else { "dim" }, right)}"
+        if selected { line = t.bg("selectedBg", line) }
+        out.push(pi.ansi.truncate(line, width, "…", false))
+    }
+    if from > 0 || to < p.rows.len() { out.push(t.fg("muted", pi.ansi.truncate("  (${p.at + 1}/${p.rows.len()})", width, "", false))) }
+    out
+}
+
+/// The rows to draw, and the row and column of the cursor in them. `now` is in milliseconds.
+pub fn Picker.render(mut p: Picker, t: pi.theme.Theme, width: u64, now: u64 = 0) -> (Vec<str>, u64, u64) needs { pi.Crew } {
+    if !p.status.is_empty() && now >= p.status_until { p.status = "" }
+    let border = t.fg("accent", "─".repeat(width))
+    let out: Vec<str> = ["", border.clone(), ""]
+    if p.renaming is .Some(field) {
+        out.push(" ${pi.ansi.BOLD}Rename Session\x1b[22m")
+        out.push("")
+        let row = out.len()
+        out.push(field.render(width))
+        out.push("")
+        out.push(t.fg("muted", " ${key_text(p.keys, "tui.input.submit")} to save · ${key_text(p.keys, "tui.select.cancel")} to cancel"))
+        out.push("")
+        out.push(border)
+        return (out, row, pi.ansi.width(field.prompt) + pi.ansi.width(field.value[0..field.at].clone()))
+    }
+    for l in move p.header(t, width) { out.push(l) }
+    out.push("")
+    let row = out.len()
+    for l in move p.list(t, width, now) { out.push(l) }
+    out.push("")
+    out.push(border)
+    (out, row, std.num.min<u64>(width - 1, pi.ansi.width(p.query.prompt) + pi.ansi.width(p.query.value[0..p.query.at].clone())))
+}
