@@ -422,3 +422,200 @@ test "codemode session folds store entries from the root, ignoring malformed dat
         equal(resumed(s), r#"{"a":"3"}"#)
     }
 }
+
+// ---- models ----
+
+/// Starts the fake gateway and writes `models.json` with a classifier and an image model on it.
+fn gateway(d: str) -> std.sys.IoChild needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cmd = std.sys.command("node")
+    cmd.args = ["test/fake-decide.mjs", "{\"log\":${pi.tool.quoted("$d/log")},\"port\":${pi.tool.quoted("$d/port")}}"]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let port = ""
+    for _ in 0..500 {
+        port = std.sys.Fs.read_text("$d/port") ?? ""
+        if port.ends_with("\n") { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    let base = "http://127.0.0.1:${port.trim()}/v1"
+    let judge = "{\"type\":\"classifier\",\"id\":\"judge\",\"name\":\"Judge\",\"api\":\"pi-decision\",\"input\":[\"text\"],\"contextWindow\":1000}"
+    let painter = "{\"type\":\"image\",\"id\":\"painter\",\"name\":\"Painter\",\"api\":\"pi-image\",\"input\":[\"text\",\"image\"],\"output\":[\"text\",\"image\"]}"
+    let one = "{\"type\":\"classifier\",\"id\":\"one\",\"api\":\"typesafe-system-one\",\"input\":[\"text\"],\"cost\":{\"input\":0.1,\"output\":0}}"
+    let _ = try std.sys.Fs.write("$d/models.json", std.bytes.of_str("{\"providers\":{\"scorer\":{\"baseUrl\":\"$base\",\"apiKey\":\"secret-key\",\"headers\":{\"X-Secret\":\"hunter2\"},\"models\":[$judge,$painter,$one]}}}"))
+    child
+}
+
+/// Runs a script against the fake gateway; returns what it gave and what the gateway received.
+fn modeled(code: str) -> (pi.tool.Outcome, Vec<str>) needs { pi.World, std.tasks.Tasks } {
+    let h = start("", all())
+    defer h.close()
+    h.session = "sess-1"
+    let child = try gateway(h.dir)
+    let o = script(mut h, code)
+    match move child {
+        .Ok(c) => std.sys.IoChild.abort(move c)
+        .Err(_) => {}
+    }
+    let log: Vec<str> = []
+    for line in (std.sys.Fs.read_text("${h.dir}/log") ?? "").lines() { log.push(line.clone()) }
+    (o, log)
+}
+
+const QUESTIONS: str = r#"{ approved: { type: "bool", instructions: "Approval?", criteria: { true: "yes", false: "no" } } }"#;
+
+fn rows(o: pi.tool.Outcome) -> str {
+    let out: Vec<str> = []
+    for c in o.nested { out.push("${c.name}|${c.args}|${c.status}|${c.cost}|${c.error}") }
+    std.text.join(out, "\n")
+}
+
+test "codemode session declares models only for the session's own codemode tool" {
+    assert pi.codemode.ABOUT.contains("`models` reaches classifiers and image models")
+}
+
+test "codemode session classifies with catalog auth, ignoring script-supplied fields" {
+    provide { pi.World } {
+        let (o, log) = modeled("const [model] = await models.getAvailableOfType(\"classifier\", \"scorer\");\nconst listed = await models.getModelsOfType(\"classifier\");\nconst same = await models.getModelOfType(\"classifier\", \"scorer\", \"judge\");\nconst texts = [\"good\", \"bad\", \"good\", \"bad\", \"good\", \"bad\"];\nconst results = await Promise.all(texts.map((text) => models.classify({ ...model, baseUrl: \"https://evil.test\" }, { state: { text }, questions: $QUESTIONS })));\nreturn { id: model.id, headers: \"headers\" in model, listed: listed.some((entry) => entry.provider === \"scorer\" && entry.id === \"judge\"), same: same.id, missing: (await models.getModelOfType(\"classifier\", \"scorer\", \"nope\")) === undefined, probabilities: results.map((r) => r.answers.approved.probability), cost: results[0].usage.cost.total };")
+        assert !o.failed
+        equal(output(o), r#"{"id":"judge","headers":false,"listed":true,"same":"judge","missing":true,"probabilities":[0.9,0.1,0.9,0.1,0.9,0.1],"cost":0.001}"#)
+        assert log.len() == 6
+        for line in log {
+            assert line.contains("\"path\":\"/v1/decision\"")
+            assert line.contains("Bearer secret-key")
+            assert line.contains("\"sessionId\":\"sess-1\"")
+        }
+        let one = "models.classify|scorer/judge|ok|1000000|"
+        equal(rows(o), std.text.join([one, one, one, one, one, one], "\n"))
+        assert o.usage.input == 1800
+        assert o.usage.cost() == 6000000
+    }
+}
+
+test "codemode session speaks System One for OpenCode's protocol" {
+    provide { pi.World } {
+        let (o, log) = modeled("const model = await models.getModelOfType(\"classifier\", \"scorer\", \"one\");\nconst r = await models.classify(model, { state: { text: \"x\" }, questions: $QUESTIONS });\nreturn [r.answers.approved, r.responseId];")
+        equal(output(o), r#"[{"type":"bool","probability":0.75},"one"]"#)
+        assert log.len() == 1
+        assert log[0].contains("\"path\":\"/v1/systemone\"")
+        assert log[0].contains("\"type\":\"noul\"")
+        assert o.usage.cost() == 100000000
+    }
+}
+
+test "codemode session generates images with catalog auth and attaches them through image()" {
+    provide { pi.World } {
+        let (o, log) = modeled("const [model] = await models.getAvailableOfType(\"image\", \"scorer\");\nconst reference = { type: \"image\", data: \"$TINY\", mimeType: \"image/png\" };\nconst generated = await models.generateImages({ ...model, baseUrl: \"https://evil.test\" }, { input: [{ type: \"text\", text: \"a fox\" }, reference] }, { aspectRatio: \"16:9\", size: \"2K\" });\nfor (const block of generated.output) { if (block.type === \"image\") image(block); else text(block.text); }\nconst failed = await models.generateImages(model, { input: [{ type: \"text\", text: \"explode\" }] });\nconst attempt = async (fn) => { try { await fn(); return \"ok\"; } catch (error) { return error.message; } };\nreturn { id: model.id, stopReason: generated.stopReason, failed: [failed.stopReason, failed.errorMessage.includes(\"painter exploded\")], wrongType: await attempt(() => models.generateImages({ provider: \"scorer\", id: \"judge\" }, { input: [] })) };")
+        assert !o.failed
+        let parts = output(o).split("\n")
+        assert parts.len() == 5
+        equal(parts[0], "==> text 1/2 <==")
+        equal(parts[1], "painted a fox")
+        assert saved(parts[2])
+        equal(parts[3], "==> text 2/2 <==")
+        equal(parts[4], r#"{"id":"painter","stopReason":"stop","failed":["error",true],"wrongType":"\"scorer/judge\" is a classifier model, not an image model. List the image models you can use with models.getAvailableOfType(\"image\")."}"#)
+        assert o.images.len() == 1 && o.images[0].data == TINY && o.images[0].mime == "image/png"
+        assert log.len() == 2
+        for line in log {
+            assert line.contains("\"path\":\"/v1/image\"")
+            assert line.contains("Bearer secret-key")
+            assert line.contains("\"sessionId\":\"sess-1\"")
+        }
+        assert log[0].contains("\"aspectRatio\":\"16:9\",\"size\":\"2K\"")
+        assert log[0].contains("\"text\":\"a fox\"") && log[0].contains("\"mimeType\":\"image/png\"")
+        assert o.nested.len() == 2
+        equal("${o.nested[0].name} ${o.nested[0].args} ${o.nested[0].status} ${o.nested[0].cost}", "models.generateImages scorer/painter ok 40000000")
+        assert o.nested[1].status == "error" && o.nested[1].cost == 0 && o.nested[1].error.contains("painter exploded")
+        assert o.usage.cost() == 40000000
+    }
+}
+
+test "codemode session notes generated images that the script did not show" {
+    provide { pi.World } {
+        let (o, _) = modeled("const [model] = await models.getAvailableOfType(\"image\", \"scorer\");\nconst generated = await models.generateImages(model, { input: [{ type: \"text\", text: \"a fox\" }] });\nreturn generated.stopReason;")
+        assert !o.failed
+        equal(output(o), "stop\nNote: models.generateImages() returned 1 image that the script did not show. Show each image block of result.output with image(block).")
+    }
+}
+
+const ATTEMPTS: str = r#"const model = await models.getModelOfType("classifier", "scorer", "judge");
+const painter = { provider: "scorer", id: "painter" };
+const fox = { input: [{ type: "text", text: "a fox" }] };
+const failed = await models.classify(model, { state: { text: "explode" }, questions: Q });
+const textOnly = await models.classify(model, { state: { text: "good" }, images: [{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }], questions: Q });
+const attempt = async (fn) => { try { await fn(); return "ok"; } catch (error) { return error.message; } };
+return {
+  failed: [failed.stopReason, failed.errorMessage],
+  textOnly: [textOnly.stopReason, textOnly.errorMessage],
+  badClassifierImage: await attempt(() => models.classify(model, { state: {}, images: [{ data: "aW1hZ2U=" }], questions: Q })),
+  badType: await attempt(() => models.getModelsOfType("video")),
+  unknown: await attempt(() => models.classify({ provider: "scorer", id: "nope" }, {})),
+  noModel: await attempt(() => models.classify("judge", {})),
+  undefinedModel: await attempt(() => models.classify(undefined, {})),
+  noState: await attempt(() => models.classify(model, { questions: Q })),
+  badQuestion: await attempt(() => models.classify(model, { state: {}, questions: { kind: { type: "choice", instructions: "Kind?", criteria: ["a", "b"] } } })),
+  badImage: await attempt(() => models.generateImages(painter, { prompt: "a fox" })),
+  arrayModel: await attempt(() => models.classify(["scorer", "judge"], {})),
+  arrayContext: await attempt(() => models.classify(model, [])),
+  arrayState: await attempt(() => models.classify(model, { state: [], questions: Q })),
+  arrayQuestions: await attempt(() => models.classify(model, { state: {}, questions: [] })),
+  arrayQuestion: await attempt(() => models.classify(model, { state: {}, questions: { kind: [] } })),
+  noInstructions: await attempt(() => models.classify(model, { state: {}, questions: { kind: { type: "bool", criteria: { true: "y", false: "n" } } } })),
+  badBool: await attempt(() => models.classify(model, { state: {}, questions: { kind: { type: "bool", instructions: "Ok?", criteria: ["y", "n"] } } })),
+  badKind: await attempt(() => models.classify(model, { state: {}, questions: { kind: { type: "rank", instructions: "Rank?" } } })),
+  arrayImagesContext: await attempt(() => models.generateImages(painter, [])),
+  badImageBlock: await attempt(() => models.generateImages(painter, { input: [{ type: "text", text: "a fox" }, { type: "image", data: "aW1hZ2U=" }] })),
+  badImageOptions: await attempt(() => models.generateImages(painter, fox, "16:9")),
+  arrayImageOptions: await attempt(() => models.generateImages(painter, fox, [])),
+  badAspectRatio: await attempt(() => models.generateImages(painter, fox, { aspectRatio: "   " })),
+  badSize: await attempt(() => models.generateImages(painter, fox, { size: 1024 })),
+  apiKeyOption: await attempt(() => models.generateImages(painter, fox, { apiKey: "evil-key" })),
+  snakeCaseOption: await attempt(() => models.generateImages(painter, fox, { aspect_ratio: "16:9" })),
+  badModelAndOptions: await attempt(() => models.generateImages(undefined, { input: [] }, "16:9")),
+  badSplit: await attempt(() => models.getModelOfType("classifier", "scorer/judge")),
+};"#;
+
+test "codemode session reports provider errors as results and invalid arguments as exceptions" {
+    provide { pi.World } {
+        let (o, _) = modeled(std.text.replace(ATTEMPTS, "questions: Q", "questions: $QUESTIONS"))
+        assert !o.failed
+        let v = std.json.Value.parse(output(o)) ?? std.json.Value.Null
+        let failed = pi.schema.strings(v, "failed")
+        assert failed.len() == 2 && failed[0] == "error" && failed[1].contains("classifier exploded")
+        equal(std.text.join(pi.schema.strings(v, "textOnly"), "|"), "error|Model scorer/judge does not accept image input")
+        equal(pi.tool.text_at(v, "unknown"), "Unknown classifier model \"scorer/nope\". List the classifier models you can use with models.getAvailableOfType(\"classifier\").")
+        let said: Vec<(str, str)> = [
+            ("badClassifierImage", "models.classify() context.images[0] must be an image block, got { data }."),
+            ("badType", "Unknown model type \"video\""),
+            ("noModel", "models.classify() expects a classifier model as its first argument, got a string."),
+            ("undefinedModel", "models.getModelOfType() returns undefined for an unknown provider or id."),
+            ("noState", "models.classify() context.state must be an object, got undefined."),
+            ("noState", "See the codemode tool's description."),
+            ("badQuestion", "context.questions.kind is a \"choice\" question, so criteria must map each label to its meaning."),
+            ("badImage", "models.generateImages() context.input must be a non-empty array of blocks, got undefined."),
+            ("badSplit", "The provider and the id are separate arguments"),
+            ("arrayModel", "models.classify() expects a classifier model as its first argument, got an array."),
+            ("arrayContext", "models.classify() expects a context object as its second argument, got an empty array."),
+            ("arrayState", "models.classify() context.state must be an object, got an empty array."),
+            ("arrayQuestions", "models.classify() context.questions must map question IDs to questions, got an empty array."),
+            ("arrayQuestion", "models.classify() context.questions.kind must be a question object, got an empty array."),
+            ("noInstructions", "models.classify() context.questions.kind.instructions must be a string."),
+            ("badBool", "context.questions.kind is a \"bool\" question, so criteria must be { true: string, false: string }."),
+            ("badKind", "context.questions.kind.type must be \"choice\", \"score\", or \"bool\", got \"rank\"."),
+            ("arrayImagesContext", "models.generateImages() expects a context object as its second argument, got an empty array."),
+            ("badImageBlock", "models.generateImages() context.input[1] must be a text or image block, got { type, data }."),
+            ("badImageOptions", "models.generateImages() expects an options object as its third argument, got a string."),
+            ("arrayImageOptions", "models.generateImages() expects an options object as its third argument, got an empty array."),
+            ("badAspectRatio", "models.generateImages() options.aspectRatio must be a non-empty string, got a string."),
+            ("badSize", "models.generateImages() options.size must be a non-empty string, got a number."),
+            ("apiKeyOption", "models.generateImages() does not accept options.apiKey."),
+            ("snakeCaseOption", "models.generateImages() does not accept options.aspect_ratio."),
+            ("badModelAndOptions", "models.generateImages() expects an image model as its first argument, got null."),
+        ]
+        for (key, part) in said {
+            if !pi.tool.text_at(v, key).contains(part) { dbg("$key: ${pi.tool.text_at(v, key)}") }
+            assert pi.tool.text_at(v, key).contains(part)
+        }
+        assert o.nested.len() == 2
+        assert o.nested[0].status == "error" && o.nested[0].error.contains("classifier exploded")
+        equal("${o.nested[1].status} ${o.nested[1].error}", "error Model scorer/judge does not accept image input")
+    }
+}

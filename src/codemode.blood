@@ -9,6 +9,7 @@ const LOOKUPS: str = "api searchTools describeTool describeNamespace";
 
 pub const ABOUT: str = "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script. The sandbox is plain JavaScript without Node or browser APIs (no `process`, `require`, `fs`, `fetch` or timers): reach files, commands and the network through tools.
 Before first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: \"what you want to do\", namespace? }` to search. Ask for everything you need in one call.
+`models` reaches classifiers and image models: `models.getAvailableOfType(\"classifier\"|\"image\"|\"chat\", provider?)`, `models.getModelOfType(type, provider, id)`, `models.classify(model, { state, questions: { id: { type: \"choice\"|\"score\"|\"bool\", instructions, criteria } }, images? })`, `models.generateImages(model, { input: [{ type: \"text\", text }] }, { aspectRatio?, size? })`.
 Also: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`.";
 
 @derive(Show, Eq)
@@ -80,6 +81,9 @@ pub struct Item { kind: str, text: str, mime: str = "" }
 pub struct Failure { kind: str = "", name: str = "", message: str = "", stack: str = "" }
 
 pub struct Called { id: u64, name: str, status: str }
+
+/// What the script's `models.*` calls did.
+struct Models { rows: Vec<pi.tool.Nested> = [], usage: pi.message.Usage = pi.message.Usage {}, images: u64 = 0 }
 
 /// What one script did. `value` is JSON text, "" when it returned nothing. `writes` lists its `store()` calls
 /// as `[[key, json] | [key]]`.
@@ -284,8 +288,63 @@ fn said(o: pi.tool.Outcome, id: u64, name: str) -> Answer {
     Answer { id, value: pi.tool.quoted(o.text) }
 }
 
-/// Runs what the script waits for: tools together, then lookups.
-fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_ns: u64) -> Vec<Answer> needs { pi.World, std.tasks.Tasks } {
+const MODELS: str = "models.getModelsOfType models.getAvailableOfType models.getModelOfType models.classify models.generateImages";
+
+/// One `models.*` call: the value for the script, or what it throws.
+fn model_call(h: pi.host.Host, name: str, args: std.json.Value, mut made: Models) -> str needs { pi.World, std.tasks.Tasks } fails { pi.decide.Refused } {
+    let reg = pi.model.Registry.load(h.dir)
+    let first = pi.schema.item(args, 0)
+    if name == "models.getModelsOfType" || name == "models.getAvailableOfType" {
+        let kind = pi.decide.model_type(first)?
+        let provider = pi.schema.item(args, 1)
+        if !provider.is_null() && !provider.is_str() { fail pi.decide.Refused { text: "provider must be a string" } }
+        let out: Vec<str> = []
+        for e in pi.decide.of_type(reg, h.dir, kind) {
+            if provider.as_str() is .Some(p) && e.provider != p { continue }
+            if name == "models.getAvailableOfType" && reg.key(e).is_empty() { continue }
+            out.push(pi.decide.info(e, kind))
+        }
+        return "[${std.text.join(out, ",")}]"
+    }
+    if name == "models.getModelOfType" {
+        let provider = pi.schema.item(args, 1)
+        let id = pi.schema.item(args, 2)
+        if !first.is_str() || !provider.is_str() || !id.is_str() {
+            fail pi.decide.Refused { text: "models.getModelOfType(type, provider, id) expects three strings. The provider and the id are separate arguments, for example models.getModelOfType(\"classifier\", \"radius\", \"jev\")." }
+        }
+        let kind = pi.decide.model_type(first)?
+        for e in pi.decide.of_type(reg, h.dir, kind) {
+            if e.provider == (provider.as_str() ?? "") && e.id == (id.as_str() ?? "") { return pi.decide.info(e, kind) }
+        }
+        return ""
+    }
+    let classify = name == "models.classify"
+    let m = pi.decide.resolve(reg, h.dir, name, if classify { "classifier" } else { "image" }, first)?
+    let context = pi.schema.item(args, 1)
+    let o = pi.classify.Options { session_id: h.session.clone() }
+    if classify { pi.decide.classifier_context(context)? } else {
+        pi.decide.images_context(context)?
+        for (key, value) in pi.decide.images_options(pi.schema.item(args, 2))? {
+            if key == "aspectRatio" { o.aspect_ratio = value.clone() } else { o.size = value.clone() }
+        }
+    }
+    let began = std.sys.Clock.now()
+    let io = pi.agent.Io.new(pi.agent.Out.None, h.stop)
+    defer io.close()
+    let full = pi.classify.authorized(reg, m, o)
+    let done = if classify { pi.classify.classify(m, context, full, io) } else { pi.classify.generate_images(m, context, full, io) }
+    for b in done.output { if b is .Image { .. } { made.images += 1 } }
+    let cost: u64 = 0
+    if done.usage is .Some(u) { made.usage.add(u); cost = u.cost() }
+    made.rows.push(pi.tool.Nested {
+        name: name.clone(), args: "${m.provider}/${m.id}", status: if done.stop == pi.message.Stop.Stop { "ok" } else { "error" },
+        error: pi.discovery.take(done.error, 500), cost, ms: (std.sys.Clock.now() - began) / 1000000,
+    })
+    if classify { done.classification() } else { done.images() }
+}
+
+/// Runs what the script waits for: tools together, then lookups and model calls.
+fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_ns: u64, mut made: Models) -> Vec<Answer> needs { pi.World, std.tasks.Tasks } {
     let out: Vec<Answer> = []
     let calls: Vec<pi.tool.Call> = []
     for a in asks {
@@ -301,6 +360,14 @@ fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_n
     for a in asks {
         if !a.global { continue }
         let args = std.json.Value.parse(a.args) ?? std.json.Value.Null
+        if MODELS.split(" ").contains(a.name) {
+            let called = try { model_call(h, a.name, args, mut made)? }
+            match called {
+                .Ok(value) => out.push(Answer { id: a.id, value: value.clone() }),
+                .Err(e) => out.push(Answer { id: a.id, ok: false, value: e.text.clone() }),
+            }
+            continue
+        }
         let reply = if LOOKUPS.split(" ").contains(a.name) {
             pi.discovery.answer(cat, a.name, args)
         } else {
@@ -320,7 +387,7 @@ fn watch(vm: Option<pi.js.Vm>, stop: std.tasks.CancelSource, done: std.sync.Wait
     }
 }
 
-fn execute(mut h: pi.host.Host, src: Source) -> Report needs { pi.World, std.tasks.Tasks } {
+fn execute(mut h: pi.host.Host, src: Source, mut made: Models) -> Report needs { pi.World, std.tasks.Tasks } {
     let setup = Setup { store: h.store_json() }
     let cat = catalog(h)
     for t in cat.tools {
@@ -329,6 +396,8 @@ fn execute(mut h: pi.host.Host, src: Source) -> Report needs { pi.World, std.tas
     }
     let lookups = LOOKUPS.split(" ")
     for name in lookups { setup.globals.push(Global { name: name.clone() }) }
+    let models = MODELS.split(" ")
+    for name in models { setup.globals.push(Global { name: name.clone() }) }
     let stop = h.stop.share()
     defer std.tasks.CancelSource.close(move stop)
     let done = std.sync.WaitFlag.new()
@@ -343,7 +412,7 @@ fn execute(mut h: pi.host.Host, src: Source) -> Report needs { pi.World, std.tas
             if asks.len() == 0 { break }
             let spent = (std.sys.Clock.now() - s.began) / 1000000
             let limit_ns: u64 = if src.timeout_ms > spent { (src.timeout_ms - spent) * 1000000 } else if src.timeout_ms > 0 { 1 } else { 0 }
-            let answers = serve(mut h, asks, cat, limit_ns)
+            let answers = serve(mut h, asks, cat, limit_ns, mut made)
             if stop.is_cancelled() { s.abort(); break }
             s.answer(answers)
         }
@@ -448,7 +517,8 @@ pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World,
     let src = try { parse(input)? } catch { Bad { text } => return pi.tool.bad(text) }
     h.connect_all()
     let began = std.sys.Clock.now()
-    let r = execute(mut h, src)
+    let made = Models {}
+    let r = execute(mut h, src, mut made)
     let ok = r.failure.kind.is_empty()
     if ok {
         h.keep(r.writes)
@@ -459,6 +529,10 @@ pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World,
     }
     let items = layout(r.items)
     if !ok { items.push(Item { kind: "text", text: failure_text(r.failure, r.calls) }) }
+    if made.images > 0 && items.find_index({ i => i.kind == "image" }) is .None {
+        let s = if made.images == 1 { "" } else { "s" }
+        items.push(Item { kind: "text", text: "Note: models.generateImages() returned ${made.images} image$s that the script did not show. Show each image block of result.output with image(block)." })
+    }
     let texts: Vec<str> = []
     for i in items { if i.kind == "text" { texts.push(i.text.clone()) } }
     let body = join_texts(texts)
@@ -481,5 +555,6 @@ pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World,
     let text = "Script ${if ok { "completed" } else { "failed" }}\nWall time ${tenths / 10}.${tenths % 10} seconds\nOutput:\n${join_texts(shown)}"
     let nested: Vec<pi.tool.Nested> = []
     for c in r.calls { nested.push(pi.tool.Nested { name: c.name.clone(), status: c.status.clone() }) }
-    pi.tool.Outcome { text, failed: !ok, images, nested }
+    for row in move made.rows { nested.push(move row) }
+    pi.tool.Outcome { text, failed: !ok, images, nested, usage: made.usage }
 }

@@ -1,0 +1,210 @@
+namespace pi.decide
+
+// What scripts reach through `models`: which models they see and how their arguments are checked, as upstream's
+// codemode tool (MIT). `pi.classify` calls the models.
+
+const TYPES: str = "chat image classifier";
+
+/// A member of the model, else of its provider.
+fn own(x: std.json.Value, config: std.json.Value, key: str) -> str {
+    let mine = pi.tool.text_at(x, key)
+    if mine.is_empty() { pi.tool.text_at(config, key) } else { mine }
+}
+
+fn priced(mut m: pi.model.Model, x: std.json.Value) {
+    if !pi.schema.has(x, "cost") { return }
+    let cost = pi.schema.member(x, "cost")
+    m.input = pi.model.price_at(cost, "input")
+    m.output = pi.model.price_at(cost, "output")
+    m.cache_read = pi.model.price_at(cost, "cacheRead")
+    m.cache_write = pi.model.price_at(cost, "cacheWrite")
+}
+
+/// Every model of one type: the catalog's, with what `models.json` changes or adds.
+pub fn of_type(reg: pi.model.Registry, dir: str, kind: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    if kind == "chat" { return reg.all() }
+    let v = std.json.Value.parse(std.sys.Fs.read_text("$dir/models.json") ?? "{}") ?? std.json.Value.Null
+    let providers = pi.schema.entries(v, "providers")
+    let out: Vec<pi.model.Model> = []
+    for p in 0..providers.keys.len() {
+        let provider = providers.keys[p]
+        let config = providers.values[p]
+        for x in pi.schema.elements(config, "models") {
+            let id = pi.tool.text_at(x, "id")
+            if id.is_empty() || pi.tool.text_at(x, "type") != kind { continue }
+            let headers: Vec<(str, str)> = []
+            let listed = pi.schema.entries(if pi.schema.has(x, "headers") { x } else { config }, "headers")
+            for i in 0..listed.keys.len() { headers.push((listed.keys[i].clone(), listed.values[i].as_str() ?? "")) }
+            let name = pi.tool.text_at(x, "name")
+            let m = pi.model.Model {
+                provider: provider.clone(), id: id.clone(), name: if name.is_empty() { id.clone() } else { name },
+                api: own(x, config, "api"), base: own(x, config, "baseUrl"), flags: if pi.tool.strings_at(x, "input").contains("image") { "i" } else { "" },
+                context: pi.tool.count_at(x, "contextWindow", 0), key: pi.tool.text_at(config, "apiKey"), headers,
+            }
+            priced(mut m, x)
+            out.push(m)
+        }
+    }
+    for m in move pi.classify.models(kind, "") {
+        if out.find_index({ o => o.provider == m.provider && o.id == m.id }) is .Some(_) { continue }
+        // A provider's own address and key reach its catalog models too.
+        if providers.find(m.provider) is .Some(p) {
+            let config = providers.values[p]
+            let base = pi.tool.text_at(config, "baseUrl")
+            if !base.is_empty() { m.base = base }
+            let key = pi.tool.text_at(config, "apiKey")
+            if !key.is_empty() { m.key = key }
+        }
+        out.push(move m)
+    }
+    out
+}
+
+fn dollars(n: u64) -> str {
+    // Prices are billionths of a dollar a token: thousandths of a dollar a million tokens.
+    let digits = "${1000 + n % 1000}"[1..].clone()
+    while digits.ends_with("0") { digits = digits[0..digits.len() - 1].clone() }
+    if digits.is_empty() { "${n / 1000}" } else { "${n / 1000}.$digits" }
+}
+
+/// What a script sees of a model. Headers are left out: they can carry credentials.
+pub fn info(m: pi.model.Model, kind: str) -> str {
+    let input = if m.has("i") { "[\"text\",\"image\"]" } else { "[\"text\"]" }
+    let cost = "{\"input\":${dollars(m.input)},\"output\":${dollars(m.output)},\"cacheRead\":${dollars(m.cache_read)},\"cacheWrite\":${dollars(m.cache_write)}}"
+    let window = if m.context > 0 { ",\"contextWindow\":${m.context}" } else { "" }
+    "{\"type\":${pi.tool.quoted(kind)},\"id\":${pi.tool.quoted(m.id)},\"name\":${pi.tool.quoted(m.name)},\"api\":${pi.tool.quoted(m.api)},\"provider\":${pi.tool.quoted(m.provider)},\"baseUrl\":${pi.tool.quoted(m.base)},\"input\":$input,\"cost\":$cost$window}"
+}
+
+// ---- argument checks ----
+
+fn article(word: str) -> str {
+    let vowel = word.starts_with("a") || word.starts_with("e") || word.starts_with("i") || word.starts_with("o")
+    "${if vowel { "an" } else { "a" }} $word"
+}
+
+/// A script's value in an error message: its kind, or an object's keys. Never the data itself.
+fn described(v: std.json.Value) -> str {
+    if v.is_null() { return "null" }
+    if v.is_array() { return if v.len() == 0 { "an empty array" } else { "an array" } }
+    if v.is_object() {
+        let keys = pi.schema.Members.of(v).keys.clone()
+        return if keys.len() == 0 { "{}" } else { "{ ${std.text.join(keys, ", ")} }" }
+    }
+    "a ${pi.schema.type_name(v)}"
+}
+
+fn described_at(v: std.json.Value, key: str) -> str {
+    if !pi.schema.has(v, key) { return "undefined" }
+    described(pi.schema.member(v, key))
+}
+
+pub fn model_type(v: std.json.Value) -> str fails { Refused } {
+    if v.as_str() is .Some(t) && TYPES.split(" ").contains(t) { return t.clone() }
+    fail Refused { text: "Unknown model type ${v.encode()}. Use \"chat\", \"image\", or \"classifier\"." }
+}
+
+@derive(Show, Eq)
+pub struct Refused { text: str }
+
+fn refuse(text: str) -> Refused { Refused { text: text.clone() } }
+
+/// The model a script named, by provider and id only: a script-supplied URL or header never gets the credentials.
+pub fn resolve(reg: pi.model.Registry, dir: str, function: str, kind: str, given: std.json.Value) -> pi.model.Model needs { pi.World, std.tasks.Tasks } fails { Refused } {
+    let hint = "List the $kind models you can use with models.getAvailableOfType(\"$kind\")."
+    let provider = pi.schema.str_at(given, "provider") ?? ""
+    let id = pi.schema.str_at(given, "id") ?? ""
+    if provider.is_empty() || id.is_empty() {
+        let lost = if given.is_null() { " models.getModelOfType() returns undefined for an unknown provider or id." } else { "" }
+        fail refuse("$function() expects ${article(kind)} model as its first argument, got ${described(given)}.$lost $hint")
+    }
+    for m in move of_type(reg, dir, kind) { if m.provider == provider && m.id == id { return move m } }
+    for other in TYPES.split(" ") {
+        if other == kind { continue }
+        if of_type(reg, dir, other).find_index({ m => m.provider == provider && m.id == id }) is .Some(_) {
+            fail refuse("\"$provider/$id\" is ${article(other)} model, not ${article(kind)} model. $hint")
+        }
+    }
+    fail refuse("Unknown $kind model \"$provider/$id\". $hint")
+}
+
+fn image_block(v: std.json.Value) -> bool {
+    pi.tool.text_at(v, "type") == "image" && pi.schema.str_at(v, "data") is .Some(_) && pi.schema.str_at(v, "mimeType") is .Some(_)
+}
+
+fn strings(values: std.json.Value) -> bool {
+    let n = pi.schema.Members.of(values)
+    n.values.len() > 0 && n.values.find_index({ x => !x.is_str() }) is .None
+}
+
+fn wrong(function: str, problem: str, tail: str) -> Refused { Refused { text: "models.$function() $problem.$tail" } }
+
+/// Checks a classifier context, so mistakes such as `{ prompt }` fail with the expected shape.
+pub fn classifier_context(context: std.json.Value) -> () fails { Refused } {
+    let tail = " Expected context: { state: <object>, questions: { <id>: { type, instructions, criteria } } }. See the codemode tool's description."
+    if !context.is_object() { fail wrong("classify", "expects a context object as its second argument, got ${described(context)}", tail) }
+    if !pi.schema.member(context, "state").is_object() {
+        fail wrong("classify", "context.state must be an object, got ${described_at(context, "state")}", tail)
+    }
+    if pi.schema.has(context, "images") {
+        let images = pi.schema.member(context, "images")
+        if !images.is_array() { fail wrong("classify", "context.images must be an array, got ${described(images)}", tail) }
+        for i in 0..images.len() {
+            let image = pi.schema.item(images, i)
+            if !image_block(image) { fail wrong("classify", "context.images[$i] must be an image block, got ${described(image)}", tail) }
+        }
+    }
+    let questions = pi.schema.member(context, "questions")
+    let listed = pi.schema.Members.of(questions)
+    if !questions.is_object() || listed.keys.len() == 0 {
+        fail wrong("classify", "context.questions must map question IDs to questions, got ${described_at(context, "questions")}", tail)
+    }
+    for i in 0..listed.keys.len() {
+        let at = "context.questions.${listed.keys[i]}"
+        let q = listed.values[i]
+        if !q.is_object() { fail wrong("classify", "$at must be a question object, got ${described(q)}", tail) }
+        if pi.schema.str_at(q, "instructions") is .None { fail wrong("classify", "$at.instructions must be a string", tail) }
+        let kind = pi.tool.text_at(q, "type")
+        let criteria = pi.schema.member(q, "criteria")
+        if kind == "choice" {
+            if !criteria.is_object() || !strings(criteria) { fail wrong("classify", "$at is a \"choice\" question, so criteria must map each label to its meaning", tail) }
+        } else if kind == "score" {
+            let fine = criteria.is_array() && criteria.len() > 0 && pi.schema.strings(q, "criteria").len() == criteria.len()
+            if !fine { fail wrong("classify", "$at is a \"score\" question, so criteria must list the levels as strings, lowest first", tail) }
+        } else if kind == "bool" {
+            if pi.schema.str_at(criteria, "true") is .None || pi.schema.str_at(criteria, "false") is .None {
+                fail wrong("classify", "$at is a \"bool\" question, so criteria must be { true: string, false: string }", tail)
+            }
+        } else {
+            fail wrong("classify", "$at.type must be \"choice\", \"score\", or \"bool\", got ${pi.schema.member(q, "type").encode()}", tail)
+        }
+    }
+}
+
+pub fn images_context(context: std.json.Value) -> () fails { Refused } {
+    let tail = " Expected context: { input: [{ type: \"text\", text: <prompt> }, ...optional { type: \"image\", data: <base64>, mimeType } references] }. See the codemode tool's description."
+    if !context.is_object() { fail wrong("generateImages", "expects a context object as its second argument, got ${described(context)}", tail) }
+    let input = pi.schema.member(context, "input")
+    if !input.is_array() || input.len() == 0 { fail wrong("generateImages", "context.input must be a non-empty array of blocks, got ${described_at(context, "input")}", tail) }
+    for i in 0..input.len() {
+        let block = pi.schema.item(input, i)
+        let text = pi.tool.text_at(block, "type") == "text" && pi.schema.str_at(block, "text") is .Some(_)
+        if !text && !image_block(block) { fail wrong("generateImages", "context.input[$i] must be a text or image block, got ${described(block)}", tail) }
+    }
+}
+
+/// The options a script's third argument gives. Unknown keys fail, so `apiKey` never passes silently.
+pub fn images_options(options: std.json.Value) -> Vec<(str, str)> fails { Refused } {
+    let out: Vec<(str, str)> = []
+    if options.is_null() { return out }
+    let tail = " Expected options: { aspectRatio?, size? }. See the codemode tool's description."
+    if !options.is_object() { fail wrong("generateImages", "expects an options object as its third argument, got ${described(options)}", tail) }
+    let listed = pi.schema.Members.of(options)
+    for i in 0..listed.keys.len() {
+        let key = listed.keys[i]
+        if key != "aspectRatio" && key != "size" { fail wrong("generateImages", "does not accept options.$key", tail) }
+        let value: str = (listed.values[i].as_str() ?? "").trim().clone()
+        if value.is_empty() { fail wrong("generateImages", "options.$key must be a non-empty string, got ${described(listed.values[i])}", tail) }
+        out.push((key.clone(), value.clone()))
+    }
+    out
+}
