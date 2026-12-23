@@ -45,16 +45,6 @@ pub fn radius_gateway() -> str needs { std.sys.Env } {
 
 pub fn provider(id: str) -> Option<Provider> needs { std.sys.Env } {
     if id == "openai" || id == "openai-codex" { return .Some(pi.chatgpt.provider(id)) }
-    if id == "anthropic" {
-        return .Some(Provider {
-            id: "anthropic", name: "Anthropic (Claude Pro/Max)", client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
-            authorize: url_of("PI_ANTHROPIC_AUTHORIZE_URL", "https://claude.ai/oauth/authorize"),
-            token: url_of("PI_ANTHROPIC_TOKEN_URL", "https://platform.claude.com/v1/oauth/token"),
-            scope: "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload",
-            port: 53692, json: true, skew_ms: 300000, state_is_verifier: true,
-            copy_redirect: "https://platform.claude.com/oauth/code/callback", extra: [("code", "true")],
-        })
-    }
     if id == "radius" {
         let base = radius_gateway()
         return .Some(Provider {
@@ -69,7 +59,6 @@ pub fn provider(id: str) -> Option<Provider> needs { std.sys.Env } {
 /// The ways to sign in, the default first.
 pub fn methods(id: str) -> Vec<(str, str)> {
     if id == "openai" || id == "openai-codex" { return pi.chatgpt.methods(id) }
-    if id == "anthropic" { return [("browser", "Browser login (default)"), ("copy_code", "Copy code login (headless)")] }
     if id == "radius" { return [("browser", "Sign in with browser (recommended)"), ("device", "Sign in with device code (when signing in from another device)")] }
     []
 }
@@ -142,6 +131,7 @@ pub fn save(dir: str, id: str, value: str) -> str needs { pi.World, std.tasks.Ta
 }
 
 pub fn save_key(dir: str, id: str, key: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if id == "anthropic" && !pi.anthropic.account_refusal(key).is_empty() { return pi.anthropic.account_refusal(key) }
     save(dir, id, "{\"type\":\"api_key\",\"key\":${pi.tool.quoted(key)}}")
 }
 
@@ -158,7 +148,8 @@ fn send(url: str, body: str, json: bool) -> Result<Answer, str> needs { pi.World
             http.ClientRequest.post(url).with_text_body(body.clone()).with_header("content-type", if json { "application/json" } else { "application/x-www-form-urlencoded" })?
         }
         let req = r.with_header("accept", "application/json")?
-        let s = http.HttpStream.open(req, pi.mcp.policy(url))?
+        // Without a limit a silent token endpoint holds every request that needs the key.
+        let s = http.HttpStream.open(req.with_timeout(http.ClientTimeout { headers_ms: 20000, total_ms: 30000, idle_ms: 20000 }), pi.mcp.policy(url))?
         defer http.HttpStream.close(move s)
         (s.status(), s.read_all_text()?)
     }
@@ -259,8 +250,9 @@ pub fn token(dir: str, id: str, rejected: str) -> Result<str, str> needs { pi.Wo
     if !damaged.is_empty() { return .Err(damaged) }
     let c = stored(dir, id) ?? return .Ok("")
     if pi.tool.text_at(c, "type") != "oauth" { return .Ok("") }
-    // A sign-in nobody here can use still keeps the environment's key out.
-    let p = provider(id) ?? return .Ok("")
+    // A sign-in nobody here can use still keeps the environment's key out. A stored Claude account token is
+    // handed on, so that the request says why it cannot be used.
+    let p = provider(id) ?? return .Ok(if id == "anthropic" { pi.tool.text_at(c, "access") } else { "" })
     let other = foreign(p, c)
     if !other.is_empty() { return .Err(other) }
     if !stale(c, rejected) { return .Ok(pi.tool.text_at(c, "access")) }
@@ -322,16 +314,18 @@ fn exchange(p: Provider, code: str, redirect: str, verifier: str, state: str) ->
     granted(p, pairs, "")
 }
 
+/// Why the provider redirected without a code.
+fn denied(name: str, address: str) -> str {
+    let more = pi.oauth.query(address, "error_description")
+    "$name authorization failed: ${pi.ansi.clean(if more.is_empty() { pi.oauth.query(address, "error") } else { more })}"
+}
+
 fn pasted_code(p: Provider, line: str, state: str) -> Result<str, str> {
     // Radius sends the whole redirect address back, and only that is accepted.
     if p.id == "radius" {
         if !line.contains("://") { return .Err("Expected the full address from the browser's address bar") }
         if pi.oauth.query(line, "state") != state { return .Err("State mismatch") }
-        let error = pi.oauth.query(line, "error")
-        if !error.is_empty() {
-            let more = pi.oauth.query(line, "error_description")
-            return .Err("${p.name} authorization failed: ${pi.ansi.clean(if more.is_empty() { error } else { more })}")
-        }
+        if !pi.oauth.query(line, "error").is_empty() { return .Err(denied(p.name, line)) }
     }
     let (code, said) = parse_input(line)
     if !said.is_empty() && said != state { return .Err("OAuth state mismatch") }
@@ -347,19 +341,25 @@ fn pkce() -> Result<Pkce, str> needs { pi.World, std.tasks.Tasks } {
     .Ok(Pkce { verifier, challenge })
 }
 
-/// Waits for the browser to come back, or for a pasted address.
-fn caught(listener: std.os.Fd, p: Provider, state: str, stop: std.tasks.CancelSource, pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+/// Waits for the browser to come back, or for a pasted address, and exchanges the code for the credential.
+fn caught(listener: std.os.Fd, p: Provider, redirect: str, verifier: str, state: str, stop: std.tasks.CancelSource, pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
     let deadline = std.sys.Clock.now() + WAIT_S * 1000000000
     while std.sys.Clock.now() < deadline {
-        let got = try pi.oauth.callback(listener, p.path, state, 1, stop)
-        if got is .Ok(target) {
+        let got = try pi.oauth.arrived(listener, p.path, state, 1, stop)
+        if move got is .Ok(came) {
+            let pi.oauth.Arrival { target, fd } = move came
             let code = pi.oauth.query(target, "code")
-            if !code.is_empty() { return .Ok(code) }
-            return .Err(pi.ansi.clean("${pi.oauth.query(target, "error")} ${pi.oauth.query(target, "error_description")}".trim()))
+            let out = if code.is_empty() {
+                Result<str, str>.Err(denied(p.name, target))
+            } else { exchange(p, code, redirect, verifier, state) }
+            pi.oauth.answer_page(move fd, p.name, target, match out { .Ok(_) => "", .Err(why) => why.clone() })
+            return out
         }
         if stop.is_cancelled() { return .Err("Login cancelled") }
         let .Some(line) = pasted() else { return .Err("Login cancelled") }
-        if !line.is_empty() { return pasted_code(p, line, state) }
+        if !line.is_empty() {
+            return match pasted_code(p, line, state) { .Ok(code) => exchange(p, code, redirect, verifier, state), .Err(why) => .Err(why.clone()) }
+        }
     }
     .Err("nobody signed in within ${WAIT_S / 60} minutes")
 }
@@ -380,8 +380,7 @@ fn browser(p: Provider, stop: std.tasks.CancelSource, tell: str -> (), pasted: |
     if !web(url) { return .Err("the sign-in address is not a web address") }
     tell("Sign in to ${p.name}: $url")
     pi.oauth.browse(url)
-    let code = match caught(listener, p, state, stop, pasted) { .Ok(c) => c.clone(), .Err(why) => return .Err(why.clone()) }
-    exchange(p, code, redirect, secret.verifier, state)
+    caught(listener, p, redirect, secret.verifier, state, stop, pasted)
 }
 
 /// The sign-in for a machine without a browser: the provider shows a code to paste.
@@ -446,15 +445,6 @@ fn device(p: Provider, stop: std.tasks.CancelSource, tell: str -> ()) -> Result<
     .Err(if slowed { "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again." } else { "Device flow timed out" })
 }
 
-const CLAUDE_WARNING: str = "Anthropic subscription auth is active. Third-party harness usage draws from extra usage and is billed per token, not your Claude plan limits. Manage extra usage at https://claude.ai/settings/usage. Set warnings.anthropicExtraUsage to false in settings.json to hide this warning.";
-
-/// Upstream's warning about Claude account sign-in, "" when the settings turn it off.
-pub fn claude_warning(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
-    let v = std.json.Value.parse(std.sys.Fs.read_text("$dir/settings.json") ?? "{}") ?? std.json.Value.Null
-    if v.get_view("warnings") is .Some(w) { if !pi.tool.flag_at(w.to_owned(), "anthropicExtraUsage", true) { return "" } }
-    CLAUDE_WARNING.clone()
-}
-
 /// Signs in and stores the credential. `tell` shows the address, `pasted` answers with what the user
 /// pasted: "" while there is nothing, `.None` once no more can come. Returns "" or what went wrong.
 pub fn sign_in(dir: str, id: str, method: str, stop: std.tasks.CancelSource, tell: str -> (), pasted: || -> Option<str>) -> str needs { pi.World, std.tasks.Tasks } {
@@ -463,7 +453,6 @@ pub fn sign_in(dir: str, id: str, method: str, stop: std.tasks.CancelSource, tel
     let known = false
     for (name, _) in methods(id) { if name == chosen { known = true } }
     if !known { return "Unknown ${p.name} sign-in method: $chosen" }
-    if id == "anthropic" { let warning = claude_warning(dir); if !warning.is_empty() { tell(warning) } }
     let done = if id == "openai" || id == "openai-codex" { pi.chatgpt.sign_in(dir, p, chosen, stop, tell, pasted) }
         else if chosen == "device" { device(p, stop, tell) }
         else if chosen == "copy_code" { copy_code(p, stop, tell, pasted) }
@@ -580,8 +569,13 @@ fn login_command(dir: str, given: str, method: str) -> u8 needs { pi.World, std.
 
 /// What `id` would sign in with: "oauth", "api_key" or "" for nothing.
 fn source(dir: str, id: str) -> str needs { pi.World, std.tasks.Tasks } {
-    if stored(dir, id) is .Some(c) { return pi.tool.text_at(c, "type") }
+    if stored(dir, id) is .Some(c) {
+        let kept = pi.tool.text_at(c, "type")
+        let account = if kept == "oauth" { pi.tool.text_at(c, "access") } else { pi.tool.text_at(c, "key") }
+        return if id == "anthropic" && !pi.anthropic.account_refusal(account).is_empty() { "" } else { kept }
+    }
     let found = if id == "anthropic" { pi.anthropic.env_key() } else { pi.model.env_key(id) }
+    if id == "anthropic" && !pi.anthropic.account_refusal(found).is_empty() { return "" }
     if found.is_empty() { "" } else { "api_key" }
 }
 

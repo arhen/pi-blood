@@ -73,8 +73,16 @@ pub linear struct Agent {
     appended: str,
     auto_compact: bool,
     retry: pi.retry.Policy,
+    /// The session whose strict tools Claude refused; its later requests send preferred tools non-strict.
+    loose_session: str = "",
     mcp: bool,
     extensions: bool,
+    /// The model patterns of `--models` or the `enabledModels` setting.
+    scope: Vec<str> = [],
+    /// "tui", "rpc" or "print", as extensions see it.
+    ui_mode: str = "print",
+    /// The `images.blockImages` setting.
+    block_images: bool = false,
 }
 
 pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.model.Model, thinking: str, session: pi.session.Session) -> Agent {
@@ -105,24 +113,32 @@ pub fn Agent.replay(mut a: Agent) {
 /// instructions and models. The conversation stays.
 pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     pi.docs.install(a.host.dir)
+    a.shutdown_event("reload")
     pi.configure(mut a)
     a.host.reload(a.mcp, a.extensions)
+    a.trust()
     a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, a.wanted)
+    for d in a.res.diagnostics { a.host.notes.push("Warning: ${d.path}: ${d.message}") }
     let key = a.models.override_key.clone()
     a.models = pi.model.Registry.load(a.host.dir)
     a.models.override_key = key
     for p in a.models.problems { a.host.notes.push(p.clone()) }
-    let _ = a.host.emit("session_start", "{\"type\":\"session_start\",\"sessionId\":\"${a.session.id}\"}")
+    a.started()
 }
 
 pub fn Agent.set_model(mut a: Agent, m: pi.model.Model) needs { pi.World, std.tasks.Tasks } {
+    let previous = a.model.clone()
     a.model = m.clone()
+    a.host.limits = pi.images.Limits.read(m.resize)
     let _ = a.session.add_model(m.provider, m.id)
+    a.model_selected(previous, "set")
 }
 
 pub fn Agent.set_thinking(mut a: Agent, level: str) needs { pi.World, std.tasks.Tasks } {
+    let previous = a.thinking.clone()
     a.thinking = a.model.clamp(level)
     let _ = a.session.add_thinking(a.thinking)
+    a.thinking_selected(previous)
 }
 
 fn Agent.push(mut a: Agent, move m: pi.message.Message) needs { pi.World, std.tasks.Tasks } {
@@ -153,25 +169,31 @@ fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
         a.usage.add(numbers)
     }
     a.host.spent.clear()
-    for (kind, data) in a.host.ext.entries { let _ = a.session.add_custom(kind, data) }
-    a.host.ext.entries.clear()
+    a.apply(io)
     for n in a.host.ext.notices { io.emit("{\"type\":\"extension_notice\",\"text\":${pi.tool.quoted(n)}}") }
     a.host.ext.notices.clear()
 }
 
 fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
     let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone() }
-    pi.retry.run(a.retry, a.model.context, blank, { step, mut reply =>
+    let policy = a.retry
+    let window = a.model.context
+    let loose = !a.loose_session.is_empty() && a.loose_session == a.session.id
+    let answer = pi.retry.run(policy, window, blank, { step, mut reply =>
         match step {
             .Call => {
                 let tools = a.host.declared()
+                let sent = a.context_messages()
                 let q = pi.provider.Ask {
-                    system: system.clone(), tools: tools.clone(), messages: a.messages.clone(),
+                    system: system.clone(), tools: tools.clone(), messages: if a.block_images { pi.images.block(sent) } else { sent.clone() },
                     max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context(system, tools, a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
+                    loose_strict: loose,
                 }
+                a.provider_hooks(mut q)
                 reply.at_ms = pi.now_ms()
-                io.message("message_start", pi.message.Message.Assistant { reply: reply.clone() })
+                a.message_event(io, "message_start", pi.message.Message.Assistant { reply: reply.clone() })
                 let (got, _) = pi.login.stream(a.models, a.model, q, io)
+                if got.diagnostics.any({ d => d.contains("anthropic_strict_tools_fallback") }) { loose = true }
                 reply = move got
             }
             .Scheduled { attempt, max, delay_ms } => {
@@ -182,6 +204,8 @@ fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.W
             .Finished { success, attempt } => io.emit("{\"type\":\"auto_retry_end\",\"success\":$success,\"attempt\":$attempt}"),
         }
     }, { wait => io.stop.token().wait_timeout(wait * 1000000) || io.stop.is_cancelled() })
+    if loose { a.loose_session = a.session.id.clone() }
+    answer
 }
 
 fn put_result(mut out: std.bytes.Bytes, o: pi.tool.Outcome) {
@@ -204,9 +228,12 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         pi.message.put_field(mut head, "toolCallId", c.id)
         pi.message.put_field(mut head, "toolName", c.name)
         head.push_str(",\"args\":")
-        head.push_str(if (try std.json.Value.parse(c.args)) is .Ok(_) { c.args } else { "{}" })
+        let args = if (try std.json.Value.parse(c.args)) is .Ok(_) { c.args.clone() } else { "{}" }
+        head.push_str(args)
+        let shown = a.host.draw("call", c.name, args)
+        if !shown.is_empty() { pi.message.put_field(mut head, "shown", shown) }
         head.push_byte('}')
-        io.emit(head.to_str() ?? "{}")
+        a.tell(io, head.to_str() ?? "{}")
     }
     let got: Vec<pi.tool.Outcome> = []
     if cut {
@@ -217,15 +244,18 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
     }
     for i in 0..calls.len() {
         let c = calls[i]
-        let o = got[i]
+        let o = got[i].clone()
+        pi.images.fit(mut o, a.host.shrink, a.host.limits)
         let tail = std.bytes.Bytes.new()
         tail.push_str("{\"type\":\"tool_execution_end\"")
         pi.message.put_field(mut tail, "toolCallId", c.id)
         pi.message.put_field(mut tail, "toolName", c.name)
         tail.push_str(",\"result\":")
         put_result(mut tail, o)
+        let shown = a.host.draw("result", c.name, "{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}],\"isError\":${if o.failed { "true" } else { "false" }}${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}}")
+        if !shown.is_empty() { pi.message.put_field(mut tail, "shown", shown) }
         tail.push_str(",\"isError\":${if o.failed { "true" } else { "false" }},\"durationMs\":${o.ms}}")
-        io.emit(tail.to_str() ?? "{}")
+        a.tell(io, tail.to_str() ?? "{}")
         let m = pi.message.Message.Result { call: c.id.clone(), tool: c.name.clone(), text: o.text.clone(), images: o.images.clone(), failed: o.failed, at_ms: pi.now_ms() }
         io.message("message_start", m)
         io.message("message_end", m)
@@ -240,24 +270,18 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, move io.stop.share()))
     let from = a.messages.len()
     let text = a.res.expand(prompt)
-    if a.host.ext.hears("input") {
-        let v = a.host.emit("input", "{\"type\":\"input\",\"text\":${pi.tool.quoted(text)}}")
-        if pi.tool.text_at(v, "action") == "handled" { a.flush(io); return }
-        if v.get_view("text") is .Some(_) { text = pi.tool.text_at(v, "text") }
-    }
+    if !a.input(mut text, mut images, "") { a.flush(io); return }
     a.host.connect(true)
-    io.emit("{\"type\":\"agent_start\"}")
-    io.emit("{\"type\":\"turn_start\"}")
+    a.tell(io, "{\"type\":\"agent_start\"}")
+    a.tell(io, "{\"type\":\"turn_start\"}")
     let system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
-    if a.host.ext.hears("before_agent_start") {
-        let v = a.host.emit("before_agent_start", "{\"type\":\"before_agent_start\",\"prompt\":${pi.tool.quoted(text)},\"systemPrompt\":${pi.tool.quoted(system)}}")
-        if v.get_view("systemPrompt") is .Some(_) { system = pi.tool.text_at(v, "systemPrompt") }
-    }
+    let added = a.before_start(text, images, mut system)
     if pi.compact.due(a.messages, a.model.context) && a.auto_compact { let _ = pi.compact.run(mut a, "threshold", "", io) }
     let user = pi.message.Message.User { text, images, at_ms: pi.now_ms() }
     io.message("message_start", user)
     io.message("message_end", user)
     a.push(move user)
+    for m in added { a.custom_message(m, io) }
     let aborted = false
     let shrunk = false
     loop {
@@ -267,7 +291,7 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
         let stop = reply.stop
         let too_long = pi.retry.overflowed(reply, a.model.context)
         let answer = pi.message.Message.Assistant { reply: move reply }
-        io.message("message_end", answer)
+        answer = a.message_end(io, move answer)
         let turn = std.bytes.Bytes.new()
         turn.push_str("{\"type\":\"turn_end\",\"message\":")
         answer.put(mut turn)
@@ -298,7 +322,7 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
         }
         if calls.len() == 0 && !more { break }
         if a.auto_compact && pi.compact.due(a.messages, a.model.context) { let _ = pi.compact.run(mut a, "threshold", "", io) }
-        io.emit("{\"type\":\"turn_start\"}")
+        a.tell(io, "{\"type\":\"turn_start\"}")
     }
     let out = std.bytes.Bytes.new()
     out.push_str("{\"type\":\"agent_end\",\"messages\":[")
@@ -311,5 +335,6 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     io.emit(end)
     let _ = a.host.emit("agent_end", end)
     a.flush(io)
-    io.emit("{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
+    a.tell(io, "{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
+    a.flush(io)
 }

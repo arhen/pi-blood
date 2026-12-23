@@ -46,7 +46,6 @@ Without messages, the prompt is read from stdin when it is not a terminal.
 fn usage(a: pi.args.Args) -> str {
     for d in a.diagnostics { if d.kind == "error" { return d.message.clone() } }
     if a.unknown.len() > 0 { return "Unknown option: --${a.unknown[0].0}" }
-    if !a.export_from.is_empty() { return "--export is not supported yet" }
     if a.name is .Some(n) { if pi.args.session_name(n).is_none() { return "--name requires a non-empty value" } }
     if a.mode == "rpc" && a.files.len() > 0 { return "@file arguments are not supported in RPC mode" }
     let with: Vec<str> = []
@@ -121,19 +120,25 @@ fn open_session(a: pi.args.Args, dir: str, root: str, cwd: str) -> Result<pi.ses
 }
 
 /// The text of the `@files`, with images added to `images`, or an error.
-fn attach(files: Vec<str>, cwd: str, home: str, mut images: Vec<pi.tool.Image>) -> Result<str, str> needs { World, std.tasks.Tasks } {
+fn attach(files: Vec<str>, cwd: str, home: str, shrink: bool, limits: pi.images.Limits, mut images: Vec<pi.tool.Image>) -> Result<str, str> needs { World, std.tasks.Tasks } {
     let out = ""
     for f in files {
         let path = pi.tools.resolve(f, cwd, home)
         let st = std.sys.Fs.stat(path) ?? return .Err("File not found: $path")
         if st.len == 0 { continue }
-        let o = pi.tools.read(path, 0, 1)
-        if o.images.len() > 0 {
-            for i in o.images { images.push(i.clone()) }
-            out.push("<file name=\"$path\"></file>\n")
+        let raw = std.sys.Fs.read(path) ?? return .Err("Could not read file $path")
+        let mime = pi.images.sniff(raw)
+        if !mime.is_empty() {
+            match pi.images.process(raw, mime, shrink, limits) {
+                .Ok(p) => {
+                    images.push(pi.tool.Image { mime: p.mime.clone(), data: p.data.clone() })
+                    out.push("<file name=\"$path\">${std.text.join(p.hints.clone(), "\n")}</file>\n")
+                }
+                .Err(why) => out.push("<file name=\"$path\">$why</file>\n"),
+            }
             continue
         }
-        let text = std.sys.Fs.read_text(path) ?? return .Err("Could not read file $path")
+        let text = std.text.from_utf8(raw) ?? return .Err("Could not read file $path")
         let body = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text.clone() }
         out.push("<file name=\"$path\">\n$body\n</file>\n")
     }
@@ -147,6 +152,9 @@ pub fn configure(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
     a.host.only_scripts = set.scripts_only
     a.host.inline_budget = set.inline_budget
     a.auto_compact = set.compact
+    a.block_images = set.block_images()
+    a.host.shrink = set.auto_resize_images()
+    a.host.limits = pi.images.Limits.read(a.model.resize)
     let r = set.retry()
     a.retry = pi.retry.Policy { enabled: r.enabled, max_retries: r.max_retries, base_ms: r.base_delay_ms, max_ms: r.max_agent_delay_ms }
 }
@@ -166,6 +174,13 @@ pub fn start(args: Vec<str>) -> u8 needs { World, std.tasks.Tasks } fails { std.
     if !wrong.is_empty() { return refuse(wrong) }
     let models = pi.model.Registry.load(dir)
     models.override_key = a.api_key.clone()
+    if !a.export_from.is_empty() {
+        let out = if a.messages.len() > 0 { a.messages[0].clone() } else { "" }
+        return match pi.share.export_file(a.export_from, out, cwd, home) {
+            .Ok(path) => { std.sys.Stdio.write_out("Exported to: $path\n")?; 0 }
+            .Err(why) => refuse(why),
+        }
+    }
     if a.list_models is .Some(search) { show_models(models, search)?; return 0 }
 
     let decided = pi.trust.decide(dir, cwd, home, a.trust, pi.settings.Settings.load(dir).default_trust())
@@ -238,6 +253,7 @@ pub fn start(args: Vec<str>) -> u8 needs { World, std.tasks.Tasks } fails { std.
     agent.custom = text_or_file(a.system_prompt)
     let appended: Vec<str> = []
     for text in a.append { appended.push(text_or_file(text)) }
+    agent.scope = a.models ?? set.enabled_models()
     agent.appended = std.text.join(appended, "\n\n")
     agent.mcp = !a.no_mcp
     agent.extensions = !a.no_extensions
@@ -262,11 +278,15 @@ pub fn start(args: Vec<str>) -> u8 needs { World, std.tasks.Tasks } fails { std.
         let text = std.text.from_utf8_lossy(input).trim()
         if !text.is_empty() { piped = .Some(text) }
     }
-    let found = attach(a.files, cwd, home, mut images)
+    let found = attach(a.files, cwd, home, agent.host.shrink, agent.host.limits, mut images)
     let file_text = match found { .Ok(t) => t, .Err(text) => return refuse(text) }
     let first = pi.args.initial_message(piped, file_text, mut prompts)
     if first is .Some(text) { prompts.insert(0, text.clone()) ?? {} }
-    if ui { return pi.tui.run(mut agent, prompts, images, a.resume)? }
+    if ui {
+        let code = pi.tui.run(mut agent, prompts, images, a.resume)?
+        pi.radius.keep_fresh(dir)
+        return code
+    }
     for n in agent.host.notes { std.sys.Stdio.eprintln("pi: $n") }
     if prompts.len() == 0 || (prompts[0].trim().is_empty() && images.len() == 0) { return refuse("no prompt given") }
 
@@ -294,9 +314,20 @@ pub fn start(args: Vec<str>) -> u8 needs { World, std.tasks.Tasks } fails { std.
         if mode == "text" { std.sys.Stdio.write_out("${reply.text()}\n")? }
         break
     }
+    pi.radius.keep_fresh(dir)
     0
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
-    provide { World } { start(std.os.args())? }
+    provide { World } {
+        let ran = try start(std.os.args())
+        match ran {
+            .Ok(code) => code,
+            .Err(e) => {
+                let home = std.sys.Env.var("HOME") ?? "/"
+                pi.crash.record(std.sys.Env.var("PI_BLOOD_DIR") ?? "$home/.pi-blood", "fatal_error", pi.tools.why(e), "", here())
+                fail e
+            }
+        }
+    }
 }

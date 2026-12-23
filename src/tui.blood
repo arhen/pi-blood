@@ -3,7 +3,7 @@ namespace pi.tui
 const FRAME_MS: i64 = 16;
 const PREVIEW: u64 = 8;
 
-struct Tool { id: str, name: str, args: str }
+struct Tool { id: str, name: str, args: str, shown: str = "" }
 
 /// A list to choose from, or with `hidden` a line whose text is not shown.
 struct Pick { title: str, items: Vec<str>, filter: pi.keys.Field = pi.keys.Field {}, at: u64 = 0, hidden: bool = false }
@@ -17,6 +17,7 @@ struct Ui {
     ready: Vec<str> = [],
     keys: std.bytes.Bytes,
     field: pi.keys.Field = pi.keys.Field {},
+    clipboard: Option<pi.clipboard.Machine> = .None,
     past: Vec<str> = [],
     past_at: u64 = 0,
     /// Reply text that is not on the scrollback yet.
@@ -39,7 +40,7 @@ struct Ui {
     dirty: bool = true,
 }
 
-enum Act { None, Submit { text: str }, Quit, Abort, Thinking, Model, Chosen { at: u64 }, Dropped }
+enum Act { None, Submit { text: str }, Quit, Abort, Thinking, Model, Chosen { at: u64 }, Dropped, Paste }
 
 fn Ui.say(mut u: Ui, line: str) { u.ready.push(line.clone()); u.dirty = true }
 
@@ -69,6 +70,7 @@ fn Ui.settle(mut u: Ui, all: bool) {
 fn first_line(s: str) -> str { let l = s.trim().lines(); if l.len() == 0 { "" } else if l.len() == 1 { l[0].clone() } else { "${l[0]} …" } }
 
 fn title(t: Tool) -> str {
+    if !t.shown.is_empty() { return first_line(t.shown) }
     let v = std.json.Value.parse(t.args) ?? std.json.Value.Null
     let what = if t.name == "bash" { "$$ ${first_line(pi.tool.text_at(v, "command"))}" }
         else if t.name == "read" || t.name == "edit" || t.name == "write" || t.name == "ls" { pi.tool.text_at(v, "path") }
@@ -144,7 +146,7 @@ fn Ui.event(mut u: Ui, line: str) {
         if !why.is_empty() { u.note(if pi.tool.text_at(m, "stopReason") == "aborted" { "Stopped" } else { why }, pi.ansi.BAD) }
         return
     }
-    if kind == "tool_execution_start" { u.tools.push(Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args") }); return }
+    if kind == "tool_execution_start" { u.tools.push(Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args"), shown: pi.tool.text_at(v, "shown") }); return }
     if kind == "tool_execution_end" {
         let id = pi.tool.text_at(v, "toolCallId")
         let k = u.tools.find_index({ t => t.id == id }) ?? return
@@ -154,7 +156,8 @@ fn Ui.event(mut u: Ui, line: str) {
         if v.get_view("result") is .Some(r) {
             if r.get_view("content") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(b) { text.push(if pi.tool.text_at(b, "type") == "image" { "\n[image]" } else { pi.tool.text_at(b, "text") }) } } }
         }
-        u.finished(t, text, pi.tool.flag_at(v, "isError", false), pi.tool.count_at(v, "durationMs", 0))
+        let drawn = pi.tool.text_at(v, "shown")
+        u.finished(t, if drawn.is_empty() { text } else { drawn }, pi.tool.flag_at(v, "isError", false), pi.tool.count_at(v, "durationMs", 0))
         return
     }
     if kind == "auto_retry_start" { u.status = "Retrying in ${pi.tool.count_at(v, "delayMs", 0) / 1000}s (${pi.tool.count_at(v, "attempt", 0)}/${pi.tool.count_at(v, "maxAttempts", 0)})"; return }
@@ -387,6 +390,7 @@ fn Ui.press(mut u: Ui, k: pi.keys.Key) -> Act needs { pi.Crew } {
             }
             if c == 'd' && u.field.text.is_empty() { return Act.Quit }
             if c == 'l' { return Act.Model }
+            if c == 'v' { return Act.Paste }
             if c == 'o' {
                 u.wide = !u.wide
                 if u.wide && !u.last.is_empty() { let s = u.last.clone(); u.note(s, pi.ansi.DIM) } else { u.note(if u.wide { "Showing whole tool output" } else { "Showing short tool output" }, pi.ansi.DIM) }
@@ -406,6 +410,7 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
     loop {
         while pi.keys.next(mut u.keys, idle) is .Some(k) {
             let act = u.press(k)
+            if act is .Paste { u.paste(); continue }
             if !(act is .None) { return act }
         }
         if idle || (u.dirty && u.keys.len() == 0) { return Act.None }
@@ -415,6 +420,17 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
         if n == 0 { idle = true; continue }
         if (std.sys.Stdio.read_in(mut u.keys) ?? 0) == 0 { return Act.Quit }
     }
+}
+
+/// Ctrl+V: an image on the clipboard goes in as the path of a file, else the text.
+fn Ui.paste(mut u: Ui) needs { pi.Crew } {
+    if u.clipboard.clone() is .Some(m) {
+        match pi.clipboard.paste(m) {
+            .Ok(text) => if !text.is_empty() { let _ = u.field.edit(pi.keys.Key.Paste { s: text.clone() }) },
+            .Err(why) => u.note(why, pi.ansi.BAD),
+        }
+    }
+    u.dirty = true
 }
 
 fn poller() -> std.sys.Poller needs { pi.Crew } fails { std.sys.IoError } {
@@ -534,6 +550,28 @@ fn Ui.choose(mut u: Ui, mut p: std.sys.Poller, name: str, items: Vec<str>) -> Op
     }
 }
 
+/// `/bug`: asks what may leave the machine and where it goes.
+fn Ui.bug(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller, description: str) needs { pi.World, std.tasks.Tasks } {
+    let yes_no: Vec<str> = ["No", "Yes"]
+    let picked = u.choose(mut p, "Include the session transcript?", yes_no) ?? { u.note("Bug report cancelled", pi.ansi.DIM); return }
+    let session = picked == 1
+    u.note(pi.bug.preview(description, session), "")
+    let how: Vec<str> = ["Save as a zip file", "Upload to Radius", "Cancel"]
+    let choice = u.choose(mut p, "Send the report", how) ?? 2
+    if choice == 2 { u.note("Bug report cancelled", pi.ansi.DIM); return }
+    let done: Result<str, str> = if choice == 0 { pi.bug.save(a, description, session) } else {
+        let id = (std.Uuid.v7() ?? std.Uuid.nil()).text()
+        match pi.bug.upload(a, pi.bug.files(a, id, description, session)) {
+            .Ok(sent) => { pi.crash.clear(a.host.dir); .Ok("Radius, report $sent") }
+            .Err(why) => .Err(why.clone()),
+        }
+    }
+    match done {
+        .Ok(where_) => u.note("Bug report sent to: $where_", pi.ansi.DIM),
+        .Err(why) => u.note(why, pi.ansi.BAD),
+    }
+}
+
 /// Reads one line shown as dots; `.None` when the user backs out.
 fn Ui.hidden_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> needs { pi.Crew } {
     u.pick = .Some(Pick { title: title.clone(), items: [], hidden: true })
@@ -598,18 +636,14 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) {
 }
 
 const KEYS_HELP: str = "enter send · shift+enter, alt+enter or \\ enter new line · esc stop · ctrl+c clear, twice to quit
-shift+tab thinking level · ctrl+l model · ctrl+o whole tool output · tab complete · up/down history
+shift+tab thinking level · ctrl+l model · ctrl+o whole tool output · ctrl+v paste image · tab complete · up/down history
 @path attaches a file · !command runs a shell command · !!command keeps it out of the conversation";
 
-fn copy(text: str) needs { pi.World, std.tasks.Tasks } {
-    let _ = try std.sys.Stdio.write_out("\x1b]52;c;${std.enc.base64_str(text, std.enc.Base64.Standard)}\x07")
-    // Not every terminal takes the escape above.
-    if std.sys.Fs.exists("/usr/bin/pbcopy") ?? false {
-        let k = std.sys.spawn_io(std.sys.command("/usr/bin/pbcopy"), std.sys.SpawnOptions.piped()) ?? return
-        let _ = try k.write_all(text)
-        k.close_stdin()
-        let _ = try std.sys.IoChild.wait(move k)
-    }
+/// Returns why nothing was copied, or "".
+fn copy(text: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let done = pi.clipboard.copy(pi.clipboard.Machine.current(), text)
+    if !done.osc.is_empty() { let _ = try std.sys.Stdio.write_out(done.osc) }
+    done.error.clone()
 }
 
 fn model_key(a: pi.agent.Agent, m: pi.model.Model) -> bool needs { pi.World, std.tasks.Tasks } { !a.models.key(m).is_empty() || m.base.starts_with("http://") }
@@ -630,7 +664,14 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     if line == "/copy" {
         let raw = std.json.Value.parse(pi.rpc.last_text(a)) ?? std.json.Value.Null
         let text = raw.as_str() ?? ""
-        if text.is_empty() { u.note("There is no answer to copy", pi.ansi.BAD) } else { copy(text); u.note("Copied the last answer", pi.ansi.DIM) }
+        if text.is_empty() { u.note("There is no answer to copy", pi.ansi.BAD) } else {
+            let why = copy(text)
+            if why.is_empty() { u.note("Copied the last answer", pi.ansi.DIM) } else { u.note(why, pi.ansi.BAD) }
+        }
+        return true
+    }
+    if line == "/bug" || line.starts_with("/bug ") {
+        u.bug(a, mut p, line[4..line.len()].trim())
         return true
     }
     if line == "/thinking" {
@@ -687,13 +728,13 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     false
 }
 
-fn attached(text: str, cwd: str, home: str, mut images: Vec<pi.tool.Image>) -> str needs { pi.World, std.tasks.Tasks } {
+fn attached(text: str, cwd: str, home: str, shrink: bool, limits: pi.images.Limits, mut images: Vec<pi.tool.Image>) -> str needs { pi.World, std.tasks.Tasks } {
     let extra = ""
     for w in text.split(" ") {
         for word in w.split("\n") {
             if !word.starts_with("@") || word.len() < 2 { continue }
             let path = pi.tools.resolve(word[1..].clone(), cwd, home)
-            let o = pi.tools.read(path, 0, 0)
+            let o = pi.tools.read_with(path, 0, 0, shrink, limits)
             if o.failed { continue }
             for i in o.images { images.push(i.clone()) }
             extra.push("\n\n<file name=\"$path\">\n${o.text}\n</file>")
@@ -712,26 +753,22 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     let p = poller()?
     let u = blank()
     u.cwd = a.host.cwd.clone()
+    u.clipboard = .Some(pi.clipboard.Machine.current())
     u.draw()
     u.say("${pi.ansi.BOLD}pi-blood${pi.ansi.RESET} ${pi.ansi.DIM}${pi.VERSION} · /help shows commands and keys${pi.ansi.RESET}")
     for f in a.res.files { u.note("Read ${f.0}", pi.ansi.DIM) }
     if a.host.ext.files.len() > 0 { u.note("${a.host.ext.files.len()} extensions loaded", pi.ansi.DIM) }
     for n in a.host.notes.clone() { u.note(n, pi.ansi.WARN) }
+    if pi.crash.take(a.host.dir) is .Some(c) { u.note(pi.crash.notice(c), pi.ansi.WARN) }
     if !a.host.trusted && ((std.sys.Fs.exists("${a.host.cwd}/.pi-blood") ?? false)) { u.note("This project has its own pi-blood resources. They stay off until you run /trust.", pi.ansi.WARN) }
     a.host.notes.clear()
     u.say("")
     if resume { let _ = u.menu_command(mut a, mut p, "/resume") } else if a.messages.len() > 0 { u.replay(a) }
     let waiting = prompts.clone()
-    let warned = false
     let first = images.clone()
     loop {
         u.refresh(a)
         let line = ""
-        if !warned && a.model.provider == "anthropic" && a.models.key(a.model).contains("sk-ant-oat") {
-            let warning = pi.login.claude_warning(a.models.dir)
-            if !warning.is_empty() { u.note(warning, pi.ansi.WARN) }
-            warned = true
-        }
         if a.host.ext.say.len() > 0 { line = a.host.ext.say.remove(0) ?? "" }
         else if waiting.len() > 0 { line = waiting.remove(0) ?? "" }
         else {
@@ -768,12 +805,15 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         else if !line.starts_with("/") {
             let mine = first.clone()
             first.clear()
-            let text = attached(line, a.host.cwd, a.host.home, mut mine)
+            let text = attached(line, a.host.cwd, a.host.home, a.host.shrink, a.host.limits, mut mine)
             job = Job.Prompt { text, images: mine }
         }
         let (after, answer, left) = during(mut a, move u, job, status)
         u = move after
         if !answer.is_empty() { u.note(answer, if job is .Shell { .. } { "" } else { pi.ansi.DIM }) }
+        if job is .Prompt { .. } && a.messages.len() > 0 {
+            if a.messages[a.messages.len() - 1] is .Assistant { reply } { if pi.bug.suggests(reply.stop, reply.error) { u.note(pi.bug.HINT, pi.ansi.DIM) } }
+        }
         for n in a.host.notes.clone() { u.note(n, pi.ansi.WARN) }
         a.host.notes.clear()
         if left { break }

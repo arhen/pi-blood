@@ -10,6 +10,11 @@ pub linear struct Host {
     defs: Vec<pi.tool.Def>,
     servers: Vec<pi.mcp.Server>,
     ext: pi.ext.Extensions,
+    /// Where extensions draw dialogs and status, while somebody is there to answer.
+    screen: Vec<pi.agent.Io>,
+    answers: std.sync.Channel<str>,
+    /// Command line flags meant for extensions: name and value, "" for a bare flag.
+    flags: Vec<(str, str)> = [],
     /// Codemode's `store()`: key to JSON text.
     store: Map<str, str>,
     /// Store writes not yet in the session file, as custom entry data.
@@ -22,6 +27,8 @@ pub linear struct Host {
     label_tokens: Vec<(str, str)>,
     /// The session's id, for the gateways that route by it.
     session: str,
+    /// The tools `tool_search` loaded.
+    loaded: Vec<str>,
     /// Problems worth telling the user once.
     notes: Vec<str>,
     codemode: bool,
@@ -38,19 +45,24 @@ pub linear struct Host {
     no_builtin: bool,
     /// Cancelled when the user stops the current run.
     stop: std.tasks.CancelSource,
+    /// Whether images are resized, and to what: the `images.autoResize` setting and the model's limits.
+    shrink: bool = true,
+    limits: pi.images.Limits = pi.images.Limits {},
 }
 
 pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
     Host {
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [],
-        servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), store: Map.new<str, str>(),
-        writes: [], ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
+        servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), answers: std.sync.Channel.new<str>(0), store: Map.new<str, str>(),
+        writes: [], loaded: [], ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
         default_tools: .None, tool_changes: [], no_builtin: false, stop: std.tasks.CancelSource.new(),
     }
 }
 
 pub fn Host.close(move h: Host) needs { pi.World, std.tasks.Tasks } {
-    let Host { servers, ext, stop, .. } = move h
+    let Host { servers, ext, stop, screen, answers, .. } = move h
+    screen.drain_with { move s => s.close() }
+    std.sync.Channel.release(move answers)
     std.tasks.CancelSource.close(move stop)
     ext.free()
     servers.drain_with { move s => s.close() }
@@ -71,6 +83,8 @@ fn wanted(only: Vec<str>, without: Vec<str>, name: str) -> bool {
 
 /// Adds or replaces a tool, unless the user filtered it out.
 pub fn Host.offer(mut h: Host, move d: pi.tool.Def) {
+    // A tool `tool_search` loaded stays declared, however often its server lists it again.
+    if h.loaded.contains(d.name) { d.reach = pi.tool.Reach.Direct }
     if !wanted(h.only, h.without, d.name) { return }
     // An MCP tool that `--tools` does not name stays callable from scripts, but is not declared.
     if h.only.len() > 0 && d.reach == pi.tool.Reach.Direct && (d.name.starts_with("mcp__") || is_resource_tool(d.name)) {
@@ -125,6 +139,7 @@ pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, s
         if c.enabled {
             any = true
             if c.reach == pi.tool.Reach.Deferred { search = true }
+            for (_, r) in c.tool_reach { if r == pi.tool.Reach.Deferred { search = true } }
         }
         h.servers.push_linear(move pi.mcp.Server.new(move c, h.cwd, h.dir))
     }
@@ -364,7 +379,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
             if !changed.is_empty() { args = changed }
         }
         match d.runner {
-            .Builtin => jobs.push(pi.builtin.Job { at: i, name: d.name.clone(), args, cwd: h.cwd.clone(), home: h.home.clone(), limit_ns }),
+            .Builtin => jobs.push(pi.builtin.Job { at: i, name: d.name.clone(), args, cwd: h.cwd.clone(), home: h.home.clone(), limit_ns, shrink: h.shrink, limits: h.limits }),
             .Mcp => {
                 let .Some(k) = h.server(d.server) else { continue }
                 // A connection that dropped is opened again on the next call.
@@ -396,15 +411,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
     }
     if h.ext.hears("tool_result") {
         for i in 0..calls.len() {
-            let event = "{\"type\":\"tool_result\",\"toolCallId\":${pi.tool.quoted(calls[i].id)},\"toolName\":${pi.tool.quoted(calls[i].name)},\"input\":${pi.json_repair.tool_arguments(calls[i].args).0},\"text\":${pi.tool.quoted(out[i].text)},\"isError\":${if out[i].failed { "true" } else { "false" }}}"
-            let answer = h.emit("tool_result", event)
-            if answer.get_view("text") is .Some(_) {
-                out[i].text = pi.tool.text_at(answer, "text")
-                out[i].structured = ""
-            }
-            let structured = pi.tool.raw_at(answer, "structuredContent")
-            if !structured.is_empty() { out[i].structured = structured }
-            out[i].failed = pi.tool.flag_at(answer, "isError", out[i].failed)
+            out[i] = h.tool_result(calls[i].clone(), out[i].clone())
         }
     }
     out
@@ -447,9 +454,12 @@ fn Host.search(mut h: Host, query: str, limit: u64) -> pi.tool.Outcome {
         if n == limit { break }
         n += 1
         h.defs[i].reach = pi.tool.Reach.Direct
-        text.push("- ${h.defs[i].name}: ${h.defs[i].about}\n")
+        h.loaded.push(h.defs[i].name.clone())
+        let about = h.defs[i].about.trim()
+        let cut = about.find("\n") ?? about.len()
+        text.push("\n- ${h.defs[i].name}: ${about[0..cut].trim_end()}")
     }
-    pi.tool.ok(if n == 0 { "No tool matches \"$query\"." } else { "These tools can now be called directly:\n$text" })
+    pi.tool.ok(if n == 0 { "No matching tools found." } else { "Loaded $n tool${if n == 1 { "" } else { "s" }}. They are available from your next call:$text" })
 }
 
 // ---- codemode store ----
@@ -528,6 +538,7 @@ pub fn Host.mcp_section(h: Host) -> str {
 pub fn Host.declared(h: Host) -> Vec<pi.tool.Def> {
     let out: Vec<pi.tool.Def> = []
     for d in h.defs {
+        if h.ext.inactive.contains(d.name) { continue }
         let copy = d.clone()
         if h.codemode && d.name != "codemode" && d.reach == pi.tool.Reach.Direct {
             if h.only_scripts {

@@ -79,6 +79,15 @@ agents cost more time than they save.
 
 Commit small, `git merge main` often, and commit an interface others wait for before the rest.
 
+## Landing on main
+
+Land your own work: commit, then run `parity/land.sh` from your worktree. It takes its turn, merges main into your
+branch, runs the full check, tests, build, e2e and ledger, and moves main only when all pass. Land every 30 to 60
+minutes of work, not once at the end: whoever lands late resolves the conflicts. When it reports a conflict, keep the
+behavior of both sides, commit, and run it again right away. This is the only way anything of yours reaches main; never
+commit in the main checkout. The orchestrator reviews what landed and will undo a landing that breaks the rules above.
+You need not report that something is ready to merge.
+
 ## Differential checks
 
 Where the behavior is a pure function (parsing, matching, wrapping, coercion), a random comparison with the real
@@ -107,7 +116,8 @@ You are in your own git worktree. Before anything else:
   rest, so never call `~/.blood/bin/blood` directly. While you wait for a slot, nothing else is lost: batch your edits,
   use `blood check` and `blood test -k <your files>` while working, and the full test, build and e2e only before a commit.
 - When `.blood` passes 1 GB, `rm -rf .blood/store-main` in your worktree; it is only the build cache.
-- Commits are signed through the user's agent. If signing fails, stop and tell the orchestrator; never turn signing off.
+- Commits are signed through the user's agent. If signing is refused, keep working and retry
+  the commit every few minutes; tell the orchestrator after 30 minutes. Never turn signing off.
 - Do not add dependencies.
 - The machine is shared: no `blood test` in a loop, one build at a time.
 

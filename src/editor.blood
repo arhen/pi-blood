@@ -14,7 +14,8 @@ pub struct Item { value: str, label: str = "", about: str = "", trigger: str = "
 pub struct Suggestions { items: Vec<Item>, prefix: str = "", plain: bool = false }
 
 @derive(Eq)
-pub struct Request { id: u64, lines: Vec<str>, line: u64, col: u64, force: bool = false, tab: bool = false }
+/// `wait` is how long to hold the lookup, in milliseconds; a newer request replaces this one.
+pub struct Request { id: u64, lines: Vec<str>, line: u64, col: u64, force: bool = false, tab: bool = false, wait: u64 = 0 }
 
 /// What to draw: the rows, and the row and column of the cursor in them.
 pub struct Screen { lines: Vec<str>, row: u64 = 0, col: u64 = 0 }
@@ -83,7 +84,10 @@ struct Removed { trigger: str, line: u64, col: u64, before: str, inserted: str }
 
 struct Pending { request: Request, text: str, line: u64, col: u64 }
 
-struct Row { line: u64, start: u64, len: u64, text: str }
+struct Row { line: u64, start: u64, len: u64 }
+
+/// How one line wrapped, kept until the line changes.
+struct Wrapped { line: str, parts: Vec<(u64, u64)> }
 
 pub struct Editor {
     /// Terminal height; the editor shows at most 30% of it.
@@ -124,6 +128,9 @@ pub struct Editor {
     requests: u64 = 0,
     menu: Option<Menu> = Option.None,
     removed: Option<Removed> = Option.None,
+    wrapped: Vec<Wrapped> = [],
+    /// The width and paste ids `wrapped` was made for.
+    wrapped_for: str = "",
 }
 
 // ---- paste markers and wrapping ----
@@ -266,11 +273,20 @@ fn at_units(s: str, from: u64, n: u64) -> u64 {
     at
 }
 
-fn Editor.layout(e: Editor, width: u64) -> Vec<Row> {
+fn Editor.layout(mut e: Editor, width: u64) -> Vec<Row> {
+    let key = "$width"
+    for p in e.pastes { key.push(" ${p.0}") }
+    if key != e.wrapped_for { e.wrapped.clear(); e.wrapped_for = key }
     let rows: Vec<Row> = []
     for i in 0..e.lines.len() {
-        let line = e.lines[i].clone()
-        for c in wrap_line(line, width, markers(line, e.pastes)) { rows.push(Row { line: i, start: c.start, len: c.end - c.start, text: c.text.clone() }) }
+        if i >= e.wrapped.len() || e.wrapped[i].line != e.lines[i] {
+            let line = e.lines[i].clone()
+            let parts: Vec<(u64, u64)> = []
+            for c in wrap_line(line, width, markers(line, e.pastes)) { parts.push((c.start, c.end)) }
+            let w = Wrapped { line, parts }
+            if i < e.wrapped.len() { e.wrapped[i] = move w } else { e.wrapped.push(move w) }
+        }
+        for p in e.wrapped[i].parts { rows.push(Row { line: i, start: p.0, len: p.1 - p.0 }) }
     }
     rows
 }
@@ -284,7 +300,7 @@ fn row_of(rows: Vec<Row>, line: u64, col: u64) -> u64 {
     found
 }
 
-fn Editor.row(e: Editor) -> (u64, u64) {
+fn Editor.row(mut e: Editor) -> (u64, u64) {
     let rows = e.layout(e.width)
     (row_of(rows, e.line, e.col), rows.len())
 }
@@ -944,7 +960,8 @@ fn Editor.ask(mut e: Editor, force: bool, tab: bool) {
     let t = lines[e.line][0..col].trim()
     if force && t.starts_with("/") && !t.contains(" ") { return }
     e.requests += 1
-    let request = Request { id: e.requests, lines, line: e.line, col, force, tab }
+    let wait: u64 = if !force && !tab && e.in_trigger() { 20 } else { 0 }
+    let request = Request { id: e.requests, lines, line: e.line, col, force, tab, wait }
     e.pending = .Some(Pending { request, text: e.text(), line: e.line, col: e.col })
 }
 
@@ -1061,6 +1078,17 @@ fn Editor.accept(mut e: Editor) -> u8 {
 
 // ---- input ----
 
+fn Editor.move_selection(mut e: Editor, data: str, keys: pi.keybindings.Bindings) {
+    let next: Option<Menu> = Option.None
+    if e.menu is .Some(m) {
+        let list = m.list.clone()
+        let _ = list.input(data, keys)
+        next = .Some(Menu { list: move list, prefix: m.prefix.clone(), forced: m.forced, plain: m.plain, line: m.line, start: m.start,
+            before: m.before.clone(), token: m.token.clone() })
+    }
+    e.menu = move next
+}
+
 pub fn Editor.input(mut e: Editor, data: str) -> Event {
     let keys = e.keys.clone()
     if e.jump != 0 {
@@ -1092,7 +1120,7 @@ pub fn Editor.input(mut e: Editor, data: str) -> Event {
     if e.menu is .Some(_) {
         if keys.matches(data, "tui.select.cancel") { e.close_menu(); return .None }
         if keys.matches(data, "tui.select.up") || keys.matches(data, "tui.select.down") || keys.matches(data, "tui.select.pageUp") || keys.matches(data, "tui.select.pageDown") {
-            if e.menu is .Some(m) { let _ = m.list.input(data, keys) }
+            e.move_selection(data, keys)
             return .None
         }
         if keys.matches(data, "tui.input.tab") { let _ = e.accept(); return .None }
@@ -1203,7 +1231,7 @@ pub fn Editor.render(mut e: Editor, width: u64) -> Screen {
     let col: u64 = 0
     let left = " ".repeat(pad)
     for i in e.scroll..e.scroll + shown {
-        let text = rows[i].text.clone()
+        let text = e.lines[rows[i].line][rows[i].start..rows[i].start + rows[i].len].clone()
         let used = pi.ansi.width(text)
         let over = false
         if i == at {
