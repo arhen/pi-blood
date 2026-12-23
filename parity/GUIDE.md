@@ -118,8 +118,10 @@ You are in your own git worktree. Before anything else:
   rest, so never call `~/.blood/bin/blood` directly. While you wait for a slot, nothing else is lost: batch your edits,
   use `blood check` and `blood test -k <your files>` while working, and the full test, build and e2e only before a commit.
 - When `.blood` passes 1 GB, `rm -rf .blood/store-main` in your worktree; it is only the build cache.
-- Commits are signed through the user's agent. If signing is refused, keep working and retry
-  the commit every few minutes; tell the orchestrator after 30 minutes. Never turn signing off.
+- Commit and merge with `~/Code/personal/pi-blood/parity/commit.sh commit ...` and `... merge ...` instead of `git
+  commit` and `git merge`. It signs; only when the signing agent does not answer, it commits unsigned and writes the
+  commit to `.git/unsigned-commits.log`, since the user signs those later (his decision, 24 December). Do not pass
+  `--no-gpg-sign` yourself and do not change git's configuration.
 - Do not add dependencies.
 - The machine is shared: no `blood test` in a loop, one build at a time.
 
