@@ -21,6 +21,13 @@ pub fn Io.queued(events: std.sync.Channel<str>, stop: std.tasks.CancelSource) ->
     io
 }
 
+/// A second end on the same output, for a caller that runs while this one is busy elsewhere.
+pub fn Io.share(io: Io) -> Io {
+    let other = Io.new(io.out, io.stop)
+    if io.out == Out.Queue { other.queue.push_linear(io.queue[0].share()) }
+    other
+}
+
 pub fn Io.close(move io: Io) {
     let Io { queue, stop, .. } = move io
     std.tasks.CancelSource.close(move stop)
@@ -164,8 +171,14 @@ pub fn Agent.record_bash(mut a: Agent, command: str, o: pi.tool.Outcome, exclude
     let code = pi.tool.count_at(r, "exit_code", 0)
     let status = "\n\nCommand exited with code $code"
     let output = if code != 0 && o.text.ends_with(status) { o.text[0..o.text.len() - status.len()].clone() } else { o.text.clone() }
+    // Only the tail is kept, not the notice that the model's form of it carries.
+    let d = std.json.Value.parse(o.details) ?? std.json.Value.Null
+    let full = pi.tool.text_at(d, "fullOutputPath")
+    let unsaved = pi.tool.text_at(d, "fullOutputError")
+    let cut = d.get_view("truncation") is .Some(_)
+    if d.get_view("truncation") is .Some(t) { output = pi.tool.text_at(t, "content") }
     if output == "(no output)" { output = "" }
-    let raw = "{\"role\":\"bashExecution\",\"command\":${pi.tool.quoted(command)},\"output\":${pi.tool.quoted(output)},\"exitCode\":$code,\"cancelled\":${o.text.ends_with("Command aborted")},\"truncated\":false,\"timestamp\":${pi.now_ms()}${if excluded { ",\"excludeFromContext\":true" } else { "" }}}"
+    let raw = "{\"role\":\"bashExecution\",\"command\":${pi.tool.quoted(command)},\"output\":${pi.tool.quoted(output)},\"exitCode\":$code,\"cancelled\":${o.text.ends_with("Command aborted")},\"truncated\":$cut${if full.is_empty() { "" } else { ",\"fullOutputPath\":${pi.tool.quoted(full)}" }}${if unsaved.is_empty() { "" } else { ",\"fullOutputError\":${pi.tool.quoted(unsaved)}" }},\"timestamp\":${pi.now_ms()}${if excluded { ",\"excludeFromContext\":true" } else { "" }}}"
     let id = a.session.add("message", "\"message\":$raw")
     let v = std.json.Value.parse(raw) ?? std.json.Value.Null
     if pi.message.Message.read(v) is .Some(m) { a.ids.push(id); a.messages.push(m.clone()) }
@@ -239,10 +252,12 @@ fn put_result(mut out: std.bytes.Bytes, o: pi.tool.Outcome) {
         pi.message.put_field(mut out, "mimeType", i.mime)
         out.push_byte('}')
     }
-    out.push_str("],\"details\":{}${if o.terminate { ",\"terminate\":true" } else { "" }}}")
+    out.push_str("],\"details\":${if o.details.is_empty() { "{}" } else { o.details.clone() }}${if o.terminate { ",\"terminate\":true" } else { "" }}}")
 }
 
 fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut turn: std.bytes.Bytes) -> bool needs { pi.World, std.tasks.Tasks } {
+    a.host.session_env = [("PI_SESSION_ID", a.session.id.clone()), ("PI_PROVIDER", a.model.provider.clone()), ("PI_MODEL", a.model.id.clone()), ("PI_REASONING_LEVEL", a.thinking.clone())]
+    if !a.session.path.is_empty() { a.host.session_env.push(("PI_SESSION_FILE", a.session.path.clone())) }
     for c in calls {
         let head = std.bytes.Bytes.new()
         head.push_str("{\"type\":\"tool_execution_start\"")
@@ -261,7 +276,9 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         for c in calls { got.push(pi.tool.bad("${c.name} was not run: the reply hit the output limit, so its arguments may be incomplete.")) }
     } else {
         a.host.session = a.session.id.clone()
+        a.host.watch(io.share())
         got = a.host.batch(calls, false, 0)
+        a.host.unwatch()
     }
     let stop = calls.len() > 0 && got.all({ o => o.terminate })
     for i in 0..calls.len() {
@@ -278,7 +295,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         if !shown.is_empty() { pi.message.put_field(mut tail, "shown", shown) }
         tail.push_str(",\"isError\":${if o.failed { "true" } else { "false" }},\"durationMs\":${o.ms}}")
         a.tell(io, tail.to_str() ?? "{}")
-        let m = pi.message.Message.Result { call: c.id.clone(), tool: c.name.clone(), text: o.text.clone(), images: o.images.clone(), failed: o.failed, at_ms: pi.now_ms() }
+        let m = pi.message.Message.Result { call: c.id.clone(), tool: c.name.clone(), text: o.text.clone(), images: o.images.clone(), failed: o.failed, at_ms: pi.now_ms(), details: o.details.clone() }
         a.message_event(io, "message_start", m)
         a.message_event(io, "message_end", m)
         if i > 0 { turn.push_byte(',') }

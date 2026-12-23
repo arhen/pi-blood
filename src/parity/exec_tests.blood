@@ -1,0 +1,145 @@
+namespace pi.parity.exec
+
+fn run(program: str, args: Vec<str>, timeout_ms: u64 = 0, max: u64 = 268435456) -> pi.tools.Ran needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    pi.tools.exec(program, args, "/", stop, timeout_ms, max)
+}
+
+fn sh(script: str, timeout_ms: u64 = 0, max: u64 = 268435456) -> pi.tools.Ran needs { pi.World, std.tasks.Tasks } { run("/bin/sh", ["-c", script.clone()], timeout_ms, max) }
+
+test "reports spawn errors in stderr" {
+    provide { pi.World } {
+        let r = run("pi-command-that-does-not-exist-11085", [])
+        assert r.code == 1 && !r.killed && !r.truncated && r.stdout == "" && r.stderr.contains("ENOENT")
+    }
+}
+
+test "keeps stderr empty when a command exits silently" {
+    provide { pi.World } {
+        let r = sh("exit 1")
+        assert r.stdout == "" && r.stderr == "" && r.code == 1 && !r.killed && !r.truncated
+    }
+}
+
+test "accepts maxBuffer boundary %s" {
+    provide { pi.World } {
+        let limits: Vec<u64> = [0, pi.tools.MAX_BUFFER]
+        for max in limits {
+            let r = run("/bin/sh", ["-c", ""], 0, max)
+            assert r.stdout == "" && r.stderr == "" && r.code == 0 && !r.killed && !r.truncated
+        }
+    }
+}
+
+test "truncates all output when maxBuffer is zero" {
+    provide { pi.World } {
+        let r = sh("printf x", 0, 0)
+        assert r.stdout == "" && r.stderr == "" && r.truncated && r.killed && r.code != 0
+    }
+}
+
+test "caps combined output at maxBuffer, terminates the command, and reports truncation" {
+    provide { pi.World } {
+        let r = sh("head -c 600 /dev/zero | tr '\\0' e >&2; head -c 600 /dev/zero | tr '\\0' o; while :; do printf x; sleep 0.01; done", 0, 1000)
+        assert r.truncated && r.killed && r.code != 0 && r.stdout.len() + r.stderr.len() == 1000
+    }
+}
+
+test "keeps complete UTF-8 characters from %s output %s capped at %i bytes" {
+    provide { pi.World } {
+        let cases: Vec<(bool, str, u64, str)> = [(false, "€", 1, ""), (true, "€", 1, ""), (false, "a€🙂", 5, "a€"), (true, "a€🙂", 5, "a€")]
+        for (errors, output, max, expected) in cases {
+            let r = sh("printf '%s' '$output'${if errors { " >&2" } else { "" }}", 0, max)
+            assert (if errors { r.stderr.clone() } else { r.stdout.clone() }) == expected
+            assert r.truncated && r.killed && r.code != 0 && r.stdout.len() + r.stderr.len() <= max
+        }
+    }
+}
+
+test "discards pending %s UTF-8 bytes when either stream exceeds the cap" {
+    provide { pi.World } {
+        for errors in [false, true] {
+            let to = if errors { ">&2" } else { "" }
+            let other = if errors { "" } else { ">&2" }
+            let r = sh("printf 'a\\342' $to; sleep 0.1; printf '\\342' $other; sleep 0.1; printf '\\202\\254' $to", 0, 3)
+            assert (if errors { r.stderr.clone() } else { r.stdout.clone() }) == "a"
+            assert (if errors { r.stdout.clone() } else { r.stderr.clone() }) == ""
+            assert r.truncated && r.killed && r.code != 0
+        }
+    }
+}
+
+test "still flushes incomplete UTF-8 at normal EOF when output was not truncated" {
+    provide { pi.World } {
+        let r = sh("printf '\\342'; printf '\\360' >&2")
+        assert r.stdout == "\u{fffd}" && r.stderr == "\u{fffd}" && r.code == 0 && !r.killed && !r.truncated
+    }
+}
+
+test "leaves output up to maxBuffer unchanged" {
+    provide { pi.World } {
+        let r = sh("head -c 1000 /dev/zero | tr '\\0' a", 0, 1000)
+        assert r.stdout == "a".repeat(1000) && r.stderr == "" && r.code == 0 && !r.killed && !r.truncated
+    }
+}
+
+test "returns when a shell's child keeps writing after the shell is terminated" {
+    provide { pi.World } {
+        let r = run("/bin/sh", ["-c", "yes; echo done"], 0, 1000)
+        assert r.killed && r.truncated && r.stdout == "y\n".repeat(500)
+    }
+}
+
+test "reports 128 + SIGTERM for a timeout" {
+    provide { pi.World } {
+        let r = run("/bin/sleep", ["30"], 100)
+        assert r.code == 143 && r.killed && !r.truncated
+    }
+}
+
+test "reports 128 + SIGTERM for an abort" {
+    provide { pi.World } {
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        let r = pi.tools.exec("/bin/sleep", ["30"], "/", stop)
+        assert r.code == 143 && r.killed && !r.truncated
+    }
+}
+
+test "reports 128 + the signal number for a command killed by someone else" {
+    provide { pi.World } {
+        let r = sh("kill -KILL $$$$")
+        assert r.code == 137 && !r.killed && !r.truncated
+    }
+}
+
+test "force-kills a command that ignores SIGTERM" {
+    provide { pi.World } {
+        let r = sh("trap '' TERM; printf xx; while :; do sleep 1; done", 0, 1)
+        assert r.stdout == "x" && r.killed && r.truncated && r.code != 0
+    }
+}
+
+test "rejects invalid maxBuffer %s instead of attempting execution" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        defer h.close()
+        pi.parity.extensions_input_event.load(mut h, tmp.path(), [r#"export default function (pi) {
+            pi.on("input", async (event, ctx) => {
+                const out = [];
+                for (const maxBuffer of [-1, 0.5, NaN, Infinity, -Infinity, Number.MAX_SAFE_INTEGER + 2]) {
+                    try { await pi.exec("pi-command-that-does-not-exist", [], { maxBuffer }); out.push("ran"); }
+                    catch (error) { out.push(error.constructor.name); }
+                }
+                const ok = await pi.exec("printf", ["%s", "a b"]);
+                ctx.ui.notify(out.join() + " " + ok.stdout + " " + ok.code);
+            });
+        }"#])
+        let _ = h.emit("input", r#"{"type":"input","text":"x","source":"interactive"}"#)
+        assert pi.parity.extensions_input_event.said(h).contains("RangeError,RangeError,RangeError,RangeError,RangeError,RangeError a b 0")
+    }
+}
