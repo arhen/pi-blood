@@ -1,0 +1,23 @@
+#!/bin/bash
+# Merges every finished subagent branch into main, keeps only merges that check, then runs all tests.
+# Usage: parity/integrate.sh [lane...]
+export PATH=$HOME/.blood/bin:$PATH
+cd "$(dirname "$0")/.." || exit 1
+[ -z "$(git status --porcelain)" ] || { echo "main has uncommitted changes"; exit 1; }
+before=$(git rev-parse HEAD)
+for b in $(git branch --list 'subagents/*' --format '%(refname:short)' --sort=committerdate); do
+	l=${b##*/}
+	[ $# = 0 ] || [[ " $* " == *" $l "* ]] || continue
+	n=$(git rev-list --count main.."$b"); [ "$n" = 0 ] && continue
+	prev=$(git rev-parse HEAD)
+	if ! git merge --no-ff -q -m "Merge $l lane" "$b" >/dev/null 2>&1; then
+		echo "$l: CONFLICT in $(git diff --name-only --diff-filter=U | tr '\n' ' ')"; git merge --abort; continue
+	fi
+	c=$(blood check 2>&1)
+	if grep -q '^ok: check' <<<"$c"; then echo "$l: merged $n"; else echo "$l: CHECK FAILS, undone"; grep -A4 rejected <<<"$c" | cut -c1-220 | head -10; git reset -q --hard "$prev"; fi
+done
+[ "$(git rev-parse HEAD)" = "$before" ] && { echo "nothing new"; exit 0; }
+blood test 2>&1 | grep -E -A3 'fail cases|^ok|listed=' | cut -c1-330 | head -40
+blood build pi.main -o ./pi | tail -1
+node test/e2e.mjs | grep -v '^ok'; echo "e2e ${PIPESTATUS[0]}"
+node parity/ledger.mjs check; echo "ledger $?"

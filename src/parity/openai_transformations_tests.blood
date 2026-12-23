@@ -1,0 +1,104 @@
+namespace pi.parity.openai_transformations
+
+fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+fn completed(r: str) -> str { pi.parity.openai_responses_support.completed(r) }
+
+const MISMATCH: str = r#"{"type":"reasoning","id":"rs_edited","action":"removed","reason":"prefix_mismatch"}"#;
+const ORG: str = r#"{"type":"reasoning","id":"rs_org","action":"removed","reason":"organization_mismatch"}"#;
+const BOUNDARY: str = r#"{"type":"reasoning","id":"rs_old_turn","action":"removed","reason":"turn_boundary"}"#;
+
+fn terminal(report: str, status: str) -> pi.stream.Fold {
+    let extra = if report.is_empty() { "" } else { ",\"input_transformations\":$report" }
+    let why = if status == "incomplete" { ",\"incomplete_details\":{\"reason\":\"max_output_tokens\"}" } else { "" }
+    pi.parity.openai_responses_support.run(["{\"type\":\"response.$status\",\"response\":{\"id\":\"resp_transformations\",\"status\":\"$status\",\"output\":[]$why$extra}}"])
+}
+
+fn recorded(f: pi.stream.Fold) -> str {
+    if f.r.diagnostics.len() != 1 || at(f.r.diagnostics[0], "type") != "\"openai_input_transformations\"" || at(f.r.diagnostics[0], "timestamp").is_empty() { return "" }
+    at(f.r.diagnostics[0], "details.transformations")
+}
+
+test "records removed reasoning items with their reasons" {
+    let f = terminal("[$MISMATCH,$BOUNDARY,$ORG]", "completed")
+    assert f.r.stop == pi.message.Stop.Stop
+    assert recorded(f) == "[$MISMATCH,$ORG]"
+}
+
+test "records removals on incomplete responses" {
+    let f = terminal("[$MISMATCH]", "incomplete")
+    assert f.r.stop == pi.message.Stop.Length
+    assert recorded(f) == "[$MISMATCH]"
+}
+
+test "keeps reasons the SDK does not know yet" {
+    let future = r#"{"type":"reasoning","id":"rs_future","action":"removed","reason":"future_reason"}"#
+    assert recorded(terminal("[$future]", "completed")) == "[$future]"
+}
+
+test "ignores turn boundaries, other transformations and malformed reports" {
+    for report in ["", "null", "[]", "[$BOUNDARY,$BOUNDARY]", r#"{"malformed":true}"#, r#"[null,"rs_text",{"type":"message","id":"msg_1","action":"removed","reason":"prefix_mismatch"}]"#, r#"[{"type":"reasoning","id":"rs_changed","action":"changed","reason":"prefix_mismatch"}]"#] {
+        let f = terminal(report, "completed")
+        assert f.r.stop == pi.message.Stop.Stop
+        assert f.r.diagnostics.len() == 0
+    }
+}
+
+test "records removals that Codex reports in response.done" {
+    let m = pi.parity.openai_responses_support.model("gpt-6.2-sol", "openai-codex")
+    m.api = "openai-codex-responses"
+    let f = pi.parity.openai_responses_support.blank(m)
+    let done = "{\"type\":\"response.done\",\"response\":{\"id\":\"resp_codex\",\"status\":\"completed\",\"output\":[],\"input_transformations\":[$MISMATCH,$BOUNDARY]}}"
+    if (try pi.codex.fold(mut f, done)) is .Err(_) { f.refuse("bad event") }
+    pi.codex.finish(mut f, "")
+    assert f.r.stop == pi.message.Stop.Stop
+    assert recorded(f) == "[$MISMATCH]"
+}
+
+fn claude() -> pi.model.Model {
+    pi.model.Model { provider: "github-copilot", id: "claude-sonnet-4.6", name: "Claude Sonnet 4.6", api: "anthropic-messages", base: "https://api.individual.githubcopilot.com", flags: "ri", context: 128000, max_output: 16000 }
+}
+
+fn reply(calls: Vec<pi.message.Block>) -> pi.message.Reply {
+    pi.message.Reply { api: "openai-responses", provider: "github-copilot", model: "gpt-5", blocks: calls.clone(), stop: pi.message.Stop.ToolUse }
+}
+
+fn call(id: str, name: str) -> pi.message.Block { pi.message.Block.Call { id: id.clone(), name: name.clone(), args: "{}" } }
+
+/// The Messages request a Copilot Claude model gets for this history.
+fn migrated(history: Vec<pi.message.Message>) -> str needs { std.sys.Env } {
+    let q = pi.parity.openai_support.ask(history)
+    q.max_tokens = 1000
+    pi.anthropic.body(claude(), pi.provider.prepare(q))
+}
+
+fn last(p: str) -> str { at(p, "messages.${pi.parity.openai_support.count(p, "messages") - 1}") }
+
+test "removes thoughtSignature from tool calls when migrating between models" {
+    provide { std.sys.Env.Test } {
+        let old = reply([call("call_123", "bash")])
+        old.signatures = [(0, r#"{"type":"reasoning.encrypted","id":"call_123","data":"encrypted"}"#)]
+        let p = migrated([pi.parity.openai_support.user("run a command"), pi.message.Message.Assistant { reply: move old }, pi.parity.openai_support.result("call_123", "bash", "output")])
+        assert at(p, "messages.1.content.0.type") == "\"tool_use\""
+        assert !p.contains("encrypted") && !p.contains("thoughtSignature")
+    }
+}
+
+test "adds synthetic tool results for trailing orphaned tool calls" {
+    provide { std.sys.Env.Test } {
+        let p = migrated([pi.parity.openai_support.user("read the file"), pi.message.Message.Assistant { reply: reply([call("call_123|fc_123", "read")]) }])
+        let result = last(p)
+        assert at(result, "content.0.type") == "\"tool_result\""
+        assert at(result, "content.0.tool_use_id") == "\"call_123_fc_123\""
+        assert at(result, "content.0.is_error") == "true"
+        assert result.contains("No result provided")
+    }
+}
+
+test "adds synthetic results only for trailing tool calls that are still missing results" {
+    provide { std.sys.Env.Test } {
+        let p = migrated([pi.parity.openai_support.user("run commands"), pi.message.Message.Assistant { reply: reply([call("call_1|fc_1", "read"), call("call_2|fc_2", "bash")]) }, pi.parity.openai_support.result("call_1|fc_1", "read", "done")])
+        assert p.split("No result provided").len() == 2
+        let result = last(p)
+        assert result.contains("call_2_fc_2") && result.contains("No result provided")
+    }
+}
