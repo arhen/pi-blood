@@ -1,0 +1,456 @@
+namespace pi.parity.auth_cli
+
+fn put(path: str, text: str) needs { pi.World, std.tasks.Tasks } { let _ = try std.sys.Fs.write(path, std.bytes.of_str(text)) }
+
+fn scratch() -> str needs { pi.World, std.tasks.Tasks } {
+    let dir = "/tmp/pi-auth-cli-${pi.random_hex(8)}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+fn drop(dir: str) needs { pi.World, std.tasks.Tasks } { let _ = pi.shell_value("rm -rf '$dir'") }
+
+/// An agent directory whose `auth.json` holds `auth`, none for "".
+fn home(auth: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let dir = scratch()
+    if !auth.is_empty() { put("$dir/auth.json", auth) }
+    dir
+}
+
+struct Ran { code: u8, out: str, err: str }
+
+fn run(dir: str, line: str) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let argv: Vec<str> = ["auth"]
+    for word in line.split(" ") { if !word.is_empty() { argv.push(word.clone()) } }
+    provide { std.sys.Stdio.Capture } {
+        let code = pi.login.command(argv, dir)
+        Ran { code, out: std.sys.Stdio.Capture.stdout_text() ?? "", err: std.sys.Stdio.Capture.stderr_text() ?? "" }
+    }
+}
+
+fn read_key(dir: str, id: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let r = pi.model.Registry.offline(dir)
+    for m in r.all() { if m.provider == id { return r.key(m) } }
+    ""
+}
+
+fn disk(dir: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.read_text("$dir/auth.json") ?? "" }
+
+fn same(a: str, b: str) -> bool {
+    let x = std.json.Value.parse(a) ?? return false
+    let y = std.json.Value.parse(b) ?? return false
+    pi.schema.same(x, y)
+}
+
+const OPENAI: str = r#"{"openai":{"type":"api_key","key":"test-key"}}"#;
+const EXPIRED: str = r#"{"openai-codex":{"type":"oauth","access":"old-token","refresh":"refresh-token","expires":0}}"#;
+
+// ---- auth storage ----
+
+test "reads and resolves stored API-key credentials" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TEST_AUTH_STORAGE_KEY", "environment-key")
+            let dir = home(r#"{"anthropic":{"type":"api_key","key":"$TEST_AUTH_STORAGE_KEY"}}"#)
+            assert read_key(dir, "anthropic") == "environment-key"
+            drop(dir)
+        }
+    }
+}
+
+test "resolves command-backed API-key credentials" {
+    provide { pi.World } {
+        let dir = home(r#"{"anthropic":{"type":"api_key","key":"!printf 'command-key'"}}"#)
+        assert read_key(dir, "anthropic") == "command-key"
+        drop(dir)
+    }
+}
+
+test "returns OAuth credentials unchanged" {
+    provide { pi.World } {
+        let credential = "{\"type\":\"oauth\",\"access\":\"access-token\",\"refresh\":\"refresh-token\",\"expires\":${pi.now_ms() + 60000}}"
+        let dir = home("{\"anthropic\":$credential}")
+        let got = pi.login.stored(dir, "anthropic")
+        assert got is .Some(_)
+        if got is .Some(c) { assert same(c.encode(), credential) }
+        drop(dir)
+    }
+}
+
+test "credential-scoped env takes precedence and remains inspectable" {
+    provide { pi.World } {
+        let dir = home(r#"{"anthropic":{"type":"api_key","key":"$SCOPED_KEY","env":{"SCOPED_KEY":"scoped-value","REGION":"test-region"}}}"#)
+        assert read_key(dir, "anthropic") == "scoped-value"
+        let got = pi.login.stored(dir, "anthropic")
+        assert got is .Some(_)
+        if got is .Some(c) { assert pi.tool.raw_at(c, "env") == r#"{"SCOPED_KEY":"scoped-value","REGION":"test-region"}"# }
+        drop(dir)
+    }
+}
+
+fn mode(path: str) -> u16 needs { pi.World, std.tasks.Tasks } {
+    let st = std.sys.Fs.stat(path) ?? return 0
+    st.mode & 0o777
+}
+
+test "creates new auth files with owner-only permissions" {
+    provide { pi.World } {
+        let dir = home("")
+        assert pi.login.save_key(dir, "openai", "k") == ""
+        assert mode("$dir/auth.json") == 0o600
+        drop(dir)
+    }
+}
+
+test "modify persists a credential while preserving unrelated external edits" {
+    provide { pi.World } {
+        let dir = home(r#"{"anthropic":{"type":"api_key","key":"old"}}"#)
+        put("$dir/auth.json", r#"{"anthropic":{"type":"api_key","key":"old"},"openai":{"type":"api_key","key":"external"}}"#)
+        assert pi.login.save_key(dir, "anthropic", "new") == ""
+        assert same(disk(dir), r#"{"anthropic":{"type":"api_key","key":"new"},"openai":{"type":"api_key","key":"external"}}"#)
+        drop(dir)
+    }
+}
+
+test "delete removes one credential while preserving others" {
+    provide { pi.World } {
+        let dir = home(r#"{"anthropic":{"type":"api_key","key":"anthropic-key"},"openai":{"type":"api_key","key":"openai-key"}}"#)
+        put("$dir/auth.json", r#"{"anthropic":{"type":"api_key","key":"anthropic-key"},"openai":{"type":"api_key","key":"openai-key"},"google":{"type":"api_key","key":"external-key"}}"#)
+        assert pi.login.remove(dir, "anthropic") == ""
+        assert pi.login.list(dir) == [("openai", "api_key"), ("google", "api_key")]
+        assert pi.login.stored(dir, "anthropic") is .None
+        assert read_key(dir, "openai") == "openai-key" && read_key(dir, "google") == "external-key"
+        drop(dir)
+    }
+}
+
+test "does not overwrite malformed auth files" {
+    provide { pi.World } {
+        let dir = home("{invalid-json")
+        assert !pi.login.save_key(dir, "openai", "new").is_empty()
+        assert disk(dir) == "{invalid-json"
+        drop(dir)
+    }
+}
+
+// ---- `pi auth check` ----
+
+test "reports a configured provider as ready" {
+    provide { pi.World } {
+        let dir = home(OPENAI)
+        let got = run(dir, "check --provider openai --json")
+        assert got.code == 0 && same(got.out, r#"{"status":"ready","provider":"openai","authType":"api_key"}"#)
+        drop(dir)
+    }
+}
+
+test "resolves the provider from --model" {
+    provide { pi.World } {
+        let dir = home(OPENAI)
+        for line in ["check --json --model openai/gpt-5.5", "check --json --provider openai --model gpt-5.5"] {
+            assert same(run(dir, line).out, r#"{"status":"ready","provider":"openai","authType":"api_key"}"#)
+        }
+        drop(dir)
+    }
+}
+
+/// Runs `line` while a local server answers one token request.
+fn refreshing(dir: str, line: str, access: str) -> (Ran, u64) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    std.sys.Env.Test.set("PI_CODEX_AUTH_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+    let turn = pi.parity.ai_mock.Turn { status: 200, body: "{\"access_token\":\"$access\",\"refresh_token\":\"refresh-token\",\"expires_in\":3600}" }
+    let asked: u64 = 0
+    let ran = scope {
+        let server = fork {
+            let n: u64 = if pi.parity.ai_mock.serve(listener, turn).head.is_empty() { 0 } else { 1 }
+            n
+        }
+        let ran = run(dir, line)
+        asked = std.tasks.Task.join_ok(move server)
+        ran
+    }
+    (ran, asked)
+}
+
+fn account_token() -> str {
+    "aaa.${std.enc.base64_str(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc"}}"#, std.enc.Base64.Standard)}.signature"
+}
+
+test "reads credentials without refreshing OAuth when requested" {
+    provide { pi.World } {
+        let api = home(OPENAI)
+        assert run(api, "check --provider openai --credentials --no-refresh").out == "test-key\n"
+        let dir = home(EXPIRED)
+        let got = run(dir, "check --provider openai-codex --credentials --no-refresh")
+        assert got.out == "old-token\n" && got.code == 0 && disk(dir) == EXPIRED
+        drop(api)
+        drop(dir)
+    }
+}
+
+test "refreshes OAuth by default" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = home(EXPIRED)
+            let (got, asked) = refreshing(dir, "check --provider openai-codex", account_token())?
+            assert got.code == 0 && got.out == "ready\n" && asked == 1
+            drop(dir)
+        }
+    }
+}
+
+test "reports an unknown provider as not ready" {
+    provide { pi.World } {
+        let dir = home("")
+        let got = run(dir, "check --json --provider not-installed")
+        assert got.code == 1 && same(got.out, r#"{"status":"not_ready","provider":"not-installed","reason":"provider_not_found"}"#)
+        drop(dir)
+    }
+}
+
+test "does not treat an unresolved stored environment reference as configured" {
+    provide { pi.World } {
+        let dir = home(r#"{"openai":{"type":"api_key","key":"$MISSING_AUTH_CHECK_KEY"}}"#)
+        let got = run(dir, "check --json --provider openai")
+        assert got.code == 1 && same(got.out, r#"{"status":"not_ready","provider":"openai","reason":"credentials_not_configured"}"#)
+        drop(dir)
+    }
+}
+
+test "reports malformed auth state as invalid" {
+    provide { pi.World } {
+        let dir = home("{invalid-json")
+        let got = run(dir, "check --json --provider openai")
+        assert got.code == 2 && same(got.out, r#"{"status":"invalid","provider":"openai","reason":"invalid_state"}"#)
+        drop(dir)
+    }
+}
+
+test "does not create an auth file or its parent directory" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let root = scratch()
+            let got = run("$root/agent", "check --json --provider openai")
+            assert got.code == 1 && got.out.contains("credentials_not_configured")
+            assert (try std.sys.Fs.stat("$root/agent")) is .Err(_)
+            drop(root)
+        }
+    }
+}
+
+test "accepts optional JSON output, credential output, and --no-refresh" {
+    provide { pi.World } {
+        let dir = home(OPENAI)
+        assert run(dir, "check --provider openai").out == "ready\n"
+        let got = run(dir, "check --json --credentials --no-refresh --provider openai")
+        assert same(got.out, r#"{"status":"ready","provider":"openai","authType":"api_key","credentials":"test-key"}"#)
+        drop(dir)
+    }
+}
+
+// ---- `pi auth logout` ----
+
+const RADIUS: str = r#"{"type":"oauth","access":"access-token","refresh":"refresh-token","expires":9999999999999}"#;
+
+test "requires exactly one provider" {
+    provide { pi.World } {
+        let dir = home("{}")
+        for line in ["logout", "logout --api-key", "logout radius extra"] {
+            let got = run(dir, line)
+            assert got.code == 1 && got.err == "Usage: pi auth logout <provider>\n"
+        }
+        drop(dir)
+    }
+}
+
+test "removes a stored account login" {
+    provide { pi.World } {
+        let dir = home("{\"radius\":$RADIUS}")
+        let got = run(dir, "logout radius")
+        assert got.code == 0 && got.out == "Logged out of Radius.\n" && pi.login.stored(dir, "radius") is .None
+        drop(dir)
+    }
+}
+
+test "removes a stored API key by provider name and keeps other credentials" {
+    provide { pi.World } {
+        let dir = home("{\"openai\":{\"type\":\"api_key\",\"key\":\"sk-test\"},\"radius\":$RADIUS}")
+        let got = run(dir, "logout OpenAI")
+        assert got.code == 0 && got.out == "Removed stored API key for OpenAI. Environment variables and models.json config are unchanged.\n"
+        assert pi.login.list(dir) == [("radius", "oauth")]
+        drop(dir)
+    }
+}
+
+test "succeeds when nothing is stored, so it can be repeated" {
+    provide { pi.World } {
+        let dir = home("{}")
+        let got = run(dir, "logout radius")
+        assert got.code == 0 && got.out == "No stored credentials for Radius. Environment variables and models.json config are unchanged.\n"
+        drop(dir)
+    }
+}
+
+test "removes credentials of providers that are not loaded, matched by id" {
+    provide { pi.World } {
+        let dir = home("{\"extension-provider\":$RADIUS}")
+        let got = run(dir, "logout extension-provider")
+        assert got.code == 0 && got.out == "Logged out of extension-provider.\n" && pi.login.list(dir).len() == 0
+        drop(dir)
+    }
+}
+
+test "reports credential removal failures" {
+    provide { pi.World } {
+        let dir = home("{\"radius\":$RADIUS}")
+        let _ = try std.sys.Fs.make_dir_all("$dir/auth.json.lock")
+        let got = run(dir, "logout radius")
+        assert got.code == 1 && got.err.starts_with("Logout failed: ")
+        drop(dir)
+    }
+}
+
+test "rejects an unknown provider and lists the stored credentials" {
+    provide { pi.World } {
+        let dir = home("{\"radius\":$RADIUS}")
+        let got = run(dir, "logout nope")
+        assert got.code == 1 && got.err == "Unknown provider \"nope\".\nStored credentials: radius\n"
+        drop(dir)
+    }
+}
+
+// ---- `pi auth print-api-key` and `print-bearer-token` ----
+
+test "prints a resolved API key" {
+    provide { pi.World } {
+        let dir = home(r#"{"openai":{"type":"api_key","key":"test-api-key"}}"#)
+        assert run(dir, "print-api-key --provider openai").out == "test-api-key\n"
+        drop(dir)
+    }
+}
+
+test "resolves --model without --provider only among catalog models of configured providers" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = home(r#"{"openai":{"type":"api_key","key":"openai-test-key"},"anthropic":{"type":"api_key","key":"anthropic-test-key"}}"#)
+            assert run(dir, "print-api-key --model gpt-5.5").out == "openai-test-key\n"
+            drop(dir)
+        }
+    }
+}
+
+test "resolves --model without --provider for a key from an environment variable" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("OPENAI_API_KEY", "env-test-key")
+            let dir = home("")
+            assert run(dir, "print-api-key --model openai/gpt-5.5").out == "env-test-key\n"
+            drop(dir)
+        }
+    }
+}
+
+test "refreshes an expired OAuth token before printing it" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let dir = home(r#"{"openai-codex":{"type":"oauth","access":"old-test-token","refresh":"test-refresh-token","expires":0}}"#)
+            let fresh = account_token()
+            let (got, asked) = refreshing(dir, "print-bearer-token --provider openai-codex", fresh)?
+            assert got.out == "$fresh\n" && asked == 1
+            assert disk(dir).contains(fresh)
+            drop(dir)
+        }
+    }
+}
+
+test "reports unknown auth options like package commands" {
+    provide { pi.World } {
+        let dir = home("")
+        let got = run(dir, "check --provider openai-codex --credentails")
+        assert got.code == 1 && got.err.contains("Unknown option --credentails for \"auth check\".")
+        assert got.err.contains("Use \"pi --help\" or \"pi auth check --provider <provider> [--json] [--credentials] [--no-refresh]\".")
+        drop(dir)
+    }
+}
+
+test "parses credential commands and rejects invalid arguments or credential types" {
+    provide { pi.World } {
+        let dir = home("{\"openai-codex\":{\"type\":\"oauth\",\"access\":\"test-token-not-to-be-printed\",\"refresh\":\"test-refresh-token\",\"expires\":${pi.now_ms() + 3600000}}}")
+        assert run(dir, "print-bearer-token --provider openai-codex --min-expiry 30m").out == "test-token-not-to-be-printed\n"
+        assert run(dir, "print-api-key --min-expiry 30m").err.contains("only supported by print-bearer-token")
+        for line in ["--help", "print-api-key --help", "print-bearer-token -h", "check --help"] {
+            let got = run(dir, line)
+            assert got.code == 0 && got.out.starts_with("Usage:")
+        }
+        assert run(dir, "unknown").code == 1
+        assert run(dir, "print-api-key").err.contains("requires --provider <provider> or --model <model>")
+        let refused = run(dir, "print-api-key --provider openai-codex")
+        assert refused.code == 1 && refused.err.contains("configured with OAuth") && refused.out.is_empty()
+        drop(dir)
+    }
+}
+
+// ---- stored command keys ----
+
+test "reports a stored key whose command fails as stored but not configured" {
+    provide { pi.World } {
+        let dir = home(r#"{"failing-command":{"type":"api_key","key":"!exit 1"},"working-command":{"type":"api_key","key":"!echo key"}}"#)
+        let entry = r#"{"baseUrl":"https://example.test/v1","api":"openai-completions","models":[{"id":"model"}]}"#
+        put("$dir/models.json", "{\"providers\":{\"failing-command\":$entry,\"working-command\":$entry}}")
+        let r = pi.model.Registry.load(dir)
+        let failing = r.status("failing-command")
+        let working = r.status("working-command")
+        assert !failing.configured && failing.source == "stored" && !r.configured("failing-command")
+        assert working.configured && working.source == "stored" && r.configured("working-command")
+        drop(dir)
+    }
+}
+
+test "keeps uppercase header strings as literals during startup migrations" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CUSTOM_API_KEY", "env-CUSTOM_API_KEY")
+            std.sys.Env.Test.set("BEARER", "env-BEARER")
+            let dir = home("")
+            let text = r#"{"providers":{"my-provider":{"baseUrl":"https://example.com/v1","apiKey":"CUSTOM_API_KEY","api":"openai-completions","headers":{"Authorization":"BEARER"},"models":[{"id":"my-model"}]}}}"#
+            put("$dir/models.json", text)
+            assert (std.sys.Fs.read_text("$dir/models.json") ?? "") == text
+            let r = pi.model.Registry.load(dir)
+            let got = r.find("my-model", "my-provider")
+            assert got is .Some(_)
+            if got is .Some(m) {
+                let auth = r.request_auth(m)
+                assert auth is .Ok(_)
+                if auth is .Ok(a) { assert a.key == "CUSTOM_API_KEY" && a.headers == [("Authorization", "BEARER")] }
+            }
+            drop(dir)
+        }
+    }
+}
+
+// ---- provider references ----
+
+fn providers() -> Vec<(str, str)> { [("first", "Shared Name"), ("first", "Shared Name"), ("other", "FIRST"), ("second", "Second Provider")] }
+
+test "matches IDs and display names case-insensitively with surrounding whitespace" {
+    assert pi.providers.matching(providers(), "  sEcOnD  ") == [("second", "Second Provider")]
+    assert pi.providers.matching(providers(), "\tSECOND PROVIDER\n") == [("second", "Second Provider")]
+}
+
+test "keeps all matching providers and auth methods in input order" {
+    assert pi.providers.matching(providers(), "first") == [("first", "Shared Name"), ("first", "Shared Name"), ("other", "FIRST")]
+    assert pi.providers.matching(providers(), "shared name") == [("first", "Shared Name"), ("first", "Shared Name")]
+}
+
+test "does not fuzzy-match unknown or partial references" {
+    assert pi.providers.matching(providers(), "unknown").len() == 0
+    assert pi.providers.matching(providers(), "sec").len() == 0
+    assert pi.providers.matching([], "first").len() == 0
+}
+
+test "never matches an empty reference, even against empty display names" {
+    assert pi.providers.matching([("unnamed", "")], "").len() == 0
+    assert pi.providers.matching(providers(), " \t ").len() == 0
+}
