@@ -153,3 +153,69 @@ test "should allow afterToolCall to mark a tool batch as terminating" {
         assert r.requests.len() == 1
     }
 }
+
+fn tool_results(r: pi.parity.loop_kit.Ran) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for v in pi.parity.loop_kit.of(r, "message_end") {
+        if v.get_view("message") is .Some(m) { if pi.tool.text_at(m, "role") == "toolResult" { out.push(m.to_owned()) } }
+    }
+    out
+}
+
+fn bash(id: str, command: str) -> (str, str, str) { (id.clone(), "bash", "{\"command\":${pi.tool.quoted(command)}}") }
+
+test "records how long execute() took on the tool result, excluding hooks" {
+    provide { pi.World } {
+        let hook = "pi.on('tool_call', async (e) => { await pi.exec('sleep 0.3'); if (e.input.value === 'b') return { block: true, reason: 'no' } })"
+        let r = run(pi.parity.loop_kit.Play { turns: [calls([("ran", "echo", "{\"value\":\"a\"}"), ("blocked", "echo", "{\"value\":\"b\"}")]), text("done")], extension: echo(hook) })?
+        let got = tool_results(r)
+        assert got.len() == 2
+        assert got[0].get_view("durationMs") is .Some(_) && pi.tool.count_at(got[0], "durationMs", 999) < 300
+        assert pi.tool.flag_at(got[1], "isError", false) && got[1].get_view("durationMs") is .None
+    }
+}
+
+test "should emit tool_execution_end in completion order but persist tool results in source order" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [calls([bash("tool-1", "sleep 0.5; echo first"), bash("tool-2", "echo second")]), text("done")] })?
+        assert ids(r, "tool_execution_end") == ["tool-2", "tool-1"]
+        let kept: Vec<str> = []
+        for v in tool_results(r) { kept.push(pi.tool.text_at(v, "toolCallId")) }
+        assert kept == ["tool-1", "tool-2"]
+    }
+}
+
+/// An extension tool that ends a shell command which runs beside it too early unless it is run alone.
+const SLOW: str = "export default (pi) => pi.registerTool({ name: 'slow', description: 'Slow tool', executionMode: 'sequential', parameters: { type: 'object', properties: { value: { type: 'string' } } }, execute: async (a, ctx) => { await pi.exec('sleep 0.1; touch slow-' + a.value); return { content: [{ type: 'text', text: 'slow: ' + a.value }] } } })";
+
+test "should force sequential execution when a tool has executionMode=sequential even with default parallel config" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [calls([("tool-1", "slow", "{\"value\":\"first\"}"), ("tool-2", "slow", "{\"value\":\"second\"}")]), text("done")], extension: SLOW.clone() })?
+        assert results(r) == ["tool-1 slow: first", "tool-2 slow: second"]
+    }
+}
+
+test "should force sequential execution when one of multiple tools has executionMode=sequential" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [calls([("tool-1", "slow", "{\"value\":\"a\"}"), bash("tool-2", "test -f slow-a && echo after; sleep 0.2; touch bash-done"), bash("tool-3", "test -f bash-done && echo after")]), text("done")], extension: SLOW.clone() })?
+        assert results(r) == ["tool-1 slow: a", "tool-2 after\n", "tool-3 after\n"]
+    }
+}
+
+const LATE: str = "export default (pi) => { let kept; pi.registerTool({ name: 'delayed_tool', description: 'Captures progress callbacks', parameters: { type: 'object' }, execute: (a, ctx) => { kept = ctx.update; ctx.update({ content: [{ type: 'text', text: 'running' }], details: { status: 'running' } }); return 'ok' } }); pi.registerTool({ name: 'slow_tool', description: 'Runs on', parameters: { type: 'object' }, execute: async () => { kept({ content: [{ type: 'text', text: 'late' }] }); await pi.exec('sleep 0.1'); kept({ content: [{ type: 'text', text: 'later' }] }); return 'done' } }) }";
+
+test "should ignore tool updates after the tool execution settles" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [calls([("call-1", "delayed_tool", "{}")]), calls([("call-2", "slow_tool", "{}")]), text("done")], extension: LATE.clone() })?
+        let updates = pi.parity.loop_kit.of(r, "tool_execution_update")
+        assert updates.len() == 1 && pi.tool.text_at(updates[0], "toolCallId") == "call-1" && pi.tool.raw_at(updates[0], "partialResult").contains("running")
+    }
+}
+
+test "should ignore a settled parallel tool update while another tool is still running" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [calls([("call-1", "delayed_tool", "{}"), ("call-2", "slow_tool", "{}")]), text("done")], extension: LATE.clone() })?
+        assert pi.parity.loop_kit.of(r, "tool_execution_update").len() == 1
+        assert results(r) == ["call-1 ok", "call-2 done"]
+    }
+}
