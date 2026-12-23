@@ -8,6 +8,16 @@ pub struct Ask {
     max_tokens: u64,
     thinking: str = "off",
     session: str = "",
+    /// `tool_choice` as JSON text; "" leaves it to the provider.
+    tool_choice: str = "",
+    /// Prompt cache retention: "none", "short" or "long"; "" means `PI_CACHE_RETENTION`, else short.
+    cache: str = "",
+    /// Token budgets per thinking level, over the defaults.
+    budgets: Vec<(str, u64)> = [],
+    /// Request headers that win over every other one.
+    headers: Vec<(str, str)> = [],
+    /// Sampling temperature as JSON number text.
+    temperature: str = "",
 }
 
 /// Providers reject a tool call without its result, which an abort or crash can leave behind.
@@ -31,7 +41,7 @@ pub fn repair(messages: Vec<pi.message.Message>) -> Vec<pi.message.Message> {
 
 fn fill(mut out: Vec<pi.message.Message>, mut open: Vec<pi.tool.Call>) {
     for c in open {
-        out.push(pi.message.Message.Result { call: c.id.clone(), tool: c.name.clone(), text: "No result: the run was interrupted.", images: [], failed: true, at_ms: 0 })
+        out.push(pi.message.Message.Result { call: c.id.clone(), tool: c.name.clone(), text: "No result provided", images: [], failed: true, at_ms: 0 })
     }
     open.clear()
 }
@@ -47,12 +57,10 @@ fn base_of(m: pi.model.Model) -> str needs { pi.World, std.tasks.Tasks } {
 fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> needs { pi.World, std.tasks.Tasks } {
     let base = base_of(m)
     while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
-    let messages = repair(q.messages)
-    let a = Ask { system: q.system.clone(), tools: q.tools.clone(), messages, max_tokens: q.max_tokens, thinking: q.thinking.clone(), session: q.session.clone() }
-    let claude = pi.anthropic.Options {
-        oauth: key.contains("sk-ant-oat") && !key.starts_with("Bearer ") && m.provider != "github-copilot",
-        retention: pi.anthropic.env_retention(),
-    }
+    let a = q.clone()
+    a.messages = repair(q.messages)
+    if a.cache.is_empty() { a.cache = if std.sys.Env.var("PI_CACHE_RETENTION") is .Some("long") { "long" } else { "short" } }
+    let claude = pi.anthropic.Options { oauth: key.contains("sk-ant-oat") && !key.starts_with("Bearer ") && m.provider != "github-copilot" }
     let (url, body) = if m.api == "anthropic-messages" { ("$base/v1/messages", pi.anthropic.body_with(m, a, claude)) }
         else if m.api == "openai-responses" { ("$base/responses", pi.responses.body(m, a)) }
         else if m.api == "google-generative-ai" { ("$base/models/${m.id}:streamGenerateContent?alt=sse", pi.google.body(m, a)) }
@@ -72,6 +80,7 @@ fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> ne
                 else { r = r.with_bearer(key)? }
             }
             for (name, raw) in m.headers { r = r.with_header(name, pi.resolve_value(raw))? }
+            for (name, value) in a.headers { r = r.with_header(name, value)? }
         }
         .Some(r.with_timeout(http.ClientTimeout { headers_ms: 600000, total_ms: 0, idle_ms: 300000 }))
     } catch { _ => Option.None }
@@ -89,10 +98,21 @@ fn error_text(raw: str) -> str {
     raw.clone()
 }
 
+/// Failures inside a stream that are worth another attempt.
+pub fn retryable(error: str) -> bool {
+    let e = std.text.lower(error)
+    for sign in ["overloaded", "rate_limit", "api_error", "finish_reason: error", "network_error", "empty response", "without finish_reason"] {
+        if e.contains(sign) { return true }
+    }
+    false
+}
+
 /// Streams one reply. `on_event` gets each `assistantMessageEvent` with the usage so far. Returns the
 /// reply and whether trying again may help.
 pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
     let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() } }
+    let chat = m.api == "openai-completions"
+    f.chat.openrouter = m.provider == "openrouter" || m.base.contains("openrouter.ai")
     if m.api == "anthropic-messages" {
         let why = pi.anthropic.refusal(m, q)
         if !why.is_empty() { f.refuse(why); return (f.r.clone(), false) }
@@ -125,9 +145,9 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
                 if io.stop.is_cancelled() { stopped = true; break }
             }
             if m.api == "anthropic-messages" { pi.anthropic.finish(mut f) }
-            f.settle()
+            if chat && !stopped { pi.openai.finish(mut f, m) } else { f.settle() }
             for e in f.events { io.update(f.r.usage, e) }
-            if f.r.stop == pi.message.Stop.Error { retry = f.r.error.contains("overloaded") || f.r.error.contains("rate_limit") || f.r.error.contains("api_error") }
+            if f.r.stop == pi.message.Stop.Error { retry = retryable(f.r.error) }
             else if f.r.stop == pi.message.Stop.Pending { retry = true; f.refuse("The response ended early.") }
         }
         ""

@@ -1,0 +1,463 @@
+namespace pi.parity.openai_tool_choice
+
+fn o(m: pi.model.Model, q: pi.provider.Ask) -> str { pi.parity.openai_support.payload(m, q) }
+fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+fn builtin(p: str, id: str) -> pi.model.Model { pi.parity.openai_support.builtin(p, id) }
+fn gpt4o() -> pi.model.Model { pi.parity.openai_support.gpt4o() }
+fn local(id: str, compat: str) -> pi.model.Model { pi.parity.openai_support.local(id, compat) }
+fn hi() -> pi.provider.Ask { pi.parity.openai_support.hi() }
+fn thought(level: str) -> pi.provider.Ask { pi.parity.openai_support.thought(level) }
+fn with_ping() -> pi.provider.Ask {
+    let q = hi()
+    q.tools = [pi.parity.openai_support.ping()]
+    q
+}
+fn run(m: pi.model.Model, chunks: Vec<str>) -> pi.stream.Fold { pi.parity.openai_support.run(m, chunks) }
+fn done(why: str) -> str { pi.parity.openai_support.done(why) }
+fn delta(d: str) -> str { pi.parity.openai_support.delta(d) }
+fn content(f: pi.stream.Fold) -> str { pi.parity.openai_support.content(f) }
+
+const PREFERRED: str = r#"{"type":"object","required":["required"],"properties":{"required":{"type":"string"},"optional":{"type":"string"}}}"#;
+
+fn preferred() -> pi.provider.Ask {
+    let q = hi()
+    q.tools = [pi.tool.Def { name: "ping", about: "Ping tool", schema: PREFERRED, sampling: "prefer" }]
+    q
+}
+
+test "forwards toolChoice from simple options to payload" {
+    let q = with_ping()
+    q.tool_choice = "\"required\""
+    let p = o(gpt4o(), q)
+    assert at(p, "tool_choice") == "\"required\""
+    assert pi.parity.openai_support.count(p, "tools") > 0
+}
+
+test "includes toolChoice when no tools are provided" {
+    let q = hi()
+    q.tool_choice = "\"none\""
+    let p = o(gpt4o(), q)
+    assert at(p, "tool_choice") == "\"none\""
+    assert at(p, "tools") == ""
+}
+
+test "omits strict when compat disables strict mode" {
+    let m = gpt4o()
+    m.compat = "{\"supportsStrictMode\":false}"
+    let p = o(m, with_ping())
+    assert !at(p, "tools.0.function").is_empty()
+    assert at(p, "tools.0.function.strict") == ""
+}
+
+test "defaults unknown OpenAI-compatible endpoints to non-strict tools" {
+    let p = o(local("local-model", ""), preferred())
+    assert at(p, "tools.0.function.strict") == ""
+    assert at(p, "tools.0.function.parameters.required") == "[\"required\"]"
+}
+
+test "preserves strict tools for capable built-in Chat Completions models" {
+    let m = builtin("deepseek", "deepseek-v4-pro")
+    assert at(m.compat, "supportsStrictMode") == "true"
+    let p = o(m, preferred())
+    assert at(p, "tools.0.function.strict") == "true"
+    assert at(p, "tools.0.function.parameters.required") == "[\"required\",\"optional\"]"
+}
+
+test "sends non-strict tools to Groq, which does not constrain tool call arguments" {
+    let m = builtin("groq", "openai/gpt-oss-20b")
+    assert at(m.compat, "supportsStrictMode") == "false"
+    let p = o(m, preferred())
+    assert at(p, "tools.0.function.strict") == ""
+    assert at(p, "tools.0.function.parameters.required") == "[\"required\"]"
+}
+
+test "keeps normal reasoning_effort for groq models without compat mapping" {
+    assert at(o(builtin("groq", "openai/gpt-oss-20b"), thought("medium")), "reasoning_effort") == "\"medium\""
+}
+
+test "enables tool_stream for supported z.ai models with tools" {
+    assert at(o(builtin("zai", "glm-5.4"), with_ping()), "tool_stream") == "true"
+}
+
+test "stores z.ai tool_stream support in model compat metadata" {
+    for id in ["glm-5.3", "glm-5.3-flash", "glm-5.4"] { assert at(builtin("zai", id).compat, "zaiToolStream") == "true" }
+}
+
+test "stores z.ai effort metadata" {
+    for provider in ["zai", "zai-coding-cn"] {
+        let m = builtin(provider, "glm-5.3")
+        assert at(m.compat, "supportsReasoningEffort") == "true"
+        assert at(m.compat, "thinkingLevelMap") == r#"{"off":null,"minimal":null,"low":"low","medium":null,"high":"high","xhigh":null,"max":"max"}"#
+    }
+}
+
+test "maps z.ai GLM-5.3 thinking levels to reasoning_effort" {
+    for (level, effort) in [("low", "low"), ("medium", "high"), ("high", "high"), ("max", "max")] {
+        let p = o(builtin("zai", "glm-5.3"), thought(level))
+        assert at(p, "thinking") == r#"{"type":"enabled","clear_thinking":false}"#
+        assert at(p, "reasoning_effort") == "\"$effort\""
+    }
+}
+
+test "preserves z.ai thinking when replaying reasoning_content" {
+    let m = builtin("zai", "glm-5.4")
+    let q = pi.parity.openai_support.ask([
+        pi.parity.openai_support.user("Read README.md"),
+        pi.parity.openai_support.said(m, [pi.parity.openai_support.thinking("prior reasoning", "reasoning_content"), pi.parity.openai_support.call("call_1", "read", r#"{"path":"README.md"}"#)]),
+        pi.parity.openai_support.result("call_1", "read", "contents"),
+        pi.parity.openai_support.user("Continue"),
+    ])
+    q.thinking = "high"
+    let p = o(m, q)
+    assert at(pi.parity.openai_support.first_of(p, "assistant"), "reasoning_content") == "\"prior reasoning\""
+    assert at(p, "thinking") == r#"{"type":"enabled","clear_thinking":false}"#
+}
+
+test "omits z.ai GLM-5.3 reasoning_effort when thinking is off" {
+    let p = o(builtin("zai", "glm-5.4"), hi())
+    assert at(p, "thinking") == r#"{"type":"disabled"}"#
+    assert at(p, "reasoning_effort") == ""
+}
+
+test "respects explicit z.ai tool_stream compat override" {
+    let m = builtin("zai", "glm-5.4")
+    assert at(o(m, with_ping()), "tool_stream") == "true"
+}
+
+test "omits tool_stream when no tools are provided" {
+    assert at(o(builtin("zai", "glm-5.4"), hi()), "tool_stream") == ""
+}
+
+test "maps non-standard provider finish_reason values to stopReason error" {
+    let f = run(builtin("zai", "glm-5.4"), [delta(r#"{"content":"partial"}"#), done("network_error")])
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.error == "Provider finish_reason: network_error"
+}
+
+test "ignores null stream chunks from openai-compatible providers" {
+    let f = run(gpt4o(), [
+        "null",
+        r#"{"id":"chatcmpl-test","choices":[{"delta":{"content":"OK"},"finish_reason":null}]}"#,
+        r#"{"id":"chatcmpl-test","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":1,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}"#,
+    ])
+    assert f.r.stop == pi.message.Stop.Stop
+    assert f.r.error == ""
+    assert f.r.response_id == "chatcmpl-test"
+    assert f.r.usage.total() == 4
+    assert content(f) == r#"[{"type":"text","text":"OK"}]"#
+}
+
+test "errors when a stream ends after only null finish_reason chunks" {
+    let chunk = r#"{"id":"chatcmpl-truncated","choices":[{"delta":{"content":"partial answer"},"finish_reason":null}]}"#
+    let f = run(gpt4o(), [chunk.clone(), chunk.clone()])
+    assert f.r.stop == pi.message.Stop.Error
+    assert f.r.error == "Stream ended without finish_reason"
+}
+
+test "accepts streams without finish_reason when compat disables it" {
+    let m = gpt4o()
+    m.compat = "{\"supportsFinishReason\":false}"
+    let f = run(m, [delta(r#"{"content":"complete answer"}"#)])
+    assert f.r.stop == pi.message.Stop.Stop
+    assert f.r.error == ""
+    assert content(f) == r#"[{"type":"text","text":"complete answer"}]"#
+}
+
+test "ignores empty custom objects on function tool call deltas" {
+    let f = run(gpt4o(), [r#"{"id":"chatcmpl-empty-custom","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read","arguments":"{\"path\":\"README.md\"}"},"custom":{}}]},"finish_reason":"tool_calls"}]}"#])
+    assert content(f) == r#"[{"type":"toolCall","id":"call_1","name":"read","arguments":{"path":"README.md"}}]"#
+}
+
+fn calls(list: str, why: str) -> str { "{\"choices\":[{\"delta\":{\"tool_calls\":[$list]},\"finish_reason\":$why}]}" }
+
+test "coalesces tool call deltas by stable index when provider mutates ids mid-stream" {
+    let f = run(gpt4o(), [
+        calls(r#"{"index":0,"id":"functions.read:0","type":"function","function":{"name":"read","arguments":""}}"#, "null"),
+        calls(r#"{"index":0,"id":"chatcmpl-tool-a","type":"function","function":{"name":null,"arguments":"{\"path\":\"README"}}"#, "null"),
+        calls(r#"{"index":0,"id":"chatcmpl-tool-b","type":"function","function":{"name":null,"arguments":".md\"}"}}"#, "\"tool_calls\""),
+    ])
+    assert f.r.stop == pi.message.Stop.ToolUse
+    let tool_events: Vec<str> = []
+    for e in f.events { if e.contains("toolcall_") { tool_events.push(at(e, "contentIndex")) } }
+    assert std.text.join(tool_events, " ") == "0 0 0 0 0"
+    assert content(f) == r#"[{"type":"toolCall","id":"functions.read:0","name":"read","arguments":{"path":"README.md"}}]"#
+}
+
+fn kinds_at(f: pi.stream.Fold, index: u64) -> str {
+    let out: Vec<str> = []
+    for e in f.events {
+        if e.contains("toolcall_") && at(e, "contentIndex") == "$index" { let t = at(e, "type"); out.push(t[10..t.len() - 1].clone()) }
+    }
+    std.text.join(out, " ")
+}
+
+test "accumulates mixed content, reasoning, and parallel tool call deltas independently" {
+    let f = run(gpt4o(), [
+        delta(r#"{"content":"answer 1","reasoning_content":"think 1","tool_calls":[{"index":0,"id":"tc_read_initial","type":"function","function":{"name":"read","arguments":"{\"path\":\"README"}},{"index":1,"id":"tc_grep_initial","type":"function","function":{"name":"grep","arguments":"{\"pattern\":\"TODO"}},{"id":"tc_list_no_index","type":"function","function":{"name":"list","arguments":"{\"path\":\"packages"}},{"id":"tc_write_no_index","type":"function","function":{"name":"write","arguments":"{\"path\":\"out"}}]}"#),
+        delta(r#"{"content":" answer 2","tool_calls":[{"index":1,"id":"tc_grep_changed","type":"function","function":{"arguments":"\",\"path\":\"src"}},{"id":"tc_write_no_index","type":"function","function":{"arguments":".txt\",\"content\":\"ok\"}"}},{"id":"tc_list_no_index","type":"function","function":{"arguments":"/ai\"}"}}]}"#),
+        r#"{"choices":[{"delta":{"content":"\n","reasoning_content":" think 2","tool_calls":[{"index":0,"id":"tc_read_changed","type":"function","function":{"arguments":".md\"}"}},{"index":1,"type":"function","function":{"arguments":"\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":10,"completion_tokens":8}}"#,
+    ])
+    assert f.r.stop == pi.message.Stop.ToolUse
+    let wanted: Vec<(str, u64)> = [("text_start", 1), ("text_delta", 3), ("text_end", 1), ("thinking_start", 1), ("thinking_delta", 2), ("thinking_end", 1), ("toolcall_start", 4), ("toolcall_delta", 9), ("toolcall_end", 4)]
+    for (kind, n) in wanted {
+        assert pi.parity.openai_support.events(f, kind) == n
+    }
+    assert kinds_at(f, 2) == "start delta delta end"
+    assert kinds_at(f, 3) == "start delta delta delta end"
+    assert kinds_at(f, 4) == "start delta delta end"
+    assert kinds_at(f, 5) == "start delta delta end"
+    assert content(f) == r#"[{"type":"thinking","thinking":"think 1 think 2","thinkingSignature":"reasoning_content"},{"type":"text","text":"answer 1 answer 2\n"},{"type":"toolCall","id":"tc_read_initial","name":"read","arguments":{"path":"README.md"}},{"type":"toolCall","id":"tc_grep_initial","name":"grep","arguments":{"pattern":"TODO","path":"src"}},{"type":"toolCall","id":"tc_list_no_index","name":"list","arguments":{"path":"packages/ai"}},{"type":"toolCall","id":"tc_write_no_index","name":"write","arguments":{"path":"out.txt","content":"ok"}}]"#
+}
+
+fn instruction_role(m: pi.model.Model) -> str {
+    let q = hi()
+    q.system = "Follow instructions."
+    at(o(m, q), "messages.0.role")
+}
+
+test "keeps developer messages for OpenAI reasoning model instructions" {
+    assert instruction_role(pi.parity.openai_support.as_completions("openai", "gpt-5.5")) == "\"developer\""
+}
+
+test "uses system messages for reasoning model instructions on other OpenAI-compatible hosts" {
+    let base = "https://my-resource.openai.azure.com/openai/v1"
+    let azure_deepseek = builtin("azure", "deepseek-v4-pro")
+    azure_deepseek.base = base.clone()
+    let azure_host = local("gpt-5.5", "")
+    azure_host.provider = "my-azure"
+    azure_host.base = base
+    let models: Vec<pi.model.Model> = [
+        builtin("groq", "qwen/qwen3.8-27b"), local("qwen3.8-27b", ""), builtin("openrouter", "deepseek/deepseek-v4-pro"),
+        builtin("openrouter", "openai/gpt-5.2-codex"), builtin("openrouter", "anthropic/claude-fable-5.1:batch"), azure_deepseek, azure_host,
+    ]
+    for m in models {
+        assert m.api == "openai-completions"
+        assert m.has("r")
+        assert instruction_role(m) == "\"system\""
+    }
+}
+
+test "stores OpenRouter Kimi K2.6 reasoning replay compat in built-in metadata" {
+    assert at(builtin("openrouter", "moonshotai/kimi-k2.6").compat, "requiresReasoningContentOnAssistantMessages") == "true"
+}
+
+test "stores Xiaomi MiMo reasoning replay compat in built-in metadata" {
+    for provider in ["xiaomi", "xiaomi-token-plan-cn", "xiaomi-token-plan-ams", "xiaomi-token-plan-sgp"] {
+        let compat = builtin(provider, "mimo-v2.6-pro").compat
+        assert at(compat, "requiresReasoningContentOnAssistantMessages") == "true"
+        assert at(compat, "thinkingFormat") == "\"deepseek\""
+        assert at(compat, "maxTokensField") == ""
+        assert at(compat, "supportsDeveloperRole") == ""
+    }
+}
+
+test "stores Qwen Token Plan reasoning replay compat in built-in metadata" {
+    for provider in ["qwen-token-plan", "qwen-token-plan-cn", "qwen-token-plan-individual", "qwen-token-plan-individual-cn"] {
+        let compat = builtin(provider, "qwen3.7-max").compat
+        assert at(compat, "thinkingFormat") == "\"qwen\""
+        assert at(compat, "requiresReasoningContentOnAssistantMessages") == ""
+        assert at(compat, "supportsStore") == "false"
+    }
+}
+
+test "replays Xiaomi MiMo assistant tool calls with empty reasoning_content when thinking is missing" {
+    let m = builtin("xiaomi", "mimo-v2.6-pro")
+    let q = pi.parity.openai_support.ask([
+        pi.parity.openai_support.user("Read README.md"),
+        pi.parity.openai_support.said(m, [pi.parity.openai_support.call("call_1", "read", r#"{"path":"README.md"}"#)]),
+        pi.parity.openai_support.result("call_1", "read", "contents"),
+    ])
+    q.thinking = "high"
+    let p = o(m, q)
+    assert at(pi.parity.openai_support.first_of(p, "assistant"), "reasoning_content") == "\"\""
+    assert at(p, "thinking") == r#"{"type":"enabled"}"#
+    assert at(p, "reasoning_effort") == ""
+}
+
+test "normalizes OpenCode Go reasoning deltas to reasoning_content for replay" {
+    let f = run(pi.parity.openai_support.as_completions("opencode-go", "kimi-k3"), [r#"{"choices":[{"delta":{"reasoning":"think"},"finish_reason":"stop"}]}"#])
+    assert content(f) == r#"[{"type":"thinking","thinking":"think","thinkingSignature":"reasoning_content"}]"#
+}
+
+test "keeps non-OpenCode Go reasoning deltas on the original reasoning field" {
+    let f = run(gpt4o(), [r#"{"choices":[{"delta":{"reasoning":"think"},"finish_reason":"stop"}]}"#])
+    assert content(f) == r#"[{"type":"thinking","thinking":"think","thinkingSignature":"reasoning"}]"#
+}
+
+test "replays OpenCode Go reasoning thinking blocks as reasoning_content" {
+    let m = pi.parity.openai_support.as_completions("opencode-go", "kimi-k3")
+    let q = pi.parity.openai_support.ask([pi.parity.openai_support.said(m, [pi.parity.openai_support.thinking("think", "reasoning"), pi.parity.openai_support.call("call_1", "read", "{}")])])
+    let p = o(m, q)
+    assert at(p, "messages.0.reasoning_content") == "\"think\""
+    assert at(p, "messages.0.reasoning") == ""
+}
+
+test "omits disabled thinking for Moonshot Kimi K2.7 Code models" {
+    for provider in ["moonshotai", "moonshotai-cn"] {
+        let m = builtin(provider, "kimi-k2.7-code")
+        assert m.provider == provider
+        let p = o(m, hi())
+        assert at(p, "thinking") == ""
+        assert at(p, "reasoning_effort") == ""
+    }
+}
+
+test "keeps disabled thinking for Moonshot Kimi K2.6 when thinking is off" {
+    let p = o(builtin("moonshotai-cn", "kimi-k2.6"), hi())
+    assert at(p, "thinking") == r#"{"type":"disabled"}"#
+    assert at(p, "reasoning_effort") == ""
+}
+
+fn asks_max_tokens(m: pi.model.Model) -> bool {
+    let q = hi()
+    q.max_tokens = 123
+    let p = o(m, q)
+    at(p, "max_tokens") == "123" && at(p, "max_completion_tokens") == ""
+}
+
+test "sends max_tokens for OpenCode completions models" {
+    for provider in ["opencode-go", "opencode"] {
+        let m = builtin(provider, "kimi-k3")
+        assert at(m.compat, "maxTokensField") == "\"max_tokens\""
+        assert asks_max_tokens(m)
+    }
+}
+
+test "sends max_tokens for built-in and custom DeepSeek API models" {
+    let custom = local("custom-deepseek-model", "")
+    custom.provider = "custom-deepseek"
+    custom.base = "https://api.deepseek.com"
+    let upper = custom.clone()
+    upper.base = "https://API.DeepSeek.COM"
+    for id in ["deepseek-flash", "deepseek-v4-pro"] {
+        let m = builtin("deepseek", id)
+        assert at(m.compat, "maxTokensField") == "\"max_tokens\""
+        assert asks_max_tokens(m)
+    }
+    assert asks_max_tokens(custom)
+    assert asks_max_tokens(upper)
+}
+
+test "sends max_tokens for Z.AI completions models" {
+    for id in ["glm-5.3-flash", "glm-5.4"] {
+        let m = builtin("zai", id)
+        assert at(m.compat, "maxTokensField") == "\"max_tokens\""
+        assert asks_max_tokens(m)
+    }
+}
+
+test "omits reasoning effort for OpenCode Grok Build" {
+    assert at(o(builtin("opencode", "grok-build-0.1"), thought("high")), "reasoning_effort") == ""
+}
+
+fn usage_of(m: pi.model.Model, usage: str) -> pi.message.Usage {
+    run(m, [delta(r#"{"content":"OK"}"#), "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":$usage}"]).r.usage
+}
+
+test "does not double-count reasoning tokens in completion usage" {
+    let u = usage_of(gpt4o(), r#"{"prompt_tokens":10,"completion_tokens":33,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":21}}"#)
+    assert u.input == 10
+    assert u.output == 33
+    assert u.total() == 43
+}
+
+const CACHED: str = r#"{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":50,"cache_write_tokens":30},"completion_tokens_details":{"reasoning_tokens":0}}"#;
+
+test "preserves prompt_tokens_details cache read/write fields from chunk usage" {
+    let u = usage_of(gpt4o(), CACHED)
+    assert u.input == 20
+    assert u.cache_read == 50
+    assert u.cache_write == 30
+    assert u.total() == 105
+}
+
+test "preserves prompt_tokens_details cache read/write fields from choice usage fallback" {
+    let u = run(gpt4o(), [delta(r#"{"content":"OK"}"#), "{\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\",\"usage\":$CACHED}]}"]).r.usage
+    assert u.input == 20
+    assert u.cache_read == 50
+    assert u.cache_write == 30
+    assert u.total() == 105
+}
+
+test "reads top-level reasoning_tokens when completion_tokens_details has none" {
+    let u = usage_of(builtin("github-copilot", "gemini-4-carbon"), r#"{"prompt_tokens":10,"completion_tokens":40,"prompt_tokens_details":{"cached_tokens":0},"reasoning_tokens":30}"#)
+    assert u.reasoning == 30
+    assert u.output == 40
+}
+
+test "sends reasoning_effort for GitHub Copilot completions models with effort levels" {
+    let m = builtin("github-copilot", "gemini-4-carbon")
+    assert at(o(m, thought("low")), "reasoning_effort") == "\"low\""
+    assert at(o(m, thought("high")), "reasoning_effort") == "\"high\""
+}
+
+test "uses OpenRouter reasoning object instead of reasoning_effort" {
+    let p = o(builtin("openrouter", "deepseek/deepseek-r1-0528"), thought("high"))
+    assert at(p, "reasoning") == r#"{"effort":"high"}"#
+    assert at(p, "reasoning_effort") == ""
+}
+
+test "uses configurable chat template boolean thinking kwargs" {
+    let m = local("deepseek-ai/DeepSeek-V3.1", r#"{"thinkingFormat":"chat-template","supportsReasoningEffort":false,"chatTemplateKwargs":{"thinking":{"$var":"thinking.enabled"}}}"#)
+    for (level, expected) in [("high", "true"), ("off", "false")] {
+        let p = o(m, thought(level))
+        assert at(p, "chat_template_kwargs") == "{\"thinking\":$expected}"
+        assert at(p, "thinking") == ""
+        assert at(p, "reasoning_effort") == ""
+    }
+}
+
+test "uses qwen chat template thinking kwargs" {
+    let m = local("Qwen/Qwen3-Coder", r#"{"thinkingFormat":"qwen-chat-template","supportsReasoningEffort":false}"#)
+    for (level, expected) in [("high", "true"), ("off", "false")] {
+        let p = o(m, thought(level))
+        assert at(p, "chat_template_kwargs") == "{\"enable_thinking\":$expected,\"preserve_thinking\":true}"
+        assert at(p, "reasoning_effort") == ""
+    }
+}
+
+test "uses configurable chat template effort kwargs with static kwargs" {
+    let m = local("unsloth/gpt-oss-120b-GGUF", r#"{"thinkingLevelMap":{"xhigh":"max"},"thinkingFormat":"chat-template","supportsReasoningEffort":false,"chatTemplateKwargs":{"preserve_thinking":true,"reasoning_effort":{"$var":"thinking.effort","omitWhenOff":true}}}"#)
+    let p = o(m, thought("xhigh"))
+    assert at(p, "chat_template_kwargs") == r#"{"preserve_thinking":true,"reasoning_effort":"max"}"#
+    assert at(p, "reasoning_effort") == ""
+}
+
+test "uses Ant Ling compatibility metadata" {
+    let m = builtin("ant-ling", "Ling-3.1-flash")
+    for (key, value) in [("supportsStore", "false"), ("supportsReasoningEffort", "false"), ("maxTokensField", "\"max_tokens\""), ("thinkingFormat", "\"deepseek\""), ("supportsStrictMode", "true"), ("supportsLongCacheRetention", "false")] {
+        assert at(m.compat, key) == value
+    }
+    let q = thought("high")
+    q.system = "Follow instructions."
+    q.max_tokens = 123
+    q.cache = "long"
+    q.session = "ant-ling-session"
+    let p = o(m, q)
+    assert at(p, "max_tokens") == "123"
+    assert at(p, "max_completion_tokens") == ""
+    assert at(p, "messages.0.role") == "\"system\""
+    assert at(p, "thinking") == r#"{"type":"enabled"}"#
+    for key in ["reasoning_effort", "store", "prompt_cache_key", "prompt_cache_retention"] { assert at(p, key) == "" }
+}
+
+test "sends identical requests for the deprecated ant-ling format and deepseek" {
+    let m = builtin("ant-ling", "Ling-3.1-flash")
+    let legacy = m.clone()
+    legacy.compat = std.text.replace(m.compat, "\"thinkingFormat\":\"deepseek\"", "\"thinkingFormat\":\"ant-ling\"")
+    assert legacy.compat != m.compat
+    for level in ["off", "high"] { assert o(legacy, thought(level)) == o(m, thought(level)) }
+}
+
+test "toggles Ant Ling thinking on or off for every thinking level" {
+    let m = builtin("ant-ling", "Ling-3.1-flash")
+    assert std.text.join(m.thinking_levels(), " ") == "off high"
+    for level in ["minimal", "low", "medium", "high", "xhigh"] {
+        let p = o(m, thought(level))
+        assert at(p, "thinking") == r#"{"type":"enabled"}"#
+        assert at(p, "reasoning_effort") == ""
+    }
+    let off = o(m, hi())
+    assert at(off, "thinking") == r#"{"type":"disabled"}"#
+    assert at(off, "reasoning_effort") == ""
+}

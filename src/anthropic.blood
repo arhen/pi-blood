@@ -2,18 +2,12 @@ namespace pi.anthropic
 
 /// What one request sets beyond [[pi.provider.Ask]].
 pub struct Options {
-    /// JSON number; "" leaves the provider's default.
-    temperature: str = "",
-    /// `none`, `short` or `long`; "" is `short`.
-    retention: str = "",
     /// A subscription token: the request identifies itself as Claude Code.
     oauth: bool = false,
     /// Keeps tool names as they are under a subscription token.
     own_names: bool = false,
-    /// `auto`, `any`, `none` or a `tool_choice` object.
-    tool_choice: str = "",
-    /// Request headers, over the model's; `.None` removes one.
-    headers: Vec<(str, Option<str>)> = [],
+    /// Headers the request must not have, whoever set them.
+    without: Vec<str> = [],
     /// Sends `strict: "prefer"` tools non-strict, after the API rejected them.
     loose: bool = false,
 }
@@ -34,6 +28,12 @@ pub fn own_name(name: str, names: Vec<str>) -> str {
     name.clone()
 }
 
+/// A boolean of `compat`; `unset` is Anthropic's default where [[pi.compat.Compat.flag]] detects Chat Completions ones.
+pub fn quirk(m: pi.model.Model, key: str, unset: bool) -> bool {
+    if pi.compat.of(m).set.get_view(key) is .Some(v) { return v.as_bool() ?? unset }
+    unset
+}
+
 fn renamed(o: Options) -> bool { o.oauth && !o.own_names }
 
 /// The environment variables that sign in to Anthropic, in upstream's order. A bearer token comes back as `Bearer <token>`.
@@ -42,18 +42,14 @@ pub fn env_key() -> str needs { std.sys.Env } {
     std.sys.Env.var_non_empty("ANTHROPIC_OAUTH_TOKEN") ?? std.sys.Env.var("ANTHROPIC_API_KEY") ?? ""
 }
 
-/// `PI_CACHE_RETENTION=long` asks for the one-hour cache.
-pub fn env_retention() -> str needs { std.sys.Env } {
-    if (std.sys.Env.var("PI_CACHE_RETENTION") ?? "") == "long" { "long" } else { "short" }
-}
-
 fn openrouter(m: pi.model.Model) -> bool { m.provider == "openrouter" || m.base.contains("openrouter.ai") }
 
 /// The `anthropic-beta` header the caller set: `.Some(.None)` suppresses it.
-fn beta_override(m: pi.model.Model, o: Options) -> Option<Option<str>> {
+fn beta_override(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> Option<Option<str>> {
     let found: Option<Option<str>> = .None
     for (name, value) in m.headers { if std.text.lower(name) == "anthropic-beta" { found = .Some(.Some(value.clone())) } }
-    for (name, value) in o.headers { if std.text.lower(name) == "anthropic-beta" { found = .Some(value.clone()) } }
+    for (name, value) in q.headers { if std.text.lower(name) == "anthropic-beta" { found = .Some(.Some(value.clone())) } }
+    if o.without.contains("anthropic-beta") { found = .Some(.None) }
     found
 }
 
@@ -67,7 +63,7 @@ fn managed_effort(m: pi.model.Model, q: pi.provider.Ask) -> bool { quirk(m, "sup
 
 pub fn betas(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> Vec<str> {
     let out: Vec<str> = []
-    if beta_override(m, o) is .Some(given) {
+    if beta_override(m, q, o) is .Some(given) {
         if given is .Some(text) {
             for f in text.split(",") {
                 let name = f.trim()
@@ -100,21 +96,22 @@ pub fn headers(m: pi.model.Model, q: pi.provider.Ask, o: Options, key: str) -> V
         out.push(("x-app", .Some("cli")))
     } else {
         out.push(("user-agent", .Some("pi-blood/${pi.VERSION}")))
-        if !q.session.is_empty() && o.retention != "none" && quirk(m, "sendSessionAffinityHeaders", openrouter(m)) {
-            let format = if quirk_value(m, "sessionAffinityFormat") is .Some(v) { v.as_str() ?? "" } else if openrouter(m) { "openrouter" } else { "" }
-            out.push((if format == "openrouter" { "x-session-id" } else { "x-session-affinity" }, .Some(q.session.clone())))
+        if !q.session.is_empty() && q.cache != "none" && quirk(m, "sendSessionAffinityHeaders", openrouter(m)) {
+            out.push((if pi.compat.of(m).text("sessionAffinityFormat") == "openrouter" { "x-session-id" } else { "x-session-affinity" }, .Some(q.session.clone())))
         }
     }
     let wanted = betas(m, q, o)
     if wanted.len() > 0 { out.push(("anthropic-beta", .Some(std.text.join(wanted, ",")))) }
     for (name, raw) in m.headers { if std.text.lower(name) != "anthropic-beta" { out.push((name.clone(), .Some(raw.clone()))) } }
-    for (name, value) in o.headers { if std.text.lower(name) != "anthropic-beta" { out.push((name.clone(), value.clone())) } }
+    for (name, value) in q.headers { if std.text.lower(name) != "anthropic-beta" { out.push((name.clone(), .Some(value.clone()))) } }
+    for name in o.without { out.push((name.clone(), .None)) }
     out
 }
 
 fn fallbacks(m: pi.model.Model) -> Vec<str> {
     let out: Vec<str> = []
-    let .Some(list) = quirk_value(m, "allowedFallbackModels") else { return out }
+    let c = pi.compat.of(m)
+    let .Some(list) = c.set.get_view("allowedFallbackModels") else { return out }
     for i in 0..list.len() { if list.at_view(i) is .Some(x) { out.push(pi.tool.text_at(x, "model")) } }
     out
 }
@@ -132,13 +129,8 @@ fn image_block(i: pi.tool.Image) -> str {
 }
 
 fn call_id(id: str) -> str {
-    let out = std.bytes.Bytes.new()
-    for i in 0..std.num.min<u64>(id.len(), 64) {
-        let c = id.byte(i)
-        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
-        out.push_byte(if fine { c } else { '_' })
-    }
-    out.to_str() ?? id.clone()
+    let safe = pi.openai.safe_id(id)
+    safe[0..std.num.min<u64>(safe.len(), 64)].clone()
 }
 
 /// One message of the request. `plain` is string content, used when `blocks` is empty.
@@ -238,17 +230,17 @@ fn convert(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> Vec<Entry> {
 
 /// The strict schema `d` is sent with, or `.None` for its own schema.
 fn strict_schema(m: pi.model.Model, d: pi.tool.Def, o: Options) -> Option<str> {
-    if d.strict.is_empty() || !quirk(m, "supportsStrictTools", false) || (o.loose && d.strict == "prefer") { return .None }
-    pi.strict.make(d.schema, true)
+    if d.sampling.is_empty() || !quirk(m, "supportsStrictTools", false) || (o.loose && d.sampling == "prefer") { return .None }
+    pi.strict.make(d.schema)
 }
 
 /// Why a tool that requires strict sampling cannot be sent, or "".
 pub fn refusal(m: pi.model.Model, q: pi.provider.Ask) -> str {
     for d in q.tools {
-        if d.strict != "require" { continue }
+        if d.sampling != "require" { continue }
         let why = "Tool \"${d.name}\" requires JSON-schema constrained sampling, but "
         if !quirk(m, "supportsStrictTools", false) { return "${why}strict tools are unsupported." }
-        if pi.strict.make(d.schema, true).is_none() { return "${why}its schema cannot be made strict." }
+        if pi.strict.make(d.schema).is_none() { return "${why}its schema cannot be made strict." }
     }
     ""
 }
@@ -285,7 +277,9 @@ fn tool_list(m: pi.model.Model, q: pi.provider.Ask, o: Options, cache: str) -> V
     out
 }
 
-fn budget(level: str) -> u64 {
+fn budget(q: pi.provider.Ask, level: str) -> u64 {
+    let step = if level == "xhigh" || level == "max" { "high" } else { level.clone() }
+    for (name, tokens) in q.budgets { if name == step { return tokens } }
     if level == "minimal" { 1024 } else if level == "low" { 2048 } else if level == "medium" { 8192 } else { 16384 }
 }
 
@@ -303,9 +297,9 @@ pub fn reply_effort(m: pi.model.Model, q: pi.provider.Ask) -> str {
     if thinking_on(m, q) { effort(m, m.clamp(q.thinking)) } else { "high" }
 }
 
-fn cache_marker(m: pi.model.Model, o: Options) -> str {
-    if o.retention == "none" { return "" }
-    let long = o.retention == "long" && quirk(m, "supportsLongCacheRetention", true)
+fn cache_marker(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    if q.cache == "none" { return "" }
+    let long = q.cache == "long" && quirk(m, "supportsLongCacheRetention", true)
     if long { "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}" } else { "{\"type\":\"ephemeral\"}" }
 }
 
@@ -313,7 +307,7 @@ pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str { body_with(m, q, Opti
 
 /// The Messages API request. The system prompt, the last tool and the last user turn are cache breakpoints.
 pub fn body_with(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> str {
-    let cache = cache_marker(m, o)
+    let cache = cache_marker(m, q)
     let out = std.bytes.Bytes.new()
     out.push_str("{\"stream\":true,\"max_tokens\":")
     out.push_u64(q.max_tokens)
@@ -326,8 +320,8 @@ pub fn body_with(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> str {
 
     let on = thinking_on(m, q)
     let managed = managed_effort(m, q)
-    if !o.temperature.is_empty() && !on && !quirk(m, "supportsMidConvoEffort", false) && quirk(m, "supportsTemperature", true) {
-        out.push_str(",\"temperature\":${o.temperature}")
+    if !q.temperature.is_empty() && !on && !quirk(m, "supportsMidConvoEffort", false) && quirk(m, "supportsTemperature", true) {
+        out.push_str(",\"temperature\":${q.temperature}")
     }
     let tools = tool_list(m, q, o, cache)
     if tools.len() > 0 { out.push_str(",\"tools\":[${std.text.join(tools, ",")}]") }
@@ -341,14 +335,14 @@ pub fn body_with(m: pi.model.Model, q: pi.provider.Ask, o: Options) -> str {
             out.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"${effort(m, level)}\"}")
         } else {
             let most = if q.max_tokens > 1024 { q.max_tokens - 1024 } else { 0 }
-            let want = budget(level)
+            let want = budget(q, level)
             let tokens = if q.max_tokens <= want { std.num.min<u64>(want, most) } else { want }
             out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":${std.num.max<u64>(tokens, 1024)},\"display\":\"summarized\"}")
         }
     }
-    if !o.tool_choice.is_empty() {
+    if !q.tool_choice.is_empty() {
         out.push_str(",\"tool_choice\":")
-        out.push_str(if o.tool_choice.starts_with("{") { o.tool_choice.clone() } else { "{\"type\":${pi.tool.quoted(o.tool_choice)}}" })
+        out.push_str(if q.tool_choice.starts_with("{") { q.tool_choice.clone() } else { "{\"type\":${q.tool_choice}}" })
     }
     let spare = fallbacks(m)
     if spare.len() > 0 {
@@ -483,7 +477,7 @@ pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
             take_usage(mut f.r.usage, u)
             if u.get_view("cost") is .Some(c) {
                 let dollars = c.as_f64() ?? 0.0
-                if dollars > 0.0 { f.r.usage.cost_reported = (dollars * 1000000000.0 + 0.5).to_u64() }
+                if dollars > 0.0 { f.r.usage.billed = .Some((dollars * 1000000000.0 + 0.5).to_u64()) }
             }
         }
         if v.get_view("delta") is .Some(d) {
@@ -502,7 +496,8 @@ pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
 /// The reply's cost, at the rates of the fallback model when one answered.
 pub fn price(m: pi.model.Model, mut r: pi.message.Reply) {
     let billed = m.clone()
-    if quirk_value(m, "allowedFallbackModels") is .Some(list) {
+    let c = pi.compat.of(m)
+    if c.set.get_view("allowedFallbackModels") is .Some(list) {
         for i in 0..list.len() {
             let .Some(x) = list.at_view(i) else { break }
             if pi.tool.text_at(x, "model") != r.response_model || pi.tool.text_at(x, "provider") != m.provider { continue }
@@ -513,7 +508,7 @@ pub fn price(m: pi.model.Model, mut r: pi.message.Reply) {
             billed.cache_write = rate(c, "cacheWrite")
         }
     }
-    if !openrouter(m) { r.usage.cost_reported = 0 }
+    if !openrouter(m) { r.usage.billed = .None }
     billed.price(mut r.usage)
 }
 
