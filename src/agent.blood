@@ -255,10 +255,29 @@ pub fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
     a.host.ext.errors.clear()
 }
 
-fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+/// Records how the prompt and the tools differ from what the transcript says, before a request.
+fn Agent.declare(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    let sections = pi.transcript.Sections.of(pi.context.sections(pi.context.prompt(a.res, a.host, a.custom, a.appended, a.model)))
+    let have = pi.transcript.current(a.messages) ?? pi.transcript.Change {}
+    let tools: Vec<pi.tool.Def> = []
+    for d in a.host.declared() { if d.reach == pi.tool.Reach.Direct { tools.push(d.clone()) } }
+    let (added, removed) = pi.transcript.tool_changes(have.added, tools)
+    let patch = have.sections.diff(sections)
+    if patch.len() == 0 && added.is_empty() && removed.is_empty() { return }
+    a.add(pi.message.Message.System { change: pi.transcript.Change { sections: patch, added, removed }, at_ms: pi.now_ms() }, io)
+}
+
+fn Agent.ask(mut a: Agent, forced: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
     let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone(), at_ms: pi.now_ms() }
     let tools = a.host.declared()
     let sent = a.context_messages()
+    // A prompt a handler wrote replaces the recorded one for this request, without being recorded itself.
+    if !forced.is_empty() {
+        let head = pi.message.Message.System { change: pi.transcript.Change { text: forced.clone(), added: pi.transcript.tools(sent) }, at_ms: 0 }
+        let rest = pi.transcript.without_system(sent)
+        sent = [head]
+        for m in rest { sent.push(m.clone()) }
+    }
     let set = pi.settings.Settings.load(a.host.dir)
     let (retries, longest) = set.provider_retry()
     // 0 disables a limit.
@@ -266,8 +285,8 @@ fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.W
     let idle_ms = match set.http_idle_ms() { .Ok(ms) => ms, .Err(_) => 300000 }
     let header_ms = set.count(["retry", "provider", "timeoutMs"], if idle_ms == 0 { 600000 } else { idle_ms })
     let q = pi.provider.Ask {
-        system: system.clone(), tools: tools.clone(), messages: if a.block_images { pi.images.block(sent) } else { sent.clone() },
-        max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context(system, tools, a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
+        system: "", transcript: true, tools: tools.clone(), messages: if a.block_images { pi.images.block(sent) } else { sent.clone() },
+        max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context("", [], a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
         max_retries: retries, max_retry_delay_ms: longest,
         loose_strict: !a.loose_session.is_empty() && a.loose_session == a.session.id,
         transport: set.transport(), connect_ms, idle_ms, header_ms,
@@ -387,13 +406,14 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
         let from = a.messages.len()
         a.tell(io, "{\"type\":\"agent_start\"}")
         a.tell(io, "{\"type\":\"turn_start\"}")
+        a.declare(io)
         for m in next { a.add(m.clone(), io) }
         next.clear()
         for m in added { a.custom_message(m, io) }
         added.clear()
         let last = pi.message.Reply { api: "", provider: "", model: "" }
         loop {
-            let reply = a.ask(system, io)
+            let reply = a.ask(if written { system.clone() } else { "" }, io)
             last = reply.clone()
             let calls = reply.calls()
             let stop = reply.stop
@@ -435,6 +455,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
                 a.system = system.clone()
             }
             a.tell(io, "{\"type\":\"turn_start\"}")
+            a.declare(io)
             for s in queued { let m = a.said(s); a.add(m, io) }
         }
         let retry = !aborted && last.stop == pi.message.Stop.Error && a.retry.enabled && attempt < a.retry.max_retries

@@ -307,7 +307,9 @@ export default function (pi) {
 		assert.ok(seen[0].body.system[0].text.includes("/docs/EXTENSIONS.md"));
 		assert.match(lastResult(1)[0], /^# pi-blood extensions/);
 		assert.ok(!seen[1].body.tools.some((t) => t.name === "fresh"));
-		assert.ok(seen[2].body.tools.some((t) => t.name === "fresh"));
+		// The request's tool list stays as it was, so the cache holds; the new tool is declared in the conversation.
+		assert.deepEqual(seen[2].body.tools.map((t) => t.name), seen[1].body.tools.map((t) => t.name));
+		assert.ok(seen[2].body.messages.some((m) => m.role === "system" && m.content.some((b) => b.type === "tool_addition" && b.tool.definition.name === "fresh")));
 		assert.deepEqual(lastResult(3), ["it works"]);
 	},
 	async "project resources wait for trust"() {
