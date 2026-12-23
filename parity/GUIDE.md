@@ -81,11 +81,13 @@ Commit small, `git merge main` often, and commit an interface others wait for be
 
 ## Landing on main
 
-Land your own work: commit, then run `parity/land.sh` from your worktree. It takes its turn, merges main into your
-branch, runs the full check, tests, build, e2e and ledger, and moves main only when all pass. Land every 30 to 60
-minutes of work, not once at the end: whoever lands late resolves the conflicts. When it reports a conflict, keep the
-behavior of both sides, commit, and run it again right away. This is the only way anything of yours reaches main; never
-commit in the main checkout. The orchestrator reviews what landed and will undo a landing that breaks the rules above.
+Land your own work: commit, then run `parity/land.sh` from your worktree. It merges main into your branch, checks it and
+returns at once; go on working. A worker tests all waiting branches together with the full tests, build, e2e and ledger
+and moves main when they pass. Look later with `parity/land.sh status`: a conflict or failure is explained there; fix it
+and ask again. Do not wait for it and do not run the full suite yourself before asking. Ask every 30 to 60 minutes of
+work, not once at the end: whoever lands late resolves the conflicts, keeping the behavior of both sides. This is the
+only way anything of yours reaches main; never commit in the main checkout. The orchestrator reviews what landed and will
+undo a landing that breaks the rules above.
 You need not report that something is ready to merge.
 
 ## Differential checks
