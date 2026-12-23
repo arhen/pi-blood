@@ -1,0 +1,423 @@
+namespace pi.login
+
+// Sign-in, `auth.json` and token refresh for model providers, after upstream's `auth/`.
+
+/// A provider that signs in with OAuth. To add one, give it a branch in [[provider]], and in [[methods]] and
+/// [[kept]] where it needs them; the flows, storage and refresh below are shared.
+pub struct Provider {
+    id: str,
+    name: str,
+    client_id: str,
+    token: str,
+    authorize: str = "",
+    /// A document naming the authorization endpoint, for a provider that has none fixed.
+    discovery: str = "",
+    device: str = "",
+    scope: str = "",
+    /// The callback port to try first.
+    port: u16 = 0,
+    path: str = "/callback",
+    redirect_host: str = "localhost",
+    /// The token endpoint takes JSON instead of a form.
+    json: bool = false,
+    /// How long before its real end a token counts as expired.
+    skew_ms: u64 = 60000,
+    /// The PKCE verifier is also the `state`, and goes to the token endpoint.
+    state_is_verifier: bool = false,
+    /// Where the provider shows the code to copy, for a sign-in without a browser here.
+    copy_redirect: str = "",
+    /// More parameters of the authorization address.
+    extra: Vec<(str, str)> = [],
+    /// Tokens of this provider only ever go back to this origin.
+    gateway: str = "",
+}
+
+const RADIUS: str = "https://radius.pi.dev";
+
+fn url_of(var: str, or: str) -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(var) ?? or.clone() }
+
+pub fn radius_gateway() -> str needs { std.sys.Env } {
+    let url = url_of("PI_RADIUS_GATEWAY", RADIUS)
+    if !url.starts_with("http://") && !url.starts_with("https://") { url = "https://$url" }
+    while url.ends_with("/") { url = url[0..url.len() - 1].clone() }
+    url
+}
+
+pub fn provider(id: str) -> Option<Provider> needs { std.sys.Env } {
+    if id == "anthropic" {
+        return .Some(Provider {
+            id: "anthropic", name: "Anthropic (Claude Pro/Max)", client_id: "9d1c250a-e61b-44d9-88ed-5944d1962f5e",
+            authorize: url_of("PI_ANTHROPIC_AUTHORIZE_URL", "https://claude.ai/oauth/authorize"),
+            token: url_of("PI_ANTHROPIC_TOKEN_URL", "https://platform.claude.com/v1/oauth/token"),
+            scope: "org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload",
+            port: 53692, json: true, skew_ms: 300000, state_is_verifier: true,
+            copy_redirect: "https://platform.claude.com/oauth/code/callback", extra: [("code", "true")],
+        })
+    }
+    if id == "radius" {
+        let base = radius_gateway()
+        return .Some(Provider {
+            id: "radius", name: "Radius", client_id: "pi-gateway", token: "$base/v1/oauth/token", discovery: "$base/v1/oauth",
+            device: "$base/v1/oauth/device", scope: "gateway offline_access", port: 1456, path: "/oauth/callback",
+            redirect_host: "127.0.0.1", extra: [("handoff", "url")], gateway: origin(base),
+        })
+    }
+    .None
+}
+
+/// The ways to sign in, the default first.
+pub fn methods(id: str) -> Vec<(str, str)> {
+    if id == "anthropic" { return [("browser", "Browser login (default)"), ("copy_code", "Copy code login (headless)")] }
+    if id == "radius" { return [("browser", "Sign in with browser (recommended)"), ("device", "Sign in with device code (when signing in from another device)")] }
+    []
+}
+
+/// Members a provider keeps next to the tokens, as (name, text).
+fn kept(p: Provider, answer: std.json.Value) -> Vec<(str, str)> {
+    if p.id == "radius" { return [("scope", pi.tool.text_at(answer, "scope")), ("gateway", p.gateway.clone())] }
+    []
+}
+
+fn origin(url: str) -> str {
+    let from = (url.find("://") ?? 0) + 3
+    let end = url.find_from("/", from) ?? url.len()
+    url[0..end].clone()
+}
+
+// ---- auth.json ----
+
+fn file_of(dir: str) -> str { "$dir/auth.json" }
+
+fn all(dir: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    std.json.Value.parse(std.sys.Fs.read_text(file_of(dir)) ?? "{}") ?? std.json.Value.Null
+}
+
+/// The stored credential of `id`, in upstream's shape.
+pub fn stored(dir: str, id: str) -> Option<std.json.Value> needs { pi.World, std.tasks.Tasks } {
+    let v = all(dir)
+    let found = v.get_view(id) ?? return .None
+    .Some(found.to_owned())
+}
+
+/// Every stored credential as (provider, type); no secrets.
+pub fn list(dir: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<(str, str)> = []
+    if all(dir) is .Object { keys, values } { for i in 0..values.len() { out.push((keys[i].clone(), pi.tool.text_at(values[i], "type"))) } }
+    out
+}
+
+/// Writes or, with "", removes one credential, one process at a time. Returns "" or what went wrong.
+fn write(dir: str, id: str, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    pi.settings.put(file_of(dir), [id.clone()], value)
+}
+
+fn lock_of(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    "$dir/auth.json.lock"
+}
+
+pub fn save(dir: str, id: str, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let lock = lock_of(dir)
+    let done = try std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive, { => write(dir, id, value) })
+    match done {
+        .Ok(problem) => problem.clone()
+        .Err(_) => "could not lock ${file_of(dir)}"
+    }
+}
+
+pub fn save_key(dir: str, id: str, key: str) -> str needs { pi.World, std.tasks.Tasks } {
+    save(dir, id, "{\"type\":\"api_key\",\"key\":${pi.tool.quoted(key)}}")
+}
+
+pub fn remove(dir: str, id: str) -> str needs { pi.World, std.tasks.Tasks } { save(dir, id, "") }
+
+// ---- the token endpoint ----
+
+struct Answer { status: u16, v: std.json.Value }
+
+/// Sends a form or JSON body, or a GET without one. Errors name the endpoint, never what was sent or received.
+fn send(url: str, body: str, json: bool) -> Result<Answer, str> needs { pi.World, std.tasks.Tasks } {
+    let done: Option<(u16, str)> = try {
+        let r = if body.is_empty() { http.ClientRequest.get(url) } else {
+            http.ClientRequest.post(url).with_text_body(body.clone()).with_header("content-type", if json { "application/json" } else { "application/x-www-form-urlencoded" })?
+        }
+        let req = r.with_header("accept", "application/json")?
+        let s = http.HttpStream.open(req, pi.mcp.policy(url))?
+        defer http.HttpStream.close(move s)
+        (s.status(), s.read_all_text()?)
+    }
+    match done {
+        .Some((status, text)) => .Ok(Answer { status, v: std.json.Value.parse(text) ?? std.json.Value.Null })
+        .None => .Err("no answer from $url")
+    }
+}
+
+fn refusal(a: Answer) -> str {
+    let code = pi.tool.text_at(a.v, "error")
+    let more = pi.tool.text_at(a.v, "error_description")
+    if code.is_empty() { return "HTTP ${a.status}" }
+    if more.is_empty() { code } else { "$code: $more" }
+}
+
+fn body_of(json: bool, pairs: Vec<(str, str)>) -> str {
+    if !json { return pi.oauth.form(pairs) }
+    let out: Vec<str> = []
+    for (k, v) in pairs { out.push("${pi.tool.quoted(k)}:${pi.tool.quoted(v)}") }
+    "{${std.text.join(out, ",")}}"
+}
+
+/// The credential a token answer makes, as `auth.json` text.
+fn credential(p: Provider, v: std.json.Value) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let access = pi.tool.text_at(v, "access_token")
+    let refresh = pi.tool.text_at(v, "refresh_token")
+    let life = pi.tool.count_at(v, "expires_in", 0)
+    if access.is_empty() || refresh.is_empty() || life == 0 { return .Err("the token answer is missing fields") }
+    let ends = pi.now_ms() + life * 1000
+    let out = "{\"type\":\"oauth\",\"access\":${pi.tool.quoted(access)},\"refresh\":${pi.tool.quoted(refresh)},\"expires\":${if ends > p.skew_ms { ends - p.skew_ms } else { 0 }}"
+    for (name, value) in kept(p, v) { if !value.is_empty() { out.push(",${pi.tool.quoted(name)}:${pi.tool.quoted(value)}") } }
+    out.push("}")
+    .Ok(out)
+}
+
+fn grant(p: Provider, pairs: Vec<(str, str)>) -> Result<Answer, str> needs { pi.World, std.tasks.Tasks } {
+    let all = pairs.clone()
+    all.push(("client_id", p.client_id.clone()))
+    send(p.token, body_of(p.json, all), p.json)
+}
+
+fn granted(p: Provider, pairs: Vec<(str, str)>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    match grant(p, pairs) {
+        .Ok(a) => if a.status >= 300 { .Err(refusal(a)) } else { credential(p, a.v) }
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+// ---- refresh ----
+
+/// Upstream refreshes a token with less than five minutes left.
+const EARLY_MS: u64 = 300000;
+
+fn stale(c: std.json.Value, rejected: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    pi.now_ms() + EARLY_MS >= pi.tool.count_at(c, "expires", 0) || (!rejected.is_empty() && pi.tool.text_at(c, "access") == rejected)
+}
+
+/// Why this stored sign-in must not be used with `p`, or "".
+fn foreign(p: Provider, c: std.json.Value) -> str {
+    let issuer = pi.tool.text_at(c, "gateway")
+    if p.gateway.is_empty() || issuer.is_empty() || issuer == p.gateway { return "" }
+    "This ${p.name} sign-in is from $issuer, not ${p.gateway}. Sign in to ${p.name} again."
+}
+
+fn renewed(dir: str, p: Provider, rejected: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    // Another process may have refreshed while this one waited for the lock.
+    let c = stored(dir, p.id) ?? return .Ok("")
+    if pi.tool.text_at(c, "type") != "oauth" { return .Ok("") }
+    if !stale(c, rejected) { return .Ok(pi.tool.text_at(c, "access")) }
+    match granted(p, [("grant_type", "refresh_token"), ("refresh_token", pi.tool.text_at(c, "refresh"))]) {
+        .Ok(text) => {
+            let problem = write(dir, p.id, text)
+            if !problem.is_empty() { return .Err(problem) }
+            .Ok(pi.tool.text_at(std.json.Value.parse(text) ?? std.json.Value.Null, "access"))
+        }
+        .Err(why) => .Err("Could not refresh the ${p.name} sign-in: $why")
+    }
+}
+
+/// The access token of an OAuth sign-in, refreshed when it is about to run out or when it is `rejected`.
+/// "" when `id` has no OAuth credential.
+pub fn token(dir: str, id: str, rejected: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let c = stored(dir, id) ?? return .Ok("")
+    if pi.tool.text_at(c, "type") != "oauth" { return .Ok("") }
+    let p = provider(id) ?? return .Ok(pi.tool.text_at(c, "access"))
+    let other = foreign(p, c)
+    if !other.is_empty() { return .Err(other) }
+    if !stale(c, rejected) { return .Ok(pi.tool.text_at(c, "access")) }
+    let lock = lock_of(dir)
+    let done = try std.sys.Fs.with_lock(lock, std.os.FlockMode.Exclusive, { => renewed(dir, p, rejected) })
+    match move done {
+        .Ok(out) => out
+        .Err(_) => .Err("could not lock ${file_of(dir)}")
+    }
+}
+
+// ---- sign-in ----
+
+const WAIT_S: u64 = 300;
+
+/// The code and state in what a user pasted: a redirect address, `code#state`, a query, or a bare code.
+pub fn parse_input(input: str) -> (str, str) {
+    let value = input.trim()
+    if value.is_empty() { return ("", "") }
+    if value.contains("://") || value.contains("code=") {
+        let q = if value.contains("?") { value.clone() } else { "?$value" }
+        return (pi.oauth.query(q, "code"), pi.oauth.query(q, "state"))
+    }
+    let parts = value.split("#")
+    (parts[0].clone(), if parts.len() > 1 { parts[1].clone() } else { "" })
+}
+
+fn web(url: str) -> bool { url.starts_with("https://") || url.starts_with("http://") }
+
+fn authorization_address(p: Provider) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    if p.discovery.is_empty() { return .Ok(p.authorize.clone()) }
+    match send(p.discovery, "", false) {
+        .Ok(a) => {
+            if a.status >= 300 { return .Err("Could not load ${p.name} OAuth config: ${refusal(a)}") }
+            let url = pi.tool.text_at(a.v, "authorizationEndpoint")
+            if web(url) { .Ok(url) } else { .Err("Invalid ${p.name} OAuth config") }
+        }
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+fn address(base: str, p: Provider, redirect: str, challenge: str, state: str) -> str {
+    let pairs = p.extra.clone()
+    for pair in [("client_id", p.client_id.clone()), ("response_type", "code"), ("redirect_uri", redirect.clone()), ("scope", p.scope.clone()), ("code_challenge", challenge.clone()), ("code_challenge_method", "S256"), ("state", state.clone())] { pairs.push(pair.clone()) }
+    "$base${if base.contains("?") { "&" } else { "?" }}${pi.oauth.form(pairs)}"
+}
+
+fn exchange(p: Provider, code: str, redirect: str, verifier: str, state: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let pairs: Vec<(str, str)> = [("grant_type", "authorization_code"), ("code", code.clone()), ("redirect_uri", redirect.clone()), ("code_verifier", verifier.clone())]
+    if p.state_is_verifier { pairs.push(("state", state.clone())) }
+    granted(p, pairs)
+}
+
+fn pasted_code(line: str, state: str) -> Result<str, str> {
+    let (code, said) = parse_input(line)
+    if !said.is_empty() && said != state { return .Err("OAuth state mismatch") }
+    if code.is_empty() { .Err("Missing authorization code") } else { .Ok(code) }
+}
+
+struct Pkce { verifier: str, challenge: str }
+
+fn pkce() -> Result<Pkce, str> needs { pi.World, std.tasks.Tasks } {
+    let raw = std.sys.Random.bytes(32) ?? return .Err("no random source")
+    let verifier = std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
+    let challenge = std.enc.base64_str(std.crypto.sha256(verifier), std.enc.Base64.UrlNoPad)
+    .Ok(Pkce { verifier, challenge })
+}
+
+/// Waits for the browser to come back, or for a pasted address.
+fn caught(listener: std.os.Fd, p: Provider, state: str, stop: std.tasks.CancelSource, pasted: || -> str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let deadline = std.sys.Clock.now() + WAIT_S * 1000000000
+    while std.sys.Clock.now() < deadline {
+        let got = try pi.oauth.callback(listener, p.path, state, 1, stop)
+        if got is .Ok(target) {
+            let code = pi.oauth.query(target, "code")
+            if !code.is_empty() { return .Ok(code) }
+            return .Err("${pi.oauth.query(target, "error")} ${pi.oauth.query(target, "error_description")}".trim())
+        }
+        if stop.is_cancelled() { return .Err("Login cancelled") }
+        let line = pasted()
+        if !line.is_empty() { return pasted_code(line, state) }
+    }
+    .Err("nobody signed in within ${WAIT_S / 60} minutes")
+}
+
+fn browser(p: Provider, stop: std.tasks.CancelSource, tell: str -> (), pasted: || -> str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let base = match authorization_address(p) { .Ok(u) => u.clone(), .Err(why) => return .Err(why.clone()) }
+    let secret = match pkce() { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    let state = if p.state_is_verifier { secret.verifier.clone() } else { pi.random_hex(16) }
+    let listener = try {
+        std.sys.Net.listen(std.sys.SocketAddr.localhost(p.port), std.sys.ListenOptions {}) ?? std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    }
+    let .Ok(listener) = move listener else { return .Err("could not listen for the browser") }
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener) ?? return .Err("could not listen for the browser")
+    let redirect = "http://${p.redirect_host}:$port${p.path}"
+    let url = address(base, p, redirect, secret.challenge, state)
+    if !web(url) { return .Err("the sign-in address is not a web address") }
+    tell("Sign in to ${p.name}: $url")
+    pi.oauth.browse(url)
+    let code = match caught(listener, p, state, stop, pasted) { .Ok(c) => c.clone(), .Err(why) => return .Err(why.clone()) }
+    exchange(p, code, redirect, secret.verifier, state)
+}
+
+/// The sign-in for a machine without a browser: the provider shows a code to paste.
+fn copy_code(p: Provider, stop: std.tasks.CancelSource, tell: str -> (), pasted: || -> str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let secret = match pkce() { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    let state = if p.state_is_verifier { secret.verifier.clone() } else { pi.random_hex(16) }
+    tell("Sign in to ${p.name}, then paste the code it shows: ${address(p.authorize, p, p.copy_redirect, secret.challenge, state)}")
+    let deadline = std.sys.Clock.now() + WAIT_S * 1000000000
+    while std.sys.Clock.now() < deadline && !stop.is_cancelled() {
+        let line = pasted()
+        if line.is_empty() { std.sys.Clock.sleep(std.time.millis(100)); continue }
+        let code = match pasted_code(line, state) { .Ok(c) => c.clone(), .Err(why) => return .Err(why.clone()) }
+        return exchange(p, code, p.copy_redirect, secret.verifier, state)
+    }
+    .Err("Login cancelled")
+}
+
+/// Sleeps unless the sign-in is stopped first.
+fn pause(ms: u64, stop: std.tasks.CancelSource) -> bool needs { pi.World, std.tasks.Tasks } {
+    let end = std.sys.Clock.now() + ms * 1000000
+    while std.sys.Clock.now() < end {
+        if stop.is_cancelled() { return false }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    !stop.is_cancelled()
+}
+
+/// The device code flow of RFC 8628.
+fn device(p: Provider, stop: std.tasks.CancelSource, tell: str -> ()) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let a = match send(p.device, pi.oauth.form([("client_id", p.client_id.clone()), ("scope", p.scope.clone())]), false) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+    if a.status >= 300 { return .Err("${p.name} OAuth device authorization failed: ${refusal(a)}") }
+    let code = pi.tool.text_at(a.v, "device_code")
+    let user = pi.tool.text_at(a.v, "user_code")
+    let uri = pi.tool.text_at(a.v, "verification_uri")
+    let life = pi.tool.count_at(a.v, "expires_in", 0)
+    if code.is_empty() || user.is_empty() || uri.is_empty() || life == 0 { return .Err("${p.name} OAuth device authorization response is missing required fields") }
+    if !web(uri) { return .Err("Untrusted verification_uri in ${p.name} OAuth device authorization response") }
+    let full = pi.tool.text_at(a.v, "verification_uri_complete")
+    tell("Sign in to ${p.name}: open ${if web(full) { full } else { uri.clone() }} and enter the code $user")
+    let wait = std.num.max<u64>(1000, pi.tool.count_at(a.v, "interval", 5) * 1000)
+    let deadline = std.sys.Clock.now() + life * 1000000000
+    let slowed = false
+    while std.sys.Clock.now() < deadline {
+        if stop.is_cancelled() { return .Err("Login cancelled") }
+        let got = match grant(p, [("grant_type", "urn:ietf:params:oauth:grant-type:device_code"), ("device_code", code.clone())]) { .Ok(x) => x, .Err(why) => return .Err(why.clone()) }
+        if got.status < 300 { return credential(p, got.v) }
+        let why = pi.tool.text_at(got.v, "error")
+        if why == "slow_down" {
+            slowed = true
+            let said = pi.tool.count_at(got.v, "interval", 0)
+            wait = if said > 0 { std.num.max<u64>(1000, said * 1000) } else { wait + 5000 }
+        } else if why == "expired_token" { return .Err("Device authorization expired.") }
+        else if why == "access_denied" { return .Err("Device authorization was denied.") }
+        else if why != "authorization_pending" { return .Err("${p.name} OAuth token request failed: ${refusal(got)}") }
+        if !pause(wait, stop) { return .Err("Login cancelled") }
+    }
+    .Err(if slowed { "Device flow timed out after one or more slow_down responses. This is often caused by clock drift in WSL or VM environments. Please sync or restart the VM clock and try again." } else { "Device flow timed out" })
+}
+
+/// Signs in and stores the credential. `tell` shows the address, `pasted` answers with what the user
+/// pasted, "" while there is nothing. Returns "" or what went wrong.
+pub fn sign_in(dir: str, id: str, method: str, stop: std.tasks.CancelSource, tell: str -> (), pasted: || -> str) -> str needs { pi.World, std.tasks.Tasks } {
+    let .Some(p) = provider(id) else { return "$id has no sign-in; give it an API key" }
+    let chosen = if method.is_empty() { "browser" } else { method.clone() }
+    let known = false
+    for (name, _) in methods(id) { if name == chosen { known = true } }
+    if !known { return "Unknown ${p.name} sign-in method: $chosen" }
+    let done = if chosen == "device" { device(p, stop, tell) }
+        else if chosen == "copy_code" { copy_code(p, stop, tell, pasted) }
+        else { browser(p, stop, tell, pasted) }
+    match done {
+        .Ok(text) => save(dir, id, text)
+        .Err(why) => "Sign-in to ${p.name} failed: $why"
+    }
+}
+
+/// One line from standard input if it is there, without waiting for it.
+pub fn typed() -> str needs { pi.World, std.tasks.Tasks } {
+    let ready = try {
+        let p = std.sys.Poll.open()?
+        std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+        let found: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut p, mut found, .Some(0))? > 0
+    }
+    if ready is .Ok(yes) { if !yes { return "" } }
+    let b = std.bytes.Bytes.new()
+    let _ = try std.sys.Stdio.read_in(mut b)
+    std.text.from_utf8_lossy(b).trim()
+}
