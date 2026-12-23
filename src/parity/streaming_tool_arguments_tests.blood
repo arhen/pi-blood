@@ -1,0 +1,110 @@
+namespace pi.parity.streaming_tool_arguments
+
+// upstream packages/ai/test/streaming-tool-arguments.test.ts: each provider's payloads, through the fold that makes
+// the reply and the parser the screen reads the arguments with.
+
+/// A `write` call whose file content has `size` characters, as JSON text.
+fn write_call(size: u64) -> str {
+    let content = ""
+    let i: u64 = 0
+    while content.len() < size { content.push("const line$i = \"value $i\"; // \\ done\n"); i += 1 }
+    "{\"path\":\"/src/file.ts\",\"content\":${pi.tool.quoted(content[0..size])}}"
+}
+
+fn deltas(text: str, size: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.num.min<u64>(at + size, text.len())
+        out.push(text[at..end].clone())
+        at = end
+    }
+    out
+}
+
+fn fold(api: str, mut f: pi.stream.Fold, data: str) {
+    let done = try {
+        if api == "anthropic" { pi.anthropic.fold(mut f, data)? }
+        else if api == "completions" { pi.openai.fold(mut f, data)? }
+        else if api == "responses" { pi.responses.fold(mut f, data)? }
+        else { pi.pi_messages.fold(mut f, data)? }
+    }
+    assert done is .Ok(_)
+}
+
+fn opening(api: str) -> Vec<str> {
+    if api == "anthropic" { ["{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"call_1\",\"name\":\"write\",\"input\":{}}}"] }
+    else if api == "completions" { ["{\"id\":\"c\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"write\",\"arguments\":\"\"}}]}}]}"] }
+    else if api == "responses" { ["{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"write\",\"arguments\":\"\"}}"] }
+    else { ["{\"type\":\"toolcall_start\",\"contentIndex\":0,\"id\":\"call_1\",\"toolName\":\"write\"}"] }
+}
+
+fn chunk(api: str, piece: str) -> str {
+    let q = pi.tool.quoted(piece)
+    if api == "anthropic" { "{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":$q}}" }
+    else if api == "completions" { "{\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":$q}}]}}]}" }
+    else if api == "responses" { "{\"type\":\"response.function_call_arguments.delta\",\"output_index\":0,\"delta\":$q}" }
+    else { "{\"type\":\"toolcall_delta\",\"contentIndex\":0,\"delta\":$q}" }
+}
+
+fn stream(api: str, pieces: Vec<str>) -> pi.stream.Fold {
+    let f = pi.stream.Fold { r: pi.message.Reply { api: "", provider: "", model: "" } }
+    for line in opening(api) { fold(api, mut f, line) }
+    for p in pieces { fold(api, mut f, chunk(api, p)) }
+    f
+}
+
+fn arguments(f: pi.stream.Fold) -> str {
+    for b in f.r.blocks { if b is .Call { args, .. } { return args.clone() } }
+    ""
+}
+
+const APIS: str = "anthropic completions responses pi-messages";
+
+test "tool-call argument streaming shows growing partial arguments and finishes with the exact arguments" {
+    let text = write_call(5000)
+    for api in APIS.split(" ") {
+        let f = stream(api, deltas(text, 24))
+        assert arguments(f) == text
+        let seen = pi.stream_json.Arguments {}
+        let shown: u64 = 0
+        let partials: u64 = 0
+        for e in f.events {
+            let v = std.json.Value.parse(e) ?? std.json.Value.Null
+            if pi.tool.text_at(v, "type") != "toolcall_delta" { continue }
+            let part = std.json.Value.parse(seen.append(pi.tool.text_at(v, "delta"))) ?? std.json.Value.Null
+            let content = pi.tool.text_at(part, "content")
+            if content.is_empty() { continue }
+            assert content.len() >= shown
+            shown = content.len()
+            partials += 1
+        }
+        assert partials > 100
+    }
+}
+
+/// The fastest of three runs, in nanoseconds.
+fn fastest(api: str, size: u64) -> u64 needs { pi.Crew } {
+    let pieces = deltas(write_call(size), 32)
+    let best: u64 = 0
+    for i in 0..3 {
+        let began = std.sys.Clock.now()
+        let f = stream(api, pieces)
+        let spent = std.sys.Clock.now() - began
+        assert arguments(f).len() > size
+        if i == 0 || spent < best { best = spent }
+    }
+    best
+}
+
+test "tool-call argument streaming allocates linearly in the argument text" {
+    provide { pi.World } {
+        for api in APIS.split(" ") {
+            // Sixteen times the text: linear work is about 16x, copying the accumulated text on each delta over 100x.
+            let small = fastest(api, 25000)
+            let large = fastest(api, 400000)
+            if large >= small * 45 { dbg("$api: $small ns, then $large ns") }
+            assert large < small * 45
+        }
+    }
+}
