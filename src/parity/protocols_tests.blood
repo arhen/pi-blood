@@ -40,63 +40,217 @@ test "accepts the query echo with either terminator and future pairs" {
 }
 
 const WORKING: str = "\x1b]7501;state=working:app=pi\x1b\\";
+const CLEARED: str = "\x1b]7501;state=clear\x1b\\";
 
-fn working() -> pi.protocols.Status { pi.protocols.Status { state: "working", app: "pi" } }
+struct Harness { n: pi.terminal.Negotiation = pi.terminal.Negotiation {}, writes: Vec<str> = [], got: Vec<str> = [] }
 
-/// What reading `input` writes back and leaves over.
-fn feed(mut r: pi.protocols.Reporter, input: str) -> (str, str) {
-    let buf = std.bytes.Bytes.new()
-    buf.push_str(input)
-    let out = ""
-    while r.take(mut buf) is .Some(write) { out.push(write) }
-    (out, std.text.from_utf8_lossy(buf.view_of()))
+fn Harness.start(mut h: Harness, setting: str) { for w in h.n.start(setting) { h.writes.push(w.clone()) } }
+
+fn Harness.take(mut h: Harness, out: pi.terminal.Out) {
+    for w in out.writes { h.writes.push(w.clone()) }
+    for f in out.forward { h.got.push(f.clone()) }
+}
+
+fn Harness.send(mut h: Harness, data: str, now: u64 = 0) { let out = h.n.input(data, now); h.take(out) }
+
+fn Harness.tick(mut h: Harness, now: u64) { let out = h.n.tick(now); h.take(out) }
+
+fn Harness.status(mut h: Harness, state: str, app: str) {
+    let w = h.n.program.set(pi.protocols.Status { state: state.clone(), app: app.clone() })
+    if !w.is_empty() { h.writes.push(w) }
+}
+
+fn Harness.stop(mut h: Harness) { for w in h.n.stop() { h.writes.push(w.clone()) } }
+
+fn Harness.count(h: Harness, write: str) -> u64 {
+    let n: u64 = 0
+    for w in h.writes { if w == write { n += 1 } }
+    n
+}
+
+fn Harness.last(h: Harness) -> str { h.writes[h.writes.len() - 1].clone() }
+
+fn started(setting: str) -> Harness {
+    let h = Harness {}
+    h.start(setting)
+    h
+}
+
+const DA: str = "\x1b[?62;4;52c";
+const OTHER_ON: str = "\x1b[>4;2m";
+const OTHER_OFF: str = "\x1b[>4;0m";
+
+test "queries Kitty mode before enabling modifyOtherKeys fallback" {
+    let h = started("")
+    assert h.writes[0] == "\x1b[>7u\x1b[?u\x1b]7501;?\x1b\\\x1b[c"
+    assert h.count(OTHER_ON) == 0
+    assert !h.n.kitty
+}
+
+test "activates Kitty mode for non-zero negotiated flags" {
+    let h = started("")
+    h.send("\x1b[?7u")
+    assert h.got.len() == 0
+    assert h.n.kitty
+    assert h.count(OTHER_ON) == 0 && h.count(OTHER_OFF) == 0
+    h.stop()
+    assert h.count("\x1b[<u") == 1
+    assert h.count(OTHER_OFF) == 0
+}
+
+test "falls back to modifyOtherKeys for zero Kitty flags" {
+    let h = started("")
+    h.send("\x1b[?0u")
+    assert h.got.len() == 0
+    assert !h.n.kitty
+    assert h.count(OTHER_ON) == 1
+    h.stop()
+    assert h.count(OTHER_OFF) == 1
+}
+
+test "falls back to modifyOtherKeys for device attributes without Kitty flags" {
+    let h = started("")
+    h.send(DA)
+    assert h.got.len() == 0
+    assert !h.n.kitty
+    assert h.count(OTHER_ON) == 1
+}
+
+test "forwards device attributes replies that answer other queries" {
+    let h = started("")
+    h.send("\x1b[?7u")
+    h.send(DA)
+    assert h.got.len() == 0
+    h.send(DA)
+    assert h.got.len() == 1 && h.got[0] == DA
+}
+
+test "forwards normal input while waiting for Kitty response" {
+    let h = started("")
+    h.send("a")
+    assert h.got.len() == 1 && h.got[0] == "a"
+    assert !h.n.kitty
+}
+
+test "tracks split Kitty confirmation" {
+    let h = started("")
+    h.send("\x1b[?7")
+    h.tick(10)
+    assert h.got.len() == 0
+    h.send("u", 10)
+    assert h.n.kitty
+    assert h.count(OTHER_ON) == 0
+}
+
+fn deliver(mut h: Harness, inputs: Vec<pi.keys.Input>, now: u64) {
+    for x in inputs { if x is .Data { s } { h.send(s, now) } }
+}
+
+test "replays buffered CSI-prefix input when it is not a Kitty response" {
+    let h = started("")
+    let buffer = pi.keys.Buffer {}
+    deliver(mut h, buffer.feed("\x1b[", 0), 0)
+    deliver(mut h, buffer.tick(50), 50)
+    assert h.got.len() == 0
+    h.tick(200)
+    assert h.got.len() == 1 && h.got[0] == "\x1b["
 }
 
 test "reports the latest status once the terminal answers the query before DA" {
-    let r = pi.protocols.Reporter {}
-    assert r.start("").contains(pi.protocols.QUERY)
-    assert r.set(working()) == ""
-    assert feed(mut r, "\x1b]7501;?\x1b\\") == (WORKING, "")
-    assert feed(mut r, "\x1b[?62;4;52c") == ("", "")
-    assert r.set(pi.protocols.Status { state: "done" }) == "\x1b]7501;state=done\x1b\\"
+    let h = started("")
+    h.status("working", "pi")
+    assert h.count(WORKING) == 0
+    h.send("\x1b]7501;?\x1b\\")
+    assert h.got.len() == 0
+    assert h.count(WORKING) == 1
+    h.send(DA)
+    h.status("done", "")
+    assert h.last() == "\x1b]7501;state=done\x1b\\"
 }
 
 test "reports nothing when DA arrives first and swallows late replies" {
-    let r = pi.protocols.Reporter {}
-    let _ = r.start("")
-    assert feed(mut r, "\x1b[?62;4;52c") == ("", "")
-    assert r.answered() == ""
-    assert r.set(working()) == ""
+    let h = started("")
+    h.send(DA)
+    h.send("\x1b]7501;?\x07")
+    h.status("working", "pi")
+    assert h.got.len() == 0
+    for w in h.writes { assert !w.starts_with("\x1b]7501;state=") }
 }
 
 test "skips the query when PI_PROGRAM_STATUS is set" {
-    let on = pi.protocols.Reporter {}
-    assert on.start("1") == ""
-    assert on.set(working()) == WORKING
-    let off = pi.protocols.Reporter {}
-    assert off.start("0") == ""
-    assert off.set(working()) == ""
+    let on = started("1")
+    assert on.writes[0] == "\x1b[>7u\x1b[?u\x1b[c"
+    on.status("working", "pi")
+    assert on.last() == WORKING
+    let off = started("0")
+    assert off.writes[0] == "\x1b[>7u\x1b[?u\x1b[c"
+    off.status("working", "pi")
+    assert off.count(WORKING) == 0
 }
 
 test "does not let a DA reply from before a restart end the new query" {
-    let r = pi.protocols.Reporter {}
-    let _ = r.start("")
-    let _ = r.set(working())
-    let _ = r.stop()
-    let _ = r.start("")
-    assert feed(mut r, "\x1b[?62;4;52c\x1b]7501;?\x1b\\\x1b[?62;4;52c") == (WORKING, "")
+    let h = started("")
+    h.status("working", "pi")
+    h.stop()
+    h.start("")
+    h.send(DA)
+    h.send("\x1b]7501;?\x1b\\")
+    h.send(DA)
+    assert h.last() == WORKING
+    assert h.got.len() == 0
 }
 
 test "clears the status on stop and reports it again after restart" {
-    let r = pi.protocols.Reporter {}
-    let _ = r.start("")
-    let _ = r.set(working())
-    let _ = feed(mut r, "\x1b]7501;?\x1b\\")
-    assert r.stop() == "\x1b]7501;state=clear\x1b\\"
-    assert r.set(working()) == ""
-    let _ = r.start("")
-    assert feed(mut r, "\x1b]7501;?\x1b\\") == (WORKING, "")
+    let h = started("")
+    h.status("working", "pi")
+    h.send("\x1b]7501;?\x1b\\")
+    h.stop()
+    assert h.count(CLEARED) == 1
+    let before = h.writes.len()
+    h.status("working", "pi")
+    assert h.writes.len() == before
+    h.start("")
+    h.send("\x1b]7501;?\x1b\\")
+    assert h.last() == WORKING
 }
+
+// ---- progress and size ----
+
+test "writes a valid OSC 9;4 clear sequence" { assert pi.terminal.PROGRESS_OFF == "\x1b]9;4;0\x07" }
+
+test "falls back to COLUMNS and LINES before default dimensions" {
+    assert pi.terminal.fallback_size("123", "45") == (123, 45)
+    assert pi.terminal.fallback_size("", "") == (80, 24)
+}
+
+// ---- native Shift+Enter ----
+
+const SHIFT_ENTER: str = "\x1b[13;2u";
+
+test "rewrites Return to CSI-u Shift+Enter when native Shift detection is enabled and Shift is pressed" {
+    assert pi.terminal.shift_return("\r", true, true) == SHIFT_ENTER
+}
+
+test "rewrites ESC+CR to CSI-u Shift+Enter when Shift is pressed" {
+    assert pi.terminal.shift_return("\x1b\r", true, true) == SHIFT_ENTER
+    assert pi.terminal.shift_return("\x1b\r", true, false) == "\x1b\r"
+    assert pi.terminal.shift_return("\x1b\r", false, true) == "\x1b\r"
+}
+
+test "leaves Return unchanged when native Shift detection is disabled" { assert pi.terminal.shift_return("\r", false, true) == "\r" }
+
+test "leaves Return unchanged when Shift is not pressed" { assert pi.terminal.shift_return("\r", true, false) == "\r" }
+
+test "leaves non-Return input unchanged" {
+    assert pi.terminal.shift_return(SHIFT_ENTER, true, true) == SHIFT_ENTER
+    assert pi.terminal.shift_return("a", true, true) == "a"
+}
+
+test "rewrites Apple Terminal Return to CSI-u Shift+Enter when Shift is pressed" { assert pi.terminal.shift_return("\r", true, true) == SHIFT_ENTER }
+
+test "leaves Apple Terminal Return unchanged when Shift is not pressed" { assert pi.terminal.shift_return("\r", true, false) == "\r" }
+
+test "leaves non-Apple Terminal Return unchanged when Shift is pressed" { assert pi.terminal.shift_return("\r", false, true) == "\r" }
 
 // ---- title, escape timeout ----
 
