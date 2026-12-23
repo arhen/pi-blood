@@ -1,0 +1,400 @@
+namespace pi.parity.resource_loader
+
+// `coding-agent/test/resource-loader.test.ts`: what a session ends up with, as `Agent.reload` composes it.
+
+struct Session { found: pi.pkg.Loaded, res: pi.context.Resources }
+
+/// Loads for `$t/project` with the agent directory `$t/agent`.
+fn session(t: str, flags: pi.pkg.Flags, trusted: bool) -> Session needs { pi.World, std.tasks.Tasks } {
+    pi.parity.pkg.mkdir("$t/project")
+    let m = pi.pkg.Manager.new("$t/project", "$t/agent", "$t/home", trusted)
+    let found = m.load(flags)
+    let res = pi.context.load("$t/project", "$t/home", "$t/agent", trusted, found.wanted(pi.context.Wanted {}))
+    Session { found, res }
+}
+
+fn plain(t: str) -> Session needs { pi.World, std.tasks.Tasks } { session(t, pi.pkg.Flags {}, true) }
+
+fn write(path: str, text: str) needs { pi.World, std.tasks.Tasks } { pi.parity.pkg.write(path, text) }
+
+fn skill_path(s: Session, name: str) -> str {
+    for x in s.res.skills { if x.name == name { return x.path.clone() } }
+    ""
+}
+
+fn template_path(s: Session, name: str) -> str {
+    for x in s.res.templates { if x.name == name { return x.path.clone() } }
+    ""
+}
+
+fn warnings(s: Session) -> str {
+    let out: Vec<str> = []
+    for w in s.found.warnings { out.push("${w.path}\t${w.text}") }
+    std.text.join(out, "\n")
+}
+
+/// The extensions, loaded: files, commands and tool owners.
+fn host(t: str, s: Session) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let h = pi.host.Host.new("$t/project", "$t/home", "$t/agent")
+    h.load_extension_files(s.found.extensions)
+    h
+}
+
+const HOST_WARNING: str = "Host-provided extension packages must be declared in peerDependencies with a \"*\" range, not dependencies: @earendil-works/pi-coding-agent. Installed copies can bypass the extension loader and create duplicate runtime modules.";
+
+test "should initialize with empty results before reload" {
+    let r = pi.context.Resources {}
+    assert r.skills.len() == 0 && r.templates.len() == 0 && r.files.len() == 0
+}
+
+test "should not treat a project manifest as the owner of a project extension" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/project/package.json", r#"{"dependencies":{"@earendil-works/pi-coding-agent":"1.0.0"}}"#)
+        write("$t/project/.pi-blood/extensions/project-extension.js", "export default function() {}")
+        let s = plain(t)
+        assert s.found.extensions.len() == 1 && warnings(s) == ""
+    }
+}
+
+test "should warn about host dependencies in an extension package manifest" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/extension-package/package.json", r#"{"dependencies":{"@earendil-works/pi-coding-agent":"1.0.0"}}"#)
+        write("$t/extension-package/extensions/package-extension.js", "export default function() {}")
+        write("$t/agent/settings.json", "{\"packages\":[\"$t/extension-package\"]}")
+        assert warnings(plain(t)) == "$t/extension-package/package.json\t$HOST_WARNING"
+    }
+}
+
+/// A session whose `npm:broken-package` cannot be installed; `npm` comes from the settings.
+fn broken(t: str, scope: str, flags: pi.pkg.Flags) -> Session needs { pi.World, std.tasks.Tasks } {
+    pi.parity.pkg.fake(t, "broken-npm", "exit 1")
+    let npm = "\"npmCommand\":[\"$t/bin/broken-npm\"]"
+    if scope == "user" { write("$t/agent/settings.json", "{$npm,\"packages\":[\"npm:broken-package\"]}") } else { write("$t/agent/settings.json", "{$npm}") }
+    if scope == "project" { write("$t/project/.pi-blood/settings.json", r#"{"packages":["npm:broken-package"]}"#) }
+    session(t, flags, true)
+}
+
+test "should warn and keep loading when a configured package cannot be installed" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let s = broken(t, "user", pi.pkg.Flags {})
+        assert s.found.warnings.len() == 1 && s.found.warnings[0].path == "npm:broken-package"
+        let text = s.found.warnings[0].text.clone()
+        assert text.starts_with("failed to install (") && text.contains("failed with code 1).")
+        assert text.contains("Run \"pi remove npm:broken-package\" to remove it from settings.json.")
+    }
+}
+
+test "should point temporary extension sources at the source instead of pi remove" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let s = broken(t, "cli", pi.pkg.Flags { extensions: ["npm:broken-package"] })
+        assert s.found.warnings.len() == 1 && s.found.warnings[0].path == "npm:broken-package"
+        assert s.found.warnings[0].text.contains("Check the source and try again.") && !s.found.warnings[0].text.contains("pi remove")
+    }
+}
+
+test "should point project extension packages at pi remove --local" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let s = broken(t, "project", pi.pkg.Flags {})
+        assert s.found.warnings.len() == 1 && s.found.warnings[0].text.contains("Run \"pi remove npm:broken-package --local\"")
+    }
+}
+
+test "should fail when an extension package manifest cannot be parsed" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/invalid-extension-package/package.json", "{")
+        write("$t/invalid-extension-package/extensions/package-extension.js", "export default function() {}")
+        write("$t/agent/settings.json", "{\"packages\":[\"$t/invalid-extension-package\"]}")
+        assert plain(t).found.broken.contains("$t/invalid-extension-package/package.json is not valid JSON")
+    }
+}
+
+fn front(name: str, about: str) -> str { "---\nname: $name\ndescription: $about\n---\nSkill content here." }
+
+test "should discover skills from agentDir" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/skills/test-skill.md", front("test-skill", "A test skill"))
+        assert skill_path(plain(t), "test-skill") != ""
+    }
+}
+
+test "should ignore extra markdown files in auto-discovered skill dirs" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/skills/pi-skills/browser-tools/SKILL.md", front("browser-tools", "Browser tools"))
+        write("$t/agent/skills/pi-skills/browser-tools/EFFICIENCY.md", "No frontmatter here")
+        let s = plain(t)
+        assert skill_path(s, "browser-tools") != ""
+        for d in s.res.diagnostics { assert !d.path.ends_with("EFFICIENCY.md") }
+    }
+}
+
+test "should discover prompts from agentDir" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/prompts/test-prompt.md", "---\ndescription: A test prompt\n---\nPrompt content.")
+        assert template_path(plain(t), "test-prompt") != ""
+    }
+}
+
+test "should report invalid prompt frontmatter while loading valid siblings" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/prompts/invalid.md", "---\ndescription: Broken: unquoted colon\n---\nDo something.\n")
+        write("$t/agent/prompts/valid.md", "Valid prompt content.")
+        let s = plain(t)
+        assert s.res.templates.len() == 1 && s.res.templates[0].name == "valid"
+        assert s.res.diagnostics.len() == 1 && s.res.diagnostics[0].kind == "warning" && s.res.diagnostics[0].path == "$t/agent/prompts/invalid.md"
+        assert s.res.diagnostics[0].message.contains("line 1, column 14")
+    }
+}
+
+test "should prefer project resources over user on name collisions" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        for root in ["$t/agent", "$t/project/.pi-blood"] {
+            write("$root/prompts/commit.md", "A prompt")
+            write("$root/skills/collision-skill/SKILL.md", front("collision-skill", root))
+            write("$root/themes/collision.json", "{}")
+        }
+        let s = plain(t)
+        assert template_path(s, "commit") == "$t/project/.pi-blood/prompts/commit.md"
+        assert skill_path(s, "collision-skill") == "$t/project/.pi-blood/skills/collision-skill/SKILL.md"
+        assert s.found.themes[0] == "$t/project/.pi-blood/themes/collision.json"
+    }
+}
+
+test "should load symlinked user and project extensions once" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/shared-extensions/shared.js", "export default function(pi) {\n  pi.registerCommand(\"shared\", { description: \"shared command\", handler: async () => {} });\n}\n")
+        pi.parity.pkg.link("$t/shared-extensions", "$t/agent/extensions")
+        pi.parity.pkg.link("$t/shared-extensions", "$t/project/.pi-blood/extensions")
+        let s = plain(t)
+        let h = host(t, s)
+        assert h.ext.files.len() == 1 && h.notes.len() == 0 && h.ext.files[0] == "$t/project/.pi-blood/extensions/shared.js"
+        h.close()
+    }
+}
+
+fn registers(commands: Vec<str>, about: str) -> str {
+    let out = "export default function(pi) {\n"
+    for c in commands { out.push("  pi.registerCommand(\"$c\", { description: \"$about $c\", handler: async () => {} });\n") }
+    "$out}\n"
+}
+
+fn listed(h: pi.host.Host) -> str {
+    let out: Vec<str> = []
+    for (name, about) in h.ext.commands { out.push("$name=$about") }
+    std.text.join(out, ", ")
+}
+
+test "should keep both extensions loaded when command names collide" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/project/.pi-blood/extensions/project.js", registers(["deploy", "project-only"], "project"))
+        write("$t/agent/extensions/user.js", registers(["deploy", "user-only"], "user"))
+        let h = host(t, plain(t))
+        assert h.ext.files.len() == 2 && h.notes.len() == 0
+        assert listed(h) == "deploy:1=project deploy, project-only=project project-only, deploy:2=user deploy, user-only=user user-only"
+        h.close()
+    }
+}
+
+test "should honor overrides for auto-discovered resources" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/settings.json", r#"{"extensions":["-extensions/disabled.js"],"skills":["-skills/skip-skill"],"prompts":["-prompts/skip.md"],"themes":["-themes/skip.json"]}"#)
+        write("$t/agent/extensions/disabled.js", "export default function() {}")
+        write("$t/agent/skills/skip-skill/SKILL.md", front("skip-skill", "Skip me"))
+        write("$t/agent/prompts/skip.md", "Skip prompt")
+        write("$t/agent/themes/skip.json", "{}")
+        let s = plain(t)
+        assert s.found.extensions == ["builtin:mcp"] || s.found.extensions.len() == 0
+        assert skill_path(s, "skip-skill") == "" && template_path(s, "skip") == "" && s.found.themes.len() == 0
+    }
+}
+
+test "should discover AGENTS.md context files" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/project/AGENTS.md", "# Project Guidelines\n\nBe helpful.")
+        let found = false
+        for (path, _) in plain(t).res.files { if path.ends_with("AGENTS.md") { found = true } }
+        assert found
+    }
+}
+
+/// The context files of `$t/<cwd>`, as `path=content`.
+fn context(t: str, cwd: str, files: bool) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let r = pi.context.load("$t/$cwd", "$t/home", "$t/agent", true, pi.context.Wanted { files })
+    let out: Vec<str> = []
+    for (path, text) in r.files { if path.starts_with(t) { out.push("${path[t.len() + 1..]}=$text") } }
+    out
+}
+
+test "should skip context file discovery when noContextFiles is true" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        for name in ["AGENTS.override.md", "AGENTS.md", "CLAUDE.md"] { write("$t/project/$name", "Be helpful.") }
+        assert context(t, "project", false).len() == 0
+    }
+}
+
+test "should discover SYSTEM.md from cwd/.pi" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/project/.pi-blood/SYSTEM.md", "You are a helpful assistant.")
+        assert plain(t).res.replace == "You are a helpful assistant."
+    }
+}
+
+test "should skip project resources that require trust when project is not trusted" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let own = "$t/project/.pi-blood"
+        write("$own/SYSTEM.md", "Project system prompt.")
+        write("$t/agent/SYSTEM.md", "Global system prompt.")
+        write("$t/agent/AGENTS.md", "Global instructions")
+        write("$t/project/AGENTS.md", "Project instructions")
+        write("$own/extensions/project.js", "throw new Error(\"should not load\");")
+        write("$own/skills/project-skill/SKILL.md", front("project-skill", "Project skill"))
+        write("$own/prompts/project.md", "Project prompt")
+        write("$own/themes/project.json", "{}")
+        let s = session(t, pi.pkg.Flags {}, false)
+        assert s.res.replace == "Global system prompt."
+        assert s.res.files.any({ f => f.0 == "$t/agent/AGENTS.md" }) && s.res.files.any({ f => f.0 == "$t/project/AGENTS.md" })
+        for e in s.found.extensions { assert e.starts_with("builtin:") }
+        assert skill_path(s, "project-skill") == "" && template_path(s, "project") == "" && s.found.themes.len() == 0
+    }
+}
+
+test "should discover APPEND_SYSTEM.md" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/project/.pi-blood/APPEND_SYSTEM.md", "Additional instructions.")
+        assert plain(t).res.append.contains("Additional instructions.")
+    }
+}
+
+test "should skip skill discovery when noSkills is true" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/skills/test-skill.md", front("test-skill", "A test skill"))
+        assert session(t, pi.pkg.Flags { no_skills: true }, true).res.skills.len() == 0
+    }
+}
+
+test "should still load additional skill paths when noSkills is true" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/custom-skills/custom.md", front("custom", "Custom skill"))
+        assert skill_path(session(t, pi.pkg.Flags { no_skills: true, skills: ["$t/custom-skills"] }, true), "custom") != ""
+    }
+}
+
+fn deploys(about: str) -> str {
+    "export default function(pi) {\n  pi.registerTool({ name: \"duplicate-tool\", description: \"$about tool\", parameters: { type: \"object\" }, execute: async () => \"$about\" });\n  pi.registerCommand(\"deploy\", { description: \"$about command\", handler: async () => {} });\n}\n"
+}
+
+test "should detect tool conflicts between extensions" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/extensions/ext1/index.js", deploys("First"))
+        write("$t/agent/extensions/ext2/index.js", deploys("Second"))
+        let h = host(t, plain(t))
+        assert h.notes.any({ n => n.contains("duplicate-tool") && n.contains("conflicts") })
+        h.close()
+    }
+}
+
+test "should prefer explicit CLI extensions over discovered extensions when commands and tools conflict" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/extensions/global.js", deploys("global"))
+        write("$t/explicit-extension.js", deploys("explicit"))
+        let s = session(t, pi.pkg.Flags { extensions: ["$t/explicit-extension.js"] }, true)
+        assert s.found.extensions[0] == "$t/explicit-extension.js"
+        let h = host(t, s)
+        assert listed(h) == "deploy:1=explicit command, deploy:2=global command"
+        let tool = h.find("duplicate-tool")
+        assert match tool { .Some(d) => d.about == "explicit tool", .None => false }
+        h.close()
+    }
+}
+
+/// The extensions of a session whose built-in `mcp` settings and flags are given.
+fn builtins(t: str, user: str, project: str, flags: pi.pkg.Flags) -> str needs { pi.World, std.tasks.Tasks } {
+    if !user.is_empty() { write("$t/agent/settings.json", "{\"extensions\":$user}") }
+    if !project.is_empty() { write("$t/project/.pi-blood/settings.json", "{\"extensions\":$project}") }
+    pi.parity.pkg.mkdir("$t/project")
+    let m = pi.pkg.Manager.new("$t/project", "$t/agent", "$t/home", true)
+    m.builtins = ["mcp", "llama"]
+    let found = m.load(flags)
+    let out: Vec<str> = []
+    for e in found.extensions { out.push(if e.starts_with("builtin:") { e.clone() } else { pi.context.leaf(e) }) }
+    for w in found.warnings { out.push(w.text.clone()) }
+    std.text.join(out, " ")
+}
+
+test "should skip built-in extensions disabled in settings" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        assert builtins(t, r#"["-builtin:mcp"]"#, "", pi.pkg.Flags {}) == "builtin:llama"
+    }
+}
+
+test "should load built-in extensions after file extensions with and without trust resolution" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        write("$t/agent/extensions/user.js", "export default function() {}")
+        assert builtins(t, "", r#"["+builtin:mcp"]"#, pi.pkg.Flags {}) == "user.js builtin:mcp builtin:llama"
+    }
+}
+
+test "should apply project built-in extension overrides after trust resolves" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        assert builtins(t, r#"["-builtin:mcp"]"#, r#"["+builtin:mcp","-builtin:llama"]"#, pi.pkg.Flags {}) == "builtin:mcp"
+    }
+}
+
+test "should disable built-in extensions with noExtensions unless loaded with -e builtin:<name>" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        assert builtins(t, "", "", pi.pkg.Flags { no_extensions: true, extensions: ["builtin:mcp", "builtin:missing"] }) == "builtin:mcp Unknown built-in extension: builtin:missing"
+    }
+}
