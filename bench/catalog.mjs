@@ -5,7 +5,7 @@ const d=(process.argv[2]??process.env.PI_AI_DATA??homedir()+"/.pi/agent/install/
 const ok=new Set(["anthropic-messages","openai-completions","openai-responses","openai-codex-responses","google-generative-ai","pi-messages"]);
 const rows=[];const skipped={};const compat={};
 const n=(x)=>Math.round((x??0)*1000);
-const compatOf=(m)=>{const c={...m.compat,...(m.thinkingLevelMap?{thinkingLevelMap:m.thinkingLevelMap}:{})};return Object.keys(c).length?JSON.stringify(c):""};
+const compatOf=(m)=>{const c={...m.compat,...(m.thinkingLevelMap?{thinkingLevelMap:m.thinkingLevelMap}:{}),...(m.cost?.tiers?.length?{tiers:m.cost.tiers}:{})};return Object.keys(c).length?JSON.stringify(c):""};
 for(const f of readdirSync(d).sort()){const j=JSON.parse(readFileSync(d+f));
  for(const [api,ms] of Object.entries(j))for(const m of Object.values(ms)){ if((m.type??"chat")!=="chat")continue; if(!ok.has(m.api)){skipped[m.api]=(skipped[m.api]??0)+1;continue}
   for(const k of Object.keys(m.compat??{}))(compat[m.api]??={})[k]=((compat[m.api]??={})[k]??0)+1;
