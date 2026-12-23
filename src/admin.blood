@@ -1,0 +1,158 @@
+namespace pi.admin
+
+fn say(text: str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { std.sys.Stdio.write_out("$text\n")? }
+
+fn wrong(text: str) -> u8 needs { pi.World, std.tasks.Tasks } { std.sys.Stdio.eprintln("pi: $text"); 1 }
+
+/// `pi mcp ...` and `pi auth ...`, which work without a session.
+pub fn run(argv: Vec<str>, dir: str, cwd: str, home: str) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let verb = if argv.len() > 1 { argv[1].clone() } else { "" }
+    if argv[0] == "auth" { return auth(argv, verb, dir)? }
+    if verb == "list" { return list(dir, cwd, home)? }
+    if verb == "login" || verb == "logout" {
+        if argv.len() < 3 { return wrong("usage: pi mcp $verb <server>") }
+        let h = pi.host.Host.new(cwd, home, dir)
+        defer h.close()
+        h.trusted = pi.settings.Settings.load(dir).trusted.contains(cwd)
+        h.reload(true, false)
+        let bad = if verb == "login" { h.sign_in(argv[2], { s => std.sys.Stdio.eprintln(s) }) } else { h.sign_out(argv[2]) }
+        if !bad.is_empty() { return wrong(bad) }
+        say(if verb == "login" { "Signed in to ${argv[2]}" } else { "Signed out of ${argv[2]}" })?
+        return 0
+    }
+    if verb != "add" && verb != "remove" { return wrong("usage: pi mcp <add|remove|list|login|logout>") }
+    let name = ""
+    let file = "$dir/mcp.json"
+    let url = ""
+    let env: Vec<str> = []
+    let headers: Vec<str> = []
+    let command: Vec<str> = []
+    let i: u64 = 2
+    while i < argv.len() {
+        let a = argv[i].clone()
+        i += 1
+        if a == "--" { while i < argv.len() { command.push(argv[i].clone()); i += 1 }; break }
+        if a == "-l" || a == "--local" { file = "$cwd/.pi-blood/mcp.json"; continue }
+        if a == "--url" || a == "--env" || a == "--header" || a == "--bearer-token-env-var" {
+            if i == argv.len() { return wrong("$a needs a value") }
+            let v = argv[i].clone()
+            i += 1
+            if a == "--url" { url = v }
+            else if a == "--bearer-token-env-var" { headers.push("Authorization:Bearer $${$v}") }
+            else if a == "--env" { if !v.contains("=") { return wrong("--env needs KEY=VALUE") }; env.push(v) }
+            else { if !v.contains(":") { return wrong("--header needs 'Name: value'") }; headers.push(v) }
+            continue
+        }
+        if a.starts_with("-") { return wrong("unknown option $a") }
+        if name.is_empty() { name = a } else { command.push(a) }
+    }
+    if name.is_empty() { return wrong("name the server") }
+    if verb == "remove" {
+        let v = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "{}") ?? std.json.Value.Null
+        let known = if v.get_view("mcpServers") is .Some(s) { s.get_view(name).is_some() } else { false }
+        if !known { return wrong("$file has no server $name") }
+        let problem = pi.settings.put(file, ["mcpServers", name.clone()], "")
+        if !problem.is_empty() { return wrong(problem) }
+        say("Removed $name from $file")?
+        return 0
+    }
+    if url.is_empty() == (command.len() == 0) { return wrong("give either --url <url> or -- <command>") }
+    let entry = ""
+    if !url.is_empty() {
+        entry = "{\"url\":${pi.tool.quoted(url)}${members("headers", headers, ":")}}"
+    } else {
+        let args: Vec<str> = []
+        for k in 1..command.len() { args.push(pi.tool.quoted(command[k])) }
+        entry = "{\"command\":${pi.tool.quoted(command[0])},\"args\":[${std.text.join(args, ",")}]${members("env", env, "=")}}"
+    }
+    let trial = pi.mcp.Loaded { servers: [], problems: [] }
+    pi.mcp.load("{\"mcpServers\":{${pi.tool.quoted(name)}:$entry}}", file, mut trial)
+    if trial.problems.len() > 0 { return wrong(trial.problems[0]) }
+    let problem = pi.settings.put(file, ["mcpServers", name.clone()], entry)
+    if !problem.is_empty() { return wrong(problem) }
+    say("Added $name to $file")?
+    0
+}
+
+fn members(key: str, pairs: Vec<str>, split: str) -> str {
+    if pairs.len() == 0 { return "" }
+    let out: Vec<str> = []
+    for p in pairs {
+        let at = p.find(split) ?? continue
+        out.push("${pi.tool.quoted(p[0..at])}:${pi.tool.quoted(p[at + 1..].trim())}")
+    }
+    ",\"$key\":{${std.text.join(out, ",")}}"
+}
+
+/// One line per server: state, tools, and what went wrong.
+pub fn status(h: pi.host.Host) -> str {
+    let out = ""
+    for i in 0..h.servers.len_linear() {
+        let s = h.servers[i]
+        let tools: u64 = 0
+        for d in h.defs { if d.server == s.config.name { tools += 1 } }
+        let state = if !s.config.enabled { "disabled" } else {
+            match s.state { .Idle => "not connected yet", .Ready => "connected, $tools tools", .Failed => "failed: ${s.error}", .SignIn => "needs a sign-in" }
+        }
+        out.push("${s.config.name}: $state (${s.config.file})\n")
+    }
+    if out.is_empty() { "No MCP servers. Add one with: pi mcp add <name> -- <command>\n" } else { out }
+}
+
+fn list(dir: str, cwd: str, home: str) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let h = pi.host.Host.new(cwd, home, dir)
+    defer h.close()
+    h.trusted = pi.settings.Settings.load(dir).trusted.contains(cwd)
+    h.reload(true, false)
+    let bad = h.notes.len() > 0
+    for n in h.notes { std.sys.Stdio.eprintln("pi: $n") }
+    h.connect_all()
+    std.sys.Stdio.write_out(status(h))?
+    for i in 0..h.servers.len_linear() {
+        let name = h.servers[i].config.name.clone()
+        if h.servers[i].config.enabled && h.servers[i].state != pi.mcp.State.Ready { bad = true }
+        for d in h.defs { if d.server == name { say("  ${d.remote}  ->  ${d.name}")? } }
+    }
+    if bad { 1 } else { 0 }
+}
+
+fn auth(argv: Vec<str>, verb: str, dir: str) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let file = "$dir/auth.json"
+    if verb == "list" {
+        let v = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "{}") ?? std.json.Value.Null
+        if v is .Object { keys, .. } { for i in 0..v.len() { say(keys[i])? } }
+        return 0
+    }
+    if argv.len() < 3 || (verb != "login" && verb != "logout") { return wrong("usage: pi auth <login|logout> <provider>, or pi auth list") }
+    let provider = argv[2].clone()
+    if verb == "logout" {
+        let problem = pi.settings.put(file, [provider.clone()], "")
+        if !problem.is_empty() { return wrong(problem) }
+        say("Removed the key of $provider")?
+        return 0
+    }
+    let input = std.bytes.Bytes.new()
+    if std.sys.Stdio.is_tty(0) {
+        std.sys.Stdio.eprintln("Paste the API key for $provider, then press Enter:")
+        // The key must not show up on screen or in a scrollback.
+        let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
+        defer std.sys.Fs.close_quiet(move tty)
+        let mode = std.sys.Tty.raw_mode(tty)?
+        while !ended(input) { if (std.sys.Stdio.read_in(mut input) ?? 0) == 0 { break } }
+        std.sys.Tty.restore(tty, mode)?
+    } else { while std.sys.Stdio.read_in(mut input)? > 0 {} }
+    let text = std.text.from_utf8_lossy(input)
+    if std.bytes.find_byte(input, 0, input.len(), 3) < input.len() { return wrong("cancelled") }
+    let key = text.trim()
+    if key.is_empty() { return wrong("no key given") }
+    let problem = pi.settings.put(file, [provider.clone()], "{\"type\":\"api_key\",\"key\":${pi.tool.quoted(key)}}")
+    if !problem.is_empty() { return wrong(problem) }
+    say("Saved the key of $provider in $file")?
+    0
+}
+
+/// Whether Enter or Ctrl-C is in the input.
+fn ended(input: std.bytes.Bytes) -> bool {
+    for b in [10u8, 13u8, 3u8] { if std.bytes.find_byte(input, 0, input.len(), b) < input.len() { return true } }
+    false
+}

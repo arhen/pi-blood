@@ -1,0 +1,68 @@
+# Porting upstream's tests
+
+Goal: pi-blood behaves like upstream pi 1.11.0, proven by upstream's own test cases rewritten in Blood.
+Upstream is read-only at `~/Code/personal/pi-upstream` (commit 2411087). `parity/<lane>.tsv` lists every case
+of your lane as `case<TAB>title<TAB>status<TAB>blood test<TAB>note`; a case id is `package/test/file.test.ts:line`.
+
+## The loop
+
+1. Take an upstream test file. Read it and the source it tests.
+2. Write its cases as Blood tests in `src/parity/<short-file-name>_tests.blood`, `namespace pi.parity.<short_file_name>`.
+   Keep upstream's inputs and expected values. Name each test after the upstream title; add the file's subject
+   when that alone is not unique, since the ledger finds tests by name.
+3. A failing test means pi-blood is wrong or lacks the feature: **fix or add the feature** in `src/`. That is the
+   point of this work. Do not change an expected value to fit the port.
+4. Fill in the ledger rows, run the checks, commit. One upstream file, or a few small ones, per commit.
+
+Do the files that test what users rely on first, and small self-contained ones before large harnesses.
+
+## Statuses
+
+- `ported`: a Blood test asserts the same behavior. Column 4 is its exact name. Several upstream cases may share one
+  table-driven Blood test only if every case's own input and expectation is in it.
+- `na`: cannot apply. The note starts with one of `js-runtime`, `js-api`, `live`, `windows`, `repo`, `user-dropped`,
+  then `: ` and why. `ledger.mjs` defines them. "pi-blood does not have this" is never a reason.
+- `pending`: everything else. Leave honest pending rows, with a note on what is missing. A pending row is fine;
+  a false `ported` or `na` is not. Your rows will be spot-checked against the upstream source.
+
+Where pi-blood differs on purpose, test the pi-blood form of the same behavior: `~/.pi-blood` instead of
+`~/.pi/agent`, `.pi-blood/` instead of `.pi/`, plain JavaScript extensions with the API in `src/docs.blood`
+instead of TypeScript ones. `durable` and `chord` are out of scope.
+
+## Working in the repository
+
+You are in your own git worktree. Before anything else:
+
+    export PATH=$HOME/.blood/bin:$PATH
+    [ -d .blood ] || cp -cR ~/Code/personal/pi-blood/.blood .blood     # a free clone; never download again
+
+- `blood check` (whole package, fast), `blood test -k '<substring>'`, `blood test`.
+- `blood build pi.main -o ./pi && node test/e2e.mjs [filter]` runs the real program against mock servers.
+- `node parity/ledger.mjs check <lane>` must report nothing false before each commit.
+- Commit on the branch you are on, with `git add` on your own files. Never push, never touch other worktrees,
+  `~/.pi`, `~/.pi-blood` or upstream. Other lanes work at the same time: keep changes to shared files small and
+  local, do not reformat or reorganize, and put new features in new files where that is natural.
+- No network calls to real providers, no real credentials, no global installs. Tests use local mock servers,
+  a fresh directory under `/tmp`, and clean up after themselves. Never launch a browser.
+- Do not add dependencies.
+- The machine is shared: no `blood test` in a loop, one build at a time.
+
+Code style: shortest code that is right. No abstraction without a second user, no comments that repeat the code; a
+comment only says what the code cannot. Plain English, ASD-STE100 style, in comments and messages.
+
+## Blood in a few lines
+
+Docs: `blood guide language|ownership|effects|std|concurrency|testing|traps`, `blood show NAME`,
+`blood map --sig 'std.text.*'`. What cost time so far:
+
+- Module functions are called by full path (`pi.tool.quoted(s)`); there are no imports. Functions without `pub` are
+  still visible inside the package; `priv` ones are not. Tests in one namespace must have distinct names.
+- Tests that touch the world start with `provide { pi.World } { ... }`; helpers need
+  `needs { pi.World, std.tasks.Tasks }`. Code that runs in forks or `par_map` may only need `pi.Crew`.
+- In strings `$` is `$$`; `"\u{e9}"`, `"\x1b"` and raw `r#"..."#` work. `s[a..b]` is a view; `.clone()` it to keep it.
+- `let x = f() ?? return` handles failures; `try f()` gives a `Result`; bind it with `let` before `match`, because
+  `match try f() {` does not parse. Enum errors need every variant named, or `e =>`.
+- A closure with typed parameters needs a return type: `{ (a: T, b: T) -> Ordering => ... }`; otherwise `{ a => ... }`.
+- `for x in move list` owns the items. Array literals are not `Vec`: annotate `let v: Vec<str> = ["a"]`.
+- Match arms end with a newline, or `,` when the arm is one expression followed by another arm on a new line.
+- Linear values (`Host`, `Agent`, `Io`, `Channel`, `CancelSource`) must be closed: use `defer`.

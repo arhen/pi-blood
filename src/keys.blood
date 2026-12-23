@@ -1,0 +1,188 @@
+namespace pi.keys
+
+@derive(Eq, Show)
+pub enum Key {
+    Text { s: str }, Paste { s: str }, Ctrl { c: u8 },
+    Enter, NewLine, Back, WordBack, Delete, Left, Right, WordLeft, WordRight, Up, Down, Home, End, Tab, BackTab, Esc, Other,
+}
+
+const PASTE_END: str = "\x1b[201~";
+
+fn is_final(c: u8) -> bool { c >= 0x40 && c <= 0x7e }
+
+/// Takes one key off the front of `buf`. `.None` means more bytes are needed; with `idle`, nothing more is
+/// coming soon, so a lone escape is the Escape key.
+pub fn next(mut buf: std.bytes.Bytes, idle: bool) -> Option<Key> {
+    if buf.len() == 0 { return .None }
+    let d = buf.view_of()
+    let n: u64 = 1
+    let key = Key.Other
+    let c = d[0]
+    if c == 0x1b {
+        if d.len() == 1 { if !idle { return .None }; key = Key.Esc }
+        else if d[1] == '[' {
+            let end: u64 = 2
+            while end < d.len() && !is_final(d[end]) { end += 1 }
+            if end >= d.len() { if !idle { return .None }; buf.clear(); return .Some(Key.Other) }
+            n = end + 1
+            let seq = std.text.from_utf8_lossy(d[2..n])
+            if seq == "200~" {
+                let text = std.text.from_utf8_lossy(d)
+                let stop = text.find(PASTE_END) ?? return .None
+                let body = text[n..stop].clone()
+                let rest = text[stop + PASTE_END.len()..].clone()
+                buf.clear()
+                buf.push_str(rest)
+                return .Some(Key.Paste { s: std.text.replace(std.text.replace(body, "\r\n", "\n"), "\r", "\n") })
+            }
+            let last = d[end]
+            let mod_ = seq.contains(";3") || seq.contains(";5") || seq.contains(";9")
+            key = if last == 'A' { Key.Up } else if last == 'B' { Key.Down }
+                else if last == 'C' { if mod_ { Key.WordRight } else { Key.Right } }
+                else if last == 'D' { if mod_ { Key.WordLeft } else { Key.Left } }
+                else if last == 'H' || seq == "1~" { Key.Home } else if last == 'F' || seq == "4~" { Key.End }
+                else if last == 'Z' { Key.BackTab } else if seq == "3~" { Key.Delete }
+                else if seq == "13;2u" || seq == "13;3u" || seq == "27;2;13~" { Key.NewLine } else { Key.Other }
+        } else if d[1] == 'O' && d.len() > 2 {
+            n = 3
+            key = if d[2] == 'A' { Key.Up } else if d[2] == 'B' { Key.Down } else if d[2] == 'C' { Key.Right } else if d[2] == 'D' { Key.Left }
+                else if d[2] == 'H' { Key.Home } else if d[2] == 'F' { Key.End } else { Key.Other }
+        } else {
+            n = 2
+            key = if d[1] == '\r' || d[1] == '\n' { Key.NewLine } else if d[1] == 'b' { Key.WordLeft } else if d[1] == 'f' { Key.WordRight }
+                else if d[1] == 127 { Key.WordBack } else if d[1] == 0x1b { n = 1; Key.Esc } else { Key.Other }
+        }
+    }
+    else if c == '\r' { key = Key.Enter }
+    else if c == '\n' { key = Key.NewLine }
+    else if c == '\t' { key = Key.Tab }
+    else if c == 127 || c == 8 { key = Key.Back }
+    else if c == 1 { key = Key.Home }
+    else if c == 5 { key = Key.End }
+    else if c == 23 { key = Key.WordBack }
+    else if c < 32 { key = Key.Ctrl { c: c + 96 } }
+    else {
+        while n < d.len() && d[n] >= 32 && d[n] != 127 { n += 1 }
+        // Hold back a character whose last bytes have not arrived.
+        let start = n
+        while start > 0 && d[start - 1] >= 0x80 && d[start - 1] < 0xc0 { start -= 1 }
+        if start > 0 && d[start - 1] >= 0xc0 {
+            let lead = d[start - 1]
+            let need: u64 = if lead >= 0xf0 { 4 } else if lead >= 0xe0 { 3 } else { 2 }
+            if n - (start - 1) < need && !idle { n = start - 1; if n == 0 { return .None } }
+        }
+        key = Key.Text { s: std.text.from_utf8_lossy(d[0..n]) }
+    }
+    let rest = buf.view_of()[n..].to_vec()
+    buf.clear()
+    buf.push_bytes(rest)
+    .Some(key)
+}
+
+/// A text field: the text and where the cursor is, in bytes.
+pub struct Field { text: str = "", at: u64 = 0 }
+
+fn Field.insert(mut f: Field, s: str) {
+    f.text = "${f.text[0..f.at]}$s${f.text[f.at..]}"
+    f.at += s.len()
+}
+
+pub fn Field.set(mut f: Field, s: str) { f.text = s.clone(); f.at = s.len() }
+
+fn before(s: str, at: u64) -> u64 { if at == 0 { 0 } else { s.floor_char_boundary(at - 1) } }
+
+fn after(s: str, at: u64) -> u64 { if at >= s.len() { s.len() } else { at + std.text.decode_char(s, at).len } }
+
+fn word_before(s: str, from: u64) -> u64 {
+    let at = from
+    while at > 0 && (s.byte(at - 1) == ' ' || s.byte(at - 1) == '\n') { at -= 1 }
+    while at > 0 && s.byte(at - 1) != ' ' && s.byte(at - 1) != '\n' { at -= 1 }
+    at
+}
+
+fn word_after(s: str, from: u64) -> u64 {
+    let at = from
+    while at < s.len() && (s.byte(at) == ' ' || s.byte(at) == '\n') { at += 1 }
+    while at < s.len() && s.byte(at) != ' ' && s.byte(at) != '\n' { at += 1 }
+    at
+}
+
+fn Field.cut(mut f: Field, from: u64, to: u64) {
+    f.text = "${f.text[0..from]}${f.text[to..]}"
+    f.at = from
+}
+
+fn line_start(s: str, at: u64) -> u64 { let i = at; while i > 0 && s.byte(i - 1) != '\n' { i -= 1 }; i }
+
+fn line_end(s: str, at: u64) -> u64 { let i = at; while i < s.len() && s.byte(i) != '\n' { i += 1 }; i }
+
+/// Applies an editing key; returns whether it was one.
+pub fn Field.edit(mut f: Field, k: Key) -> bool {
+    match k {
+        .Text { s } | .Paste { s } => f.insert(pi.ansi.clean(s)),
+        .NewLine => f.insert("\n"),
+        .Back => { let to = f.at; let from = before(f.text, to); f.cut(from, to) }
+        .WordBack => { let to = f.at; let from = word_before(f.text, to); f.cut(from, to) }
+        .Delete => { let from = f.at; let to = after(f.text, from); f.cut(from, to) }
+        .Left => f.at = before(f.text, f.at),
+        .Right => f.at = after(f.text, f.at),
+        .WordLeft => f.at = word_before(f.text, f.at),
+        .WordRight => f.at = word_after(f.text, f.at),
+        .Home => f.at = line_start(f.text, f.at),
+        .End => f.at = line_end(f.text, f.at),
+        .Ctrl { c } => {
+            if c == 'u' { let to = f.at; let from = line_start(f.text, to); f.cut(from, to) }
+            else if c == 'k' { let from = f.at; let to = line_end(f.text, from); f.cut(from, to) }
+            else if c == 'b' { f.at = before(f.text, f.at) }
+            else if c == 'f' { f.at = after(f.text, f.at) }
+            else { return false }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Moves up or down one line of the text; false at the first or last line.
+pub fn Field.vertical(mut f: Field, up: bool) -> bool {
+    let start = line_start(f.text, f.at)
+    let col = f.at - start
+    if up {
+        if start == 0 { return false }
+        let prev = line_start(f.text, start - 1)
+        f.at = f.text.floor_char_boundary(std.num.min<u64>(prev + col, start - 1))
+        return true
+    }
+    let end = line_end(f.text, f.at)
+    if end == f.text.len() { return false }
+    f.at = f.text.floor_char_boundary(std.num.min<u64>(end + 1 + col, line_end(f.text, end + 1)))
+    true
+}
+
+fn all(s: str) -> Vec<Key> {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    let out: Vec<Key> = []
+    while next(mut b, true) is .Some(k) { out.push(k.clone()) }
+    out
+}
+
+test "keys decode" {
+    assert all("aé\r\x1b[A\x1b[1;5C\x1b") == [Key.Text { s: "aé" }, Key.Enter, Key.Up, Key.WordRight, Key.Esc]
+    assert all("\x1b[200~a\r\nb\x1b[201~x") == [Key.Paste { s: "a\nb" }, Key.Text { s: "x" }]
+    assert all("\x03\x1b\r\x7f") == [Key.Ctrl { c: 'c' }, Key.NewLine, Key.Back]
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xc3)
+    assert next(mut b, false) is .None
+    b.push_byte(0xa9)
+    assert next(mut b, false) == Option.Some(Key.Text { s: "é" })
+}
+
+test "fields edit" {
+    let f = Field {}
+    for k in all("one two\x17x\nyé\x7f") { let _ = f.edit(k) }
+    assert f.text == "one x\ny" && f.at == 7
+    assert f.vertical(true) && f.at == 1
+    assert !f.vertical(true)
+    let _ = f.edit(Key.Ctrl { c: 'k' })
+    assert f.text == "o\ny"
+}

@@ -1,0 +1,146 @@
+namespace pi.tool
+
+/// Who can reach a tool: the model directly, only codemode scripts, only after `tool_search`, or nobody.
+@derive(Copy, Eq)
+pub enum Reach { Direct, Codemode, Deferred, Hidden }
+
+/// Who runs a tool. `Meta` tools need the host itself.
+@derive(Copy, Eq)
+pub enum Runner { Builtin, Meta, Mcp, Extension }
+
+/// `schema` and `output` are JSON Schema text; an empty `output` means the tool returns plain text.
+/// `server` and `remote` name an MCP tool the way its server does.
+pub struct Def {
+    name: str,
+    about: str,
+    schema: str = "{\"type\":\"object\"}",
+    output: str = "",
+    reach: Reach = Reach.Direct,
+    runner: Runner = Runner.Builtin,
+    server: str = "",
+    remote: str = "",
+}
+
+pub struct Image { mime: str, data: str }
+
+/// `structured` is JSON text, set by tools that declare an output schema. `ms` is how long the tool took.
+pub struct Outcome { text: str, failed: bool = false, images: Vec<Image> = [], structured: str = "", ms: u64 = 0 }
+
+pub fn ok(text: str) -> Outcome { Outcome { text: text.clone() } }
+
+pub fn bad(text: str) -> Outcome { Outcome { text: text.clone(), failed: true } }
+
+/// `args` is JSON text.
+pub struct Call { id: str, name: str, args: str }
+
+pub fn Reach.parse(s: str) -> Option<Reach> {
+    if s == "direct" { return .Some(Reach.Direct) }
+    if s == "codemode" || s == "codemode-deferred" { return .Some(Reach.Codemode) }
+    if s == "deferred" { return .Some(Reach.Deferred) }
+    if s == "hidden" { return .Some(Reach.Hidden) }
+    .None
+}
+
+pub fn text_at(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+pub fn count_at(v: std.json.Value, key: str, other: u64) -> u64 {
+    let .Some(x) = v.get_view(key) else { return other }
+    x.as_u64() ?? other
+}
+
+pub fn flag_at(v: std.json.Value, key: str, other: bool) -> bool {
+    let .Some(x) = v.get_view(key) else { return other }
+    x.as_bool() ?? other
+}
+
+pub fn strings_at(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(x) = v.get_view(key) else { return out }
+    for i in 0..x.len() {
+        if x.at_view(i) is .Some(s) { if s.as_str() is .Some(t) { out.push(t.clone()) } }
+    }
+    out
+}
+
+/// JSON text of `v[key]`, or "" when it is absent.
+pub fn raw_at(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.encode()
+}
+
+pub fn quoted(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    pi.message.put_str(mut out, s)
+    out.to_str() ?? ""
+}
+
+/// The declarations sent to the model, as Anthropic's tools array.
+pub fn declare(defs: Vec<Def>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    let any = false
+    for d in defs {
+        if d.reach != Reach.Direct { continue }
+        if any { out.push_byte(',') }
+        any = true
+        out.push_str("{\"name\":")
+        pi.message.put_str(mut out, d.name)
+        pi.message.put_field(mut out, "description", d.about)
+        out.push_str(",\"input_schema\":")
+        out.push_str(d.schema)
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? ""
+}
+
+fn is_type(v: std.json.Value, name: str) -> bool {
+    if name == "string" { return v.is_str() }
+    if name == "integer" { return v.as_i64().is_some() || v.as_u64().is_some() }
+    if name == "number" { return v.is_number() }
+    if name == "boolean" { return v.is_bool() }
+    if name == "array" { return v.is_array() }
+    if name == "object" { return v.is_object() }
+    if name == "null" { return v.is_null() }
+    true
+}
+
+/// Checks what models get wrong: required members and the types and enums of members, at any depth.
+/// Returns "" when `v` fits.
+// ponytail: `$ref`, unions and value ranges are left to the tool; extend this when bad calls get through.
+pub fn mismatch(schema: std.json.Value, v: std.json.Value, at: str) -> str {
+    let kind = text_at(schema, "type")
+    if !kind.is_empty() && !is_type(v, kind) { return "$at must be of type $kind" }
+    if schema.get_view("enum") is .Some(list) {
+        let text = v.encode()
+        let found = false
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { if x.encode() == text { found = true } } }
+        if !found { return "$at must be one of ${list.encode()}" }
+    }
+    if v.is_array() {
+        let .Some(items) = schema.get_view("items") else { return "" }
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(x) {
+                let problem = mismatch(items, x, "$at[$i]")
+                if !problem.is_empty() { return problem }
+            }
+        }
+        return ""
+    }
+    if !v.is_object() { return "" }
+    for key in strings_at(schema, "required") {
+        if v.get_view(key).is_none() { return "$at.$key is required" }
+    }
+    let .Some(.Object { keys, values }) = schema.get_view("properties") else { return "" }
+    for i in 0..values.len() {
+        let key = keys[i]
+        if v.get_view(key) is .Some(x) {
+            let problem = mismatch(values[i], x, "$at.$key")
+            if !problem.is_empty() { return problem }
+        }
+    }
+    ""
+}

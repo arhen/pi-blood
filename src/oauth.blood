@@ -1,0 +1,295 @@
+namespace pi.oauth
+
+const WAIT_S: u64 = 300;
+
+/// What a provider said about itself, and the client pi signs in as.
+struct Plan { issuer: str, authorize: str, token: str, register: str, resource: str, scope: str, iss_sent: bool, methods: Vec<str> }
+
+struct Reply { status: u16, body: str, challenge: str }
+
+@derive(Show)
+struct Refused { text: str }
+
+fn call(move req: http.ClientRequest) -> Reply needs { pi.World, std.tasks.Tasks } fails { Refused } {
+    let r = req.with_header("accept", "application/json") ?? fail Refused { text: "bad header" }
+    let url = r.url.clone()
+    let s = try { http.HttpStream.open(r, pi.mcp.policy(url))? } catch { e => fail Refused { text: e.describe() } }
+    defer http.HttpStream.close(move s)
+    let challenge = s.header("www-authenticate") ?? ""
+    let body = try { s.read_all_text()? } catch { e => fail Refused { text: e.describe() } }
+    Reply { status: s.status(), body, challenge }
+}
+
+fn origin(url: str) -> str {
+    let from = (url.find("://") ?? 0) + 3
+    let end = url.find_from("/", from) ?? url.len()
+    url[0..end].clone()
+}
+
+fn path_of(url: str) -> str {
+    let base = origin(url)
+    let rest = url[base.len()..].clone()
+    let cut = rest.find("?") ?? rest.len()
+    let p = rest[0..cut].clone()
+    if p.ends_with("/") { p[0..p.len() - 1].clone() } else { p }
+}
+
+/// A parameter of a `WWW-Authenticate` header.
+fn param(header: str, name: str) -> str {
+    let at = header.find("$name=") ?? return ""
+    let from = at + name.len() + 1
+    if from < header.len() && header.byte(from) == '"' {
+        let end = header.find_from("\"", from + 1) ?? return ""
+        return header[from + 1..end].clone()
+    }
+    let end = from
+    while end < header.len() && header.byte(end) != ',' && header.byte(end) != ' ' { end += 1 }
+    header[from..end].clone()
+}
+
+fn document(url: str) -> Option<std.json.Value> needs { pi.World, std.tasks.Tasks } {
+    let r = try call(http.ClientRequest.get(url))
+    let .Ok(x) = r else { return .None }
+    if x.status != 200 { return .None }
+    let v = std.json.Value.parse(x.body) ?? return .None
+    .Some(v)
+}
+
+fn trimmed(s: str) -> str { if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+/// Finds the authorization server: from the server's challenge, its protected resource metadata, or its own origin.
+fn discover(c: pi.mcp.Config) -> Plan needs { pi.World, std.tasks.Tasks } fails { Refused } {
+    let probe = call(http.ClientRequest.post(c.url).with_json_body("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"))?
+    let named = param(probe.challenge, "resource_metadata")
+    let base = origin(c.url)
+    let found: Option<std.json.Value> = .None
+    for u in [named, "$base/.well-known/oauth-protected-resource${path_of(c.url)}", "$base/.well-known/oauth-protected-resource"] {
+        if found.is_none() && !u.is_empty() { found = document(u) }
+    }
+    let p = Plan { issuer: base.clone(), authorize: "", token: "", register: "", resource: "", scope: c.scope.clone(), iss_sent: false, methods: [] }
+    if p.scope.is_empty() { p.scope = param(probe.challenge, "scope") }
+    if found is .Some(v) {
+        p.resource = pi.tool.text_at(v, "resource")
+        // A token must never be asked for on behalf of somebody else's server.
+        if !p.resource.is_empty() && (origin(p.resource) != base || !"${path_of(c.url)}/".starts_with("${path_of(p.resource)}/")) {
+            fail Refused { text: "protected resource ${p.resource} does not match the server" }
+        }
+        let servers = pi.tool.strings_at(v, "authorization_servers")
+        if servers.len() > 0 { p.issuer = servers[0].clone() }
+        if p.scope.is_empty() { p.scope = std.text.join(pi.tool.strings_at(v, "scopes_supported"), " ") }
+    }
+    let meta: Option<std.json.Value> = .None
+    if !c.metadata_url.is_empty() { meta = document(c.metadata_url) } else {
+        let at = origin(p.issuer)
+        let path = path_of(p.issuer)
+        for u in ["$at/.well-known/oauth-authorization-server$path", "$at/.well-known/openid-configuration$path", "$at$path/.well-known/openid-configuration"] {
+            if meta.is_none() { meta = document(u) }
+        }
+        if meta is .Some(m) {
+            let said = pi.tool.text_at(m, "issuer")
+            if trimmed(said) != trimmed(p.issuer) { fail Refused { text: "the authorization server names itself $said, not ${p.issuer}" } }
+        }
+    }
+    match meta {
+        .Some(m) => {
+            p.issuer = pi.tool.text_at(m, "issuer")
+            p.authorize = pi.tool.text_at(m, "authorization_endpoint")
+            p.token = pi.tool.text_at(m, "token_endpoint")
+            p.register = pi.tool.text_at(m, "registration_endpoint")
+            p.iss_sent = pi.tool.flag_at(m, "authorization_response_iss_parameter_supported", false)
+            p.methods = pi.tool.strings_at(m, "token_endpoint_auth_methods_supported")
+            let pkce = pi.tool.strings_at(m, "code_challenge_methods_supported")
+            if pkce.len() > 0 && !pkce.contains("S256") { fail Refused { text: "the authorization server does not support PKCE with S256" } }
+        }
+        // Servers from before discovery existed put everything at fixed paths.
+        .None => {
+            let at = origin(p.issuer)
+            p.authorize = "$at/authorize"
+            p.token = "$at/token"
+            p.register = "$at/register"
+        }
+    }
+    p
+}
+
+fn form(pairs: Vec<(str, str)>) -> str {
+    let out = ""
+    for (k, v) in pairs {
+        if v.is_empty() { continue }
+        if !out.is_empty() { out.push("&") }
+        out.push(k)
+        out.push("=")
+        std.enc.push_percent(mut out, v, std.enc.PercentSet.Component)
+    }
+    out
+}
+
+struct Client { id: str, secret: str }
+
+fn register(p: Plan, c: pi.mcp.Config, back: str) -> Client needs { pi.World, std.tasks.Tasks } fails { Refused } {
+    if !c.client_id.is_empty() { return Client { id: c.client_id.clone(), secret: pi.resolve_value(c.client_secret) } }
+    if p.register.is_empty() { fail Refused { text: "the server needs a registered client; set oauth.clientId in ${c.file}" } }
+    let name = if c.client_name.is_empty() { "pi-blood" } else { c.client_name.clone() }
+    let scope = if p.scope.is_empty() { "" } else { ",\"scope\":${pi.tool.quoted(p.scope)}" }
+    let r = call(http.ClientRequest.post(p.register).with_json_body("{\"client_name\":${pi.tool.quoted(name)},\"redirect_uris\":[${pi.tool.quoted(back)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\"$scope}"))?
+    let v = std.json.Value.parse(r.body) ?? std.json.Value.Null
+    let id = pi.tool.text_at(v, "client_id")
+    if r.status >= 300 || id.is_empty() { fail Refused { text: "client registration failed (HTTP ${r.status}): ${problem(v)}" } }
+    Client { id, secret: pi.tool.text_at(v, "client_secret") }
+}
+
+fn problem(v: std.json.Value) -> str {
+    let more = pi.tool.text_at(v, "error_description")
+    let e = pi.tool.text_at(v, "error")
+    if more.is_empty() { e } else { "$e: $more" }
+}
+
+/// Asks the token endpoint and returns its answer, with the time the token runs out added by [[save]].
+fn exchange(url: str, methods: Vec<str>, client: Client, pairs: Vec<(str, str)>) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { Refused } {
+    let all = pairs.clone()
+    all.push(("client_id", client.id.clone()))
+    let basic = !client.secret.is_empty() && !methods.contains("client_secret_post") && methods.len() > 0
+    if !client.secret.is_empty() && !basic { all.push(("client_secret", client.secret.clone())) }
+    let req = http.ClientRequest.post(url).with_text_body(form(all))
+    req = http.ClientRequest.with_header(move req, "content-type", "application/x-www-form-urlencoded") ?? fail Refused { text: "bad header" }
+    if basic {
+        let pair = std.enc.base64_str("${client.id}:${client.secret}", std.enc.Base64.Standard)
+        req = http.ClientRequest.with_header(move req, "authorization", "Basic $pair") ?? fail Refused { text: "bad client secret" }
+    }
+    let r = call(move req)?
+    let v = std.json.Value.parse(r.body) ?? std.json.Value.Null
+    if r.status >= 300 || pi.tool.text_at(v, "access_token").is_empty() { fail Refused { text: "no token (HTTP ${r.status}): ${problem(v)}" } }
+    v
+}
+
+fn file_of(dir: str) -> str { "$dir/mcp-auth.json" }
+
+/// Credentials belong to a server name and url together.
+fn key_of(c: pi.mcp.Config) -> str { "${c.name}|${c.url}" }
+
+fn save(dir: str, c: pi.mcp.Config, v: std.json.Value, client: Client, url: str, methods: Vec<str>, resource: str, old_refresh: str) needs { pi.World, std.tasks.Tasks } fails { Refused } {
+    let fresh = pi.tool.text_at(v, "refresh_token")
+    let life = pi.tool.count_at(v, "expires_in", 0)
+    let ends = if life == 0 { 0 } else { pi.now_ms() / 1000 + life }
+    let list: Vec<str> = []
+    for m in methods { list.push(pi.tool.quoted(m)) }
+    let text = "{\"access\":${pi.tool.quoted(pi.tool.text_at(v, "access_token"))},\"refresh\":${pi.tool.quoted(if fresh.is_empty() { old_refresh } else { fresh })},\"expires\":$ends,\"clientId\":${pi.tool.quoted(client.id)},\"clientSecret\":${pi.tool.quoted(client.secret)},\"tokenUrl\":${pi.tool.quoted(url)},\"methods\":[${std.text.join(list, ",")}],\"resource\":${pi.tool.quoted(resource)}}"
+    let wrong = pi.settings.put(file_of(dir), [key_of(c)], text)
+    if !wrong.is_empty() { fail Refused { text: wrong } }
+}
+
+/// The stored access token for `c`, refreshed when it is about to run out or `force` says it was rejected.
+/// "" when there is none that works.
+pub fn token(dir: str, c: pi.mcp.Config, force: bool) -> str needs { pi.World, std.tasks.Tasks } {
+    let all = std.json.Value.parse(std.sys.Fs.read_text(file_of(dir)) ?? "{}") ?? return ""
+    let .Some(t) = all.get_view(key_of(c)) else { return "" }
+    let access = pi.tool.text_at(t, "access")
+    let ends = pi.tool.count_at(t, "expires", 0)
+    if !force && (ends == 0 || ends > pi.now_ms() / 1000 + 60) { return access }
+    let refresh = pi.tool.text_at(t, "refresh")
+    if refresh.is_empty() { return if force { "" } else { access } }
+    let client = Client { id: pi.tool.text_at(t, "clientId"), secret: pi.tool.text_at(t, "clientSecret") }
+    let url = pi.tool.text_at(t, "tokenUrl")
+    let methods = pi.tool.strings_at(t, "methods")
+    let resource = pi.tool.text_at(t, "resource")
+    try {
+        let v = exchange(url, methods, client, [("grant_type", "refresh_token"), ("refresh_token", refresh.clone()), ("resource", resource.clone())])?
+        save(dir, c, v, client, url, methods, resource, refresh)?
+        pi.tool.text_at(v, "access_token")
+    } catch { Refused { .. } => "" }
+}
+
+pub fn sign_out(dir: str, c: pi.mcp.Config) -> str needs { pi.World, std.tasks.Tasks } { pi.settings.put(file_of(dir), [key_of(c)], "") }
+
+fn query(target: str, name: str) -> str {
+    let at = target.find("?") ?? return ""
+    for pair in target[at + 1..].clone().split("&") {
+        if !pair.starts_with("$name=") { continue }
+        let out = ""
+        std.enc.push_percent_decode_form_lossy(mut out, pair[name.len() + 1..])
+        return out
+    }
+    ""
+}
+
+const DONE: str = "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\nconnection: close\r\n\r\n<!doctype html><title>pi-blood</title><p>Signed in. You can close this tab.";
+const FAILED: str = "HTTP/1.1 400 Bad Request\r\ncontent-type: text/html; charset=utf-8\r\nconnection: close\r\n\r\n<!doctype html><title>pi-blood</title><p>Sign-in failed. The terminal says why.";
+const ELSEWHERE: str = "HTTP/1.1 404 Not Found\r\nconnection: close\r\n\r\n";
+
+/// Waits for the browser to come back; returns the request target.
+fn callback(listener: std.os.Fd, path: str, state: str, stop: std.tasks.CancelSource) -> str needs { pi.World, std.tasks.Tasks } fails { Refused } {
+    let deadline = std.sys.Clock.now() + WAIT_S * 1000000000
+    while std.sys.Clock.now() < deadline && !stop.is_cancelled() {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(50)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let b = std.bytes.Bytes.new()
+        let patience = std.sys.Clock.now() + 2000000000
+        while !std.text.from_utf8_lossy(b).contains("\r\n") && std.sys.Clock.now() < patience && b.len() < 16384 {
+            if (std.sys.Net.recv_upto(fd, mut b, 4096) ?? 0) == 0 { std.sys.Clock.sleep(std.time.millis(10)) }
+        }
+        let words = std.text.from_utf8_lossy(b).split(" ")
+        if words.len() < 2 || words[0] != "GET" || !(words[1] == path || words[1].starts_with("$path?")) { let _ = try std.sys.Net.send(fd, ELSEWHERE); continue }
+        let target = words[1].clone()
+        // Anything without our state is not an answer to this sign-in.
+        if query(target, "state") != state { let _ = try std.sys.Net.send(fd, FAILED); continue }
+        let _ = try std.sys.Net.send(fd, if query(target, "code").is_empty() { FAILED } else { DONE })
+        return target
+    }
+    fail Refused { text: if stop.is_cancelled() { "cancelled" } else { "nobody signed in within ${WAIT_S / 60} minutes" } }
+}
+
+fn browse(url: str) needs { pi.World, std.tasks.Tasks } {
+    let own = std.sys.Env.var("BROWSER") ?? ""
+    let program = if !own.is_empty() { own } else if std.sys.Fs.exists("/usr/bin/open") ?? false { "/usr/bin/open" } else { "xdg-open" }
+    let cmd = std.sys.command(program)
+    cmd.args = [url.clone()]
+    cmd.timeout_ns = 10000000000
+    let _ = try std.sys.run_bytes(cmd, 10000)
+}
+
+/// Signs in to an HTTP server through the browser. `tell` shows the address, for a browser elsewhere.
+/// Returns "" or what went wrong.
+pub fn sign_in(dir: str, c: pi.mcp.Config, stop: std.tasks.CancelSource, tell: str -> ()) -> str needs { pi.World, std.tasks.Tasks } {
+    if c.url.is_empty() { return "${c.name} is not an HTTP server" }
+    try {
+        let p = discover(c)?
+        let at = std.sys.SocketAddr.localhost(c.callback_port)
+        let listener = try { std.sys.Net.listen(at, std.sys.ListenOptions {})? } catch { e => fail Refused { text: "could not listen for the browser: ${pi.tools.why(e)}" } }
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let port = std.sys.Net.local_port(listener) ?? fail Refused { text: "could not listen for the browser" }
+        let back = "http://127.0.0.1:$port/callback"
+        let client = register(p, c, back)?
+        let raw = std.sys.Random.bytes(32) ?? fail Refused { text: "no random source" }
+        let verifier = std.enc.base64_str(raw, std.enc.Base64.UrlNoPad)
+        let challenge = std.enc.base64_str(std.crypto.sha256(verifier), std.enc.Base64.UrlNoPad)
+        let state = pi.random_hex(16)
+        let join = if p.authorize.contains("?") { "&" } else { "?" }
+        let prompt = if p.scope.split(" ").contains("offline_access") { "consent" } else { "" }
+        let url = "${p.authorize}$join${form([("response_type", "code"), ("client_id", client.id.clone()), ("code_challenge", challenge), ("code_challenge_method", "S256"), ("redirect_uri", back.clone()), ("state", state.clone()), ("scope", p.scope.clone()), ("prompt", prompt), ("resource", p.resource.clone())])}"
+        // The address goes to a program that opens it, so it has to be a web address.
+        if !url.starts_with("https://") && !url.starts_with("http://127.0.0.1") && !url.starts_with("http://localhost") { fail Refused { text: "the server sent an unsafe sign-in address" } }
+        tell("Sign in to ${c.name}: $url")
+        browse(url)
+        let target = callback(listener, "/callback", state, stop)?
+        let iss = query(target, "iss")
+        if (p.iss_sent || !iss.is_empty()) && trimmed(iss) != trimmed(p.issuer) { fail Refused { text: "the answer came from another authorization server" } }
+        let code = query(target, "code")
+        if code.is_empty() { fail Refused { text: "${query(target, "error")} ${query(target, "error_description")}".trim() } }
+        let v = exchange(p.token, p.methods, client, [("grant_type", "authorization_code"), ("code", code), ("code_verifier", verifier), ("redirect_uri", back), ("resource", p.resource.clone())])?
+        save(dir, c, v, client, p.token, p.methods, p.resource, "")?
+        ""
+    } catch { Refused { text } => "Sign-in to ${c.name} failed: $text" }
+}
+
+test "challenges and addresses parse" {
+    let h = "Bearer realm=\"x\", resource_metadata=\"https://a.b/c\", scope=read"
+    assert param(h, "resource_metadata") == "https://a.b/c"
+    assert param(h, "scope") == "read"
+    assert param(h, "nope") == ""
+    assert origin("https://a.b:1/c/d?e") == "https://a.b:1" && path_of("https://a.b/c/d/?e") == "/c/d"
+    assert query("/cb?a=1&code=x%2Fy", "code") == "x/y"
+    assert form([("a", "b c&d"), ("e", "")]) == "a=b%20c%26d"
+}

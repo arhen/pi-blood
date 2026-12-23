@@ -1,0 +1,212 @@
+namespace pi.codemode
+
+const PREFIX: str = "// @options:";
+const MEMORY: u64 = 268435456;
+/// Room for the sandbox's own output limit (16 MiB of characters) plus its JSON framing.
+const QUEUE: u64 = 134217728;
+
+pub const ABOUT: str = "Run JavaScript in a sandbox: the input is the raw body of an async function (not JSON, no code fence). Tools are `await tools.<name>(args)`: the tools you are offered, and the tools and namespaces in the `codemode` section. Calls resolve to JSON values, or text for tools without an output type, and reject on failure, unless a tool with an output type resolves with a value reporting it (check its fields). Only what you `return` or `text()` comes back, so filter, join and count inside the script. The sandbox is plain JavaScript without Node or browser APIs (no `process`, `require`, `fs`, `fetch` or timers): reach files, commands and the network through tools.
+Before first use, `return await api(...)` shows APIs: a namespace (signatures, or its tool names when it is large), tools by name (with their whole documentation), or `{ query: \"what you want to do\", namespace? }` to search. Ask for everything you need in one call.
+Also: `console.log()`, `image(dataUrlOrImageBlock)`, `exit()`, `store(key, value)`/`load(key)` across calls, an optional first line `// @options: {\"max_output_tokens\": 10000, \"timeout_ms\": 60000}`.";
+
+@derive(Show, Eq)
+pub struct Bad { text: str }
+
+/// `timeout_ms` of 0 means none.
+@derive(Eq, Show)
+pub struct Source { code: str, max_tokens: u64 = 10000, timeout_ms: u64 = 0 }
+
+/// Splits the optional options line off, leaving an empty line so line numbers stay right.
+pub fn parse(input: str) -> Source fails { Bad } {
+    if input.trim().is_empty() {
+        fail Bad { text: "Expected JavaScript source text (non-empty). Provide JS only, optionally with a first line `$PREFIX {\"max_output_tokens\": 1000}`." }
+    }
+    let lines = input.split("\n")
+    for i in 1..lines.len() {
+        if lines[i].trim().starts_with(PREFIX) {
+            fail Bad { text: "The $PREFIX line must be the first line of the input; found one on line ${i + 1}" }
+        }
+    }
+    let first = lines[0].trim()
+    let s = Source { code: input.clone() }
+    if !first.starts_with(PREFIX) { return s }
+    s.code = input[lines[0].len()..].clone()
+    if s.code.trim().is_empty() { fail Bad { text: "The @options line must be followed by JavaScript source on subsequent lines" } }
+    let fields = "`max_output_tokens` and `timeout_ms`"
+    let v = std.json.Value.parse(first[PREFIX.len()..]) ?? fail Bad { text: "@options must be valid JSON with supported fields $fields" }
+    let .Object { keys, values } = v else { fail Bad { text: "@options must be a JSON object with supported fields $fields" } }
+    for i in 0..values.len() {
+        let key = keys[i]
+        let n = values[i].as_u64()
+        if key == "max_output_tokens" {
+            s.max_tokens = n ?? fail Bad { text: "@options field `max_output_tokens` must be a non-negative safe integer" }
+        } else if key == "timeout_ms" {
+            s.timeout_ms = n ?? 0
+            if s.timeout_ms == 0 || s.timeout_ms > 2147483647 {
+                fail Bad { text: "@options field `timeout_ms` must be a positive integer up to 2147483647" }
+            }
+        } else { fail Bad { text: "@options only supports $fields; got `$key`" } }
+    }
+    s
+}
+
+struct Item { console: bool, text: str }
+
+/// What one script did. `writes` is the JSON list of its `store()` calls.
+struct Run { items: Vec<Item> = [], images: Vec<pi.tool.Image> = [], done: bool = false, ok: bool = false, value: str = "", error: str = "", writes: str = "" }
+
+/// Everything a script may call, as the sandbox wants it.
+fn catalog(defs: Vec<pi.tool.Def>) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..defs.len() {
+        let d = defs[i]
+        if d.name == "codemode" { continue }
+        if out.len() > 1 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        pi.message.put_str(mut out, d.name)
+        pi.message.put_field(mut out, "description", d.about)
+        out.push_str(",\"schema\":")
+        out.push_str(d.schema)
+        if !d.output.is_empty() { out.push_str(",\"output\":"); out.push_str(d.output) }
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+fn boot(vm: pi.js.Vm, defs: str, store: str) needs { pi.World, std.tasks.Tasks } fails { pi.js.Threw } {
+    let q = std.bytes.Bytes.new()
+    q.push_str(pi.prelude.GLUE)
+    q.push_str("(")
+    q.push_str(pi.prelude.SANDBOX)
+    q.push_str(", __send, ")
+    pi.message.put_str(mut q, defs)
+    q.push_str(", ")
+    pi.message.put_str(mut q, store)
+    q.push_str(")")
+    vm.eval(q.to_str() ?? "", "codemode-prelude.js")?
+}
+
+fn at(v: std.json.Value, i: u64) -> str {
+    let .Some(x) = v.at_view(i) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// Takes what the script sent since the last look; returns the tool calls among it.
+fn collect(vm: pi.js.Vm, mut r: Run) -> Vec<pi.tool.Call> needs { pi.World, std.tasks.Tasks } {
+    let calls: Vec<pi.tool.Call> = []
+    while vm.next() is .Some(raw) {
+        let v = std.json.Value.parse(raw) ?? continue
+        let kind = at(v, 0)
+        if kind == "call" {
+            let n: u64 = 0
+            if v.at_view(1) is .Some(x) { n = x.as_u64() ?? 0 }
+            calls.push(pi.tool.Call { id: "$n", name: at(v, 2), args: at(v, 3) })
+        } else if kind == "output" {
+            if at(v, 1) == "image" { r.images.push(pi.tool.Image { data: at(v, 2), mime: at(v, 3) }) }
+            else { r.items.push(Item { console: at(v, 1) == "console", text: at(v, 2) }) }
+        } else if kind == "done" && !r.done {
+            r.done = true
+            if v.at_view(1) is .Some(x) { r.ok = x.as_bool() ?? false }
+            if r.ok { r.value = at(v, 2); r.writes = at(v, 3) } else { r.error = at(v, 2) }
+        }
+    }
+    calls
+}
+
+fn describe(error: str) -> str {
+    let v = std.json.Value.parse(error) ?? return error.clone()
+    let stack = pi.tool.text_at(v, "stack")
+    if stack.is_empty() { pi.tool.text_at(v, "message") } else { stack }
+}
+
+/// Lays the output out the way models are told to expect it.
+fn layout(items: Vec<Item>) -> str {
+    let texts: u64 = 0
+    for i in items { if !i.console { texts += 1 } }
+    let out = ""
+    let n: u64 = 0
+    let quiet = true
+    for i in items {
+        if i.console {
+            if quiet { out.push("<console_output>\n"); quiet = false }
+            out.push(i.text)
+            out.push("\n")
+        }
+    }
+    if !quiet { out.push("</console_output>\n") }
+    for i in items {
+        if i.console { continue }
+        n += 1
+        if texts > 1 { out.push("==> text $n/$texts <==\n") }
+        out.push(i.text)
+        out.push("\n")
+    }
+    out
+}
+
+/// Runs a script. Calls it makes together also run together.
+pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let src = try { parse(input)? } catch { Bad { text } => return pi.tool.bad(text) }
+    h.connect_all()
+    let began = std.sys.Clock.now()
+    let limit = src.timeout_ms * 1000000
+    let vm = pi.js.Vm.new(MEMORY, QUEUE) ?? return pi.tool.bad("Not enough memory for a script sandbox")
+    defer vm.free()
+    let r = Run {}
+    let failure = ""
+    if limit > 0 { vm.deadline(src.timeout_ms) }
+    try {
+        boot(vm, catalog(h.defs), h.store_json())?
+        vm.eval("__run(async () => {${src.code}\n})", "script.js")?
+        loop {
+            let calls = collect(vm, mut r)
+            if r.done { break }
+            if calls.len() == 0 { vm.recv("[]")?; continue }
+            let spent = std.sys.Clock.now() - began
+            if limit > 0 && spent >= limit { fail pi.js.Threw { text: "interrupted" } }
+            let got = h.batch(calls, true, if limit > 0 { limit - spent } else { 0 })
+            let left = std.sys.Clock.now() - began
+            if limit > 0 {
+                if left >= limit { fail pi.js.Threw { text: "interrupted" } }
+                vm.deadline((limit - left) / 1000000 + 1)
+            }
+            let q = std.bytes.Bytes.new()
+            q.push_byte('[')
+            for i in 0..calls.len() {
+                let o = got[i]
+                if i > 0 { q.push_byte(',') }
+                q.push_byte('[')
+                q.push_str(calls[i].id)
+                // A structured result reports its own failure.
+                let structured = !o.structured.is_empty()
+                q.push_str(if o.failed && !structured { ",false," } else { ",true," })
+                if structured { q.push_str(o.structured) } else { pi.message.put_str(mut q, o.text) }
+                q.push_byte(']')
+            }
+            q.push_byte(']')
+            vm.recv(q.to_str() ?? "[]")?
+        }
+    } catch {
+        pi.js.Threw { text } => failure = if text.contains("interrupted") {
+            "Script timed out after ${src.timeout_ms} ms"
+        } else { text },
+    }
+    if failure.is_empty() && !r.ok { failure = describe(r.error) }
+    let ok = failure.is_empty()
+    if ok {
+        h.keep(r.writes)
+        if !r.value.is_empty() {
+            let v = std.json.Value.parse(r.value) ?? std.json.Value.Null
+            r.items.push(Item { console: false, text: v.as_str() ?? r.value.clone() })
+        }
+    }
+    let whole = layout(r.items)
+    let body = pi.truncate.middle(whole, src.max_tokens * 4)
+    if body.len() < whole.len() { body.push("\n[Full output: ${pi.spill(whole, ".txt")}]\n") }
+    let tenths = (std.sys.Clock.now() - began) / 100000000
+    let text = "Script ${if ok { "completed" } else { "failed" }}\nWall time ${tenths / 10}.${tenths % 10} seconds\nOutput:\n$body"
+    if !ok { text.push("Script error:\n$failure\n") }
+    pi.tool.Outcome { text, failed: !ok, images: r.images.clone() }
+}

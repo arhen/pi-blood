@@ -1,0 +1,196 @@
+namespace pi.anthropic
+
+fn put_block(mut out: std.bytes.Bytes, b: pi.message.Block) {
+    match b {
+        .Text { text } => {
+            out.push_str("{\"type\":\"text\"")
+            pi.message.put_field(mut out, "text", text)
+        }
+        .Thinking { text, signature } => {
+            out.push_str("{\"type\":\"thinking\"")
+            pi.message.put_field(mut out, "thinking", text)
+            pi.message.put_field(mut out, "signature", signature)
+        }
+        .Call { id, name, args } => {
+            out.push_str("{\"type\":\"tool_use\"")
+            pi.message.put_field(mut out, "id", id)
+            pi.message.put_field(mut out, "name", name)
+            out.push_str(",\"input\":")
+            out.push_str(if args.is_empty() { "{}" } else { args })
+        }
+    }
+    out.push_byte('}')
+}
+
+/// The API rejects empty text blocks and thinking it did not sign.
+fn sendable(b: pi.message.Block, unsigned: bool) -> bool {
+    match b {
+        .Text { text } => !text.trim().is_empty(),
+        .Thinking { signature, .. } => !signature.is_empty() || unsigned,
+        .Call { .. } => true,
+    }
+}
+
+const CACHE: str = ",\"cache_control\":{\"type\":\"ephemeral\"}";
+
+fn put_images(mut out: std.bytes.Bytes, text: str, images: Vec<pi.tool.Image>) {
+    out.push_str(",\"content\":[")
+    if !text.trim().is_empty() {
+        out.push_str("{\"type\":\"text\"")
+        pi.message.put_field(mut out, "text", text)
+        out.push_str("},")
+    }
+    for k in 0..images.len() {
+        if k > 0 { out.push_byte(',') }
+        out.push_str("{\"type\":\"image\",\"source\":{\"type\":\"base64\"")
+        pi.message.put_field(mut out, "media_type", images[k].mime)
+        pi.message.put_field(mut out, "data", images[k].data)
+        out.push_str("}}")
+    }
+    out.push_byte(']')
+}
+
+fn budget(level: str) -> u64 {
+    if level == "minimal" { 1024 } else if level == "low" { 2048 } else if level == "medium" { 8192 } else { 16384 }
+}
+
+/// The Messages API request. The system prompt and the last user turn are cache breakpoints.
+pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let out = std.bytes.Bytes.new()
+    let level = m.clamp(q.thinking)
+    out.push_str("{\"stream\":true,\"max_tokens\":")
+    out.push_u64(q.max_tokens)
+    pi.message.put_field(mut out, "model", m.id)
+    if level != "off" {
+        if m.has("a") {
+            let named = m.effort(level)
+            let effort = if named == "minimal" { "low" } else { named }
+            out.push_str(",\"thinking\":{\"type\":\"adaptive\",\"display\":\"summarized\"},\"output_config\":{\"effort\":\"$effort\"}")
+        } else {
+            let most = if q.max_tokens > 2048 { q.max_tokens - 1024 } else { 1024 }
+            out.push_str(",\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":${std.num.min<u64>(budget(level), most)}}")
+        }
+    }
+    if !q.system.is_empty() {
+        out.push_str(",\"system\":[{\"type\":\"text\"")
+        pi.message.put_field(mut out, "text", q.system)
+        out.push_str(CACHE)
+        out.push_str("}]")
+    }
+    if q.tools.len() > 0 {
+        out.push_str(",\"tools\":")
+        out.push_str(pi.tool.declare(q.tools))
+    }
+    let last: u64 = 0
+    for i in 0..q.messages.len() { if !(q.messages[i] is .Assistant { .. }) { last = i } }
+    out.push_str(",\"messages\":[")
+    let first = true
+    let in_results = false
+    for i in 0..q.messages.len() {
+        let x = q.messages[i]
+        // Results of one tool batch must share a single user message.
+        if in_results && !(x is .Result { .. }) {
+            out.push_str("]}")
+            in_results = false
+        }
+        match x {
+            .User { text, images, .. } => {
+                if !first { out.push_byte(',') }
+                out.push_str("{\"role\":\"user\"")
+                if images.len() > 0 { put_images(mut out, text, images) } else {
+                    out.push_str(",\"content\":[{\"type\":\"text\"")
+                    pi.message.put_field(mut out, "text", text)
+                    if i == last { out.push_str(CACHE) }
+                    out.push_str("}]")
+                }
+                out.push_byte('}')
+            }
+            .Assistant { reply } => {
+                let any = false
+                let own = reply.api == "anthropic-messages" && reply.model == m.id
+                for b in reply.blocks {
+                    if !sendable(b, own && m.has("z")) || (b is .Thinking { .. } && !own) { continue }
+                    if any { out.push_byte(',') } else {
+                        if !first { out.push_byte(',') }
+                        out.push_str("{\"role\":\"assistant\",\"content\":[")
+                    }
+                    any = true
+                    put_block(mut out, b)
+                }
+                if !any { continue }
+                out.push_str("]}")
+            }
+            .Result { call, text, images, failed, .. } => {
+                if in_results { out.push_byte(',') } else {
+                    if !first { out.push_byte(',') }
+                    out.push_str("{\"role\":\"user\",\"content\":[")
+                }
+                in_results = true
+                out.push_str("{\"type\":\"tool_result\"")
+                pi.message.put_field(mut out, "tool_use_id", call)
+                if images.len() > 0 { put_images(mut out, text, images) } else { pi.message.put_field(mut out, "content", text) }
+                if i == last { out.push_str(CACHE) }
+                out.push_str(if failed { ",\"is_error\":true}" } else { "}" })
+            }
+        }
+        first = false
+    }
+    if in_results { out.push_str("]}") }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+fn take_usage(mut u: pi.message.Usage, v: std.json.Value) {
+    u.input = pi.tool.count_at(v, "input_tokens", u.input)
+    u.output = pi.tool.count_at(v, "output_tokens", u.output)
+    u.cache_read = pi.tool.count_at(v, "cache_read_input_tokens", u.cache_read)
+    u.cache_write = pi.tool.count_at(v, "cache_creation_input_tokens", u.cache_write)
+}
+
+/// Folds one SSE payload into `f`. Deltas of block types this port does not know are skipped.
+pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
+    let v = std.json.Value.parse(data)?
+    let kind = pi.tool.text_at(v, "type")
+    if kind == "message_start" {
+        if v.get_view("message") is .Some(m) { if m.get_view("usage") is .Some(u) { take_usage(mut f.r.usage, u) } }
+        return
+    }
+    let slot = pi.tool.count_at(v, "index", 0)
+    if kind == "content_block_start" {
+        let .Some(b) = v.get_view("content_block") else { return }
+        let what = pi.tool.text_at(b, "type")
+        if what == "text" { f.begin(pi.stream.Kind.Text); f.grow(pi.stream.Kind.Text, pi.tool.text_at(b, "text")) }
+        else if what == "thinking" { f.begin(pi.stream.Kind.Thinking) }
+        else if what == "tool_use" { f.call(slot, pi.tool.text_at(b, "id"), pi.tool.text_at(b, "name")) }
+        return
+    }
+    if kind == "content_block_delta" {
+        let .Some(d) = v.get_view("delta") else { return }
+        let what = pi.tool.text_at(d, "type")
+        if what == "input_json_delta" { f.args(slot, pi.tool.text_at(d, "partial_json")) }
+        else if f.open && what == "text_delta" { f.grow(pi.stream.Kind.Text, pi.tool.text_at(d, "text")) }
+        else if f.open && what == "thinking_delta" { f.grow(pi.stream.Kind.Thinking, pi.tool.text_at(d, "thinking")) }
+        else if f.open && what == "signature_delta" { f.sign(pi.tool.text_at(d, "signature")) }
+        return
+    }
+    if kind == "content_block_stop" {
+        if f.at(slot).is_some() { f.called(slot) } else { f.shut() }
+        return
+    }
+    if kind == "message_delta" {
+        if v.get_view("usage") is .Some(u) { take_usage(mut f.r.usage, u) }
+        if v.get_view("delta") is .Some(d) {
+            let why = pi.tool.text_at(d, "stop_reason")
+            if why == "tool_use" { f.r.stop = pi.message.Stop.ToolUse }
+            else if why == "max_tokens" { f.r.stop = pi.message.Stop.Length }
+            else if why == "refusal" { f.refuse("The model refused to answer.") }
+            else if !why.is_empty() { f.r.stop = pi.message.Stop.Stop }
+        }
+        return
+    }
+    if kind == "error" {
+        let text = data.clone()
+        if v.get_view("error") is .Some(e) { text = "${pi.tool.text_at(e, "type")}: ${pi.tool.text_at(e, "message")}" }
+        f.refuse(text)
+    }
+}

@@ -1,0 +1,189 @@
+namespace pi.session
+
+pub struct Entry { id: str, parent: str, kind: str, raw: str }
+
+/// A conversation tree in upstream's JSONL format, version 3. Entries are only ever appended; `leaf`
+/// is where the next one attaches.
+pub struct Session {
+    id: str,
+    /// Empty for a session that is not saved.
+    path: str,
+    cwd: str,
+    header: str,
+    entries: Vec<Entry> = [],
+    leaf: str = "",
+    /// Whether the file exists yet. It is created with the first reply, so abandoned starts leave nothing.
+    saved: bool = false,
+}
+
+/// The directory of `cwd`'s sessions, named as upstream does.
+pub fn dir_for(root: str, cwd: str) -> str {
+    let flat = std.text.replace(std.text.replace(cwd, "/", "-"), ":", "-")
+    "$root/--${if flat.starts_with("-") { flat[1..].clone() } else { flat }}--"
+}
+
+pub fn Session.new(root: str, cwd: str, id: str, parent: str) -> Session needs { pi.World, std.tasks.Tasks } {
+    let ms = pi.now_ms()
+    let sid = if id.is_empty() { (std.Uuid.v7() ?? std.Uuid.nil()).text() } else { id.clone() }
+    let when = pi.stamp()
+    let from = if parent.is_empty() { "" } else { ",\"parentSession\":${pi.tool.quoted(parent)}" }
+    let header = "{\"type\":\"session\",\"version\":3,\"id\":\"$sid\",\"timestamp\":\"$when\",\"cwd\":${pi.tool.quoted(cwd)}$from}"
+    let name = std.text.replace(std.text.replace(when, ":", "-"), ".", "-")
+    Session { id: sid.clone(), path: if root.is_empty() { "" } else { "${dir_for(root, cwd)}/${name}_$sid.jsonl" }, cwd: cwd.clone(), header }
+}
+
+pub fn Session.open(path: str) -> Option<Session> needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(path) ?? return .None
+    let lines = text.split("\n")
+    let head = std.json.Value.parse(lines[0]) ?? return .None
+    if pi.tool.text_at(head, "type") != "session" { return .None }
+    let s = Session { id: pi.tool.text_at(head, "id"), path: path.clone(), cwd: pi.tool.text_at(head, "cwd"), header: lines[0].clone(), saved: true }
+    for i in 1..lines.len() {
+        // A crash can cut the last line short; what came before it still counts.
+        let v = std.json.Value.parse(lines[i]) ?? continue
+        let id = pi.tool.text_at(v, "id")
+        if id.is_empty() { continue }
+        s.entries.push(Entry { id: id.clone(), parent: pi.tool.text_at(v, "parentId"), kind: pi.tool.text_at(v, "type"), raw: lines[i].clone() })
+        s.leaf = id
+    }
+    .Some(s)
+}
+
+fn append(path: str, text: str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Appends an entry whose fields after `timestamp` are `rest` (JSON members without braces); returns its id.
+pub fn Session.add(mut s: Session, kind: str, rest: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let id = pi.random_hex(4)
+    while s.at(id).is_some() { id = pi.random_hex(4) }
+    let parent = if s.leaf.is_empty() { "null" } else { "\"${s.leaf}\"" }
+    let raw = "{\"type\":\"$kind\",\"id\":\"$id\",\"parentId\":$parent,\"timestamp\":\"${pi.stamp()}\"${if rest.is_empty() { "" } else { ",$rest" }}}"
+    s.entries.push(Entry { id: id.clone(), parent: s.leaf.clone(), kind: kind.clone(), raw: raw.clone() })
+    s.leaf = id.clone()
+    if s.path.is_empty() { return id }
+    let reply = kind == "message" && rest.contains("\"role\":\"assistant\"")
+    if !s.saved && !reply { return id }
+    try {
+        if s.saved { append(s.path, "$raw\n")? } else {
+            std.sys.Fs.make_dir_all(std.path.parent(s.path) ?? "/")?
+            let whole = "${s.header}\n"
+            for e in s.entries { whole.push(e.raw); whole.push("\n") }
+            append(s.path, whole)?
+            s.saved = true
+        }
+    } catch { e => std.sys.Stdio.eprintln("pi: the session was not saved: ${pi.tools.why(e)}") }
+    id
+}
+
+pub fn Session.add_message(mut s: Session, m: pi.message.Message) -> str needs { pi.World, std.tasks.Tasks } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("\"message\":")
+    m.put(mut out)
+    s.add("message", out.to_str() ?? "")
+}
+
+pub fn Session.at(s: Session, id: str) -> Option<u64> {
+    let i = s.entries.len()
+    while i > 0 { i -= 1; if s.entries[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Indexes of the entries from the root to the leaf.
+pub fn Session.branch(s: Session) -> Vec<u64> {
+    let where_: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..s.entries.len() { where_.insert(s.entries[i].id.clone(), i) }
+    let out: Vec<u64> = []
+    let id = s.leaf.clone()
+    while !id.is_empty() && out.len() <= s.entries.len() {
+        let i = where_.get(id) ?? break
+        out.push(i)
+        id = s.entries[i].parent.clone()
+    }
+    out.reverse()
+    out
+}
+
+/// What a branch replays to. `ids` names the entry each message came from.
+pub struct Context { messages: Vec<pi.message.Message> = [], ids: Vec<str> = [], provider: str = "", model: str = "", thinking: str = "", name: str = "", usage: pi.message.Usage = pi.message.Usage {}, store: Vec<str> = [] }
+
+pub fn summary_text(summary: str) -> str {
+    "The conversation history before this point was compacted into the following summary:\n\n<summary>\n$summary\n</summary>"
+}
+
+pub fn Session.context(s: Session) -> Context {
+    let c = Context {}
+    for i in s.branch() {
+        let e = s.entries[i]
+        let v = std.json.Value.parse(e.raw) ?? continue
+        if e.kind == "message" {
+            let .Some(raw) = v.get_view("message") else { continue }
+            let .Some(m) = pi.message.Message.read(raw) else { continue }
+            if m is .Assistant { reply } { c.usage.add(reply.usage); if !reply.model.is_empty() { c.provider = reply.provider.clone(); c.model = reply.model.clone() } }
+            c.messages.push(m)
+            c.ids.push(e.id.clone())
+        } else if e.kind == "model_change" { c.provider = pi.tool.text_at(v, "provider"); c.model = pi.tool.text_at(v, "modelId") }
+        else if e.kind == "thinking_level_change" { c.thinking = pi.tool.text_at(v, "thinkingLevel") }
+        else if e.kind == "session_info" { c.name = pi.tool.text_at(v, "name") }
+        else if e.kind == "custom" && pi.tool.text_at(v, "customType") == "codemode-store" { c.store.push(pi.tool.raw_at(v, "data")) }
+        else if e.kind == "compaction" {
+            let first = pi.tool.text_at(v, "firstKeptEntryId")
+            let at = c.ids.find_index({ x => x == first }) ?? c.ids.len()
+            let kept: Vec<pi.message.Message> = [pi.message.Message.User { text: summary_text(pi.tool.text_at(v, "summary")), images: [], at_ms: 0 }]
+            let ids: Vec<str> = [e.id.clone()]
+            for k in at..c.messages.len() { kept.push(c.messages[k].clone()); ids.push(c.ids[k].clone()) }
+            c.messages = move kept
+            c.ids = move ids
+            if v.get_view("usage") is .Some(u) { c.usage.add(pi.message.Usage.read(u)) }
+        } else if e.kind == "branch_summary" {
+            c.messages.push(pi.message.Message.User { text: "The following is a summary of a branch that this conversation came back from:\n\n<summary>\n${pi.tool.text_at(v, "summary")}\n</summary>", images: [], at_ms: 0 })
+            c.ids.push(e.id.clone())
+        }
+    }
+    c
+}
+
+/// Copies the current branch into a new session of `cwd`.
+pub fn Session.fork(s: Session, root: str, cwd: str, id: str) -> Session needs { pi.World, std.tasks.Tasks } {
+    let n = Session.new(root, cwd, id, s.path)
+    for i in s.branch() { n.entries.push(s.entries[i].clone()) }
+    n.leaf = s.leaf.clone()
+    n
+}
+
+pub struct Found { path: str, id: str, mtime: i64, first: str, name: str, count: u64 }
+
+/// Saved sessions of one directory, newest first. `detail` also reads what each is about.
+pub fn list(dir: str, detail: bool) -> Vec<Found> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<Found> = []
+    let entries = std.sys.Fs.list(dir) ?? return out
+    for e in entries {
+        if !e.name.ends_with(".jsonl") { continue }
+        let path = "$dir/${e.name}"
+        let st = std.sys.Fs.stat(path) ?? continue
+        let at = e.name.find("_") ?? continue
+        out.push(Found { path, id: e.name[at + 1..e.name.len() - 6].clone(), mtime: st.modified.ns, first: "", name: "", count: 0 })
+    }
+    out.sort_by({ (a: Found, b: Found) -> Ordering => b.path.cmp(a.path) })
+    if detail {
+        for i in 0..std.num.min<u64>(out.len(), 200) {
+            let .Some(s) = Session.open(out[i].path) else { continue }
+            let c = s.context()
+            out[i].name = c.name.clone()
+            out[i].count = c.messages.len()
+            for m in c.messages { if m is .User { text, .. } { out[i].first = text.clone(); break } }
+        }
+    }
+    out
+}
+
+/// Finds a session by path, or by the start of its id: in `cwd` first, then everywhere.
+pub fn locate(root: str, cwd: str, want: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if want.contains("/") || want.ends_with(".jsonl") { return want.clone() }
+    for f in list(dir_for(root, cwd), false) { if f.id.starts_with(want) { return f.path.clone() } }
+    let dirs = std.sys.Fs.list(root) ?? return ""
+    for d in dirs { for f in list("$root/${d.name}", false) { if f.id.starts_with(want) { return f.path.clone() } } }
+    ""
+}

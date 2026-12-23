@@ -1,0 +1,293 @@
+namespace pi.agent
+
+const RETRIES: u64 = 3;
+
+/// Where a run's events go: JSON lines on stdout, a queue another task reads, or nowhere.
+@derive(Copy, Eq)
+pub enum Out { Stdout, Queue, None }
+
+pub linear struct Io {
+    out: Out,
+    queue: Vec<std.sync.Sink<str>>,
+    stop: std.tasks.CancelSource,
+}
+
+/// Cancelling `stop` ends the run.
+pub fn Io.new(out: Out, stop: std.tasks.CancelSource) -> Io { Io { out, queue: Vec.new_linear<std.sync.Sink<str>>(), stop: move stop.share() } }
+
+pub fn Io.queued(events: std.sync.Channel<str>, stop: std.tasks.CancelSource) -> Io {
+    let io = Io.new(Out.Queue, stop)
+    io.queue.push_linear(move events.sink())
+    io
+}
+
+pub fn Io.close(move io: Io) {
+    let Io { queue, stop, .. } = move io
+    std.tasks.CancelSource.close(move stop)
+    queue.drain_with { move s => std.sync.Sink.release(move s) }
+}
+
+pub fn Io.emit(io: Io, line: str) needs { pi.Crew, std.tasks.Tasks } {
+    if io.out == Out.Stdout {
+        if (try std.sys.Stdio.write_out("$line\n")) is .Err(_) { io.stop.cancel() }
+    } else if io.out == Out.Queue { let _ = io.queue[0].try_send(line.clone()) }
+}
+
+pub fn Io.update(io: Io, u: pi.message.Usage, event: str) needs { pi.World, std.tasks.Tasks } {
+    if io.out == Out.None { return }
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"type\":\"message_update\",\"usage\":")
+    u.put(mut line)
+    line.push_str(",\"assistantMessageEvent\":")
+    line.push_str(event)
+    line.push_byte('}')
+    io.emit(line.to_str() ?? "{}")
+}
+
+fn Io.message(io: Io, kind: str, m: pi.message.Message) needs { pi.World, std.tasks.Tasks } {
+    if io.out == Out.None { return }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"$kind\",\"message\":")
+    m.put(mut out)
+    out.push_byte('}')
+    io.emit(out.to_str() ?? "{}")
+}
+
+pub linear struct Agent {
+    host: pi.host.Host,
+    models: pi.model.Registry,
+    model: pi.model.Model,
+    thinking: str,
+    res: pi.context.Resources,
+    wanted: pi.context.Wanted,
+    session: pi.session.Session,
+    messages: Vec<pi.message.Message>,
+    /// The session entry each message is stored in.
+    ids: Vec<str>,
+    usage: pi.message.Usage,
+    name: str,
+    custom: str,
+    appended: str,
+    auto_compact: bool,
+    mcp: bool,
+    extensions: bool,
+    sessions: str,
+}
+
+pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.model.Model, thinking: str, session: pi.session.Session) -> Agent {
+    Agent {
+        host: move host, models: models.clone(), model: model.clone(), thinking: thinking.clone(), res: pi.context.Resources {},
+        wanted: pi.context.Wanted {}, session: session.clone(), messages: [], ids: [], usage: pi.message.Usage {}, name: "", custom: "",
+        appended: "", auto_compact: true, mcp: true, extensions: true, sessions: "",
+    }
+}
+
+pub fn Agent.close(move a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let Agent { host, .. } = move a
+    host.close()
+}
+
+/// Rebuilds the conversation from the session's current branch.
+pub fn Agent.replay(mut a: Agent) {
+    let c = a.session.context()
+    a.messages = c.messages.clone()
+    a.ids = c.ids.clone()
+    a.usage = c.usage
+    a.name = c.name.clone()
+    a.host.store.clear()
+    for s in c.store { a.host.recall(std.json.Value.parse(s) ?? continue) }
+}
+
+/// Reads everything a user can change on disk again: extensions, MCP servers, skills, templates, project
+/// instructions and models. The conversation stays.
+pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    pi.docs.install(a.host.dir)
+    a.host.reload(a.mcp, a.extensions)
+    a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, a.wanted)
+    let key = a.models.override_key.clone()
+    a.models = pi.model.Registry.load(a.host.dir)
+    a.models.override_key = key
+    for p in a.models.problems { a.host.notes.push(p.clone()) }
+    let _ = a.host.emit("session_start", "{\"type\":\"session_start\",\"sessionId\":\"${a.session.id}\"}")
+}
+
+pub fn Agent.set_model(mut a: Agent, m: pi.model.Model) needs { pi.World, std.tasks.Tasks } {
+    a.model = m.clone()
+    let _ = a.session.add("model_change", "\"provider\":${pi.tool.quoted(m.provider)},\"modelId\":${pi.tool.quoted(m.id)}")
+}
+
+pub fn Agent.set_thinking(mut a: Agent, level: str) needs { pi.World, std.tasks.Tasks } {
+    a.thinking = a.model.clamp(level)
+    let _ = a.session.add("thinking_level_change", "\"thinkingLevel\":\"${a.thinking}\"")
+}
+
+fn Agent.push(mut a: Agent, move m: pi.message.Message) needs { pi.World, std.tasks.Tasks } {
+    let id = a.session.add_message(m)
+    a.ids.push(id)
+    a.messages.push(move m)
+}
+
+/// Saves what scripts and extensions asked to keep in the session.
+fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    for w in a.host.writes { let _ = a.session.add("custom", "\"customType\":\"codemode-store\",\"data\":$w") }
+    a.host.writes.clear()
+    for (kind, data) in a.host.ext.entries { let _ = a.session.add("custom", "\"customType\":${pi.tool.quoted(kind)},\"data\":$data") }
+    a.host.ext.entries.clear()
+    for n in a.host.ext.notices { io.emit("{\"type\":\"extension_notice\",\"text\":${pi.tool.quoted(n)}}") }
+    a.host.ext.notices.clear()
+}
+
+fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    let tries: u64 = 0
+    loop {
+        let q = pi.provider.Ask {
+            system: system.clone(), tools: a.host.defs.clone(), messages: a.messages.clone(),
+            max_tokens: room(a.model, pi.compact.size(a.messages)), thinking: a.thinking.clone(), session: a.session.id.clone(),
+        }
+        let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone(), at_ms: pi.now_ms() }
+        io.message("message_start", pi.message.Message.Assistant { reply: blank })
+        let (reply, again) = pi.provider.stream(a.model, q, a.models.key(a.model), io)
+        if tries > 0 { io.emit("{\"type\":\"auto_retry_end\",\"success\":${if reply.stop == pi.message.Stop.Error { "false" } else { "true" }},\"attempt\":$tries}") }
+        if !again || tries == RETRIES { return reply }
+        tries += 1
+        let wait = 1000 * (1 << tries)
+        io.message("message_end", pi.message.Message.Assistant { reply: reply.clone() })
+        io.emit("{\"type\":\"auto_retry_start\",\"attempt\":$tries,\"maxAttempts\":$RETRIES,\"delayMs\":$wait,\"errorMessage\":${pi.tool.quoted(reply.error)}}")
+        let _ = io.stop.token().wait_timeout(wait * 1000000)
+        if io.stop.is_cancelled() { reply.stop = pi.message.Stop.Aborted; return reply }
+    }
+}
+
+/// Output tokens to ask for: the model's limit, less when the context is nearly full.
+fn room(m: pi.model.Model, used: u64) -> u64 {
+    let margin = std.num.max<u64>(4096, used * 15 / 100)
+    let left = if m.context > used + margin { m.context - used - margin } else { 1024 }
+    std.num.max<u64>(1024, std.num.min<u64>(m.max_output, left))
+}
+
+fn put_result(mut out: std.bytes.Bytes, o: pi.tool.Outcome) {
+    out.push_str("{\"content\":[{\"type\":\"text\"")
+    pi.message.put_field(mut out, "text", o.text)
+    out.push_byte('}')
+    for i in o.images {
+        out.push_str(",{\"type\":\"image\"")
+        pi.message.put_field(mut out, "data", i.data)
+        pi.message.put_field(mut out, "mimeType", i.mime)
+        out.push_byte('}')
+    }
+    out.push_str("],\"details\":{}}")
+}
+
+fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut turn: std.bytes.Bytes) needs { pi.World, std.tasks.Tasks } {
+    for c in calls {
+        let head = std.bytes.Bytes.new()
+        head.push_str("{\"type\":\"tool_execution_start\"")
+        pi.message.put_field(mut head, "toolCallId", c.id)
+        pi.message.put_field(mut head, "toolName", c.name)
+        head.push_str(",\"args\":")
+        head.push_str(if (try std.json.Value.parse(c.args)) is .Ok(_) { c.args } else { "{}" })
+        head.push_byte('}')
+        io.emit(head.to_str() ?? "{}")
+    }
+    let got: Vec<pi.tool.Outcome> = []
+    if cut {
+        for c in calls { got.push(pi.tool.bad("${c.name} was not run: the reply hit the output limit, so its arguments may be incomplete.")) }
+    } else { got = a.host.batch(calls, false, 0) }
+    for i in 0..calls.len() {
+        let c = calls[i]
+        let o = got[i]
+        let tail = std.bytes.Bytes.new()
+        tail.push_str("{\"type\":\"tool_execution_end\"")
+        pi.message.put_field(mut tail, "toolCallId", c.id)
+        pi.message.put_field(mut tail, "toolName", c.name)
+        tail.push_str(",\"result\":")
+        put_result(mut tail, o)
+        tail.push_str(",\"isError\":${if o.failed { "true" } else { "false" }},\"durationMs\":${o.ms}}")
+        io.emit(tail.to_str() ?? "{}")
+        let m = pi.message.Message.Result { call: c.id.clone(), tool: c.name.clone(), text: o.text.clone(), images: o.images.clone(), failed: o.failed, at_ms: pi.now_ms() }
+        io.message("message_start", m)
+        io.message("message_end", m)
+        if i > 0 { turn.push_byte(',') }
+        m.put(mut turn)
+        a.push(move m)
+    }
+}
+
+/// Runs one prompt until the model is done, and any prompts that arrive in `steer` meanwhile.
+pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, move io.stop.share()))
+    let from = a.messages.len()
+    let text = a.res.expand(prompt)
+    if a.host.ext.hears("input") {
+        let v = a.host.emit("input", "{\"type\":\"input\",\"text\":${pi.tool.quoted(text)}}")
+        if pi.tool.text_at(v, "action") == "handled" { a.flush(io); return }
+        if v.get_view("text") is .Some(_) { text = pi.tool.text_at(v, "text") }
+    }
+    a.host.connect(true)
+    io.emit("{\"type\":\"agent_start\"}")
+    io.emit("{\"type\":\"turn_start\"}")
+    let system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
+    if a.host.ext.hears("before_agent_start") {
+        let v = a.host.emit("before_agent_start", "{\"type\":\"before_agent_start\",\"prompt\":${pi.tool.quoted(text)},\"systemPrompt\":${pi.tool.quoted(system)}}")
+        if v.get_view("systemPrompt") is .Some(_) { system = pi.tool.text_at(v, "systemPrompt") }
+    }
+    if pi.compact.due(a.messages, a.model.context) && a.auto_compact { let _ = pi.compact.run(mut a, "threshold", "", io) }
+    let user = pi.message.Message.User { text, images, at_ms: pi.now_ms() }
+    io.message("message_start", user)
+    io.message("message_end", user)
+    a.push(move user)
+    let aborted = false
+    let shrunk = false
+    loop {
+        let reply = a.ask(system, io)
+        a.usage.add(reply.usage)
+        let calls = reply.calls()
+        let stop = reply.stop
+        let error = reply.error.clone()
+        let answer = pi.message.Message.Assistant { reply: move reply }
+        io.message("message_end", answer)
+        let turn = std.bytes.Bytes.new()
+        turn.push_str("{\"type\":\"turn_end\",\"message\":")
+        answer.put(mut turn)
+        turn.push_str(",\"toolResults\":[")
+        a.push(move answer)
+        let failed = stop == pi.message.Stop.Error || stop == pi.message.Stop.Aborted
+        aborted = stop == pi.message.Stop.Aborted
+        if !failed { a.tools(calls, stop == pi.message.Stop.Length, io, mut turn) }
+        turn.push_str("]}")
+        let done = turn.to_str() ?? "{}"
+        io.emit(done)
+        let _ = a.host.emit("turn_end", done)
+        a.flush(io)
+        if io.stop.is_cancelled() { aborted = true; break }
+        // One compaction may rescue a request that was too long; a second would not.
+        if failed && !shrunk && pi.compact.overflowed(error) {
+            shrunk = true
+            if pi.compact.run(mut a, "overflow", "", io).is_empty() { io.emit("{\"type\":\"turn_start\"}"); continue }
+        }
+        if failed { break }
+        let more = false
+        while steer.try_recv() is .Ok(s) {
+            more = true
+            let m = pi.message.Message.User { text: a.res.expand(s), images: [], at_ms: pi.now_ms() }
+            io.message("message_start", m)
+            io.message("message_end", m)
+            a.push(move m)
+        }
+        if calls.len() == 0 && !more { break }
+        if a.auto_compact && pi.compact.due(a.messages, a.model.context) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+        io.emit("{\"type\":\"turn_start\"}")
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"agent_end\",\"messages\":[")
+    for i in std.num.min<u64>(from, a.messages.len())..a.messages.len() {
+        if i > from { out.push_byte(',') }
+        a.messages[i].put(mut out)
+    }
+    out.push_str("],\"willRetry\":false}")
+    let end = out.to_str() ?? "{}"
+    io.emit(end)
+    let _ = a.host.emit("agent_end", end)
+    a.flush(io)
+    io.emit("{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
+}

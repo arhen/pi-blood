@@ -1,0 +1,136 @@
+namespace pi.google
+
+fn put_images(mut out: std.bytes.Bytes, images: Vec<pi.tool.Image>) {
+    for i in images {
+        out.push_str(",{\"inlineData\":{\"mimeType\":")
+        pi.message.put_str(mut out, i.mime)
+        pi.message.put_field(mut out, "data", i.data)
+        out.push_str("}}")
+    }
+}
+
+/// The Gemini `streamGenerateContent` request. Thought signatures ride on call ids after a `|`.
+pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"systemInstruction\":{\"parts\":[{\"text\":")
+    pi.message.put_str(mut out, q.system)
+    out.push_str("}]},\"generationConfig\":{\"maxOutputTokens\":")
+    out.push_u64(q.max_tokens)
+    let level = m.clamp(q.thinking)
+    if m.has("r") && level != "off" {
+        out.push_str(",\"thinkingConfig\":{\"includeThoughts\":true")
+        if m.id.starts_with("gemini-2") { let budget: u64 = if level == "minimal" { 1024 } else if level == "low" { 2048 } else if level == "medium" { 8192 } else { 24576 }; out.push_str(",\"thinkingBudget\":$budget}") }
+        else {
+            let named = m.effort(level)
+            out.push_str(",\"thinkingLevel\":\"${std.text.upper(if named == "xhigh" || named == "max" { "high" } else { named })}\"}")
+        }
+    }
+    out.push_byte('}')
+    let any = false
+    for d in q.tools {
+        if d.reach != pi.tool.Reach.Direct { continue }
+        out.push_str(if any { "," } else { ",\"tools\":[{\"functionDeclarations\":[" })
+        any = true
+        out.push_str("{\"name\":")
+        pi.message.put_str(mut out, d.name)
+        pi.message.put_field(mut out, "description", d.about)
+        out.push_str(",\"parametersJsonSchema\":")
+        out.push_str(d.schema)
+        out.push_byte('}')
+    }
+    if any { out.push_str("]}]") }
+    out.push_str(",\"contents\":[")
+    let first = true
+    let in_results = false
+    for x in q.messages {
+        if in_results && !(x is .Result { .. }) { out.push_str("]}"); in_results = false }
+        match x {
+            .User { text, images, .. } => {
+                if !first { out.push_byte(',') }
+                out.push_str("{\"role\":\"user\",\"parts\":[{\"text\":")
+                pi.message.put_str(mut out, text)
+                out.push_byte('}')
+                put_images(mut out, images)
+                out.push_str("]}")
+            }
+            .Assistant { reply } => {
+                let some = false
+                for b in reply.blocks {
+                    if b is .Thinking { .. } { continue }
+                    if b is .Text { text } { if text.is_empty() { continue } }
+                    out.push_str(if some || first { "" } else { "," })
+                    out.push_str(if some { "," } else { "{\"role\":\"model\",\"parts\":[" })
+                    some = true
+                    if b is .Text { text } { out.push_str("{\"text\":"); pi.message.put_str(mut out, text); out.push_byte('}') }
+                    if b is .Call { id, name, args } {
+                        out.push_str("{\"functionCall\":{\"name\":")
+                        pi.message.put_str(mut out, name)
+                        out.push_str(",\"args\":")
+                        out.push_str(if args.is_empty() { "{}" } else { args })
+                        out.push_byte('}')
+                        let at = id.find("|") ?? id.len()
+                        if at < id.len() && reply.model == m.id { pi.message.put_field(mut out, "thoughtSignature", id[at + 1..]) }
+                        out.push_byte('}')
+                    }
+                }
+                if !some { continue }
+                out.push_str("]}")
+            }
+            .Result { tool, text, images, failed, .. } => {
+                if in_results { out.push_byte(',') } else {
+                    if !first { out.push_byte(',') }
+                    out.push_str("{\"role\":\"user\",\"parts\":[")
+                }
+                in_results = true
+                out.push_str("{\"functionResponse\":{\"name\":")
+                pi.message.put_str(mut out, tool)
+                out.push_str(if failed { ",\"response\":{\"error\":" } else { ",\"response\":{\"output\":" })
+                pi.message.put_str(mut out, text)
+                out.push_str("}}}")
+                put_images(mut out, images)
+            }
+        }
+        first = false
+    }
+    if in_results { out.push_str("]}") }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
+    let v = std.json.Value.parse(data)?
+    if v.get_view("error") is .Some(e) { f.refuse(pi.tool.text_at(e, "message")); return }
+    if v.get_view("usageMetadata") is .Some(u) {
+        let input = pi.tool.count_at(u, "promptTokenCount", 0)
+        let cached = std.num.min<u64>(pi.tool.count_at(u, "cachedContentTokenCount", 0), input)
+        f.r.usage.input = input - cached
+        f.r.usage.cache_read = cached
+        f.r.usage.output = pi.tool.count_at(u, "candidatesTokenCount", 0) + pi.tool.count_at(u, "thoughtsTokenCount", 0)
+    }
+    let .Some(list) = v.get_view("candidates") else { return }
+    let .Some(c) = list.at_view(0) else { return }
+    if c.get_view("content") is .Some(content) {
+        if content.get_view("parts") is .Some(parts) {
+            for i in 0..parts.len() {
+                let .Some(p) = parts.at_view(i) else { break }
+                if p.get_view("functionCall") is .Some(call) {
+                    let slot = f.r.blocks.len()
+                    let given = pi.tool.text_at(call, "id")
+                    let sign = pi.tool.text_at(p, "thoughtSignature")
+                    let id = if given.is_empty() { "call_${f.r.at_ms}_$slot" } else { given }
+                    f.call(slot, if sign.is_empty() { id } else { "$id|$sign" }, pi.tool.text_at(call, "name"))
+                    f.args(slot, pi.tool.raw_at(call, "args"))
+                    f.called(slot)
+                    continue
+                }
+                f.grow(if pi.tool.flag_at(p, "thought", false) { pi.stream.Kind.Thinking } else { pi.stream.Kind.Text }, pi.tool.text_at(p, "text"))
+            }
+        }
+    }
+    let why = pi.tool.text_at(c, "finishReason")
+    if why.is_empty() { return }
+    f.settle()
+    if why == "MAX_TOKENS" { f.r.stop = pi.message.Stop.Length }
+    else if why == "STOP" { f.r.stop = if f.r.calls().len() > 0 { pi.message.Stop.ToolUse } else { pi.message.Stop.Stop } }
+    else { f.refuse("The provider stopped the reply: $why") }
+}

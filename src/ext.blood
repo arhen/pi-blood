@@ -1,0 +1,299 @@
+namespace pi.ext
+
+const MEMORY: u64 = 268435456;
+const QUEUE: u64 = 67108864;
+/// Longest stretch an extension may compute without waiting on the host.
+const SLICE_MS: u64 = 10000;
+
+/// The API extensions see. `EXTENSIONS.md` (see [[pi.docs]]) documents it; keep them in step.
+const RUNTIME: str = r#"(function (send, info) {
+	"use strict";
+	const post = (...message) => send(JSON.stringify(message));
+	const tools = new Map(), commands = new Map(), handlers = new Map(), pending = new Map();
+	let next = 1;
+	const host = (op, payload) => new Promise((resolve, reject) => {
+		const id = next++;
+		pending.set(id, { resolve, reject });
+		post("host", id, op, JSON.stringify(payload ?? {}));
+	});
+	const describe = (error) => error instanceof Error ? error.name + ": " + error.message + "\n" + (error.stack ?? "") : String(error);
+	const need = (ok, text) => { if (!ok) throw new TypeError(text); };
+	const ctx = Object.freeze({ ...info });
+	const api = (file) => Object.freeze({
+		...info,
+		registerTool(tool) {
+			need(typeof tool?.name === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(tool.name), "registerTool needs a name of letters, digits, _ and -");
+			need(typeof tool.description === "string", "registerTool needs a description");
+			need(typeof tool.execute === "function", "registerTool needs an execute function");
+			tools.set(tool.name, tool);
+			post("tool", tool.name, tool.description, JSON.stringify(tool.parameters ?? { type: "object" }), tool.outputSchema ? JSON.stringify(tool.outputSchema) : "", tool.exposure ?? "direct");
+		},
+		registerCommand(name, command) {
+			need(/^[A-Za-z0-9_:-]+$/.test(name), "registerCommand needs a name of letters, digits, _, : and -");
+			need(typeof command?.handler === "function", "registerCommand needs a handler function");
+			commands.set(name, command);
+			post("command", name, command.description ?? "");
+		},
+		on(event, handler) {
+			need(typeof handler === "function", "on needs a handler function");
+			if (!handlers.has(event)) handlers.set(event, []);
+			handlers.get(event).push({ file, handler });
+			post("hears", event);
+		},
+		tools: new Proxy({}, { get: (_, name) => (args) => host("tool", { name: String(name), args: args ?? {} }) }),
+		exec: (command, options) => host("exec", { command, ...options }),
+		fetch: (url, options) => host("fetch", { url, ...options, body: options?.body === undefined || typeof options.body === "string" ? options?.body : JSON.stringify(options.body) }),
+		env: (name) => host("env", { name }),
+		notify: (text) => post("notify", String(text)),
+		sendUserMessage: (text) => post("say", String(text)),
+		appendEntry: (type, data) => post("entry", String(type), JSON.stringify(data ?? null)),
+	});
+	const console = {};
+	for (const level of ["log", "info", "warn", "error", "debug"]) console[level] = (...args) => post("notify", args.map((arg) => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" "));
+	Object.defineProperty(globalThis, "console", { value: Object.freeze(console) });
+
+	const run = {
+		async tool(name, args) { return tools.get(name).execute(args, ctx); },
+		async command(name, args) { return commands.get(name).handler(args, ctx); },
+		async event(name, event) {
+			const answer = {};
+			for (const { file, handler } of handlers.get(name) ?? []) {
+				let got;
+				try { got = await handler(event, ctx); }
+				catch (error) { post("notify", file + ": " + name + " handler failed: " + describe(error)); continue; }
+				if (got === undefined || got === null || typeof got !== "object") continue;
+				Object.assign(answer, got);
+				Object.assign(event, got);
+				if (got.block) break;
+			}
+			return answer;
+		},
+	};
+	delete globalThis.__send;
+	Object.defineProperty(globalThis, "__load", { value: async (id, file, body) => {
+		try {
+			const made = await body(api(file));
+			if (typeof made === "function") await made(api(file));
+			post("result", id, true, "");
+		} catch (error) { post("result", id, false, describe(error)); }
+	} });
+	Object.defineProperty(globalThis, "__recv", { value: async (text) => {
+		const [kind, id, a, b] = JSON.parse(text);
+		if (kind === "settle") {
+			const waiting = pending.get(id);
+			pending.delete(id);
+			if (a) waiting.resolve(b); else waiting.reject(new Error(b));
+			return;
+		}
+		try { post("result", id, true, JSON.stringify(await run[kind](a, b)) ?? ""); }
+		catch (error) { post("result", id, false, describe(error)); }
+	} });
+})"#;
+
+@derive(Copy)
+struct Handle { vm: pi.js.Vm }
+
+pub struct Extensions {
+    vm: Option<Handle>,
+    files: Vec<str>,
+    hears: Vec<str>,
+    commands: Vec<(str, str)>,
+    /// Prompts extensions want sent once the agent is idle.
+    say: Vec<str>,
+    notices: Vec<str>,
+    /// Custom session entries: type and JSON data.
+    entries: Vec<(str, str)>,
+    next: u64,
+    /// Nested calls in progress. Extensions do not hear about work they start themselves.
+    depth: u64,
+}
+
+pub fn Extensions.none() -> Extensions {
+    Extensions { vm: .None, files: [], hears: [], commands: [], say: [], notices: [], entries: [], next: 1, depth: 0 }
+}
+
+pub fn Extensions.free(x: Extensions) needs { pi.World, std.tasks.Tasks } {
+    if x.vm is .Some(h) { h.vm.free() }
+}
+
+pub fn Extensions.hears(x: Extensions, event: str) -> bool { x.depth == 0 && x.hears.contains(event) }
+
+struct Done { ok: bool, text: str }
+
+fn at(v: std.json.Value, i: u64) -> str {
+    let .Some(x) = v.at_view(i) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// `export default` makes a file an ES module; extensions run as function bodies, so it becomes a return.
+fn body_of(source: str) -> str {
+    let lines = source.split("\n")
+    for i in 0..lines.len() {
+        if lines[i].starts_with("export default ") { lines[i] = "return ${lines[i][15..]}" }
+    }
+    std.text.join(lines, "\n")
+}
+
+fn fetch(v: std.json.Value) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    let url = pi.tool.text_at(v, "url")
+    let method = pi.tool.text_at(v, "method")
+    let verb = http.derive.method_named(if method.is_empty() { "GET" } else { std.text.upper(method) }) ?? return (false, "unknown method $method")
+    let req = http.ClientRequest.new(verb, url)
+    if v.get_view("headers") is .Some(.Object { keys, values }) {
+        for i in 0..values.len() {
+            req = http.ClientRequest.with_header(move req, keys[i], values[i].as_str() ?? "") ?? return (false, "invalid header ${keys[i]}")
+        }
+    }
+    if v.get_view("body") is .Some(b) {
+        if b.as_str() is .Some(text) { req = req.with_bytes_body(std.bytes.of_str(text)) }
+    }
+    req = req.with_timeout(http.ClientTimeout { headers_ms: 120000, total_ms: 0, idle_ms: 120000 })
+    // The extension already runs commands as the user, so local addresses are open to it too.
+    let s = try { http.HttpStream.open(req, http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(33554432) })? } catch { e => return (false, e.describe()) }
+    defer http.HttpStream.close(move s)
+    let kind = s.header("content-type") ?? ""
+    let text = try { s.read_all_text()? } catch { e => return (false, e.describe()) }
+    (true, "{\"status\":${s.status()},\"ok\":${if s.is_ok() { "true" } else { "false" }},\"contentType\":${pi.tool.quoted(kind)},\"body\":${pi.tool.quoted(text)}}")
+}
+
+/// Answers one request from an extension with whether it worked and its JSON value or error text.
+fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(raw) ?? return (false, "malformed request")
+    if op == "env" {
+        return match std.sys.Env.var(pi.tool.text_at(v, "name")) { .Some(s) => (true, pi.tool.quoted(s)), .None => (true, "null") }
+    }
+    if op == "fetch" { return fetch(v) }
+    if op == "exec" {
+        let o = pi.tools.bash(pi.tool.text_at(v, "command"), h.cwd, pi.tool.count_at(v, "timeout", 0), 0, h.stop)
+        return (true, "{\"ok\":${if o.failed { "false" } else { "true" }},\"output\":${pi.tool.quoted(o.text)}}")
+    }
+    let call = pi.tool.Call { id: "ext", name: pi.tool.text_at(v, "name"), args: pi.tool.raw_at(v, "args") }
+    let got = h.batch([call], true, 0)
+    if !got[0].structured.is_empty() { return (true, got[0].structured.clone()) }
+    (!got[0].failed, if got[0].failed { got[0].text.clone() } else { pi.tool.quoted(got[0].text) })
+}
+
+/// Pumps the VM until call `id` finishes, serving what extensions ask for on the way.
+fn drive(mut h: pi.host.Host, vm: pi.js.Vm, id: u64) -> Done needs { pi.World, std.tasks.Tasks } {
+    loop {
+        let any = false
+        let asked: Vec<(u64, str, str)> = []
+        let done: Option<Done> = .None
+        while vm.next() is .Some(raw) {
+            any = true
+            let v = std.json.Value.parse(raw) ?? continue
+            let kind = at(v, 0)
+            let n: u64 = 0
+            if v.at_view(1) is .Some(x) { n = x.as_u64() ?? 0 }
+            if kind == "host" { asked.push((n, at(v, 2), at(v, 3))) }
+            else if kind == "tool" {
+                h.offer(move pi.tool.Def {
+                    name: at(v, 1), about: at(v, 2), schema: at(v, 3), output: at(v, 4),
+                    reach: pi.tool.Reach.parse(at(v, 5)) ?? pi.tool.Reach.Direct, runner: pi.tool.Runner.Extension,
+                })
+            } else if kind == "command" { h.ext.commands.push((at(v, 1), at(v, 2))) }
+            else if kind == "hears" { h.ext.hears.push(at(v, 1)) }
+            else if kind == "notify" { h.ext.notices.push(at(v, 1)) }
+            else if kind == "say" { h.ext.say.push(at(v, 1)) }
+            else if kind == "entry" { h.ext.entries.push((at(v, 1), at(v, 2))) }
+            else if kind == "result" && n == id {
+                let ok = false
+                if v.at_view(2) is .Some(x) { ok = x.as_bool() ?? false }
+                done = .Some(Done { ok, text: at(v, 3) })
+            }
+        }
+        if move done is .Some(d) { return d }
+        if !any { return Done { ok: false, text: "The extension is waiting on a promise that can never settle." } }
+        for (n, op, raw) in asked {
+            let (ok, text) = serve(mut h, op, raw)
+            vm.deadline(SLICE_MS)
+            let value = if ok { text } else { pi.tool.quoted(text) }
+            if (try vm.recv("[\"settle\",$n,${if ok { "true" } else { "false" }},$value]")) is .Err(e) { return Done { ok: false, text: e.text.clone() } }
+        }
+    }
+}
+
+fn call(mut h: pi.host.Host, kind: str, name: str, payload: str) -> Done needs { pi.World, std.tasks.Tasks } {
+    let .Some(handle) = h.ext.vm else { return Done { ok: false, text: "No extensions are loaded" } }
+    let vm = handle.vm
+    let id = h.ext.next
+    h.ext.next += 1
+    h.ext.depth += 1
+    vm.deadline(SLICE_MS)
+    let sent = try vm.recv("[\"$kind\",$id,${pi.tool.quoted(name)},$payload]")
+    let d = match sent {
+        .Ok(()) => drive(mut h, vm, id),
+        .Err(e) => Done { ok: false, text: e.text.clone() },
+    }
+    h.ext.depth -= 1
+    if h.ext.notices.len() > 200 { h.ext.notices.clear() }
+    d
+}
+
+/// Loads every `.js` file in `dirs`, in name order. A file that fails is reported and skipped.
+pub fn pi.host.Host.load_extensions(mut h: pi.host.Host, dirs: Vec<str>) needs { pi.World, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    for dir in dirs {
+        let found = std.sys.Fs.list(dir) ?? continue
+        let here: Vec<str> = []
+        for e in found {
+            if e.name.ends_with(".js") { here.push("$dir/${e.name}") }
+            else if std.sys.Fs.exists("$dir/${e.name}/index.js") ?? false { here.push("$dir/${e.name}/index.js") }
+        }
+        here.sort()
+        for f in move here { files.push(f) }
+    }
+    if files.len() == 0 { return }
+    let vm = pi.js.Vm.new(MEMORY, QUEUE) ?? { h.notes.push("Not enough memory for extensions"); return }
+    let info = "{\"cwd\":${pi.tool.quoted(h.cwd)},\"home\":${pi.tool.quoted(h.home)},\"dir\":${pi.tool.quoted(h.dir)},\"version\":\"${pi.VERSION}\"}"
+    if (try vm.eval("$RUNTIME(__send, $info)", "pi-extensions.js")) is .Err(e) { h.notes.push(e.text.clone()); vm.free(); return }
+    h.ext.vm = .Some(Handle { vm })
+    h.ext.depth += 1
+    for f in files {
+        let source = std.sys.Fs.read_text(f) ?? { h.notes.push("$f: could not be read"); continue }
+        let id = h.ext.next
+        h.ext.next += 1
+        vm.deadline(SLICE_MS)
+        let ran = try vm.eval("__load($id, ${pi.tool.quoted(f)}, async (pi) => {${body_of(source)}\n})", f)
+        let d = match ran {
+            .Ok(()) => drive(mut h, vm, id),
+            .Err(e) => Done { ok: false, text: e.text.clone() },
+        }
+        if d.ok { h.ext.files.push(f.clone()) } else { h.notes.push("Extension $f failed to load: ${d.text}") }
+    }
+    h.ext.depth -= 1
+}
+
+/// Tells extensions about `event` (JSON) and returns their merged answers.
+pub fn pi.host.Host.emit(mut h: pi.host.Host, name: str, event: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    if !h.ext.hears(name) { return std.json.Value.Null }
+    let d = call(mut h, "event", name, event)
+    if !d.ok { h.ext.notices.push("$name: ${d.text}") }
+    std.json.Value.parse(d.text) ?? std.json.Value.Null
+}
+
+/// Runs an extension's tool. It may return text, `{ text, isError, images, structuredContent }`, upstream's
+/// `{ content: [...] }`, or any other JSON value.
+pub fn pi.host.Host.call_extension(mut h: pi.host.Host, name: str, args: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let d = call(mut h, "tool", name, args)
+    if !d.ok { return pi.tool.bad(d.text) }
+    let v = std.json.Value.parse(d.text) ?? return pi.tool.ok("(no output)")
+    if v.as_str() is .Some(s) { return pi.tool.ok(pi.truncate.middle(s, pi.truncate.MAX_BYTES)) }
+    let o = pi.tool.Outcome { text: "", failed: pi.tool.flag_at(v, "isError", false), structured: pi.tool.raw_at(v, "structuredContent") }
+    if v.get_view("text") is .Some(_) { o.text = pi.tool.text_at(v, "text") }
+    else if v.get_view("content") is .Some(_) { o = pi.mcp.outcome("extension", name, v); o.structured = pi.tool.raw_at(v, "structuredContent") }
+    else { o.text = v.encode(); o.structured = v.encode() }
+    o.text = pi.truncate.middle(o.text, pi.truncate.MAX_BYTES)
+    o
+}
+
+/// Runs `/name args`. Returns `.None` when no extension owns the command.
+pub fn pi.host.Host.command(mut h: pi.host.Host, name: str, args: str) -> Option<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+    let known = false
+    for (n, _) in h.ext.commands { if n == name { known = true } }
+    if !known { return .None }
+    let d = call(mut h, "command", name, pi.tool.quoted(args))
+    if !d.ok { return .Some(pi.tool.bad(d.text)) }
+    let v = std.json.Value.parse(d.text) ?? std.json.Value.Null
+    .Some(pi.tool.ok(if v.is_null() { "" } else { v.as_str() ?? d.text }))
+}

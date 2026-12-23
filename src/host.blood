@@ -1,0 +1,418 @@
+namespace pi.host
+
+/// Owns what outlives a turn: the tool list, MCP connections, extensions and codemode's stored values.
+pub linear struct Host {
+    cwd: str,
+    home: str,
+    /// pi's own directory, `~/.pi-blood` by default.
+    dir: str,
+    trusted: bool,
+    defs: Vec<pi.tool.Def>,
+    servers: Vec<pi.mcp.Server>,
+    ext: pi.ext.Extensions,
+    /// Codemode's `store()`: key to JSON text.
+    store: Map<str, str>,
+    /// Store writes not yet in the session file, as custom entry data.
+    writes: Vec<str>,
+    /// Problems worth telling the user once.
+    notes: Vec<str>,
+    codemode: bool,
+    /// Extra patterns from `--tools` and `--exclude-tools`; empty means no filter.
+    only: Vec<str>,
+    without: Vec<str>,
+    /// Cancelled when the user stops the current run.
+    stop: std.tasks.CancelSource,
+}
+
+pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
+    Host {
+        cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [],
+        servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), store: Map.new<str, str>(),
+        writes: [], notes: [], codemode: false, only: [], without: [], stop: std.tasks.CancelSource.new(),
+    }
+}
+
+pub fn Host.close(move h: Host) needs { pi.World, std.tasks.Tasks } {
+    let Host { servers, ext, stop, .. } = move h
+    std.tasks.CancelSource.close(move stop)
+    ext.free()
+    servers.drain_with { move s => s.close() }
+}
+
+fn wanted(only: Vec<str>, without: Vec<str>, name: str) -> bool {
+    for p in without { if pi.mcp.glob(p, name) { return false } }
+    if only.len() == 0 { return true }
+    let mcp = name.starts_with("mcp__")
+    let about_mcp = false
+    for p in only {
+        if pi.mcp.glob(p, name) { return true }
+        if p.starts_with("mcp__") { about_mcp = true }
+    }
+    // Naming built-in tools does not take MCP tools away.
+    mcp && !about_mcp
+}
+
+/// Adds or replaces a tool, unless the user filtered it out.
+pub fn Host.offer(mut h: Host, move d: pi.tool.Def) {
+    if !wanted(h.only, h.without, d.name) { return }
+    for i in 0..h.defs.len() {
+        if h.defs[i].name == d.name { h.defs[i] = move d; return }
+    }
+    h.defs.push(move d)
+}
+
+fn read_or(path: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.read_text(path) ?? "" }
+
+/// (Re)builds the tool list, extensions and server list from disk. Conversation state is untouched.
+pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, std.tasks.Tasks } {
+    h.defs.clear()
+    h.notes.clear()
+    for d in move pi.builtin.defs() { h.offer(move d) }
+    let cfg = pi.mcp.Loaded { servers: [], problems: [] }
+    if mcp {
+        pi.mcp.load(some(read_or("${h.dir}/mcp.json")), "${h.dir}/mcp.json", mut cfg)
+        if h.trusted { pi.mcp.load(some(read_or("${h.cwd}/.pi-blood/mcp.json")), "${h.cwd}/.pi-blood/mcp.json", mut cfg) }
+    }
+    for p in cfg.problems { h.notes.push(p.clone()) }
+    while h.servers.len_linear() > 0 { let s = h.servers.pop_linear() ?? break; s.close() }
+    let search = false
+    let any = false
+    for c in move cfg.servers {
+        if c.enabled {
+            any = true
+            if c.reach == pi.tool.Reach.Deferred { search = true }
+        }
+        h.servers.push_linear(move pi.mcp.Server.new(move c, h.cwd, h.dir))
+    }
+    if cfg.auto_codemode { h.offer(pi.builtin.codemode()) }
+    if search { h.offer(pi.builtin.tool_search()) }
+    if any { for d in move pi.builtin.resources() { h.offer(move d) } }
+    h.ext.free()
+    h.ext = pi.ext.Extensions.none()
+    if extensions {
+        let dirs: Vec<str> = ["${h.dir}/extensions"]
+        if h.trusted { dirs.push("${h.cwd}/.pi-blood/extensions") }
+        h.load_extensions(dirs)
+    }
+    h.codemode = h.has("codemode")
+}
+
+fn some(text: str) -> str { if text.is_empty() { "{}" } else { text.clone() } }
+
+pub fn Host.has(h: Host, name: str) -> bool {
+    for d in h.defs { if d.name == name { return true } }
+    false
+}
+
+pub fn Host.find(h: Host, name: str) -> Option<pi.tool.Def> {
+    for d in h.defs { if d.name == name { return .Some(d.clone()) } }
+    .None
+}
+
+/// Connects every enabled server that is not connected yet, side by side.
+/// With `direct_only`, only servers whose tools the model must see declared.
+pub fn Host.connect(mut h: Host, direct_only: bool) needs { pi.World, std.tasks.Tasks } {
+    let home = h.home.clone()
+    let ids: Vec<(u64, u64)> = []
+    for i in 0..h.servers.len_linear() {
+        let c = h.servers[i].config
+        if !c.enabled || h.servers[i].state != pi.mcp.State.Idle { continue }
+        if direct_only {
+            let direct = c.reach == pi.tool.Reach.Direct
+            for (_, r) in c.tool_reach { if r == pi.tool.Reach.Direct { direct = true } }
+            if !direct { continue }
+        }
+        let begun = try h.servers[i].begin(home)
+        match begun {
+            .Ok(id) => ids.push((i, id)),
+            .Err(e) => h.fault(i, e),
+        }
+    }
+    for (i, id) in ids {
+        let ready = try h.servers[i].finish(id, home)
+        if ready is .Err(e) { h.fault(i, e); continue }
+        h.list_tools(i)
+    }
+}
+
+pub fn Host.connect_all(mut h: Host) needs { pi.World, std.tasks.Tasks } {
+    h.connect(false)
+    for i in 0..h.servers.len_linear() { if h.servers[i].stale { h.list_tools(i) } }
+}
+
+fn Host.fault(mut h: Host, i: u64, e: pi.mcp.Failure) needs { pi.World, std.tasks.Tasks } {
+    h.servers[i].fault(e)
+    let name = h.servers[i].config.name.clone()
+    h.notes.push(if e.status == 401 { "MCP server $name needs a sign-in: /mcp login $name, or pi mcp login $name" } else { "MCP server $name failed: ${e.text}" })
+}
+
+fn Host.list_tools(mut h: Host, i: u64) needs { pi.World, std.tasks.Tasks } {
+    let name = h.servers[i].config.name.clone()
+    h.defs.retain({ d => d.server != name })
+    let listed = try h.servers[i].tools(h.defs)
+    match listed {
+        .Ok(found) => for d in move found { h.offer(move d) },
+        .Err(e) => h.fault(i, e),
+    }
+}
+
+/// Drops a server's connection so the next use starts a fresh one.
+pub fn Host.reconnect(mut h: Host, name: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    for i in 0..h.servers.len_linear() {
+        if h.servers[i].config.name != name { continue }
+        h.servers[i].stop()
+        h.servers[i].state = pi.mcp.State.Idle
+        h.connect(false)
+        return h.servers[i].state == pi.mcp.State.Ready
+    }
+    false
+}
+
+/// Signs in to a server through the browser and connects it. Returns "" or what went wrong.
+pub fn Host.sign_in(mut h: Host, name: str, tell: str -> ()) -> str needs { pi.World, std.tasks.Tasks } {
+    let .Some(k) = h.server(name) else { return "No MCP server is named $name" }
+    let c = h.servers[k].config.clone()
+    let wrong = pi.oauth.sign_in(h.dir, c, h.stop, tell)
+    if wrong.is_empty() { let _ = h.reconnect(name) }
+    wrong
+}
+
+pub fn Host.sign_out(mut h: Host, name: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let .Some(k) = h.server(name) else { return "No MCP server is named $name" }
+    h.servers[k].stop()
+    h.servers[k].state = pi.mcp.State.SignIn
+    pi.oauth.sign_out(h.dir, h.servers[k].config)
+}
+
+fn Host.server(h: Host, name: str) -> Option<u64> {
+    for i in 0..h.servers.len_linear() { if h.servers[i].config.name == name { return .Some(i) } }
+    .None
+}
+
+fn parsed(args: str) -> str { if args.trim().is_empty() { "{}" } else { args.clone() } }
+
+/// Finds a tool by name, or by the one name equal to it but for case and punctuation.
+fn Host.locate(h: Host, name: str) -> Option<pi.tool.Def> {
+    if h.find(name) is .Some(d) { return .Some(d.clone()) }
+    let want = plain(name)
+    let hit: Option<pi.tool.Def> = .None
+    for d in h.defs {
+        if plain(d.name) != want { continue }
+        if hit.is_some() { return .None }
+        hit = .Some(d.clone())
+    }
+    hit
+}
+
+fn plain(name: str) -> str {
+    std.text.replace(std.text.replace(std.text.lower(name), "_", ""), "-", "")
+}
+
+/// Runs tool calls and returns their outcomes in order. Built-in tools run in parallel; edits and
+/// writes keep their order. `nested` calls come from a script, which also reaches undeclared tools.
+/// `limit_ns` of 0 means none.
+pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns: u64) -> Vec<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    let out: Vec<pi.tool.Outcome> = []
+    let jobs: Vec<pi.builtin.Job> = []
+    let waits: Vec<(u64, u64, u64)> = []
+    let late: Vec<(u64, pi.tool.Def, str)> = []
+    for i in 0..calls.len() {
+        out.push(pi.tool.bad("Tool did not run"))
+        let c = calls[i]
+        let .Some(d) = h.locate(c.name) else { out[i] = pi.tool.bad("Tool ${c.name} not found"); continue }
+        if !nested && d.reach != pi.tool.Reach.Direct {
+            out[i] = pi.tool.bad("Tool ${d.name} is not available as a direct tool call: call it from a codemode script, as `await tools.${d.name}(args)`")
+            continue
+        }
+        if nested && d.name == "codemode" { out[i] = pi.tool.bad("Scripts cannot start other scripts"); continue }
+        let args = parsed(c.args)
+        let v = std.json.Value.parse(args) ?? { out[i] = pi.tool.bad("Tool arguments are not valid JSON."); continue }
+        let schema = std.json.Value.parse(d.schema) ?? std.json.Value.Null
+        let problem = pi.tool.mismatch(schema, v, "input")
+        if !problem.is_empty() { out[i] = pi.tool.bad("Invalid arguments for ${d.name}: $problem"); continue }
+        if h.ext.hears("tool_call") {
+            let event = "{\"type\":\"tool_call\",\"toolCallId\":${pi.tool.quoted(c.id)},\"toolName\":${pi.tool.quoted(d.name)},\"input\":$args}"
+            let answer = h.emit("tool_call", event)
+            if pi.tool.flag_at(answer, "block", false) {
+                let why = pi.tool.text_at(answer, "reason")
+                out[i] = pi.tool.bad(if why.is_empty() { "Blocked by an extension" } else { why })
+                continue
+            }
+            let changed = pi.tool.raw_at(answer, "input")
+            if !changed.is_empty() { args = changed }
+        }
+        match d.runner {
+            .Builtin => jobs.push(pi.builtin.Job { at: i, name: d.name.clone(), args, cwd: h.cwd.clone(), home: h.home.clone(), limit_ns }),
+            .Mcp => {
+                let .Some(k) = h.server(d.server) else { continue }
+                let sent = try h.servers[k].send("tools/call", "{\"name\":${pi.tool.quoted(d.remote)},\"arguments\":$args}")
+                match sent {
+                    .Ok(id) => waits.push((i, k, id)),
+                    .Err(e) => out[i] = pi.tool.bad("MCP server ${d.server}: ${e.text}"),
+                }
+            }
+            .Meta | .Extension => late.push((i, d.clone(), args)),
+        }
+    }
+    let done = pi.builtin.run_all(jobs, h.stop)
+    for i in 0..jobs.len() { out[jobs[i].at] = done[i].clone() }
+    for (i, k, id) in waits {
+        let server = h.servers[k].config.name.clone()
+        let reply = try h.servers[k].wait(id)
+        out[i] = match reply {
+            .Ok(r) => pi.mcp.outcome(server, calls[i].name, r),
+            .Err(e) => pi.tool.bad("MCP server $server: ${e.text}"),
+        }
+    }
+    for (i, _, _) in waits { out[i].ms = (std.sys.Clock.now() - began) / 1000000 }
+    for (i, d, args) in late {
+        let at = std.sys.Clock.now()
+        out[i] = if d.runner == pi.tool.Runner.Extension { h.call_extension(d.name, args) } else { h.meta(d.name, args) }
+        out[i].ms = (std.sys.Clock.now() - at) / 1000000
+    }
+    if h.ext.hears("tool_result") {
+        for i in 0..calls.len() {
+            let event = "{\"type\":\"tool_result\",\"toolCallId\":${pi.tool.quoted(calls[i].id)},\"toolName\":${pi.tool.quoted(calls[i].name)},\"input\":${parsed(calls[i].args)},\"text\":${pi.tool.quoted(out[i].text)},\"isError\":${if out[i].failed { "true" } else { "false" }}}"
+            let answer = h.emit("tool_result", event)
+            if answer.get_view("text") is .Some(_) { out[i].text = pi.tool.text_at(answer, "text") }
+            out[i].failed = pi.tool.flag_at(answer, "isError", out[i].failed)
+        }
+    }
+    out
+}
+
+/// Tools that need the host itself.
+fn Host.meta(mut h: Host, name: str, args: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let v = std.json.Value.parse(args) ?? return pi.tool.bad("Tool arguments are not valid JSON.")
+    if name == "codemode" { return pi.codemode.run(mut h, pi.tool.text_at(v, "code")) }
+    h.connect_all()
+    if name == "tool_search" { return h.search(pi.tool.text_at(v, "query"), pi.tool.count_at(v, "limit", 5)) }
+    let server = pi.tool.text_at(v, "server")
+    if name == "read_mcp_resource" {
+        let .Some(k) = h.server(server) else { return pi.tool.bad("No MCP server is named $server") }
+        let r = try { h.servers[k].ask("resources/read", "{\"uri\":${pi.tool.raw_at(v, "uri")}}")? } catch { e => return pi.tool.bad("MCP server $server: ${e.text}") }
+        let parts: Vec<str> = []
+        let o = pi.tool.Outcome { text: "" }
+        if r.get_view("contents") is .Some(list) {
+            for i in 0..list.len() { if list.at_view(i) is .Some(x) { pi.mcp.resource(x, mut parts, mut o) } }
+        }
+        o.text = pi.truncate.middle(std.text.join(parts, "\n"), 20000)
+        return o
+    }
+    let (method, key) = if name == "list_mcp_resources" { ("resources/list", "resources") } else { ("resources/templates/list", "resourceTemplates") }
+    let text = ""
+    for i in 0..h.servers.len_linear() {
+        let n = h.servers[i].config.name.clone()
+        if !server.is_empty() && n != server { continue }
+        if h.servers[i].state != pi.mcp.State.Ready || !h.servers[i].resources { continue }
+        // ponytail: first page only; follow nextCursor when a server is found that needs it.
+        let listed = try h.servers[i].ask(method, "{}")
+        match listed {
+            .Ok(r) => text.push("$n: ${pi.tool.raw_at(r, key)}\n"),
+            .Err(e) => text.push("$n: could not be listed: ${e.text}\n"),
+        }
+    }
+    pi.tool.ok(if text.is_empty() { "No resources" } else { text })
+}
+
+/// Declares the deferred tools that match best, so the model can call them from its next turn on.
+fn Host.search(mut h: Host, query: str, limit: u64) -> pi.tool.Outcome {
+    let words = std.text.lower(query).split(" ")
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..h.defs.len() {
+        let d = h.defs[i]
+        if d.reach != pi.tool.Reach.Deferred && d.reach != pi.tool.Reach.Codemode { continue }
+        let name = std.text.lower(d.name)
+        let about = std.text.lower(d.about)
+        let score: u64 = 0
+        for w in words {
+            if w.is_empty() { continue }
+            if name.contains(w) { score += 3 }
+            if about.contains(w) { score += 1 }
+        }
+        if score > 0 { hits.push((score, i)) }
+    }
+    hits.sort_by({ (a: (u64, u64), b: (u64, u64)) -> Ordering => b.0.cmp(a.0) })
+    let text = ""
+    let n: u64 = 0
+    for (_, i) in hits {
+        if n == limit { break }
+        n += 1
+        h.defs[i].reach = pi.tool.Reach.Direct
+        text.push("- ${h.defs[i].name}: ${h.defs[i].about}\n")
+    }
+    pi.tool.ok(if n == 0 { "No tool matches \"$query\"." } else { "These tools can now be called directly:\n$text" })
+}
+
+// ---- codemode store ----
+
+pub fn Host.store_json(h: Host) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    for k in h.store.keys_view() {
+        if out.len() > 1 { out.push_byte(',') }
+        pi.message.put_str(mut out, k)
+        out.push_byte(':')
+        // The sandbox keeps values as JSON text.
+        pi.message.put_str(mut out, h.store.get(k) ?? "null")
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+/// Applies a script's writes, `[[key, json] | [key]]`, and queues them for the session.
+pub fn Host.keep(mut h: Host, writes: str) {
+    let v = std.json.Value.parse(writes) ?? return
+    if v.len() == 0 { return }
+    let set = std.bytes.Bytes.new()
+    let gone = std.bytes.Bytes.new()
+    for i in 0..v.len() {
+        let .Some(pair) = v.at_view(i) else { break }
+        let .Some(k) = pair.at_view(0) else { continue }
+        let key = k.as_str() ?? continue
+        if pair.at_view(1) is .Some(x) {
+            let json = x.as_str() ?? "null"
+            if set.len() > 0 { set.push_byte(',') }
+            pi.message.put_str(mut set, key)
+            set.push_byte(':')
+            set.push_str(json)
+            h.store.insert(key, json)
+        } else {
+            if gone.len() > 0 { gone.push_byte(',') }
+            pi.message.put_str(mut gone, key)
+            let _ = h.store.shift_remove(key)
+        }
+    }
+    h.writes.push("{\"set\":{${set.to_str() ?? ""}},\"delete\":[${gone.to_str() ?? ""}]}")
+}
+
+/// Replays one stored `codemode-store` entry.
+pub fn Host.recall(mut h: Host, data: std.json.Value) {
+    if data.get_view("set") is .Some(.Object { keys, values }) {
+        for i in 0..values.len() { h.store.insert(keys[i].clone(), values[i].encode()) }
+    }
+    for k in pi.tool.strings_at(data, "delete") { let _ = h.store.shift_remove(k) }
+}
+
+/// The `codemode` section of the system prompt: which namespaces scripts can reach.
+pub fn Host.section(h: Host) -> str {
+    if !h.codemode { return "" }
+    let out = ""
+    let loose: Vec<str> = []
+    for d in h.defs { if d.reach == pi.tool.Reach.Codemode && d.server.is_empty() { loose.push(d.name.clone()) } }
+    if loose.len() > 0 { out.push("Tools scripts can call: ${std.text.join(loose, ", ")}\n") }
+    let head = false
+    for i in 0..h.servers.len_linear() {
+        let s = h.servers[i]
+        if !s.config.enabled || s.config.reach == pi.tool.Reach.Hidden { continue }
+        if s.state == pi.mcp.State.Failed || s.state == pi.mcp.State.SignIn { continue }
+        if !head {
+            out.push("Namespaces of tools scripts can call; a namespace is not a tool, api(\"<namespace>\") shows its tools:\n")
+            head = true
+        }
+        let about = pi.mcp.summary(s.config, s.instructions)
+        out.push("- ${pi.mcp.namespace_of(s.config.name)}${if about.is_empty() { "" } else { ": $about" }}\n")
+    }
+    out
+}

@@ -1,0 +1,163 @@
+namespace pi.openai
+
+fn put_url(mut out: std.bytes.Bytes, i: pi.tool.Image) {
+    out.push_str("\"data:")
+    out.push_str(i.mime)
+    out.push_str(";base64,")
+    out.push_str(i.data)
+    out.push_byte('"')
+}
+
+fn put_parts(mut out: std.bytes.Bytes, text: str, images: Vec<pi.tool.Image>) {
+    out.push_str(",\"content\":[{\"type\":\"text\"")
+    pi.message.put_field(mut out, "text", text)
+    out.push_byte('}')
+    for i in images {
+        out.push_str(",{\"type\":\"image_url\",\"image_url\":{\"url\":")
+        put_url(mut out, i)
+        out.push_str("}}")
+    }
+    out.push_byte(']')
+}
+
+fn put_effort(mut out: std.bytes.Bytes, m: pi.model.Model, level: str) {
+    if !m.has("r") { return }
+    let on = level != "off"
+    let effort = m.effort(level)
+    let flag = if on { "true" } else { "false" }
+    if m.format == "openrouter" {
+        if on || !m.has("t") { out.push_str(",\"reasoning\":{\"effort\":\"${if effort.is_empty() { "none" } else { effort }}\"}") }
+        return
+    }
+    if m.format == "qwen-chat-template" { out.push_str(",\"chat_template_kwargs\":{\"enable_thinking\":$flag,\"preserve_thinking\":true}"); return }
+    if m.format == "string-thinking" {
+        if on || !m.has("t") { out.push_str(",\"thinking\":\"${if effort.is_empty() { "none" } else { effort }}\"") }
+        return
+    }
+    if m.format == "zai" { out.push_str(if on { ",\"thinking\":{\"type\":\"enabled\",\"clear_thinking\":false}" } else { ",\"thinking\":{\"type\":\"disabled\"}" }) }
+    if m.format == "deepseek" && (on || !m.has("t")) { out.push_str(",\"thinking\":{\"type\":\"${if on { "enabled" } else { "disabled" }}\"}") }
+    if m.format == "qwen" { out.push_str(",\"enable_thinking\":$flag") }
+    if m.format == "together" { out.push_str(",\"reasoning\":{\"enabled\":$flag}") }
+    if !m.has("e") && !effort.is_empty() { pi.message.put_field(mut out, "reasoning_effort", effort) }
+}
+
+fn thought(r: pi.message.Reply) -> str {
+    let out = ""
+    for b in r.blocks { if b is .Thinking { text, .. } { out.push(text) } }
+    out
+}
+
+/// The Chat Completions request.
+pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"stream\":true,\"stream_options\":{\"include_usage\":true},\"")
+    out.push_str(if m.has("m") { "max_tokens" } else { "max_completion_tokens" })
+    out.push_str("\":")
+    out.push_u64(q.max_tokens)
+    pi.message.put_field(mut out, "model", m.id)
+    put_effort(mut out, m, m.clamp(q.thinking))
+    if q.tools.len() > 0 {
+        out.push_str(",\"tools\":[")
+        let any = false
+        for d in q.tools {
+            if d.reach != pi.tool.Reach.Direct { continue }
+            if any { out.push_byte(',') }
+            any = true
+            out.push_str("{\"type\":\"function\",\"function\":{\"name\":")
+            pi.message.put_str(mut out, d.name)
+            pi.message.put_field(mut out, "description", d.about)
+            out.push_str(",\"parameters\":")
+            out.push_str(d.schema)
+            out.push_str("}}")
+        }
+        out.push_byte(']')
+    }
+    out.push_str(",\"messages\":[{\"role\":\"system\"")
+    pi.message.put_field(mut out, "content", q.system)
+    out.push_byte('}')
+    let seen: Vec<pi.tool.Image> = []
+    for i in 0..q.messages.len() {
+        match q.messages[i] {
+            .User { text, images, .. } => {
+                out.push_str(",{\"role\":\"user\"")
+                if images.len() == 0 { pi.message.put_field(mut out, "content", text) } else { put_parts(mut out, text, images) }
+                out.push_byte('}')
+            }
+            .Assistant { reply } => {
+                let text = reply.text()
+                let calls = reply.calls()
+                if text.is_empty() && calls.len() == 0 { continue }
+                out.push_str(",{\"role\":\"assistant\"")
+                pi.message.put_field(mut out, "content", text)
+                let back = if reply.model == m.id { thought(reply) } else { "" }
+                if m.has("r") && (m.has("c") || !back.is_empty()) && m.provider != "openai" { pi.message.put_field(mut out, "reasoning_content", back) }
+                for k in 0..calls.len() {
+                    out.push_str(if k == 0 { ",\"tool_calls\":[" } else { "," })
+                    out.push_str("{\"type\":\"function\"")
+                    pi.message.put_field(mut out, "id", calls[k].id)
+                    out.push_str(",\"function\":{\"name\":")
+                    pi.message.put_str(mut out, calls[k].name)
+                    pi.message.put_field(mut out, "arguments", if calls[k].args.is_empty() { "{}" } else { calls[k].args })
+                    out.push_str("}}")
+                }
+                out.push_str(if calls.len() > 0 { "]}" } else { "}" })
+            }
+            .Result { call, text, images, .. } => {
+                out.push_str(",{\"role\":\"tool\"")
+                pi.message.put_field(mut out, "tool_call_id", call)
+                pi.message.put_field(mut out, "content", if text.is_empty() { "(no output)" } else { text })
+                out.push_byte('}')
+                for x in images { seen.push(x.clone()) }
+                // Tool messages cannot hold images, so they follow the batch as a user message.
+                let last = i + 1 == q.messages.len() || !(q.messages[i + 1] is .Result { .. })
+                if last && seen.len() > 0 {
+                    out.push_str(",{\"role\":\"user\"")
+                    put_parts(mut out, "Images from the tool results above:", seen)
+                    out.push_byte('}')
+                    seen.clear()
+                }
+            }
+        }
+    }
+    out.push_str("]}")
+    out.to_str() ?? ""
+}
+
+fn take_usage(mut u: pi.message.Usage, v: std.json.Value) {
+    let input = pi.tool.count_at(v, "prompt_tokens", 0)
+    let cached: u64 = pi.tool.count_at(v, "prompt_cache_hit_tokens", 0)
+    if v.get_view("prompt_tokens_details") is .Some(d) { cached = pi.tool.count_at(d, "cached_tokens", cached) }
+    u.cache_read = std.num.min<u64>(cached, input)
+    u.input = input - u.cache_read
+    u.output = pi.tool.count_at(v, "completion_tokens", u.output)
+}
+
+pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
+    if data == "[DONE]" { return }
+    let v = std.json.Value.parse(data)?
+    if v.get_view("error") is .Some(e) { f.refuse(if e.as_str() is .Some(s) { s } else { pi.tool.text_at(e, "message") }); return }
+    if v.get_view("usage") is .Some(u) { if u.is_object() { take_usage(mut f.r.usage, u) } }
+    let .Some(list) = v.get_view("choices") else { return }
+    let .Some(c) = list.at_view(0) else { return }
+    if c.get_view("delta") is .Some(d) {
+        let hidden = pi.tool.text_at(d, "reasoning_content")
+        if hidden.is_empty() { hidden = pi.tool.text_at(d, "reasoning") }
+        f.grow(pi.stream.Kind.Thinking, hidden)
+        f.grow(pi.stream.Kind.Text, pi.tool.text_at(d, "content"))
+        if d.get_view("tool_calls") is .Some(calls) {
+            for i in 0..calls.len() {
+                let .Some(t) = calls.at_view(i) else { break }
+                let slot = pi.tool.count_at(t, "index", i)
+                let .Some(fun) = t.get_view("function") else { continue }
+                if f.at(slot).is_none() { f.call(slot, pi.tool.text_at(t, "id"), pi.tool.text_at(fun, "name")) }
+                f.args(slot, pi.tool.text_at(fun, "arguments"))
+            }
+        }
+    }
+    let why = pi.tool.text_at(c, "finish_reason")
+    if why.is_empty() { return }
+    f.settle()
+    if why == "length" { f.r.stop = pi.message.Stop.Length }
+    else if why == "content_filter" { f.refuse("The provider's content filter stopped the reply.") }
+    else { f.r.stop = if f.r.calls().len() > 0 { pi.message.Stop.ToolUse } else { pi.message.Stop.Stop } }
+}

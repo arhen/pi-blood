@@ -1,0 +1,167 @@
+namespace pi.tools
+
+fn refused(text: str) -> pi.tool.Outcome { pi.tool.bad(text) }
+
+pub fn why(e: std.sys.IoError) -> str {
+    let reason = match e.kind {
+        .NotFound => "no such file or directory",
+        .Denied => "permission denied",
+        .NotDir => "not a directory",
+        .IsDir => "is a directory",
+        .TimedOut => "timed out",
+        _ => "I/O error",
+    }
+    "${e.path}: $reason"
+}
+
+pub fn resolve(path: str, cwd: str, home: str) -> str {
+    if path == "~" { return home.clone() }
+    if path.starts_with("~/") {
+        let rest = path[2..].clone()
+        return std.path.normalize(std.path.join(home, rest))
+    }
+    if path.starts_with("/") { return std.path.normalize(path) }
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+/// Providers reject larger images: 5 MB of base64.
+// ponytail: big images are refused, not resized; add a resizer when that gets in the way.
+const MAX_IMAGE: u64 = 3900000;
+
+/// The type of an image providers accept, by its first bytes, or "".
+pub fn image_type(d: [u8]) -> str {
+    if d.len() < 12 { return "" }
+    if d[0] == 0x89 && d[1] == 'P' && d[2] == 'N' && d[3] == 'G' { return "image/png" }
+    if d[0] == 0xff && d[1] == 0xd8 && d[2] == 0xff { return "image/jpeg" }
+    if d[0] == 'G' && d[1] == 'I' && d[2] == 'F' && d[3] == '8' { return "image/gif" }
+    if d[0] == 'R' && d[1] == 'I' && d[2] == 'F' && d[3] == 'F' && d[8] == 'W' && d[9] == 'E' && d[10] == 'B' && d[11] == 'P' { return "image/webp" }
+    ""
+}
+
+/// `offset` is 1-based; a `limit` of 0 means no limit.
+pub fn read(path: str, offset: u64, limit: u64) -> pi.tool.Outcome needs { pi.Crew } {
+    let raw = try { std.sys.Fs.read(path)? } catch { e => return refused(why(e)) }
+    let mime = image_type(raw)
+    if !mime.is_empty() {
+        if raw.len() > MAX_IMAGE { return refused("The image is larger than ${pi.truncate.size(MAX_IMAGE)}. Shrink it first, for example with sips or ImageMagick.") }
+        let o = pi.tool.ok("Read image file [$mime]")
+        o.images.push(pi.tool.Image { mime, data: std.enc.base64_str(raw, std.enc.Base64.Standard) })
+        return o
+    }
+    let d: [u8] = raw
+    let first: u64 = if offset == 0 { 1 } else { offset }
+    let at: u64 = 0
+    let line: u64 = 1
+    while line < first && at < d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+        line += 1
+    }
+    let total = pi.truncate.count_lines(d)
+    if first > 1 && first > total {
+        return refused("Offset $first is past the end of the file ($total lines).")
+    }
+    let from = std.num.min<u64>(at, d.len())
+    let max = if limit == 0 { pi.truncate.MAX_LINES } else { std.num.min<u64>(limit, pi.truncate.MAX_LINES) }
+    let cut = pi.truncate.head(d[from..], max, pi.truncate.MAX_BYTES)
+    if cut.first_too_long {
+        return refused("Line $first is longer than ${pi.truncate.size(pi.truncate.MAX_BYTES)}. Read part of it with bash.")
+    }
+    let text = std.text.from_utf8_lossy(d[from..from + cut.end])
+    if cut.truncated() {
+        let last = first + cut.lines - 1
+        text.push("\n\n[Lines $first-$last of $total shown. Continue with offset=${last + 1}.]")
+    }
+    pi.tool.Outcome { text }
+}
+
+pub fn write(path: str, content: str) -> pi.tool.Outcome needs { pi.Crew } {
+    try {
+        let dir = std.path.parent(path) ?? "/"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic(path, content)?
+        pi.tool.Outcome { text: "Wrote ${content.len()} bytes to $path" }
+    } catch { e => refused(why(e)) }
+}
+
+pub fn edit(path: str, edits: Vec<pi.edit.Edit>) -> pi.tool.Outcome needs { pi.Crew } {
+    let src = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path: p } => return refused(why(std.sys.IoError { kind, path: p })),
+        std.Malformed { .. } => return refused("$path is not UTF-8 text."),
+    }
+    let done = try { pi.edit.apply(src, edits)? } catch { r => return refused(r.explain(path)) }
+    try {
+        std.sys.Fs.write_atomic(path, done)?
+        pi.tool.Outcome { text: "Applied ${edits.len()} edit(s) to $path" }
+    } catch { e => refused(why(e)) }
+}
+
+pub fn ls(path: str, limit: u64) -> pi.tool.Outcome needs { pi.Crew } {
+    let entries = try { std.sys.Fs.list(path)? } catch { e => return refused(why(e)) }
+    if entries.len() == 0 { return pi.tool.Outcome { text: "(empty directory)" } }
+    entries.sort_by({ (a: std.sys.DirEntry, b: std.sys.DirEntry) -> Ordering =>
+        std.text.lower(a.name).cmp(std.text.lower(b.name))
+    })
+    let max: u64 = if limit == 0 { 500 } else { limit }
+    let out = ""
+    let n: u64 = 0
+    for e in entries {
+        if n == max { break }
+        if n > 0 { out.push("\n") }
+        out.push(e.name)
+        if e.kind is .Dir { out.push("/") }
+        n += 1
+    }
+    if entries.len() > max { out.push("\n\n[$max of ${entries.len()} entries shown.]") }
+    pi.tool.Outcome { text: out }
+}
+
+/// `timeout_s` of 0 means no timeout. The child leads its own process group, so a
+/// timeout or cancel also kills what it started.
+pub fn bash(command: str, cwd: str, timeout_s: u64, limit_ns: u64, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew } {
+    let cmd = std.sys.command("/bin/bash")
+    cmd.args = ["-c", command.clone()]
+    cmd.cwd = cwd.clone()
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = std.sys.StdinMode.Null
+    options.stderr = std.sys.Stream.MergeStdout
+    let child = try { std.sys.spawn_io(cmd, options)? } catch { e => return refused(why(e)) }
+    let out = std.bytes.Bytes.new()
+    let began = std.sys.Clock.now()
+    let window = if limit_ns > 0 && (timeout_s == 0 || limit_ns < timeout_s * 1000000000) { limit_ns } else { timeout_s * 1000000000 }
+    let code: i64 = -1
+    let expired = false
+    let stopped = false
+    loop {
+        if stop.is_cancelled() { stopped = true; break }
+        if window > 0 && std.sys.Clock.now() - began >= window { expired = true; break }
+        let more = try { child.read_stdout_within(mut out, 100000000)? > 0 } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => true,
+            _ => false,
+        }
+        if !more { break }
+    }
+    let status = if stopped {
+        std.sys.IoChild.abort(move child)
+        "Command aborted"
+    } else if expired {
+        std.sys.IoChild.abort(move child)
+        "Command timed out after ${window / 1000000000} seconds"
+    } else {
+        let exit = try { std.sys.IoChild.close_exit(move child)? } catch { e => return refused(why(e)) }
+        match exit {
+            .Code { code: c } => { code = c.to_i64(); if c == 0 { "" } else { "Command exited with code $c" } }
+            .Signal { number } => "Command was killed by signal $number",
+            .Unknown => "Command ended without an exit code",
+        }
+    }
+    let cut = pi.truncate.tail(out, pi.truncate.MAX_LINES, pi.truncate.MAX_BYTES)
+    let text = std.text.from_utf8_lossy(out.view_of()[cut.start..cut.end])
+    if text.is_empty() { text = "(no output)" }
+    if cut.truncated() { text.push("\n\n[Last ${cut.lines} of ${cut.total_lines} lines shown. Full output: ${pi.spill(out, ".log")}]") }
+    if !status.is_empty() { text.push("\n\n$status") }
+    let ms = (std.sys.Clock.now() - began) / 1000000
+    let whole = pi.tool.quoted(std.text.from_utf8_lossy(out))
+    let structured = "{\"output\":$whole,\"exit_code\":$code,\"wall_time_seconds\":${ms / 1000}.${ms / 100 % 10}}"
+    pi.tool.Outcome { text, failed: !status.is_empty(), structured }
+}

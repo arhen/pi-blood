@@ -1,0 +1,173 @@
+/* The whole surface between Blood and QuickJS: evaluate code, call one global function with a
+ * JSON string, and collect the strings JS passes to __send(). No other host access exists in the VM. */
+#include "quickjs.h"
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+typedef struct Msg {
+    struct Msg *next;
+    size_t len;
+    char data[];
+} Msg;
+
+typedef struct {
+    JSRuntime *rt;
+    JSContext *ctx;
+    Msg *head, *tail;
+    size_t queued, max_queued;
+    uint64_t deadline_ms; /* 0: none */
+} Vm;
+
+static uint64_t now_ms(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+}
+
+static int on_interrupt(JSContext *ctx, void *opaque) {
+    (void)ctx;
+    Vm *vm = opaque;
+    return vm->deadline_ms && now_ms() >= vm->deadline_ms;
+}
+
+static int push(Vm *vm, const char *s, size_t len) {
+    if (len > vm->max_queued - vm->queued) return -1;
+    Msg *m = malloc(sizeof(Msg) + len);
+    if (!m) return -1;
+    m->next = NULL;
+    m->len = len;
+    memcpy(m->data, s, len);
+    if (vm->tail) vm->tail->next = m; else vm->head = m;
+    vm->tail = m;
+    vm->queued += len;
+    return 0;
+}
+
+static JSValue js_send(JSContext *ctx, JSValueConst self, int argc, JSValueConst *argv) {
+    (void)self;
+    size_t len;
+    const char *s = argc ? JS_ToCStringLen(ctx, &len, argv[0]) : NULL;
+    if (!s) return JS_EXCEPTION;
+    int bad = push(JS_GetContextOpaque(ctx), s, len);
+    JS_FreeCString(ctx, s);
+    if (bad) return JS_ThrowRangeError(ctx, "output limit exceeded");
+    return JS_UNDEFINED;
+}
+
+/* Queues the pending exception as raw text, so the caller can report it. */
+static int32_t fail(Vm *vm) {
+    JSContext *ctx = vm->ctx;
+    JSValue e = JS_GetException(ctx);
+    size_t len = 0;
+    const char *s = JS_ToCStringLen(ctx, &len, e);
+    if (s) {
+        push(vm, s, len);
+        JS_FreeCString(ctx, s);
+    } else {
+        JS_FreeValue(ctx, JS_GetException(ctx));
+    }
+    JS_FreeValue(ctx, e);
+    return -1;
+}
+
+static int32_t settle(Vm *vm, JSValue v) {
+    if (JS_IsException(v)) return fail(vm);
+    JS_FreeValue(vm->ctx, v);
+    JSContext *c;
+    int r;
+    while ((r = JS_ExecutePendingJob(vm->rt, &c)) > 0) {}
+    return r < 0 ? fail(vm) : 0;
+}
+
+void pi_js_free(uint64_t h) {
+    Vm *vm = (Vm *)(uintptr_t)h;
+    if (!vm) return;
+    if (vm->ctx) JS_FreeContext(vm->ctx);
+    if (vm->rt) JS_FreeRuntime(vm->rt);
+    while (vm->head) {
+        Msg *m = vm->head;
+        vm->head = m->next;
+        free(m);
+    }
+    free(vm);
+}
+
+uint64_t pi_js_new(uint64_t memory, uint64_t max_queued) {
+    Vm *vm = calloc(1, sizeof *vm);
+    if (!vm) return 0;
+    vm->max_queued = max_queued;
+    vm->rt = JS_NewRuntime();
+    vm->ctx = vm->rt ? JS_NewContext(vm->rt) : NULL;
+    if (!vm->ctx) {
+        pi_js_free((uint64_t)(uintptr_t)vm);
+        return 0;
+    }
+    JS_SetMemoryLimit(vm->rt, memory);
+    /* Pool threads have small stacks; stay well inside them. */
+    JS_SetMaxStackSize(vm->rt, 256 * 1024);
+    JS_SetInterruptHandler(vm->rt, on_interrupt, vm);
+    JS_SetContextOpaque(vm->ctx, vm);
+    JSValue g = JS_GetGlobalObject(vm->ctx);
+    JS_SetPropertyStr(vm->ctx, g, "__send", JS_NewCFunction(vm->ctx, js_send, "__send", 1));
+    JS_FreeValue(vm->ctx, g);
+    return (uint64_t)(uintptr_t)vm;
+}
+
+/* Milliseconds from now; 0 clears it. */
+void pi_js_deadline(uint64_t h, uint64_t ms) {
+    Vm *vm = (Vm *)(uintptr_t)h;
+    vm->deadline_ms = ms ? now_ms() + ms : 0;
+}
+
+int32_t pi_js_eval(uint64_t h, const char *code, size_t len, const char *name, size_t name_len) {
+    Vm *vm = (Vm *)(uintptr_t)h;
+    JS_UpdateStackTop(vm->rt);
+    /* JS_Eval needs both strings NUL-terminated. */
+    char *src = malloc(len + 1), *file = malloc(name_len + 1);
+    int32_t r = -1;
+    if (src && file) {
+        memcpy(src, code, len);
+        src[len] = 0;
+        memcpy(file, name, name_len);
+        file[name_len] = 0;
+        r = settle(vm, JS_Eval(vm->ctx, src, len, file, JS_EVAL_TYPE_GLOBAL));
+    }
+    free(src);
+    free(file);
+    return r;
+}
+
+/* Calls globalThis.__recv(text) and runs every job it unblocks. */
+int32_t pi_js_recv(uint64_t h, const char *text, size_t len) {
+    Vm *vm = (Vm *)(uintptr_t)h;
+    JS_UpdateStackTop(vm->rt);
+    JSValue g = JS_GetGlobalObject(vm->ctx);
+    JSValue f = JS_GetPropertyStr(vm->ctx, g, "__recv");
+    JSValue a = JS_NewStringLen(vm->ctx, text, len);
+    JSValue v = JS_IsException(a) ? JS_EXCEPTION : JS_Call(vm->ctx, f, g, 1, &a);
+    JS_FreeValue(vm->ctx, a);
+    JS_FreeValue(vm->ctx, f);
+    JS_FreeValue(vm->ctx, g);
+    return settle(vm, v);
+}
+
+/* Length of the oldest queued message, or -1 when there is none. */
+int64_t pi_js_next(uint64_t h) {
+    Vm *vm = (Vm *)(uintptr_t)h;
+    return vm->head ? (int64_t)vm->head->len : -1;
+}
+
+/* Copies and removes the oldest message; `cap` must be at least its length. */
+int32_t pi_js_take(uint64_t h, char *out, size_t cap) {
+    Vm *vm = (Vm *)(uintptr_t)h;
+    Msg *m = vm->head;
+    if (!m || cap < m->len) return -1;
+    memcpy(out, m->data, m->len);
+    vm->head = m->next;
+    if (!vm->head) vm->tail = NULL;
+    vm->queued -= m->len;
+    free(m);
+    return 0;
+}

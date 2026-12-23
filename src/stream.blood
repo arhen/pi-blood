@@ -1,0 +1,147 @@
+namespace pi.stream
+
+/// Folds provider payloads into one reply, writing pi's `assistantMessageEvent` JSON as it goes.
+/// `open` says whether the last block is still growing.
+pub struct Fold {
+    r: pi.message.Reply,
+    open: bool = false,
+    events: Vec<str> = [],
+    /// Provider item numbers of parallel tool calls, by block index.
+    slots: Vec<(u64, u64)> = [],
+}
+
+@derive(Copy, Eq)
+pub enum Kind { Text, Thinking }
+
+pub fn event(kind: str, index: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"type\":\"")
+    out.push_str(kind)
+    out.push_str("\",\"contentIndex\":")
+    out.push_u64(index)
+    out
+}
+
+fn Fold.say(mut f: Fold, move out: std.bytes.Bytes) {
+    out.push_byte('}')
+    f.events.push(out.to_str() ?? "{}")
+}
+
+fn Fold.end_of(mut f: Fold, at: u64) {
+    match f.r.blocks[at].clone() {
+        .Text { text } => {
+            let out = event("text_end", at)
+            pi.message.put_field(mut out, "content", text)
+            f.say(move out)
+        }
+        .Thinking { text, .. } => {
+            let out = event("thinking_end", at)
+            pi.message.put_field(mut out, "content", text)
+            f.say(move out)
+        }
+        .Call { id, name, args } => {
+            let out = event("toolcall_end", at)
+            out.push_str(",\"toolCall\":")
+            let b = pi.message.Block.Call { id, name, args }
+            b.put(mut out)
+            f.say(move out)
+        }
+    }
+}
+
+/// Ends the growing block, if any.
+pub fn Fold.shut(mut f: Fold) {
+    if !f.open { return }
+    f.open = false
+    f.end_of(f.r.blocks.len() - 1)
+}
+
+/// Opens a block unless one of this kind is already growing.
+pub fn Fold.begin(mut f: Fold, kind: Kind) {
+    if f.open {
+        let last = f.r.blocks[f.r.blocks.len() - 1]
+        if (last is .Text { .. } && kind == Kind.Text) || (last is .Thinking { .. } && kind == Kind.Thinking) { return }
+        f.shut()
+    }
+    let at = f.r.blocks.len()
+    f.open = true
+    if kind == Kind.Text {
+        f.r.blocks.push(pi.message.Block.Text { text: "" })
+        f.say(event("text_start", at))
+    } else {
+        f.r.blocks.push(pi.message.Block.Thinking { text: "", signature: "" })
+        f.say(event("thinking_start", at))
+    }
+}
+
+/// Appends to the growing block, opening one of `kind` when needed.
+pub fn Fold.grow(mut f: Fold, kind: Kind, piece: str) {
+    if piece.is_empty() { return }
+    f.begin(kind)
+    let at = f.r.blocks.len() - 1
+    let last = f.r.blocks.pop() ?? return
+    match move last {
+        .Text { text } => { text.push(piece); f.r.blocks.push(pi.message.Block.Text { text }) }
+        .Thinking { text, signature } => { text.push(piece); f.r.blocks.push(pi.message.Block.Thinking { text, signature }) }
+        .Call { id, name, args } => f.r.blocks.push(pi.message.Block.Call { id, name, args }),
+    }
+    let out = event(if kind == Kind.Text { "text_delta" } else { "thinking_delta" }, at)
+    pi.message.put_field(mut out, "delta", piece)
+    f.say(move out)
+}
+
+/// Adds to the signature of the last thinking block.
+pub fn Fold.sign(mut f: Fold, piece: str) {
+    if f.r.blocks.len() == 0 || piece.is_empty() { return }
+    let last = f.r.blocks.pop() ?? return
+    if last is .Thinking { text, signature } {
+        f.r.blocks.push(pi.message.Block.Thinking { text: text.clone(), signature: "$signature$piece" })
+    } else { f.r.blocks.push(move last) }
+}
+
+/// Starts a tool call; `slot` is the provider's number for it.
+pub fn Fold.call(mut f: Fold, slot: u64, id: str, name: str) {
+    f.shut()
+    let at = f.r.blocks.len()
+    let out = event("toolcall_start", at)
+    pi.message.put_field(mut out, "id", id)
+    pi.message.put_field(mut out, "toolName", name)
+    f.r.blocks.push(pi.message.Block.Call { id: id.clone(), name: name.clone(), args: "" })
+    f.slots.push((slot, at))
+    f.say(move out)
+}
+
+/// Appends argument text to the call in `slot`.
+pub fn Fold.args(mut f: Fold, slot: u64, piece: str) {
+    if piece.is_empty() { return }
+    let at = f.at(slot) ?? return
+    if f.r.blocks[at].clone() is .Call { id, name, args } {
+        f.r.blocks[at] = pi.message.Block.Call { id: id.clone(), name: name.clone(), args: "$args$piece" }
+    }
+    let out = event("toolcall_delta", at)
+    pi.message.put_field(mut out, "delta", piece)
+    f.say(move out)
+}
+
+pub fn Fold.at(f: Fold, slot: u64) -> Option<u64> {
+    for (s, at) in f.slots { if s == slot { return .Some(at) } }
+    .None
+}
+
+/// Ends the call in `slot`.
+pub fn Fold.called(mut f: Fold, slot: u64) {
+    let at = f.at(slot) ?? return
+    f.slots.retain({ s => s.0 != slot })
+    f.end_of(at)
+}
+
+/// Ends everything still open.
+pub fn Fold.settle(mut f: Fold) {
+    f.shut()
+    while f.slots.len() > 0 { let s = f.slots[0].0; f.called(s) }
+}
+
+pub fn Fold.refuse(mut f: Fold, text: str) {
+    f.r.stop = pi.message.Stop.Error
+    f.r.error = text.clone()
+}

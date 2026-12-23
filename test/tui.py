@@ -1,0 +1,57 @@
+"""Drives ./pi in a pseudo-terminal and prints the screen after each step. Usage: tui.py <base-url> <home> <step>...
+A step is text to type (escapes like \\r allowed) or @seconds to wait."""
+import os, pty, select, sys, time, struct, fcntl, termios
+base, home, steps = sys.argv[1], sys.argv[2], sys.argv[3:]
+ROWS, COLS = 30, 90
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(home + "/work")
+    os.environ.update(HOME=home, ANTHROPIC_API_KEY="k", ANTHROPIC_BASE_URL=base, TERM="xterm-256color", PWD=home + "/work")
+    os.execv(os.environ["PI"], ["pi", "--model", "anthropic/claude-opus-5-5"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
+raw = b""
+def pump(secs):
+    global raw
+    end = time.time() + secs
+    while time.time() < end:
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if r:
+            try: d = os.read(fd, 65536)
+            except OSError: return False
+            if not d: return False
+            raw += d
+    return True
+def screen():
+    # Enough of a terminal for what pi prints: CR, LF, up, right, clear below, SGR.
+    g, y, x, i = [[]], 0, 0, 0
+    s = raw.decode("utf8", "replace")
+    while i < len(s):
+        c = s[i]
+        if c == "\x1b":
+            j = i + 2
+            if s[i+1:i+2] == "]":
+                j = s.index("\x07", i) + 1; i = j; continue
+            while not ("@" <= s[j] <= "~"): j += 1
+            arg = s[i+2:j]; op = s[j]; i = j + 1
+            n = int(arg) if arg.isdigit() else 1
+            if op == "A": y = max(0, y - n)
+            elif op == "C": x += n
+            elif op == "J": g = g[:y+1]; g[y] = g[y][:x]
+            continue
+        if c == "\r": x = 0
+        elif c == "\n":
+            y += 1
+            while len(g) <= y: g.append([])
+        else:
+            while len(g[y]) <= x: g[y].append(" ")
+            g[y][x] = c; x += 1
+        i += 1
+    return "\n".join("".join(l).rstrip() for l in g)
+pump(0.6)
+for s in steps:
+    if s.startswith("@"): pump(float(s[1:])); continue
+    os.write(fd, s.encode().decode("unicode_escape").encode("latin1") if "\\" in s else s.encode())
+    pump(0.15)
+print(screen())
+alive = pump(0.2)
+print("--- alive" if alive else "--- exited %d" % os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))

@@ -1,0 +1,94 @@
+// One row per upstream test case, in parity/<lane>.tsv: case id, title, status, Blood test, note.
+//   node parity/ledger.mjs build    adds missing rows as pending; keeps what is filled in
+//   node parity/ledger.mjs check [lane]    verifies every claim and prints totals; exits 1 on a false one
+import { execFileSync } from "node:child_process";
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join, relative, resolve } from "node:path";
+
+const COMMIT = "2411087";
+const root = resolve(import.meta.dirname, "..");
+const upstream = process.env.PI_UPSTREAM ?? join(homedir(), "Code/personal/pi-upstream");
+// Why a case may not apply. A missing feature is not a reason: it stays pending.
+const REASONS = {
+	"js-runtime": "tests Node, npm, jiti, TypeScript types, workers or JavaScript module loading itself",
+	"js-api": "tests a TypeScript SDK/component API with no behavior a user of the program can see",
+	live: "needs a real provider account",
+	windows: "Windows only",
+	repo: "tests upstream's own repository, docs, generators or release files",
+	"user-dropped": "belongs to something the user excluded (durable, chord)",
+};
+const R = (s) => new RegExp(s);
+// First match wins.
+const LANES = [
+	["codemode", R("^(codemode|schema)/|coding-agent/.*(codemode|nested-tool-calls)")],
+	["mcp", R("^mcp/|coding-agent/.*mcp")],
+	["ai-openai", R("^ai/.*(openai|azure|openrouter|together|zai|xai|qwen|fireworks|baseten|vllm|cloudflare|xiaomi|opencode|codex|completions|kimi)")],
+	["ai-anthropic-google", R("^ai/.*(anthropic|claude|google|bedrock|mistral|gemini|copilot|meta-|radius)")],
+	["ai-core", R("^(ai|telemetry)/")],
+	["session", R("^agent/|coding-agent/.*(agent-session|session|compaction|branch|retry|queue|fork|tree-|cache-|usage|context|rpc|print-mode|json-stream|stream)")],
+	["tools", R("coding-agent/.*(tools?\\b|bash|edit-|grep|find|read-|exec|truncate|path|image|file-mutation|output-file|shell|powershell|diff)")],
+	["config", R("coding-agent/.*(settings|config|model|auth|skills|prompt|resource|trust|args|cli|credential|provider|package|git|frontmatter|system-|wsl|version|changelog|extension)")],
+	["ui", R("^tui/|coding-agent/")],
+];
+const PACKAGES = ["codemode", "schema", "mcp", "ai", "telemetry", "agent", "coding-agent", "tui"];
+
+function files(dir) {
+	return readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+		e.name === "node_modules" ? [] : e.isDirectory() ? files(join(dir, e.name)) : /\.test\.tsx?$/.test(e.name) ? [join(dir, e.name)] : []);
+}
+function cases() {
+	const head = execFileSync("git", ["-C", upstream, "rev-parse", "--short=7", "HEAD"], { encoding: "utf8" }).trim();
+	if (head !== COMMIT) throw new Error(`upstream is at ${head}, the ledger is for ${COMMIT}`);
+	const out = new Map();
+	for (const p of PACKAGES)
+		for (const f of files(join(upstream, "packages", p)).sort()) {
+			const id = relative(join(upstream, "packages"), f);
+			const lane = LANES.find(([, re]) => re.test(id))[0];
+			const src = readFileSync(f, "utf8");
+			const re = /^[ \t]*(?:it|test)(?:\.(?:each|skipIf|runIf|concurrent|sequential|for|skip|only|todo|fails))*\s*(?:[(<`])/gm;
+			for (const m of src.matchAll(re)) {
+				const line = src.slice(0, m.index + m[0].search(/\S/)).split("\n").length;
+				const rest = src.slice(m.index, m.index + 3000);
+				const title = (/(?:\(|,|\)\()\s*(["'`])((?:\\.|(?!\1).)+)\1\s*,/s.exec(rest)?.[2] ?? "(computed title)").replace(/\s+/g, " ").slice(0, 200);
+				out.set(`${id}:${line}`, { lane, title });
+			}
+		}
+	return out;
+}
+const file = (lane) => join(root, "parity", lane + ".tsv");
+const read = (lane) => existsSync(file(lane)) ? readFileSync(file(lane), "utf8").split("\n").filter((l) => l && !l.startsWith("#")).map((l) => { const [id, title, status = "pending", test = "", note = ""] = l.split("\t"); return { id, title, status, test, note }; }) : [];
+
+const all = cases();
+const lanes = LANES.map(([name]) => name);
+if (process.argv[2] === "build") {
+	for (const lane of lanes) {
+		const old = new Map(read(lane).map((r) => [r.id, r]));
+		const rows = [...all].filter(([, c]) => c.lane === lane).map(([id, c]) => { const o = old.get(id); return [id, c.title, o?.status ?? "pending", o?.test ?? "", o?.note ?? ""].join("\t"); });
+		writeFileSync(file(lane), "# case\ttitle\tstatus\tblood test\tnote\n" + rows.join("\n") + "\n");
+	}
+}
+const names = new Set();
+const walk = (d) => { for (const e of readdirSync(d, { withFileTypes: true })) { const p = join(d, e.name); if (e.isDirectory()) walk(p); else if (p.endsWith(".blood")) for (const m of readFileSync(p, "utf8").matchAll(/^test "((?:\\.|[^"\\])+)"/gm)) names.add(m[1]); } };
+walk(join(root, "src"));
+let bad = 0;
+const say = (text) => { if (++bad <= 40) console.log("false  " + text); };
+const only = process.argv[3];
+const sum = {};
+for (const lane of lanes) {
+	const t = (sum[lane] = { cases: 0, ported: 0, na: 0, pending: 0 });
+	const rows = read(lane);
+	const have = new Set(rows.map((r) => r.id));
+	for (const [id, c] of all) if (c.lane === lane && !have.has(id) && (!only || only === lane)) say(`${id} is missing from ${lane}.tsv`);
+	for (const r of rows) {
+		t.cases++;
+		t[r.status] = (t[r.status] ?? 0) + 1;
+		if (only && only !== lane) continue;
+		if (!all.has(r.id)) say(`${r.id} is not an upstream case`);
+		else if (r.status === "ported") { if (!names.has(r.test)) say(`${r.id}: no Blood test is named "${r.test}"`); }
+		else if (r.status === "na") { if (!REASONS[r.note.split(":")[0]]) say(`${r.id}: "${r.note}" is not one of ${Object.keys(REASONS).join(", ")}`); }
+		else if (r.status !== "pending") say(`${r.id}: status "${r.status}"`);
+	}
+}
+console.table(sum);
+process.exit(bad ? 1 : 0);

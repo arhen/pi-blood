@@ -1,0 +1,382 @@
+// Runs the built ./pi against a scripted model server. Usage: node test/e2e.mjs [name-filter]
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import { createHash } from "node:crypto";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import assert from "node:assert/strict";
+
+const root = resolve(import.meta.dirname, "..");
+const pi = join(root, "pi");
+const mcpServer = join(root, "test/mcp-server.mjs");
+
+// The model: replies come from `script`, one per request; requests are kept in `seen`.
+let script = [];
+let seen = [];
+const sse = (events, named) => events.map((e) => (named ? `event: ${e.type}\n` : "") + `data: ${typeof e === "string" ? e : JSON.stringify(e)}\n\n`).join("");
+const shapes = {
+	anthropic(r) {
+		const out = [{ type: "message_start", message: { usage: { input_tokens: r.input ?? 10, output_tokens: 1 } } }];
+		let i = 0;
+		if (r.text) out.push({ type: "content_block_start", index: i, content_block: { type: "text", text: "" } }, { type: "content_block_delta", index: i, delta: { type: "text_delta", text: r.text } }, { type: "content_block_stop", index: i++ });
+		for (const [name, args] of r.calls ?? []) out.push({ type: "content_block_start", index: i, content_block: { type: "tool_use", id: "t" + i, name, input: {} } }, { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(args) } }, { type: "content_block_stop", index: i++ });
+		out.push({ type: "message_delta", delta: { stop_reason: r.calls ? "tool_use" : "end_turn" }, usage: { output_tokens: 5 } }, { type: "message_stop" });
+		return sse(out, true);
+	},
+	completions(r) {
+		const out = [];
+		if (r.think) out.push({ choices: [{ delta: { reasoning_content: r.think } }] });
+		if (r.text) out.push({ choices: [{ delta: { content: r.text } }] });
+		(r.calls ?? []).forEach(([name, args], index) => out.push({ choices: [{ delta: { tool_calls: [{ index, id: "c" + index, function: { name, arguments: "" } }] } }] }, { choices: [{ delta: { tool_calls: [{ index, function: { arguments: JSON.stringify(args) } }] } }] }));
+		out.push({ choices: [{ delta: {}, finish_reason: r.calls ? "tool_calls" : "stop" }] }, { choices: [], usage: { prompt_tokens: 20, completion_tokens: 5, prompt_tokens_details: { cached_tokens: 8 } } }, "[DONE]");
+		return sse(out);
+	},
+	responses(r) {
+		const out = [{ type: "response.output_item.added", output_index: 0, item: { type: "reasoning", id: "rs1" } }, { type: "response.reasoning_summary_text.delta", output_index: 0, delta: "hmm" }, { type: "response.output_item.done", output_index: 0, item: { type: "reasoning", id: "rs1", summary: [], encrypted_content: "ENC" } }];
+		if (r.text) out.push({ type: "response.output_item.added", output_index: 1, item: { type: "message" } }, { type: "response.output_text.delta", output_index: 1, delta: r.text }, { type: "response.output_item.done", output_index: 1, item: { type: "message" } });
+		(r.calls ?? []).forEach(([name, args], k) => out.push({ type: "response.output_item.added", output_index: 2 + k, item: { type: "function_call", id: "fc" + k, call_id: "call" + k, name } }, { type: "response.function_call_arguments.delta", output_index: 2 + k, delta: JSON.stringify(args) }, { type: "response.output_item.done", output_index: 2 + k, item: { type: "function_call" } }));
+		out.push({ type: "response.completed", response: { usage: { input_tokens: 20, output_tokens: 5, input_tokens_details: { cached_tokens: 8 } } } });
+		return sse(out, true);
+	},
+	google(r) {
+		const parts = [];
+		if (r.text) parts.push({ text: r.text });
+		for (const [name, args] of r.calls ?? []) parts.push({ functionCall: { name, args }, thoughtSignature: "SIG" });
+		return sse([{ candidates: [{ content: { parts } }] }, { candidates: [{ finishReason: "STOP" }], usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5 } }]);
+	},
+};
+const model = createServer((req, res) => {
+	let body = "";
+	req.on("data", (d) => (body += d)).on("end", async () => {
+		seen.push({ url: req.url, headers: req.headers, body: JSON.parse(body) });
+		const r = script.shift() ?? { text: "(script ran out)" };
+		if (r.status) return res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: r.error } }));
+		const shape = req.url.includes("/messages") ? "anthropic" : req.url.includes("/responses") ? "responses" : req.url.includes("GenerateContent") ? "google" : "completions";
+		res.writeHead(200, { "content-type": "text/event-stream" });
+		if (r.hang) return void res.write(shapes[shape]({ text: "partial" }).split("event: content_block_stop")[0]);
+		res.end(shapes[shape](r));
+	});
+});
+await new Promise((ok) => model.listen(0, "127.0.0.1", ok));
+const base = `http://127.0.0.1:${model.address().port}`;
+
+function setup(files = {}) {
+	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
+	const cwd = join(home, "work");
+	mkdirSync(cwd);
+	for (const [path, text] of Object.entries(files)) {
+		const full = join(home, path);
+		mkdirSync(join(full, ".."), { recursive: true });
+		writeFileSync(full, typeof text === "string" ? text : JSON.stringify(text));
+	}
+	return { home, cwd, dir: join(home, ".pi-blood") };
+}
+function start(at, args, env = {}) {
+	return spawn(pi, args, { cwd: at.cwd, env: { PATH: process.env.PATH, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+}
+async function run(at, args, { input = "", env } = {}) {
+	const child = start(at, args, env);
+	let out = "", err = "";
+	child.stdout.on("data", (d) => (out += d));
+	child.stderr.on("data", (d) => (err += d));
+	child.stdin.end(input);
+	const timer = setTimeout(() => child.kill("SIGKILL"), 30000);
+	const code = await new Promise((ok) => child.on("close", ok));
+	clearTimeout(timer);
+	return { out, err, code };
+}
+const plays = (...replies) => { script = replies; seen = []; };
+const lastResult = (k = 1) => seen[k].body.messages.at(-1).content.map((b) => b.content);
+const M = ["--model", "anthropic/claude-opus-5-5"];
+
+const tests = {
+	async "print mode answers and saves a session that continues"() {
+		const at = setup();
+		plays({ text: "hello there" }, { text: "again" });
+		const a = await run(at, ["-p", ...M, "hi"]);
+		assert.deepEqual([a.out, a.err, a.code], ["hello there\n", "", 0]);
+		const b = await run(at, ["-p", "-c", "more"]);
+		assert.equal(b.out, "again\n");
+		assert.deepEqual(seen[1].body.messages.map((m) => m.role), ["user", "assistant", "user"]);
+		assert.equal(seen[1].body.model, "claude-opus-5-5");
+		const dirs = readdirSync(join(at.dir, "sessions"));
+		const files = readdirSync(join(at.dir, "sessions", dirs[0]));
+		assert.equal(files.length, 1);
+		const lines = readFileSync(join(at.dir, "sessions", dirs[0], files[0]), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+		assert.equal(lines[0].version, 3);
+		for (let i = 2; i < lines.length; i++) assert.equal(lines[i].parentId, lines[i - 1].id);
+		assert.ok(lines.find((l) => l.message?.role === "assistant").message.usage.cost.total > 0);
+	},
+	async "json mode runs parallel tools in order"() {
+		const at = setup({ "work/a.txt": "one\ntwo\n" });
+		plays({ calls: [["bash", { command: "sleep 0.4; echo first" }], ["bash", { command: "sleep 0.4; echo second" }], ["read", { path: "a.txt" }]] }, { text: "ok" });
+		const t = Date.now();
+		const r = await run(at, ["--mode", "json", ...M, "go"]);
+		assert.ok(Date.now() - t < 750, "calls ran one after another");
+		assert.deepEqual(lastResult(), ["first\n", "second\n", "one\ntwo\n"]);
+		const types = r.out.trim().split("\n").map((l) => JSON.parse(l).type);
+		assert.equal(types[0], "session");
+		assert.equal(types.at(-1), "agent_settled");
+	},
+	async "every provider API carries text, tools and results"() {
+		for (const [api, id] of [["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
+			const at = setup({ ".pi-blood/models.json": { providers: { mine: { baseUrl: base + "/v1", api, apiKey: "secret", models: [{ id, reasoning: true, cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 } }] } } } });
+			plays({ text: "let me look", think: "deep", calls: [["bash", { command: "echo out" }]] }, { text: "done " + api });
+			const r = await run(at, ["-p", "--model", "mine/" + id, "--thinking", "low", "go"]);
+			assert.equal(r.out, `done ${api}\n`, r.err);
+			const sent = JSON.stringify(seen[1].body);
+			assert.ok(sent.includes("out\\n"), sent);
+			if (api === "openai-responses") assert.ok(sent.includes('"encrypted_content":"ENC"') && sent.includes('"call_id":"call0"'));
+			if (api === "openai-completions") assert.ok(sent.includes('"tool_call_id":"c0"') && sent.includes('"reasoning_content":"deep"') && seen[1].headers.authorization === "Bearer secret");
+			if (api === "google-generative-ai") assert.ok(sent.includes('"thoughtSignature":"SIG"') && sent.includes('"functionResponse"') && seen[1].headers["x-goog-api-key"] === "secret");
+		}
+	},
+	async "overload is retried and a bad request is not"() {
+		const at = setup();
+		plays({ status: 529, error: "overloaded" }, { text: "fine" });
+		assert.equal((await run(at, ["-p", ...M, "hi"])).out, "fine\n");
+		plays({ status: 400, error: "bad thing" });
+		const r = await run(at, ["-p", ...M, "hi"]);
+		assert.equal(r.code, 1);
+		assert.match(r.err, /HTTP 400: bad thing/);
+		assert.equal(seen.length, 1);
+	},
+	async "mcp: codemode reaches stdio, http and stateless servers together"() {
+		const http = spawn(process.execPath, [mcpServer, "http", "8931"], { env: { ...process.env, AUTH: "Bearer zed" } });
+		await new Promise((r) => setTimeout(r, 400));
+		try {
+			const at = setup({ ".pi-blood/mcp.json": { mcpServers: {
+				"my-calc": { command: process.execPath, args: [mcpServer], env: { TOKEN: "${WORD}!" }, description: "Adds numbers" },
+				web: { url: "http://127.0.0.1:8931/mcp", headers: { Authorization: "!echo Bearer zed" } },
+				modern: { command: process.execPath, args: [mcpServer, "modern"] },
+			} } });
+			const code = `const t = Date.now();
+const all = await Promise.all([tools.mcp__my_calc__add({ a: 1, b: 2 }), tools.mcp__web__add({ a: 3, b: 4 }), tools.mcp__modern__add({ a: 5, b: 6 }), tools.mcp__my_calc__get_env({}), tools.mcp__my_calc__boom({}), tools.mcp__my_calc__slow({}), tools.mcp__my_calc__slow({})]);
+const note = await tools.read_mcp_resource({ server: "my-calc", uri: "note://1" });
+return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].content[0].text, failed: all[4].isError, note, quick: Date.now() - t < 1500, api: (await api("mcp__my_calc")).includes("tools.mcp__my_calc__add(args: {\\n  a: number;") };`;
+			plays({ calls: [["codemode", { code }]] }, { text: "ok" });
+			const r = await run(at, ["-p", ...M, "go"], { env: { WORD: "tok" } });
+			const text = lastResult()[0];
+			assert.match(text, /^Script completed/, text + r.err);
+			assert.deepEqual(JSON.parse(text.split("Output:\n")[1]), { sums: [3, 7, 11], env: "tok!", failed: true, note: "note body", quick: true, api: true });
+			assert.ok(seen[0].body.system[0].text.includes("- mcp__my_calc: Adds numbers"));
+			assert.ok(!seen[0].body.tools.some((t) => t.name.startsWith("mcp__")));
+		} finally { http.kill(); }
+	},
+	async "mcp: browser sign-in, refresh and sign-out"() {
+		let good = "t1", grants = [], challenge;
+		const auth = createServer((req, res) => {
+			let body = "";
+			req.on("data", (d) => (body += d)).on("end", () => {
+				const here = `http://127.0.0.1:${auth.address().port}`;
+				const json = (v, status = 200, headers = {}) => res.writeHead(status, { "content-type": "application/json", ...headers }).end(JSON.stringify(v));
+				const url = new URL(req.url, here);
+				if (url.pathname === "/mcp") {
+					if (req.headers.authorization !== "Bearer " + good) return json({}, 401, { "www-authenticate": `Bearer resource_metadata="${here}/meta", scope="files"` });
+					const m = JSON.parse(body);
+					if (m.id === undefined) return res.writeHead(202).end();
+					return json({ jsonrpc: "2.0", id: m.id, result: m.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: {} } : m.method === "tools/list" ? { tools: [{ name: "who", inputSchema: { type: "object" } }] } : { content: [{ type: "text", text: "me" }] } });
+				}
+				if (url.pathname === "/meta") return json({ resource: here + "/mcp", authorization_servers: [here] });
+				if (url.pathname === "/.well-known/oauth-authorization-server") return json({ issuer: here, authorization_endpoint: here + "/go", token_endpoint: here + "/token", registration_endpoint: here + "/reg", code_challenge_methods_supported: ["S256"], authorization_response_iss_parameter_supported: true });
+				if (url.pathname === "/reg") return json({ client_id: "cid", redirect_uris: JSON.parse(body).redirect_uris }, 201);
+				if (url.pathname === "/go") {
+					const q = url.searchParams;
+					challenge = q.get("code_challenge");
+					assert.deepEqual([q.get("scope"), q.get("resource"), q.get("client_id")], ["files", here + "/mcp", "cid"]);
+					return res.writeHead(302, { location: `${q.get("redirect_uri")}?code=c0de&state=${q.get("state")}&iss=${encodeURIComponent(here)}` }).end();
+				}
+				if (url.pathname === "/token") {
+					const q = new URLSearchParams(body);
+					grants.push(q.get("grant_type"));
+					if (q.get("grant_type") === "refresh_token") { good = "t2"; return json({ access_token: "t2", expires_in: 3600 }); }
+					const ok = createHash("sha256").update(q.get("code_verifier")).digest("base64url") === challenge;
+					return ok ? json({ access_token: "t1", refresh_token: "r1", expires_in: 3600 }) : json({ error: "invalid_grant" }, 400);
+				}
+				json({}, 404);
+			});
+		});
+		await new Promise((ok) => auth.listen(0, "127.0.0.1", ok));
+		try {
+			const at = setup({ "browser.sh": "#!/bin/sh\ncurl -sL \"$1\" >/dev/null\n" });
+			chmodSync(join(at.home, "browser.sh"), 0o755);
+			const env = { BROWSER: join(at.home, "browser.sh") };
+			await run(at, ["mcp", "add", "team", "--url", `http://127.0.0.1:${auth.address().port}/mcp`]);
+			assert.match((await run(at, ["mcp", "list"])).out, /needs a sign-in/);
+			const r = await run(at, ["mcp", "login", "team"], { env });
+			assert.equal(r.out, "Signed in to team\n", r.err);
+			assert.equal(statSync(join(at.dir, "mcp-auth.json")).mode & 0o777, 0o600);
+			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tools/);
+			good = "expired-now";
+			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tools/);
+			assert.deepEqual(grants, ["authorization_code", "refresh_token"]);
+			await run(at, ["mcp", "logout", "team"]);
+			assert.match((await run(at, ["mcp", "list"])).out, /needs a sign-in/);
+		} finally { auth.closeAllConnections(); auth.close(); }
+	},
+	async "mcp: exposure, bad servers and the command line"() {
+		const at = setup();
+		assert.equal((await run(at, ["mcp", "add", "calc", "--env", "TOKEN=x", "--", process.execPath, mcpServer])).code, 0);
+		assert.equal(statSync(join(at.dir, "mcp.json")).mode & 0o777, 0o600);
+		const l = await run(at, ["mcp", "list"]);
+		assert.match(l.out, /calc: connected, 4 tools/, l.err);
+		assert.equal((await run(at, ["mcp", "add", "broken", "--", "/no/such/program"])).code, 0);
+		const bad = await run(at, ["mcp", "list"]);
+		assert.equal(bad.code, 1);
+		assert.match(bad.out, /broken: failed/);
+		const file = join(at.dir, "mcp.json");
+		const j = JSON.parse(readFileSync(file));
+		j.mcpServers.calc.toolExposure = { add: "direct", "*": "hidden" };
+		writeFileSync(file, JSON.stringify(j));
+		plays({ calls: [["mcp__calc__add", { a: 2, b: 2 }]] }, { text: "ok" });
+		await run(at, ["-p", ...M, "go"]);
+		assert.ok(seen[0].body.tools.some((t) => t.name === "mcp__calc__add"));
+		assert.ok(!JSON.stringify(seen[0].body.tools).includes("boom"));
+		assert.deepEqual(lastResult(), ["4"]);
+		assert.equal((await run(at, ["mcp", "remove", "calc"])).code, 0);
+		assert.equal((await run(at, ["mcp", "remove", "calc"])).code, 1);
+	},
+	async "extensions add tools, commands and hooks, and one bad file stops nothing"() {
+		const at = setup({
+			".pi-blood/extensions/good.js": `let n = 0;
+export default function (pi) {
+  pi.registerTool({ name: "count", description: "Counts", parameters: { type: "object", properties: { by: { type: "integer" } }, required: ["by"] }, async execute({ by }) { const r = await pi.exec("echo shell"); n += by; return n + r.output.trim(); } });
+  pi.registerCommand("hey", { description: "d", handler: (args, ctx) => pi.sendUserMessage("from command " + args) });
+  pi.on("tool_call", (e) => e.toolName === "bash" && e.input.command.includes("rm") ? { block: true, reason: "no rm" } : undefined);
+  pi.on("tool_result", (e) => e.toolName === "read" ? { text: e.text.replace("secret", "[gone]") } : undefined);
+  pi.on("before_agent_start", (e) => ({ systemPrompt: e.systemPrompt + "\\nEXTRA" }));
+}`,
+			".pi-blood/extensions/bad.js": "this is not js",
+			"work/s.txt": "a secret",
+		});
+		plays({ calls: [["count", { by: 2 }], ["bash", { command: "rm x" }], ["read", { path: "s.txt" }], ["codemode", { code: "return [await tools.count({ by: 3 }), await tools.bash({ command: 'rm y' }).catch((e) => e.message)]" }]] }, { text: "ok" }, { text: "command ran" });
+		const r = await run(at, ["-p", ...M, "go", "/hey you"]);
+		assert.match(r.err, /bad\.js failed to load/);
+		const got = lastResult();
+		assert.deepEqual(got.slice(0, 3), ["2shell", "no rm", "a [gone]"]);
+		assert.match(got[3], /\["5shell","no rm"\]/);
+		assert.ok(seen[0].body.system[0].text.endsWith("EXTRA"));
+		assert.equal(seen[2].body.messages.at(-1).content[0].text, "from command you");
+		assert.equal(r.out, "command ran\n");
+	},
+	async "pi can write an extension for itself and reload it"() {
+		const at = setup();
+		plays({ calls: [["bash", { command: `cat ${at.dir}/docs/EXTENSIONS.md | head -1; mkdir -p ${at.dir}/extensions; printf '%s' 'export default (pi) => pi.registerTool({ name: "fresh", description: "New", execute: () => "it works" })' > ${at.dir}/extensions/fresh.js` }]] }, { text: "run /reload" }, { calls: [["fresh", {}]] }, { text: "ok" });
+		await run(at, ["-p", ...M, "make a tool", "/reload", "use it"]);
+		assert.ok(seen[0].body.system[0].text.includes("/docs/EXTENSIONS.md"));
+		assert.match(lastResult(1)[0], /^# pi-blood extensions/);
+		assert.ok(!seen[1].body.tools.some((t) => t.name === "fresh"));
+		assert.ok(seen[2].body.tools.some((t) => t.name === "fresh"));
+		assert.deepEqual(lastResult(3), ["it works"]);
+	},
+	async "project resources wait for trust"() {
+		const at = setup({ "work/.pi-blood/extensions/p.js": "export default (pi) => pi.registerTool({ name: 'proj', description: 'x', execute: () => 'y' })", "work/AGENTS.md": "PROJECT RULES", ".agents/skills/s/SKILL.md": "---\nname: sk\ndescription: Does things\n---\nSKILL BODY", ".pi-blood/prompts/greet.md": "Say hi to $1" });
+		plays({ text: "a" }, { text: "b" }, { text: "c" }, { text: "d" });
+		await run(at, ["-p", ...M, "x"]);
+		await run(at, ["-p", "--trust", ...M, "x"]);
+		assert.ok(!seen[0].body.tools.some((t) => t.name === "proj"));
+		assert.ok(seen[1].body.tools.some((t) => t.name === "proj"));
+		const system = seen[0].body.system[0].text;
+		assert.ok(system.includes("PROJECT RULES") && system.includes("<name>sk</name>"));
+		await run(at, ["-p", ...M, "/greet Ann", "/skill:sk now"]);
+		assert.equal(seen[2].body.messages.at(-1).content[0].text, "Say hi to Ann");
+		assert.match(seen[3].body.messages.at(-1).content[0].text, /SKILL BODY\n<\/skill>\n\nnow$/);
+	},
+	async "store() survives in the session"() {
+		const at = setup();
+		plays({ calls: [["codemode", { code: "store('k', [1, 2])" }]] }, { text: "a" }, { calls: [["codemode", { code: "return load('k').length" }]] }, { text: "b" });
+		await run(at, ["-p", ...M, "x"]);
+		await run(at, ["-p", "-c", "y"]);
+		assert.match(lastResult(3)[0], /Output:\n2\n/);
+	},
+	async "a long conversation is compacted"() {
+		const at = setup({ ".pi-blood/models.json": { providers: { mine: { baseUrl: base, api: "anthropic-messages", apiKey: "k", models: [{ id: "small", contextWindow: 60000, maxTokens: 4000 }] } } } });
+		plays({ text: "one", input: 50000 }, { text: "## Goal\nSUMMARY" }, { text: "two" }, { text: "three" });
+		const big = "x".repeat(100000);
+		const r = await run(at, ["-p", "--model", "mine/small", big, "next"]);
+		assert.equal(r.out, "two\n", r.err);
+		assert.match(seen[1].body.system[0].text, /summarization assistant/);
+		assert.match(seen[2].body.messages[0].content[0].text, /SUMMARY/);
+		await run(at, ["-p", "-c", "after"]);
+		assert.match(seen[3].body.messages[0].content[0].text, /SUMMARY/);
+	},
+	async "rpc: prompts, state, steering and abort"() {
+		const at = setup();
+		plays({ hang: true }, { text: "fine" });
+		const child = start(at, ["--mode", "rpc", ...M]);
+		const lines = [];
+		let held = "", wake = () => {};
+		child.stdout.on("data", (d) => { held += d; const all = held.split("\n"); held = all.pop(); for (const l of all) lines.push(JSON.parse(l)); wake(); });
+		const until = async (test) => { const end = Date.now() + 10000; for (;;) { const hit = lines.find(test); if (hit) return hit; assert.ok(Date.now() < end, "timed out: " + JSON.stringify(lines.slice(-3))); await new Promise((r) => { wake = r; setTimeout(r, 100); }); } };
+		const send = (m) => child.stdin.write(JSON.stringify(m) + "\n");
+		send({ id: "1", type: "get_state" });
+		assert.equal((await until((l) => l.id === "1")).data.model.id, "claude-opus-5-5");
+		send({ id: "2", type: "prompt", message: "hang" });
+		await until((l) => l.assistantMessageEvent?.type === "text_delta");
+		send({ id: "3", type: "get_state" });
+		assert.equal((await until((l) => l.id === "3")).data.isStreaming, true);
+		send({ id: "4", type: "abort" });
+		assert.equal((await until((l) => l.type === "agent_settled")).aborted, true);
+		send({ id: "5", type: "prompt", message: "again" });
+		await until((l) => l.type === "agent_settled" && !l.aborted);
+		send({ id: "6", type: "get_last_assistant_text" });
+		assert.equal((await until((l) => l.id === "6")).data.text, "fine");
+		child.stdin.end();
+		assert.equal(await new Promise((ok) => child.on("close", ok)), 0);
+	},
+	async "files, images and search tools"() {
+		const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==", "base64");
+		const at = setup({ "work/src/a.ts": "let x = 1\nTODO here\n", "work/src/deep/b.ts": "none\n", "work/skip.log": "TODO" , "work/.gitignore": "*.log\n" });
+		writeFileSync(join(at.cwd, "p.png"), png);
+		mkdirSync(join(at.cwd, ".git"));
+		plays({ calls: [["codemode", { code: "return [await tools.grep({ pattern: 'TODO' }), await tools.find({ pattern: '*.ts' }), await tools.find({ pattern: 'src/*.ts' })]" }], ["read", { path: "p.png" }]] }, { text: "ok" });
+		await run(at, ["-p", ...M, "@src/a.ts", "look"]);
+		assert.match(seen[0].body.messages[0].content[0].text, /<file name=".*a\.ts">\nlet x/);
+		const blocks = seen[1].body.messages.at(-1).content;
+		assert.deepEqual(JSON.parse(blocks[0].content.split("Output:\n")[1]), ["src/a.ts:2: TODO here", "src/a.ts\nsrc/deep/b.ts", "src/a.ts"]);
+		assert.equal(blocks[1].content.at(-1).source.media_type, "image/png");
+	},
+	async "terminal: chat, commands, choosers, steering and stopping"() {
+		const tui = async (at, ...steps) => {
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
+			let out = "";
+			child.stdout.on("data", (d) => (out += d));
+			child.stderr.on("data", (d) => (out += d));
+			await new Promise((ok) => child.on("close", ok));
+			return out;
+		};
+		const at = setup({ ".pi-blood/extensions/e.js": "export default (pi) => pi.registerCommand('wave', { description: 'Waves', handler: () => 'waved' })", "work/notes.txt": "NOTE BODY" });
+		plays({ text: "**Hello** there", calls: [["bash", { command: "sleep 0.8; echo ran" }]] }, { text: "steered" }, { text: "second" });
+		let s = await tui(at, "hi @no", "\\t", "\\r", "@0.4", "also this", "\\r", "@1.2");
+		assert.match(s, / hi @notes\.txt/);
+		assert.match(s, /Hello there\n/);
+		assert.match(s, /✓ bash \$ sleep 0\.8; echo ran\n {2}ran/);
+		assert.match(s, / also this\n[\s\S]*steered/);
+		assert.match(s, /~\/work · claude-opus-5-5 \(medium\)/);
+		assert.ok(seen[0].body.messages[0].content[0].text.includes("NOTE BODY"));
+		assert.equal(seen[1].body.messages.at(-1).content.at(-1).text, "also this");
+		s = await tui(at, "/wa", "@0.1");
+		assert.match(s, /› \/wave {2}Waves/);
+		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.2", "/resume\\r", "@0.4", "\\r", "@0.4");
+		assert.match(s, /waved/);
+		assert.match(s, /out2/);
+		assert.match(s, /Thinking: high/);
+		assert.match(s, /steered\n/);
+		plays({ hang: true });
+		s = await tui(at, "go\\r", "@0.5", "\\x1b", "@0.4");
+		assert.match(s, /partial[\s\S]*Stopped/);
+		assert.match(s, /--- alive/);
+		s = await tui(at, "\\x03", "\\x03", "@0.3");
+		assert.match(s, /--- exited 0/);
+	},
+};
+
+let failed = 0;
+for (const [name, test] of Object.entries(tests)) {
+	if (!name.includes(process.argv[2] ?? "")) continue;
+	try { await test(); console.log("ok   " + name); } catch (error) { failed++; console.log("FAIL " + name + "\n" + String(error.stack).split("\n").slice(0, 14).join("\n")); }
+}
+model.close();
+model.closeAllConnections();
+process.exit(failed ? 1 : 0);

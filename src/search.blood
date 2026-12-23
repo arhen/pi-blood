@@ -1,0 +1,141 @@
+namespace pi.search
+
+const MAX_LINE: u64 = 500;
+/// Files past this size are data, not source; ripgrep-style search would drown in them.
+const MAX_FILE: u64 = 33554432;
+
+fn matches(g: Option<walk.Glob>, rel: str) -> bool {
+    let .Some(x) = g else { return true }
+    x.matches(rel, walk.EntryKind.File)
+}
+
+/// `./src/*.ts` means `src/*.ts`; walked paths never start with a dot segment. A pattern with a
+/// slash is anchored at the search directory.
+fn glob_of(text: str) -> Option<walk.Glob> {
+    let t = text.clone()
+    while t.starts_with("./") { t = t[2..].clone() }
+    if t.is_empty() { return .None }
+    if t.contains("/") && !t.starts_with("/") && !t.starts_with("**/") { t = "/$t" }
+    .Some(walk.Glob.parse(t))
+}
+
+fn walker(root: str) -> walk.Walk {
+    let o = walk.Options.new([root.clone()])
+    o.hidden = true
+    walk.Walk.new(o)
+}
+
+fn capped(text: str, notes: Vec<str>) -> pi.tool.Outcome {
+    let cut = pi.truncate.head(text, 18446744073709551615, pi.truncate.MAX_BYTES)
+    let out = text[0..cut.end].clone()
+    let all = notes.clone()
+    if cut.truncated() { all.push("50KB limit reached") }
+    if all.len() > 0 { out.push("\n\n[${std.text.join(all, ". ")}]") }
+    pi.tool.ok(out)
+}
+
+pub fn find(pattern: str, root: str, limit: u64) -> pi.tool.Outcome needs { pi.Crew } {
+    if !(std.sys.Fs.exists(root) ?? false) { return pi.tool.bad("Path not found: $root") }
+    let .Some(g) = glob_of(pattern) else { return pi.tool.bad("find needs a pattern.") }
+    let w = walker(root)
+    let out = ""
+    let n: u64 = 0
+    let notes: Vec<str> = []
+    while w.next() is .Some(e) {
+        let dir = e.kind is .Dir
+        if e.rel.is_empty() || !g.matches(e.rel, if dir { walk.EntryKind.Dir } else { walk.EntryKind.File }) { continue }
+        if n == limit { notes.push("$limit results limit reached"); break }
+        if n > 0 { out.push("\n") }
+        out.push(e.rel)
+        if dir { out.push("/") }
+        n += 1
+    }
+    if n == 0 { return pi.tool.ok("No files found matching pattern") }
+    capped(out, notes)
+}
+
+fn escaped(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c < 128 && "\\.+*?()|[]{}^$$#&-~".contains(std.text.from_scalar(c)) { out.push("\\") }
+        std.text.push_char(mut out, c)
+    }
+    out
+}
+
+struct Tally { n: u64, limit: u64, more: bool, cut: bool, out: std.bytes.Bytes }
+
+fn show(mut t: Tally, rel: str, number: u64, line: [u8], hit: bool) {
+    let text = std.text.from_utf8_lossy(line)
+    if text.ends_with("\r") { text = text[0..text.len() - 1].clone() }
+    if text.len() > MAX_LINE { text = "${text[0..text.floor_char_boundary(MAX_LINE)]}... [truncated]"; t.cut = true }
+    if t.out.len() > 0 { t.out.push_byte('\n') }
+    t.out.push_str(rel)
+    t.out.push_byte(if hit { ':' } else { '-' })
+    t.out.push_u64(number)
+    t.out.push_str(if hit { ": " } else { "- " })
+    t.out.push_str(text)
+}
+
+fn scan(m: regex.Matcher, d: [u8], rel: str, context: u64, mut t: Tally) {
+    // A NUL near the start marks a binary file, as in ripgrep and git.
+    let probe = std.num.min<u64>(d.len(), 8192)
+    if std.bytes.find_byte(d, 0, probe, 0) < probe { return }
+    if m.find_bytes_at(d, 0).is_none() { return }
+    let starts: Vec<u64> = [0]
+    let at: u64 = 0
+    while at < d.len() {
+        at = std.bytes.find_byte(d, at, d.len(), '\n') + 1
+        if at < d.len() { starts.push(at) }
+    }
+    let shown: u64 = 0
+    let until: u64 = 0
+    for i in 0..starts.len() {
+        let end = if i + 1 < starts.len() { starts[i + 1] - 1 } else if d[d.len() - 1] == '\n' { d.len() - 1 } else { d.len() }
+        let line = d[starts[i]..end]
+        if m.is_match_bytes_at(line, 0) {
+            if t.n == t.limit { t.more = true; return }
+            t.n += 1
+            let from = std.num.max<u64>(shown, if i > context { i - context } else { 0 })
+            for k in from..i { show(mut t, rel, k + 1, d[starts[k]..starts[k + 1] - 1], false) }
+            show(mut t, rel, i + 1, line, true)
+            shown = i + 1
+            until = i + 1 + context
+        } else if i < until && i >= shown {
+            show(mut t, rel, i + 1, line, false)
+            shown = i + 1
+        }
+    }
+}
+
+pub fn grep(v: std.json.Value, root: str) -> pi.tool.Outcome needs { pi.Crew } {
+    let given = pi.tool.text_at(v, "pattern")
+    if given.is_empty() { return pi.tool.bad("grep needs a pattern.") }
+    let pattern = if pi.tool.flag_at(v, "literal", false) { escaped(given) } else { given }
+    if pi.tool.flag_at(v, "ignoreCase", false) { pattern = "(?i)$pattern" }
+    let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) ?? return pi.tool.bad("Invalid pattern: $pattern")
+    let g = glob_of(pi.tool.text_at(v, "glob"))
+    let context = pi.tool.count_at(v, "context", 0)
+    let limit = std.num.max<u64>(1, pi.tool.count_at(v, "limit", 100))
+    let t = Tally { n: 0, limit, more: false, cut: false, out: std.bytes.Bytes.new() }
+    let st = std.sys.Fs.stat(root) ?? return pi.tool.bad("Path not found: $root")
+    if !(st.kind is .Dir) {
+        let raw = std.sys.Fs.read(root) ?? return pi.tool.bad("$root could not be read")
+        scan(m, raw, pi.context.leaf(root), context, mut t)
+    } else {
+        // ponytail: one file at a time; split the walk across tasks if searches of huge trees get slow.
+        let w = walker(root)
+        while w.next() is .Some(e) {
+            if t.more || t.out.len() > pi.truncate.MAX_BYTES { break }
+            if !(e.kind is .File) || !matches(g, e.rel) { continue }
+            if (std.sys.Fs.stat(e.path) ?? continue).len > MAX_FILE { continue }
+            let raw = std.sys.Fs.read(e.path) ?? continue
+            scan(m, raw, e.rel, context, mut t)
+        }
+    }
+    if t.n == 0 { return pi.tool.ok("No matches found") }
+    let notes: Vec<str> = []
+    if t.more { notes.push("$limit matches limit reached. Use limit=${limit * 2} for more, or refine pattern") }
+    if t.cut { notes.push("Some lines truncated to $MAX_LINE chars. Use read tool to see full lines") }
+    capped(t.out.to_str() ?? "", notes)
+}
