@@ -16,6 +16,15 @@ of your lane as `case<TAB>title<TAB>status<TAB>blood test<TAB>note`; a case id i
 
 Do the files that test what users rely on first, and small self-contained ones before large harnesses.
 
+## Written in Blood, not carried over
+
+This is a rewrite. Behavior is implemented in Blood, and tests are written in Blood. Never bundle, embed or transpile
+upstream's TypeScript or JavaScript (nor its tests) to run in QuickJS: that only proves upstream agrees with itself.
+QuickJS exists for code that users and models write. The only places that may start a VM are `src/codemode.blood`
+(model scripts; `src/prelude.blood` is the environment those scripts see) and `src/ext.blood` (user extensions).
+Tests may run short scripts of their own through codemode or an extension when that is the feature under test.
+`ledger.mjs check` enforces this.
+
 ## Statuses
 
 - `ported`: a Blood test asserts the same behavior. Column 4 is its exact name. Several upstream cases may share one
