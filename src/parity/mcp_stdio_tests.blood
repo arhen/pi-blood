@@ -1,0 +1,248 @@
+namespace pi.parity.mcp_stdio
+
+// `mcp/test/stdio.test.ts`, `pipe.test.ts` and `lines.test.ts`, against small servers in Node.
+
+/// Answers `initialize`; `rest` handles every other message `m`, with `send` to reply.
+fn program(rest: str) -> str {
+    "const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n'); var fs = require('fs'); require('readline').createInterface({ input: process.stdin }).on('line', (line) => { const m = JSON.parse(line); if (m.method === 'initialize') return send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 's', version: '1' } } }); $rest });"
+}
+
+const OK: str = "if (m.id !== undefined) send({ jsonrpc: '2.0', id: m.id, result: { content: [] } });";
+const EMPTY: str = r#"{"content":[]}"#;
+
+fn start(script: str) -> pi.mcp.Server needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let s = pi.mcp.Server.new(pi.mcp.Config { name: "s", command: "node", args: ["-e", script.clone()], timeout_ms: 5000 }, "/", "")
+    assert pi.parity.mcp_fake.connect(mut s) == ""
+    s
+}
+
+fn alive(file: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let pid = (std.sys.Fs.read_text(file) ?? "").trim().clone()
+    if pid.is_empty() { return false }
+    let cmd = std.sys.command("/bin/sh")
+    // A killed process that nobody reaped yet still takes signals.
+    cmd.args = ["-c", "ps -o stat= -p $pid | grep -qv Z"]
+    let out = std.sys.run_bytes(cmd, 1000) ?? return false
+    out.status == std.sys.Exit.Code { code: 0 }
+}
+
+/// Spawns a child that sleeps and writes its pid to `file`.
+fn child(file: str, options: str) -> str {
+    "const c = require('child_process').spawn('sleep', ['30'], $options); fs.writeFileSync('$file', String(c.pid));"
+}
+
+test "connects to a newline-delimited MCP server and captures stderr" {
+    provide { pi.World } {
+        let s = start("process.stderr.write('server log line\\n'); ${program(OK)}")
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY
+        assert s.errors.contains("server log line")
+        s.close()
+    }
+}
+
+test "kills a server that ignores shutdown, including its children" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = start("fs = require('fs'); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); fs.writeFileSync('$d/server', String(process.pid)); ${child("$d/child", "{ stdio: 'ignore' }")} ${program(OK)}")
+        let _ = pi.parity.mcp_fake.call(mut s, "echo", "{}")
+        assert alive("$d/server") && alive("$d/child")
+        s.close()
+        assert !alive("$d/server") && !alive("$d/child")
+    }
+}
+
+test "kills children still holding the pipes after the server process exited" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = start("fs = require('fs'); ${child("$d/child", "{ stdio: 'inherit' }")} c.unref(); process.stdin.on('end', () => process.exit(0)); ${program(OK)}")
+        assert alive("$d/child")
+        s.close()
+        assert !alive("$d/child")
+    }
+}
+
+test "finishes closing at the deadline when an unreachable helper keeps the pipes open" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = start("fs = require('fs'); ${child("$d/helper", "{ stdio: 'inherit', detached: true }")} c.unref(); process.stdin.on('end', () => process.exit(0)); ${program(OK)}")
+        let began = std.sys.Clock.now()
+        s.close()
+        assert std.sys.Clock.now() - began < 5000000000
+        // It left the group, so the test has to end it.
+        let kill = std.sys.command("/bin/sh")
+        kill.args = ["-c", "kill $$(cat $d/helper)"]
+        let _ = try std.sys.run_bytes(kill, 1000)
+    }
+}
+
+test "kills the children of a server that exited on its own, before any close" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = start("fs = require('fs'); ${child("$d/child", "{ stdio: 'ignore' }")} c.unref(); ${program("process.exit(0);")}")
+        assert alive("$d/child")
+        let _ = pi.parity.mcp_fake.call(mut s, "echo", "{}")
+        assert !alive("$d/child")
+        s.close()
+    }
+}
+
+test "joins messages split across chunks and splits several messages in one chunk" {
+    provide { pi.World } {
+        let split = "const text = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' }) + '\\n' + JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [] } }) + '\\n'; process.stdout.write(text.slice(0, 20)); setTimeout(() => process.stdout.write(text.slice(20)), 30);"
+        let s = start(program("if (m.id !== undefined) { $split }"))
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY && s.stale && s.problems.len() == 0
+        s.close()
+    }
+}
+
+test "strips a trailing carriage return and skips blank lines" {
+    provide { pi.World } {
+        let s = start(program("if (m.id !== undefined) process.stdout.write('\\r\\n\\n' + JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [] } }) + '\\r\\n');"))
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY && s.problems.len() == 0
+        s.close()
+    }
+}
+
+test "reports invalid messages and keeps reading" {
+    provide { pi.World } {
+        let s = start(program("if (m.id !== undefined) { process.stdout.write('not json\\n'); $OK }"))
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY
+        assert s.problems.len() == 1 && s.problems[0].contains("not json")
+        s.close()
+    }
+}
+
+test "drops messages over maxMessageBytes, complete or not" {
+    provide { pi.World } {
+        // 16 MiB is the limit: one line over it whole, one that passes it before its newline arrives.
+        let s = start(program("if (m.id !== undefined) { const big = 'a'.repeat(17 * 1024 * 1024); process.stdout.write(big + '\\n'); process.stdout.write(big); setTimeout(() => { process.stdout.write('\\n'); $OK }, 50); }"))
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY
+        assert s.problems.len() == 2 && s.problems[0].contains("exceeds") && s.problems[1].contains("exceeds")
+        s.close()
+    }
+}
+
+test "drops an oversized message and keeps reading the next one" {
+    provide { pi.World } {
+        let s = start(program("if (m.id !== undefined) { process.stdout.write('a'.repeat(17 * 1024 * 1024) + '\\n'); $OK }"))
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY
+        assert s.problems.len() == 1 && s.problems[0] == "MCP stdio message exceeds 16777216 bytes"
+        s.close()
+    }
+}
+
+test "keeps a bounded stderr tail and passes every chunk to onStderr" {
+    provide { pi.World } {
+        let s = start(program("process.stderr.write('x'.repeat(9000) + 'ready\\n', () => { $OK });"))
+        let _ = pi.parity.mcp_fake.call(mut s, "echo", "{}")
+        assert s.errors.len() <= 4000 && s.errors.ends_with("ready\n")
+        s.close()
+    }
+}
+
+test "writes each message as one line" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = start("fs = require('fs'); process.stdin.on('data', (chunk) => fs.appendFileSync('$d/raw', chunk)); ${program(OK)}")
+        assert pi.parity.mcp_fake.call(mut s, "echo", r#"{"text":"two\nlines"}"#) == EMPTY
+        s.close()
+        let raw = std.sys.Fs.read_text("$d/raw")?
+        let lines: u64 = 0
+        for line in raw.lines() {
+            assert std.json.Value.parse(line)? is .Object { .. }
+            lines += 1
+        }
+        // initialize, the initialized notification and the call.
+        assert lines == 3 && raw.ends_with("\n")
+    }
+}
+
+fn exits(rest: str) -> (str, str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let s = start(program(rest))
+    let why = pi.parity.mcp_fake.call(mut s, "echo", "{}")
+    let problems = std.text.join(s.problems, "; ")
+    s.close()
+    (why, problems)
+}
+
+test "reports an incomplete message when the program exits, then closes" {
+    provide { pi.World } {
+        let (why, problems) = exits("if (m.id !== undefined) process.stdout.write('{\"jsonrpc\":\"2.0\"', () => process.exit(0));")
+        assert why == "MCP connection closed" && problems == "MCP stdio server closed with an incomplete JSON-RPC message"
+    }
+}
+
+test "reports a message without its newline at the end" {
+    provide { pi.World } {
+        let (_, problems) = exits("if (m.id !== undefined) process.stdout.write('{\"jsonrpc\":\"2.0\",', () => process.exit(0));")
+        assert problems == "MCP stdio server closed with an incomplete JSON-RPC message"
+    }
+}
+
+test "reports a failed exit it did not cause, then closes" {
+    provide { pi.World } {
+        let (why, problems) = exits("if (m.id !== undefined) process.exit(3);")
+        assert why == "MCP connection closed" && problems == "MCP stdio server exited with code 3"
+    }
+}
+
+test "rejects send after close and after the program ended" {
+    provide { pi.World } {
+        let s = start(program(OK))
+        s.stop()
+        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == "MCP connection closed"
+        s.close()
+        let e = start(program("process.exit(0);"))
+        let _ = pi.parity.mcp_fake.call(mut e, "echo", "{}")
+        assert pi.parity.mcp_fake.call(mut e, "echo", "{}") == "MCP connection closed"
+        e.close()
+    }
+}
+
+test "closes stdin and does not kill a program that exits in time" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let s = start("fs = require('fs'); process.stdin.on('end', () => setTimeout(() => { fs.writeFileSync('$d/done', 'x'); process.exit(0); }, 200)); ${program(OK)}")
+        s.close()
+        assert std.sys.Fs.read_text("$d/done")? == "x"
+    }
+}
+
+test "shuts down once when closed twice" {
+    provide { pi.World } {
+        let s = start(program(OK))
+        s.stop()
+        s.stop()
+        assert s.problems.len() == 0
+        s.close()
+    }
+}
+
+test "runs initialize, tools/list and tools/call" {
+    provide { pi.World } {
+        let s = start(program("if (m.method === 'tools/list') return send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } }); $OK"))
+        assert pi.parity.mcp_fake.tool_names(mut s) == "echo" && pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY
+        s.close()
+    }
+}
+
+test "joins a message split across many chunks once, when its newline arrives" {
+    provide { pi.World } {
+        let s = start(program("if (m.id !== undefined) { const text = JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'x'.repeat(1024 * 1024) }] } }) + '\\n'; let at = 0; const next = () => { if (at < text.length) { process.stdout.write(text.slice(at, at += 4096), next); } }; next(); }"))
+        let r = pi.parity.mcp_fake.call(mut s, "echo", "{}")
+        assert r.len() > 1048576 && r.contains("x".repeat(1048576)) && s.problems.len() == 0
+        s.close()
+    }
+}
+
+test "handles multi-byte characters, CRLF, blank lines, and several messages per chunk at any split" {
+    provide { pi.World } {
+        // The bytes of each answer come one write at a time, then in growing pieces.
+        let s = start("let size = 0; ${program("if (m.id !== undefined) { size += 1; const all = Buffer.from(['', JSON.stringify({ jsonrpc: '2.0', method: 'notifications/x' }) + '\\r', 'not json', JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'h\\u00e9llo \\ud83c\\udf0d' }] } }), '', ''].join('\\n')); let at = 0; const next = () => { if (at < all.length) setImmediate(() => process.stdout.write(all.subarray(at, at += size), next)); }; next(); }")}")
+        for n in 1..9 {
+            assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == r#"{"content":[{"type":"text","text":"héllo 🌍"}]}"#
+            assert s.problems.len() == n
+        }
+        s.close()
+    }
+}
