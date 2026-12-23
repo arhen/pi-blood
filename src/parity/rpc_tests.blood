@@ -1,0 +1,301 @@
+/// `coding-agent/test/rpc.test.ts`, the prompt response semantics and the RPC regressions.
+namespace pi.parity.rpc_mode
+
+const SETTLED: str = "\"agent_settled\"";
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn talk(t: pi.parity.rpc_kit.Talk) -> pi.parity.rpc_kit.Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.rpc_kit.talk(t)?
+}
+
+fn ask(id: str, type_: str) -> str { pi.parity.rpc_kit.command(id, type_) }
+
+fn prompt(id: str, t: str) -> str { pi.parity.rpc_kit.prompt(id, t) }
+
+/// One prompt, then each command after the run has settled.
+fn after(t: str, commands: Vec<str>, last: str) -> pi.parity.rpc_kit.Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let steps: Vec<(str, str)> = [("", prompt("p", "Say hello"))]
+    let want = SETTLED
+    for c in commands { steps.push((want.clone(), c.clone())); want = "\"response\"" }
+    talk(pi.parity.rpc_kit.Talk { turns: [text(t)], steps, until: last.clone(), saved: true })?
+}
+
+fn value(h: pi.parity.rpc_kit.Heard, id: str, name: str) -> str { pi.parity.rpc_kit.at(h, id, name) }
+
+fn roles(file: str) -> str {
+    let out: Vec<str> = []
+    for line in file.lines() {
+        let v = std.json.Value.parse(line) ?? continue
+        let kind = pi.tool.text_at(v, "type")
+        out.push(if kind == "message" { pi.tool.text_at(v.get_view("message") ?? std.json.Value.Null, "role") } else { kind.clone() })
+    }
+    std.text.join(out, " ")
+}
+
+test "should get state" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", ask("s", "get_state"))], until: "\"s\"" })?
+        let model = pi.parity.rpc_kit.data(h, "s").get_view("model") ?? std.json.Value.Null
+        assert pi.tool.text_at(model, "provider") == "mock" && pi.tool.text_at(model, "id") == "mock-model"
+        assert value(h, "s", "isStreaming") == "false"
+        assert value(h, "s", "messageCount") == "0"
+    }
+}
+
+test "should save messages to session file" {
+    provide { pi.World } {
+        let h = after("hello", [ask("s", "get_state")], "\"s\"")?
+        assert pi.parity.rpc_kit.count(h, "message_end") >= 2
+        assert h.file.starts_with("{\"type\":\"session\"")
+        assert roles(h.file).contains("user") && roles(h.file).contains("assistant")
+    }
+}
+
+test "should handle manual compaction" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [("", prompt("p", "Say hello")), (SETTLED, ask("c", "compact"))]
+        let h = talk(pi.parity.rpc_kit.Talk { turns: [text("hello"), text("a summary")], steps, until: "\"id\":\"c\"", saved: true, settings: "{\"compaction\":{\"keepRecentTokens\":1}}" })?
+        assert value(h, "c", "summary").contains("a summary")
+        assert (std.num.parse_u64(value(h, "c", "tokensBefore")) ?? 0) > 0
+        assert roles(h.file).split(" compaction").len() == 2
+    }
+}
+
+test "should execute bash command" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", "{\"id\":\"b\",\"type\":\"bash\",\"command\":\"echo hello\"}")], until: "\"id\":\"b\"" })?
+        assert pi.tool.text_at(pi.parity.rpc_kit.data(h, "b"), "output").trim() == "hello"
+        assert value(h, "b", "exitCode") == "0"
+        assert value(h, "b", "cancelled") == "false"
+    }
+}
+
+test "should add bash output to context" {
+    provide { pi.World } {
+        let h = after("hi", ["{\"id\":\"b\",\"type\":\"bash\",\"command\":\"echo unique-1234\"}"], "\"id\":\"b\"")?
+        assert roles(h.file).split("bashExecution").len() == 2
+        assert h.file.contains("\"output\":\"unique-1234")
+    }
+}
+
+test "should include bash output in LLM context" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [("", "{\"id\":\"b\",\"type\":\"bash\",\"command\":\"echo unique-5678\"}"), ("\"id\":\"b\"", prompt("p", "What was the output?"))]
+        let h = talk(pi.parity.rpc_kit.Talk { turns: [text("unique-5678")], steps, until: SETTLED })?
+        assert h.requests.len() == 1 && h.requests[0].contains("unique-5678")
+    }
+}
+
+test "should set and get thinking level" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", "{\"id\":\"t\",\"type\":\"set_thinking_level\",\"level\":\"high\"}"), ("\"t\"", ask("s", "get_state"))], until: "\"s\"" })?
+        assert value(h, "s", "thinkingLevel") == "\"high\""
+    }
+}
+
+test "should cycle thinking level" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", ask("a", "get_state")), ("\"a\"", ask("c", "cycle_thinking_level")), ("\"c\"", ask("b", "get_state"))], until: "\"b\"" })?
+        assert value(h, "c", "level") != value(h, "a", "thinkingLevel")
+        assert value(h, "b", "thinkingLevel") == value(h, "c", "level")
+    }
+}
+
+test "should get available thinking levels" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", ask("l", "get_available_thinking_levels")), ("\"l\"", ask("a", "get_state")), ("\"a\"", ask("c", "cycle_thinking_level"))], until: "\"c\"" })?
+        let levels = pi.tool.strings_at(pi.parity.rpc_kit.data(h, "l"), "levels")
+        assert levels.len() > 1
+        let now = pi.tool.text_at(pi.parity.rpc_kit.data(h, "a"), "thinkingLevel")
+        let cycled = pi.tool.text_at(pi.parity.rpc_kit.data(h, "c"), "level")
+        assert levels.contains(now) && levels.contains(cycled) && cycled != now
+    }
+}
+
+test "should get available models" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", ask("m", "get_available_models"))], until: "\"m\"" })?
+        let list = pi.parity.rpc_kit.data(h, "m").get_view("models") ?? std.json.Value.Null
+        assert list.len() > 0
+        for i in 0..list.len() {
+            let m = list.at_view(i) ?? std.json.Value.Null
+            assert !pi.tool.text_at(m, "provider").is_empty() && !pi.tool.text_at(m, "id").is_empty()
+            assert pi.tool.count_at(m, "contextWindow", 0) > 0
+            assert pi.tool.raw_at(m, "reasoning") == "true" || pi.tool.raw_at(m, "reasoning") == "false"
+        }
+    }
+}
+
+test "should get session stats" {
+    provide { pi.World } {
+        let h = after("hello", [ask("x", "get_session_stats")], "\"x\"")?
+        assert !value(h, "x", "sessionFile").is_empty() && !value(h, "x", "sessionId").is_empty()
+        assert value(h, "x", "userMessages") == "1" && value(h, "x", "assistantMessages") == "1"
+    }
+}
+
+test "should create new session" {
+    provide { pi.World } {
+        let h = after("hello", [ask("a", "get_state"), ask("n", "new_session"), ask("b", "get_state")], "\"b\"")?
+        assert value(h, "a", "messageCount") != "0"
+        assert value(h, "b", "messageCount") == "0"
+    }
+}
+
+test "should get last assistant text" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [("", ask("a", "get_last_assistant_text")), ("\"a\"", prompt("p", "go")), (SETTLED, ask("b", "get_last_assistant_text"))]
+        let h = talk(pi.parity.rpc_kit.Talk { turns: [text("test123")], steps, until: "\"b\"" })?
+        assert value(h, "a", "text") == "null"
+        assert value(h, "b", "text").contains("test123")
+    }
+}
+
+fn ids(h: pi.parity.rpc_kit.Heard, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = pi.parity.rpc_kit.data(h, id).get_view("entries") ?? std.json.Value.Null
+    for i in 0..list.len() { if list.at_view(i) is .Some(e) { out.push(pi.tool.text_at(e, "id")) } }
+    out
+}
+
+test "should get session entries with since cursor" {
+    provide { pi.World } {
+        let first = after("ok", [ask("e", "get_entries")], "\"e\"")?
+        let entries = ids(first, "e")
+        assert entries.len() >= 2
+        for id in entries { assert !id.is_empty() }
+        assert value(first, "e", "leafId") == pi.tool.quoted(entries[entries.len() - 1])
+        // Ids are random, so the cursor is taken from a resumed file.
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "one"), pi.parity.session_kit.answer("a1", "u1", "two"), pi.parity.session_kit.user("u2", "a1", "three")])
+        let h = talk(pi.parity.rpc_kit.Talk { session: past, steps: [("", "{\"id\":\"s\",\"type\":\"get_entries\",\"since\":\"u1\"}"), ("\"s\"", "{\"id\":\"n\",\"type\":\"get_entries\",\"since\":\"nonexistent-id\"}")], until: "\"n\"" })?
+        assert std.text.join(ids(h, "s"), " ") == "a1 u2"
+        assert value(h, "s", "leafId") == "\"u2\""
+        assert pi.tool.text_at(pi.parity.rpc_kit.reply(h, "n"), "error").contains("Entry not found")
+    }
+}
+
+test "should get session tree" {
+    provide { pi.World } {
+        let h = after("ok", [ask("e", "get_entries"), ask("t", "get_tree")], "\"t\"")?
+        assert value(h, "t", "leafId") == value(h, "e", "leafId")
+        let nodes = pi.parity.rpc_kit.data(h, "t").get_view("tree").map({ move v => v.to_owned() }) ?? std.json.Value.Null
+        assert nodes.len() == 1
+        let chain: Vec<str> = []
+        while nodes.len() == 1 {
+            let node = nodes.at_view(0).map({ move v => v.to_owned() }) ?? std.json.Value.Null
+            chain.push(pi.tool.text_at(node.get_view("entry") ?? std.json.Value.Null, "id"))
+            nodes = node.get_view("children").map({ move v => v.to_owned() }) ?? std.json.Value.Null
+        }
+        assert nodes.len() == 0
+        assert std.text.join(chain, " ") == std.text.join(ids(h, "e"), " ")
+    }
+}
+
+test "should retain pre-compaction entries in get_entries" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [("", prompt("p", "go")), (SETTLED, ask("a", "get_entries")), ("\"a\"", ask("c", "compact")), ("\"id\":\"c\"", ask("b", "get_entries"))]
+        let h = talk(pi.parity.rpc_kit.Talk { turns: [text("ok"), text("summary")], steps, until: "\"b\"", settings: "{\"compaction\":{\"keepRecentTokens\":1}}" })?
+        let before = ids(h, "a")
+        let later = ids(h, "b")
+        assert later.len() > before.len()
+        for i in 0..before.len() { assert later[i] == before[i] }
+        assert value(h, "b", "entries").contains("\"type\":\"compaction\"")
+    }
+}
+
+test "should set and get session name" {
+    provide { pi.World } {
+        let h = after("ok", [ask("a", "get_state"), "{\"id\":\"n\",\"type\":\"set_session_name\",\"name\":\"my-test-session\"}", ask("b", "get_state")], "\"b\"")?
+        assert value(h, "a", "sessionName") == ""
+        assert value(h, "b", "sessionName") == "\"my-test-session\""
+        assert roles(h.file).split("session_info").len() == 2
+        assert h.file.contains("\"name\":\"my-test-session\"")
+    }
+}
+
+test "preserves the request id on unknown command errors" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", ask("test", "foobar"))], until: "\"test\"" })?
+        assert h.lines.contains("{\"type\":\"response\",\"id\":\"test\",\"command\":\"foobar\",\"success\":false,\"error\":\"Unknown command: foobar\"}")
+    }
+}
+
+fn responses(h: pi.parity.rpc_kit.Heard, id: str) -> u64 {
+    let n: u64 = 0
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == "response" && pi.tool.text_at(v, "id") == id { n += 1 }
+    }
+    n
+}
+
+test "emits one failure response when prompt preflight rejects" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { keyless: true, steps: [("", prompt("b1", "Hello"))], until: "\"b1\"" })?
+        assert responses(h, "b1") == 1
+        let r = pi.parity.rpc_kit.reply(h, "b1")
+        assert pi.tool.raw_at(r, "success") == "false" && pi.tool.text_at(r, "command") == "prompt"
+        assert pi.tool.text_at(r, "error").starts_with("No API key found for mock")
+    }
+}
+
+test "emits one started response when prompt preflight succeeds" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { turns: [text("done")], steps: [("", prompt("b2", "Hello"))], until: SETTLED })?
+        assert responses(h, "b2") == 1
+        assert value(h, "b2", "disposition") == "\"started\""
+    }
+}
+
+/// A reply that never ends, so that the run stays busy until it is aborted.
+fn hang() -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.stall("anthropic-messages", pi.parity.ai_mock.Say { text: "working on it" }, 3) }
+
+fn queued(id: str, message: str, behavior: str) -> str { "{\"id\":\"$id\",\"type\":\"prompt\",\"message\":\"$message\",\"streamingBehavior\":\"$behavior\"}" }
+
+test "emits one success response when prompt is queued during streaming" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [("", prompt("s", "Start")), ("_delta", queued("b3", "Queue this", "followUp")), ("\"b3\"", ask("a", "abort"))]
+        let h = talk(pi.parity.rpc_kit.Talk { turns: [hang()], steps, until: SETTLED })?
+        assert responses(h, "b3") == 1
+        assert value(h, "b3", "disposition") == "\"queued\""
+    }
+}
+
+test "returns and clears queued steering and follow-up messages" {
+    provide { pi.World } {
+        let steps: Vec<(str, str)> = [
+            ("", prompt("s", "Start")), ("_delta", queued("cs", "Change direction", "steer")),
+            ("\"cs\"", queued("cf", "Summarize when finished", "followUp")), ("\"cf\"", ask("c", "clear_queue")), ("\"id\":\"c\"", ask("a", "abort")),
+        ]
+        let h = talk(pi.parity.rpc_kit.Talk { turns: [hang()], steps, until: SETTLED })?
+        assert value(h, "cs", "disposition") == "\"queued\""
+        assert h.lines.contains("{\"type\":\"response\",\"id\":\"c\",\"command\":\"clear_queue\",\"success\":true,\"data\":{\"steering\":[\"Change direction\"],\"followUp\":[\"Summarize when finished\"]}}")
+        assert pi.parity.rpc_kit.count(h, "agent_start") == 1
+    }
+}
+
+test "rejects an RPC prompt while manual compaction is in progress" {
+    provide { pi.World } {
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "old user message"), pi.parity.session_kit.answer("a1", "u1", "old assistant response")])
+        let steps: Vec<(str, str)> = [("", ask("c", "compact")), ("compaction_start", prompt("p", "PROBE-7150"))]
+        let slow = pi.parity.ai_mock.stall("anthropic-messages", pi.parity.ai_mock.Say { text: "manual compacted" }, 3)
+        steps.push(("\"id\":\"p\"", ask("a", "abort")))
+        let h = talk(pi.parity.rpc_kit.Talk { session: past, turns: [slow], steps, until: "\"id\":\"c\"", settings: "{\"compaction\":{\"keepRecentTokens\":1}}" })?
+        let r = pi.parity.rpc_kit.reply(h, "p")
+        assert pi.tool.raw_at(r, "success") == "false"
+        assert pi.tool.text_at(r, "error").contains("compaction is in progress")
+        assert pi.parity.rpc_kit.count(h, "agent_start") == 0 && pi.parity.rpc_kit.count(h, "agent_settled") == 0
+        for q in h.requests { assert !q.contains("PROBE-7150") }
+    }
+}
+
+test "should export to HTML" {
+    provide { pi.World } {
+        let out = "/tmp/pi-rpc-export-${pi.random_hex(8)}.html"
+        defer { let _ = try std.sys.Fs.remove(out) }
+        let h = after("hello", ["{\"id\":\"h\",\"type\":\"export_html\",\"outputPath\":\"$out\"}"], "\"id\":\"h\"")?
+        assert value(h, "h", "path") == pi.tool.quoted(out)
+        assert (std.sys.Fs.read_text(out) ?? "").contains("<html")
+    }
+}

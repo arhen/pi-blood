@@ -111,6 +111,22 @@ const lastResult = (k = 1) => seen[k].body.messages.at(-1).content.map((b) => b.
 const M = ["--model", "anthropic/claude-opus-5-5"];
 
 const tests = {
+	async "packages: install, list, load into a session and remove"() {
+		const at = setup({
+			"work/pack/package.json": { name: "pack", pi: { extensions: ["ext.js"], skills: ["skills"] } },
+			"work/pack/ext.js": `export default function (pi) { pi.registerTool({ name: "from_package", description: "d", parameters: { type: "object" }, execute: async () => "ran" }); }`,
+			"work/pack/skills/packed/SKILL.md": "---\nname: packed\ndescription: From the package\n---\nbody",
+		});
+		const installed = await run(at, ["install", "./pack"]);
+		assert.deepEqual([installed.out, installed.code], ["Installing ./pack...\nInstalled ./pack\n", 0]);
+		assert.match((await run(at, ["list"])).out, /User packages:\n.*work\/pack/);
+		plays({ calls: [["from_package", {}]] }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).out, "done\n");
+		assert.deepEqual(lastResult(), ["ran"]);
+		assert.ok(JSON.stringify(seen[0].body.system).includes("From the package"));
+		assert.equal((await run(at, ["remove", "./pack"])).code, 0);
+		assert.equal((await run(at, ["list"])).out, "No packages installed.\n");
+	},
 	async "print mode answers and saves a session that continues"() {
 		const at = setup();
 		plays({ text: "hello there" }, { text: "again" });
@@ -420,11 +436,11 @@ export default function (pi) {
 			return out;
 		};
 		const at = setup({ ".pi-blood/extensions/e.js": "export default (pi) => pi.registerCommand('wave', { description: 'Waves', handler: () => 'waved' })", "work/notes.txt": "NOTE BODY" });
-		plays({ text: "**Hello** there", calls: [["bash", { command: "sleep 0.8; echo ran" }]] }, { text: "steered" }, { text: "second" });
-		let s = await tui(at, "hi @no", "\\t", "\\r", "@0.4", "also this", "\\r", "@1.2");
+		plays({ text: "**Hello** there", calls: [["bash", { command: "sleep 2.5; echo ran" }]] }, { text: "steered" }, { text: "second" });
+		let s = await tui(at, "hi @no", "\\t", "\\r", "@0.4", "also this", "\\r", "@2.8");
 		assert.match(s, / hi @notes\.txt/);
 		assert.match(s, /Hello there\n/);
-		assert.match(s, /✓ bash \$ sleep 0\.8; echo ran\n {2}ran/);
+		assert.match(s, /✓ bash \$ sleep 2\.5; echo ran.*\n {2}ran/);
 		assert.match(s, / also this\n[\s\S]*steered/);
 		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium/);
 		assert.equal(said(seen[0].body.messages[0]), "hi @notes.txt");

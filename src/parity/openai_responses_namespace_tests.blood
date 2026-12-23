@@ -1,0 +1,114 @@
+namespace pi.parity.openai_responses_namespace
+
+fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+fn model() -> pi.model.Model { pi.parity.openai_responses_support.model("gpt-5.4", "openai") }
+
+fn grammar_tool(name: str) -> pi.tool.Def {
+    pi.tool.Def { name: name.clone(), about: "", schema: r#"{"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}"#, grammar: .Some("start: /.+/") }
+}
+
+fn can_grammar(m: pi.model.Model) -> pi.model.Model { let x = m.clone(); x.compat = r#"{"supportsOpenAIGrammarTools":true}"#; x }
+
+fn reply_of(item: str, closed: str) -> pi.message.Reply {
+    let f = pi.parity.openai_responses_support.blank(model())
+    f.inputs = [("query", "input")]
+    let events: Vec<str> = [
+        "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":$item}",
+        "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":$closed}",
+        r#"{"type":"response.completed","response":{"id":"resp_test","status":"completed"}}"#,
+    ]
+    for e in events { let _ = try pi.responses.fold(mut f, e) }
+    pi.responses.finish(mut f)
+    f.r.clone()
+}
+
+fn replayed(m: pi.model.Model, reply: pi.message.Reply, kind: str) -> str needs {} {
+    let q = pi.parity.openai_support.ask([pi.message.Message.Assistant { reply: reply.clone() }])
+    q.tools = [grammar_tool("query")]
+    for x in pi.responses.items(m, q, "") { if at(x, "type") == "\"$kind\"" { return x.clone() } }
+    ""
+}
+
+test "round-trips a function namespace received only on output_item.done" {
+    let item = r#"{"type":"function_call","id":"fc_test","call_id":"call_test","name":"lookup","arguments":""}"#
+    let closed = r#"{"type":"function_call","id":"fc_test","call_id":"call_test","name":"lookup","arguments":"{\"value\":\"hello\"}","namespace":"dynamic_tools"}"#
+    let reply = reply_of(item, closed)
+    if reply.blocks[0] is .Call { id, name, args } { assert id == "call_test|fc_test" && name == "lookup" && args == r#"{"value":"hello"}"# }
+    assert reply.namespace_at(0) == "dynamic_tools"
+    let out = replayed(model(), reply, "function_call")
+    assert at(out, "id") == "\"fc_test\"" && at(out, "call_id") == "\"call_test\"" && at(out, "name") == "\"lookup\""
+    assert at(out, "arguments") == r#""{\"value\":\"hello\"}""# && at(out, "namespace") == "\"dynamic_tools\""
+}
+
+test "round-trips a custom-tool namespace received only on output_item.done" {
+    let item = r#"{"type":"custom_tool_call","id":"ctc_test","call_id":"call_test","name":"query","input":""}"#
+    let closed = r#"{"type":"custom_tool_call","id":"ctc_test","call_id":"call_test","name":"query","input":"hello","namespace":"dynamic_tools"}"#
+    let reply = reply_of(item, closed)
+    if reply.blocks[0] is .Call { id, name, args } { assert id == "call_test|ctc_test" && name == "query" && args == r#"{"input":"hello"}"# }
+    assert reply.namespace_at(0) == "dynamic_tools"
+    let out = replayed(can_grammar(model()), reply, "custom_tool_call")
+    assert at(out, "id") == "\"ctc_test\"" && at(out, "call_id") == "\"call_test\"" && at(out, "name") == "\"query\""
+    assert at(out, "input") == "\"hello\"" && at(out, "namespace") == "\"dynamic_tools\""
+}
+
+fn first(line: str) -> str {
+    let v = std.json.Value.parse(line) ?? return ""
+    let content = v.get_view("content") ?? return ""
+    let block = content.at_view(0) ?? return ""
+    pi.tool.text_at(block.to_owned(), "argumentsError")
+}
+
+fn spaced() -> pi.message.Reply {
+    pi.message.Reply {
+        api: "openai-responses", provider: "openai", model: "gpt-5.4", stop: pi.message.Stop.ToolUse,
+        blocks: [
+            pi.message.Block.Call { id: "call_function|fc_test", name: "lookup", args: r#"{"value":"hello"}"# },
+            pi.message.Block.Call { id: "call_custom|ctc_test", name: "query", args: r#"{"input":"hello"}"# },
+        ],
+        namespaces: [(0, "dynamic_tools"), (1, "dynamic_tools")],
+    }
+}
+
+test "drops namespaces when the target cannot replay their load items" {
+    let older = model()
+    older.id = "gpt-5.2"
+    let azure = model()
+    azure.provider = "azure"
+    let spark = pi.parity.openai_responses_support.model("gpt-5.3-codex-spark", "openai-codex")
+    spark.api = "openai-codex-responses"
+    for target in [older, azure, spark] {
+        let m = can_grammar(target)
+        let function = replayed(m, spaced(), "function_call")
+        let custom = replayed(m, spaced(), "custom_tool_call")
+        assert function != "" && custom != ""
+        assert at(function, "namespace") == "" && at(custom, "namespace") == ""
+    }
+}
+
+test "does not add a namespace to ordinary function calls" {
+    let reply = spaced()
+    reply.namespaces = []
+    let out = replayed(model(), reply, "function_call")
+    assert out != "" && at(out, "namespace") == ""
+}
+
+test "a namespace stays with its call in the session file" {
+    let out = std.bytes.Bytes.new()
+    pi.message.Message.Assistant { reply: spaced() }.put(mut out)
+    let line = out.to_str() ?? ""
+    let back = pi.message.Message.read(std.json.Value.parse(line) ?? std.json.Value.Null) ?? return
+    if back is .Assistant { reply } { assert reply.namespace_at(0) == "dynamic_tools" && reply.namespace_at(1) == "dynamic_tools" }
+}
+
+test "marks malformed final arguments instead of keeping the parsed prefix" {
+    let json = r#"{"path":"README.md","content":"updated","mode":.5}"#
+    let item = "{\"type\":\"function_call\",\"id\":\"fc_test\",\"call_id\":\"call_test\",\"name\":\"write\",\"arguments\":${pi.tool.quoted(json)}}"
+    let reply = reply_of(r#"{"type":"function_call","id":"fc_test","call_id":"call_test","name":"write","arguments":""}"#, item)
+    let out = std.bytes.Bytes.new()
+    pi.message.Message.Assistant { reply }.put(mut out)
+    let line = out.to_str() ?? ""
+    assert at(line, "content.0.arguments") == "{}"
+    assert first(line).ends_with("Received arguments:\n$json")
+    let back = pi.message.Message.read(std.json.Value.parse(line) ?? std.json.Value.Null) ?? return
+    if back is .Assistant { reply } { if reply.blocks[0] is .Call { args, .. } { assert args == json } }
+}
