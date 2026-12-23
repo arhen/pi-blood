@@ -138,24 +138,27 @@ fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
 }
 
 fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
-    let tries: u64 = 0
-    loop {
-        let q = pi.provider.Ask {
-            system: system.clone(), tools: a.host.defs.clone(), messages: a.messages.clone(),
-            max_tokens: room(a.model, pi.compact.size(a.messages)), thinking: a.thinking.clone(), session: a.session.id.clone(),
+    let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone() }
+    pi.retry.run(pi.retry.Policy {}, a.model.context, blank, { step, mut reply =>
+        match step {
+            .Call => {
+                let q = pi.provider.Ask {
+                    system: system.clone(), tools: a.host.defs.clone(), messages: a.messages.clone(),
+                    max_tokens: room(a.model, pi.compact.size(a.messages)), thinking: a.thinking.clone(), session: a.session.id.clone(),
+                }
+                reply.at_ms = pi.now_ms()
+                io.message("message_start", pi.message.Message.Assistant { reply: reply.clone() })
+                let (got, _) = pi.provider.stream(a.model, q, a.models.key(a.model), io)
+                reply = move got
+            }
+            .Scheduled { attempt, max, delay_ms } => {
+                io.message("message_end", pi.message.Message.Assistant { reply: reply.clone() })
+                io.emit("{\"type\":\"auto_retry_start\",\"attempt\":$attempt,\"maxAttempts\":$max,\"delayMs\":$delay_ms,\"errorMessage\":${pi.tool.quoted(reply.error)}}")
+            }
+            .Started => {}
+            .Finished { success, attempt } => io.emit("{\"type\":\"auto_retry_end\",\"success\":$success,\"attempt\":$attempt}"),
         }
-        let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone(), at_ms: pi.now_ms() }
-        io.message("message_start", pi.message.Message.Assistant { reply: blank })
-        let (reply, again) = pi.provider.stream(a.model, q, a.models.key(a.model), io)
-        if tries > 0 { io.emit("{\"type\":\"auto_retry_end\",\"success\":${if reply.stop == pi.message.Stop.Error { "false" } else { "true" }},\"attempt\":$tries}") }
-        if !again || tries == RETRIES { return reply }
-        tries += 1
-        let wait = 1000 * (1 << tries)
-        io.message("message_end", pi.message.Message.Assistant { reply: reply.clone() })
-        io.emit("{\"type\":\"auto_retry_start\",\"attempt\":$tries,\"maxAttempts\":$RETRIES,\"delayMs\":$wait,\"errorMessage\":${pi.tool.quoted(reply.error)}}")
-        let _ = io.stop.token().wait_timeout(wait * 1000000)
-        if io.stop.is_cancelled() { reply.stop = pi.message.Stop.Aborted; return reply }
-    }
+    }, { wait => io.stop.token().wait_timeout(wait * 1000000) || io.stop.is_cancelled() })
 }
 
 /// Output tokens to ask for: the model's limit, less when the context is nearly full.
@@ -243,7 +246,7 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
         a.usage.add(reply.usage)
         let calls = reply.calls()
         let stop = reply.stop
-        let error = reply.error.clone()
+        let too_long = pi.retry.overflowed(reply, a.model.context)
         let answer = pi.message.Message.Assistant { reply: move reply }
         io.message("message_end", answer)
         let turn = std.bytes.Bytes.new()
@@ -261,7 +264,7 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
         a.flush(io)
         if io.stop.is_cancelled() { aborted = true; break }
         // One compaction may rescue a request that was too long; a second would not.
-        if failed && !shrunk && pi.compact.overflowed(error) {
+        if failed && !shrunk && too_long {
             shrunk = true
             if pi.compact.run(mut a, "overflow", "", io).is_empty() { io.emit("{\"type\":\"turn_start\"}"); continue }
         }

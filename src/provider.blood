@@ -105,9 +105,6 @@ fn request(m: pi.model.Model, q: Ask, key: str) -> Option<http.ClientRequest> ne
     } catch { _ => Option.None }
 }
 
-/// Network trouble and overload clear up on their own; a rejected request does not.
-fn passing(status: u16) -> bool { status == 408 || status == 409 || status == 429 || status >= 500 }
-
 fn error_text(raw: str) -> str {
     let v = std.json.Value.parse(raw) ?? return raw[0..raw.floor_char_boundary(std.num.min<u64>(raw.len(), 1000))].clone()
     if v.get_view("error") is .Some(e) {
@@ -115,15 +112,6 @@ fn error_text(raw: str) -> str {
         if !text.is_empty() { return text }
     }
     raw.clone()
-}
-
-/// Failures inside a stream that are worth another attempt.
-pub fn retryable(error: str) -> bool {
-    let e = std.text.lower(error)
-    for sign in ["overloaded", "rate_limit", "api_error", "finish_reason: error", "network_error", "empty response", "without finish_reason"] {
-        if e.contains(sign) { return true }
-    }
-    false
 }
 
 /// Streams one reply. `on_event` gets each `assistantMessageEvent` with the usage so far. Returns the
@@ -135,7 +123,6 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     let .Some(req) = request(m, q, key) else { f.refuse("The API key or a configured header contains characters a header cannot hold."); return (f.r.clone(), false) }
     let token = io.stop.token()
     let stopped = false
-    let retry = false
     // Only the user can configure a cleartext provider, so it is one they run themselves.
     let plain = req.url.starts_with("http://")
     let local = http.StreamConfig { allow_http: plain, allow_private_ips: plain }
@@ -143,7 +130,6 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         let s = http.HttpStream.open_with_cancel(req, local, token)?
         defer http.HttpStream.close(move s)
         if !s.is_ok() {
-            retry = passing(s.status())
             f.refuse("HTTP ${s.status()}: ${error_text(s.read_all_text()?)}")
         } else {
             let parser = http.SseParser.new()
@@ -159,21 +145,19 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
             }
             if chat && !stopped { pi.openai.finish(mut f, m) } else { f.settle() }
             for e in f.events { io.update(f.r.usage, e) }
-            if f.r.stop == pi.message.Stop.Error { retry = retryable(f.r.error) }
-            else if f.r.stop == pi.message.Stop.Pending { retry = true; f.refuse("The response ended early.") }
+            if f.r.stop == pi.message.Stop.Pending { f.refuse("The stream ended before a terminal response event.") }
         }
         ""
     } catch {
         std.json.Bad { .. } => "The provider sent malformed JSON.",
-        http.ClientError.Request { method, url, kind } => { retry = true; http.ClientError.Request { method, url, kind }.describe() },
-        http.ClientError.Response { method, url, status, headers, body, kind } => { retry = true; http.ClientError.Response { method, url, status, headers, body, kind }.describe() },
+        http.ClientError.Request { method, url, kind } => "Connection error: ${http.ClientError.Request { method, url, kind }.describe()}",
+        http.ClientError.Response { method, url, status, headers, body, kind } => "Connection error: ${http.ClientError.Response { method, url, status, headers, body, kind }.describe()}",
     }
     if !problem.is_empty() { f.settle(); f.refuse(problem) }
     if stopped || io.stop.is_cancelled() {
         f.r.stop = pi.message.Stop.Aborted
         f.r.error = "Request was aborted"
-        retry = false
     }
     m.price(mut f.r.usage)
-    (f.r.clone(), retry)
+    (f.r.clone(), f.r.stop == pi.message.Stop.Error && pi.retry.retryable(f.r.error))
 }
