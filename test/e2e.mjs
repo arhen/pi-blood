@@ -427,7 +427,7 @@ export default function (pi) {
 		assert.match(s, /✓ bash \$ sleep 2\.5; echo ran.*\n {2}ran/);
 		assert.match(s, / also this\n[\s\S]*steered/);
 		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium/);
-		assert.ok(said(seen[0].body.messages[0]).includes("NOTE BODY"));
+		assert.equal(said(seen[0].body.messages[0]), "hi @notes.txt");
 		assert.equal(said(seen[1].body.messages.at(-1)), "also this");
 		s = await tui(at, "/wa", "@0.1");
 		assert.match(s, /→ wave +Waves/);
