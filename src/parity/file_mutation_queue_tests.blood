@@ -49,3 +49,125 @@ test "stay in request order, with one spelling and with an edit found by another
         assert after(other, "meeting notes.md", [edit(0, "meeting\u{3000}notes.md", "before", "after", other), write(1, "meeting notes.md", "before replacement", other)])? == "before replacement"
     }
 }
+
+/// Runs `jobs` while a write to the pipe `a` waits for a reader: `seen` holds what happened by then.
+fn held(dir: str, jobs: Vec<pi.builtin.Job>, ready: str, abort: bool, again: u64 = 0) -> (str, str, Vec<pi.tool.Outcome>) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let _ = pi.builtin.run_all([job(0, "bash", "{\"command\":\"mkfifo a\"}", dir)], stop)
+    scope {
+        let running = fork { pi.builtin.run_all(jobs, stop) }
+        let until = std.sys.Clock.now() + 3000000000
+        while !(std.sys.Fs.exists("$dir/$ready") ?? false) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+        std.sys.Clock.sleep(std.time.millis(50))
+        let seen = std.sys.Fs.read_text("$dir/b") ?? ""
+        if abort { stop.cancel() }
+        let got = std.sys.Fs.read_text("$dir/a") ?? ""
+        for _ in 0..again { let _ = std.sys.Fs.read_text("$dir/a") ?? "" }
+        (seen, got, std.tasks.Task.join_ok(move running))
+    }
+}
+
+fn scratch() -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = "/tmp/pi-mutation-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all(dir)?
+    dir
+}
+
+test "orders mutations sharing any path, also after one fails, and runs disjoint ones at once" {
+    provide { pi.World } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.write_atomic("$dir/meeting notes.md", "before")?
+        let (seen, got, done) = held(dir, [
+            write(0, "a", "first", dir),
+            write(1, "a", "second", dir),
+            write(2, "d", "other", dir),
+            edit(3, "meeting\u{3000}notes.md", "absent", "x", dir),
+            write(4, "meeting notes.md", "replacement", dir),
+        ], "d", false, 1)?
+        assert got == "first" && seen.is_empty() && std.sys.Fs.read_text("$dir/d")? == "other"
+        assert done[3].failed && !done[4].failed && std.sys.Fs.read_text("$dir/meeting notes.md")? == "replacement"
+    }
+}
+
+test "allows different files to proceed in parallel" {
+    provide { pi.World } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (_, _, done) = held(dir, [write(0, "a", "a", dir), write(1, "b", "b", dir)], "b", false)?
+        assert !done[0].failed && !done[1].failed
+    }
+}
+
+test "let another file's mutation run while the edit looks its file up" {
+    provide { pi.World } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.write_atomic("$dir/meeting notes.md", "before")?
+        let (_, _, done) = held(dir, [write(0, "a", "a", dir), edit(1, "meeting\u{3000}notes.md", "before", "after", dir), write(2, "b", "other", dir)], "b", false)?
+        assert !done[1].failed && std.sys.Fs.read_text("$dir/meeting notes.md")? == "after"
+    }
+}
+
+test "uses the same queue for symlink aliases" {
+    provide { pi.World } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.symlink("$dir/a", "$dir/alias")?
+        let (_, got, done) = held(dir, [write(0, "a", "target", dir), write(1, "alias", "alias", dir), write(2, "b", "b", dir)], "b", false, 1)?
+        // The alias waits: the reader of the first write sees nothing of the second.
+        assert got == "target"
+        assert !done[0].failed
+    }
+}
+
+test "keeps write queue locked while an aborted write is still in flight" {
+    provide { pi.World } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let (_, got, done) = held(dir, [write(0, "a", "first\n", dir), write(1, "b", "x", dir), write(2, "a", "second\n", dir)], "b", true)?
+        assert got == "first\n"
+        assert done[0].text == "Operation aborted" && done[2].text == "Operation aborted"
+    }
+}
+
+test "never fail on a spelling that doesn't resolve, unused by the lookup" {
+    provide { pi.World } {
+        let dir = made("meeting\u{3000}notes.md", "before")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        std.sys.Fs.symlink("meeting notes.md", "$dir/meeting notes.md")?
+        let long = "${"a".repeat(250)} AM.x"
+        std.sys.Fs.write_atomic("$dir/$long", "before")?
+        let stop = std.tasks.CancelSource.new()
+        let done = pi.builtin.run_all([edit(0, "meeting\u{3000}notes.md", "before", "after", dir), edit(1, long, "before", "after", dir)], stop)
+        std.tasks.CancelSource.close(move stop)
+        assert !done[0].failed && !done[1].failed
+        assert std.sys.Fs.read_text("$dir/meeting\u{3000}notes.md")? == "after" && std.sys.Fs.read_text("$dir/$long")? == "after"
+    }
+}
+
+test "keeps edit queue locked while an aborted edit write is still in flight" {
+    provide { pi.World } {
+        let dir = scratch()?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let _ = pi.builtin.run_all([job(0, "bash", "{\"command\":\"mkfifo a\"}", dir)], stop)
+        let feed = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move feed)
+        scope {
+            let running = fork { pi.builtin.run_all([edit(0, "a", "alpha", "ALPHA", dir), write(1, "b", "x", dir), edit(2, "a", "beta", "BETA", dir)], stop) }
+            // The edit reads the pipe, and its write then waits for a reader.
+            let _ = pi.builtin.run_all([job(0, "bash", "{\"command\":\"printf 'alpha\\\\nbeta\\\\n' > a\",\"timeout\":5}", dir)], feed)
+            let until = std.sys.Clock.now() + 3000000000
+            while !(std.sys.Fs.exists("$dir/b") ?? false) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+            std.sys.Clock.sleep(std.time.millis(50))
+            stop.cancel()
+            let got = std.sys.Fs.read_text("$dir/a") ?? ""
+            let done = std.tasks.Task.join_ok(move running)
+            assert got == "ALPHA\nbeta\n"
+            assert done[0].text == "Operation aborted" && done[2].text == "Operation aborted"
+        }
+    }
+}

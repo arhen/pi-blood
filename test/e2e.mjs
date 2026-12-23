@@ -467,6 +467,18 @@ export default function (pi) {
 		s = await tui(at, "\\x03", "\\x03", "@0.3");
 		assert.match(s, /--- exited 0/);
 	},
+	async "terminal: a start without any key waits for /login"() {
+		const at = setup({});
+		const env = { PATH: process.env.PATH, HOME: process.env.HOME, PI: pi };
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), "-", at.home, "hello\\r", "@0.4", "?", "\\x03", "\\x03", "@0.3"], { env });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stderr.on("data", (d) => (out += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(out, /no-model/);
+		assert.match(out, /No model selected\./);
+		assert.match(out, /--- exited 0/);
+	},
 	async "terminal: extension dialogs, status, widgets and shortcuts"() {
 		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
   pi.on("session_start", (e, ctx) => { ctx.ui.setStatus("s", "STATUS-ON"); ctx.ui.setWidget("w", ["WIDGET-LINE"]); });
