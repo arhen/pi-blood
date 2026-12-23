@@ -1,0 +1,333 @@
+namespace pi.parity.anthropic_message_threads
+
+fn model() -> pi.model.Model {
+    pi.model.Model { provider: "anthropic", id: "claude-test", name: "Test Claude", api: "anthropic-messages", base: "https://api.anthropic.com", compat: r#"{"supportsMessageThreads":true}"#, context: 200000, max_output: 100 }
+}
+
+fn tool(name: str) -> pi.tool.Def { pi.tool.Def { name: name.clone(), about: "Tool $name", schema: r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"# } }
+
+fn ask() -> pi.provider.Ask { pi.provider.Ask { system: "You are a test assistant.", tools: [tool("lookup")], messages: [], max_tokens: 100, session: "thread-test" } }
+
+fn user(text: str) -> pi.message.Message { pi.message.Message.User { text: text.clone(), images: [], at_ms: 1 } }
+
+struct Spec {
+    id: str = "msg_x",
+    model: str = "claude-test",
+    thinking: str = "",
+    call: str = "",
+    stop: str = "",
+    /// "error_event" or "no_message_stop"; "" finishes normally.
+    end: str = "",
+}
+
+fn answer(s: Spec) -> pi.parity.media_mock.Turn {
+    let out: Vec<str> = ["{\"type\":\"message_start\",\"message\":{\"id\":\"${s.id}\",\"model\":\"${s.model}\",\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}"]
+    let i: u64 = 0
+    if !s.thinking.is_empty() {
+        out.push(r#"{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}"#)
+        out.push("{\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"${s.thinking}\"}}")
+        out.push(r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig"}}"#)
+        out.push(r#"{"type":"content_block_stop","index":0}"#)
+        i = 1
+    }
+    out.push("{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}")
+    out.push("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}")
+    out.push("{\"type\":\"content_block_stop\",\"index\":$i}")
+    if !s.call.is_empty() {
+        out.push("{\"type\":\"content_block_start\",\"index\":${i + 1},\"content_block\":{\"type\":\"tool_use\",\"id\":\"${s.call}\",\"name\":\"lookup\",\"input\":{}}}")
+        out.push("{\"type\":\"content_block_delta\",\"index\":${i + 1},\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"value\\\":\\\"x\\\"}\"}}")
+        out.push("{\"type\":\"content_block_stop\",\"index\":${i + 1}}")
+    }
+    if s.end == "error_event" { out.push(r#"{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}"#) }
+    else {
+        let stop = if !s.stop.is_empty() { s.stop.clone() } else if !s.call.is_empty() { "tool_use" } else { "end_turn" }
+        out.push("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$stop\"},\"usage\":{\"output_tokens\":1}}")
+        if s.end != "no_message_stop" { out.push(r#"{"type":"message_stop"}"#) }
+    }
+    let body = ""
+    for data in out {
+        let kind = pi.tool.text_at(std.json.Value.parse(data) ?? std.json.Value.Null, "type")
+        body.push("event: $kind\ndata: $data\n\n")
+    }
+    pi.parity.media_mock.Turn { body }
+}
+
+/// A plain reply with the id the server gives its `n`th request.
+fn plain(n: u64) -> pi.parity.media_mock.Turn { answer(Spec { id: "msg_$n" }) }
+
+fn rejected(status: u16, message: str, code: str) -> pi.parity.media_mock.Turn {
+    let details = if code.is_empty() { "" } else { ",\"details\":{\"error_code\":\"$code\"}" }
+    pi.parity.media_mock.Turn { status, body: "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":${pi.tool.quoted(message)}$details}}" }
+}
+
+/// One turn of a conversation: what is added to the history, and how the request is made.
+struct Step {
+    say: str = "",
+    /// A tool result added before the request.
+    result: str = "",
+    /// Whether the reply joins the history.
+    keep: bool = true,
+    m: pi.model.Model,
+    q: pi.provider.Ask,
+}
+
+fn step(say: str) -> Step { Step { say: say.clone(), m: model(), q: ask() } }
+
+struct Run { replies: Vec<pi.message.Reply>, bodies: Vec<str>, betas: Vec<str> }
+
+fn converse(turns: Vec<pi.parity.media_mock.Turn>, steps: Vec<Step>) -> Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let done = std.sync.Atomic.new(false)
+    let replies: Vec<pi.message.Reply> = []
+    let seen = scope {
+        let server = fork { pi.parity.media_mock.serve(listener, turns, done) }
+        let history: Vec<pi.message.Message> = []
+        for s in steps {
+            if !s.say.is_empty() { history.push(user(s.say)) }
+            if !s.result.is_empty() { history.push(pi.message.Message.Result { call: s.result.clone(), tool: "lookup", text: "result", images: [], failed: false, at_ms: 1 }) }
+            let m = s.m.clone()
+            m.base = base.clone()
+            let q = s.q.clone()
+            q.messages = history.clone()
+            let (reply, _) = pi.provider.stream(m, q, "test-key", io)
+            replies.push(reply.clone())
+            if s.keep { history.push(pi.message.Message.Assistant { reply }) }
+        }
+        done.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move server)
+    }
+    let bodies: Vec<str> = []
+    let betas: Vec<str> = []
+    for s in seen {
+        bodies.push(s.body.clone())
+        let beta = ""
+        for line in s.head.split("\r\n") { if std.text.lower(line).starts_with("anthropic-beta:") { beta = line[15..].trim().clone() } }
+        betas.push(beta)
+    }
+    Run { replies, bodies, betas }
+}
+
+fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+fn count(json: str) -> u64 { pi.parity.openai_support.count(json, "messages") }
+fn thread(r: Run, i: u64) -> str { pi.tool.raw_at(std.json.Value.parse(r.bodies[i]) ?? std.json.Value.Null, "thread") }
+fn continued(id: str) -> str { "{\"type\":\"continue\",\"previous_message_id\":\"$id\"}" }
+const CREATE: str = r#"{"type":"create"}"#;
+fn has(body: str, key: str) -> bool { pi.tool.raw_at(std.json.Value.parse(body) ?? std.json.Value.Null, key) != "" }
+fn diagnosed(r: pi.message.Reply, reason: str) -> bool { r.diagnostics.len() == 1 && r.diagnostics[0].contains("anthropic_thread_fallback") && r.diagnostics[0].contains("\"reason\":\"$reason\"") }
+
+test "creates a thread, then continues it with only the new messages" {
+    provide { pi.World } {
+        let r = converse([plain(1), plain(2)], [step("first"), step("second")])?
+        assert r.replies[1].stop == pi.message.Stop.Stop
+        assert thread(r, 0) == CREATE && has(r.bodies[0], "system") && has(r.bodies[0], "tools")
+        assert thread(r, 1) == continued("msg_1") && !has(r.bodies[1], "system") && !has(r.bodies[1], "tools")
+        assert r.bodies[0].contains(r#""content":[{"type":"text","text":"first","cache_control":{"type":"ephemeral"}}]"#)
+        assert r.bodies[1].contains(r#""messages":[{"role":"user","content":[{"type":"text","text":"second","cache_control":{"type":"ephemeral"}}]}]"#)
+        assert r.betas[0].split(",").contains("message-threads-2026-08-12") && r.betas[1] == r.betas[0]
+    }
+}
+
+test "continues after a reply that ends in tool calls, without placeholder results in the prefix" {
+    provide { pi.World } {
+        let second = step("")
+        second.result = "toolu_1"
+        let r = converse([answer(Spec { id: "msg_tool", call: "toolu_1" }), plain(2)], [step("look it up"), second])?
+        assert r.replies[0].stop == pi.message.Stop.ToolUse
+        assert thread(r, 1) == continued("msg_tool") && count(r.bodies[1]) == 1
+        assert at(r.bodies[1], "messages.0.role") == "\"user\"" && at(r.bodies[1], "messages.0.content.0.type") == "\"tool_result\"" && at(r.bodies[1], "messages.0.content.0.tool_use_id") == "\"toolu_1\""
+    }
+}
+
+test "continues when the effort level changes between turns" {
+    provide { pi.World } {
+        let first = step("first")
+        first.m.flags = "ra"
+        first.m.compat = r#"{"supportsMessageThreads":true,"forceAdaptiveThinking":true,"supportsMidConvoEffort":true}"#
+        first.q.thinking = "high"
+        let second = first.clone()
+        second.say = "second"
+        second.q.thinking = "low"
+        let r = converse([answer(Spec { id: "msg_a", thinking: "thought" }), plain(2)], [first, second])?
+        assert count(r.bodies[0]) == 2 && at(r.bodies[0], "messages.1.output_config.effort") == "\"high\""
+        assert thread(r, 1) == continued("msg_a") && count(r.bodies[1]) == 2
+        assert at(r.bodies[1], "messages.0.role") == "\"user\"" && at(r.bodies[1], "messages.1.output_config.effort") == "\"low\""
+    }
+}
+
+fn changes(before: Step, after: Step) -> bool needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let next = after.clone()
+    next.say = "second"
+    let r = converse([plain(1), plain(2)], [before.clone(), next])?
+    thread(r, 1) == CREATE && count(r.bodies[1]) >= 3
+}
+
+test "creates a new thread when the %s changes" {
+    provide { pi.World } {
+        let prompt = step("")
+        prompt.q.system = "Different prompt."
+        assert changes(step("first"), prompt)?
+        let tools = step("")
+        tools.q.tools = [tool("lookup"), tool("other")]
+        assert changes(step("first"), tools)?
+        let other = step("")
+        other.m.id = "claude-other"
+        assert changes(step("first"), other)?
+        let choice = step("")
+        choice.q.tool_choice = "\"any\""
+        assert changes(step("first"), choice)?
+        let long = step("")
+        long.q.cache = "long"
+        assert changes(step("first"), long)?
+        let before = step("first")
+        before.m.flags = "r"
+        before.m.max_output = 8000
+        before.q.max_tokens = 8000
+        before.q.thinking = "low"
+        before.q.budgets = [("low", 1024)]
+        let after = before.clone()
+        after.q.budgets = [("low", 2048)]
+        assert changes(before, after)?
+    }
+}
+
+test "creates a new thread when the request has no messages beyond the stored prefix" {
+    provide { pi.World } {
+        let again = step("")
+        again.keep = false
+        let r = converse([plain(1), plain(2)], [step("first"), again])?
+        assert thread(r, 1) == CREATE
+    }
+}
+
+test "starts a new thread with the full request after %s" {
+    provide { pi.World } {
+        let cases: Vec<(str, u16)> = [("thread_not_found", 404), ("thread_already_continued", 400), ("thread_continue_in_flight", 400), ("thread_fingerprint_mismatch", 400)]
+        for (code, status) in cases {
+            let r = converse([plain(1), rejected(status, "thread rejected", code), plain(3), plain(4)], [step("first"), step("second"), step("third")])?
+            assert r.replies[1].stop == pi.message.Stop.Stop && r.bodies.len() == 4
+            assert thread(r, 1) == continued("msg_1")
+            assert thread(r, 2) == CREATE && count(r.bodies[2]) == 3 && has(r.bodies[2], "system")
+            assert r.betas[2] == r.betas[1]
+            assert diagnosed(r.replies[1], code)
+            assert thread(r, 3) == continued("msg_3")
+        }
+    }
+}
+
+test "thread_unsupported_request" {
+    provide { pi.World } {
+        let cases: Vec<(str, str, str)> = [("thread_unsupported_request", "rejected", "thread_unsupported_request"), ("", "thread: Extra inputs are not permitted", "400")]
+        for (code, message, reason) in cases {
+            let r = converse([plain(1), rejected(400, message, code), plain(3), plain(4)], [step("first"), step("second"), step("third")])?
+            assert r.replies[1].stop == pi.message.Stop.Stop && diagnosed(r.replies[1], reason)
+            assert !has(r.bodies[3], "thread") && r.betas[3] == r.betas[0]
+        }
+    }
+}
+
+// pi keeps a failed reply in the history, which is how the next request knows not to continue past it.
+test "shows the error when the resend fails too and keeps threads on" {
+    provide { pi.World } {
+        let r = converse([plain(1), rejected(400, "thread: Extra inputs are not permitted", ""), rejected(400, "Real problem", ""), plain(4)], [step("first"), step("second"), step("")])?
+        assert r.replies[1].stop == pi.message.Stop.Error && r.replies[1].error.contains("Real problem")
+        assert r.bodies.len() == 4 && thread(r, 3) == CREATE
+    }
+}
+
+test "passes a %s that is not about the thread on without resending" {
+    provide { pi.World } {
+        let cases: Vec<(u16, str)> = [(400, "prompt is too long: 250000 tokens > 200000 maximum"), (404, "model: claude-test")]
+        for (status, message) in cases {
+            let r = converse([plain(1), rejected(status, message, ""), plain(3)], [step("first"), step("second"), step("")])?
+            assert r.replies[1].stop == pi.message.Stop.Error && r.replies[1].error.contains(message)
+            assert r.replies[1].diagnostics.len() == 0 && r.bodies.len() == 3
+            assert thread(r, 2) == CREATE
+        }
+    }
+}
+
+test "leaves strict tool rejections to the strict tool fallback" {
+    provide { pi.World } {
+        let first = step("first")
+        first.m.compat = r#"{"supportsMessageThreads":true,"supportsStrictTools":true}"#
+        let strict = tool("lookup")
+        strict.sampling = "prefer"
+        first.q.tools = [strict]
+        let grammar = "The compiled grammar is too large, which would cause performance issues. Simplify your tool schemas or reduce the number of strict tools."
+        let r = converse([rejected(400, grammar, ""), plain(2)], [first])?
+        assert r.replies[0].stop == pi.message.Stop.Stop && r.bodies.len() == 2
+        assert thread(r, 0) == CREATE && thread(r, 1) == CREATE
+        assert r.replies[0].diagnostics.len() == 1 && r.replies[0].diagnostics[0].contains("anthropic_strict_tools_fallback")
+    }
+}
+
+test "starts a new thread when a retried continue finds the thread in flight" {
+    provide { pi.World } {
+        let second = step("second")
+        second.q.max_retries = 1
+        let busy = pi.parity.media_mock.Turn { status: 503, headers: "retry-after-ms: 0\r\n", body: r#"{"type":"error","error":{"type":"overloaded_error","message":"overloaded"}}"# }
+        let r = converse([plain(1), busy, rejected(400, "in flight", "thread_continue_in_flight"), plain(4)], [step("first"), second])?
+        assert r.replies[1].stop == pi.message.Stop.Stop && r.bodies.len() == 4
+        assert thread(r, 0) == CREATE && thread(r, 1) == continued("msg_1") && thread(r, 2) == continued("msg_1") && thread(r, 3) == CREATE
+    }
+}
+
+test "fails once, then turns threads off, with an explicit anthropic-beta header %s" {
+    provide { pi.World } {
+        for header in ["fine-grained-tool-streaming-2025-05-14", ""] {
+            let first = step("first")
+            first.q.headers = [("anthropic-beta", header.clone())]
+            let second = first.clone()
+            second.say = "second"
+            let r = converse([rejected(400, "thread: Extra inputs are not permitted", ""), plain(2), plain(3)], [first, second])?
+            assert r.replies[0].stop == pi.message.Stop.Stop
+            assert r.bodies.len() == 3 && thread(r, 0) == CREATE && thread(r, 1) == "" && thread(r, 2) == ""
+            assert !r.betas[0].contains("message-threads-2026-08-12")
+        }
+    }
+}
+
+test "does not record %s" {
+    provide { pi.World } {
+        let bad: Vec<Spec> = [
+            Spec { id: "msg_bad", end: "error_event" }, Spec { id: "msg_bad", end: "no_message_stop" },
+            Spec { id: "msg_bad", stop: "refusal" }, Spec { id: "msg_bad", model: "claude-fallback" },
+        ]
+        for spec in bad {
+            let r = converse([answer(spec.clone()), plain(2)], [step("first"), step("second")])?
+            assert r.replies[0].thread == "" && thread(r, 1) == CREATE
+        }
+        // An aborted reply never reaches the record.
+        let q = ask()
+        q.messages = [user("first")]
+        let reply = pi.parity.ai_mock.abort_mid(model(), q, pi.parity.ai_mock.stall("anthropic-messages", pi.parity.ai_mock.Say { text: "Ada, Alan, Grace, Edsger" }, 3))?
+        assert reply.stop == pi.message.Stop.Aborted && reply.thread == ""
+    }
+}
+
+test "does not use threads with cacheRetention none" {
+    provide { pi.World } {
+        let first = step("first")
+        first.q.cache = "none"
+        let r = converse([plain(1)], [first])?
+        assert !has(r.bodies[0], "thread") && !r.betas[0].contains("message-threads-2026-08-12")
+    }
+}
+
+test "uses threads for any provider on api.anthropic.com, not for other endpoints" {
+    let alias = model()
+    alias.compat = ""
+    alias.provider = "anthropic-1-api"
+    assert pi.anthropic_threads.threaded(alias, ask())
+    let gateway = model()
+    gateway.compat = ""
+    gateway.base = "https://gateway.example.com"
+    assert !pi.anthropic_threads.threaded(gateway, ask())
+}
