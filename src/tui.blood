@@ -78,6 +78,10 @@ struct Ui {
     resume: Option<pi.session_picker.Picker> = Option.None,
     armed: u64 = 0,
     escaped: u64 = 0,
+    /// The `terminal.trueColor` setting.
+    truecolor: Option<bool> = Option.None,
+    /// The `doubleEscapeAction` setting.
+    double_escape: str = "tree",
     caps: pi.term_image.Caps = pi.term_image.Caps {},
     /// The terminal's answers: keyboard protocol, program status support and colors.
     term: pi.terminal.Negotiation = pi.terminal.Negotiation {},
@@ -257,6 +261,10 @@ fn Ui.notice(mut u: Ui, text: str) {
     if !text.contains("sign in") && !text.contains("Sign in") { return }
     let at = text.find("http") ?? return
     u.sign_url = text[at..].clone().split("\n")[0].clone()
+    if u.sel.take() is .Some(s) {
+        if s.typing { s.details = pi.mcp_menu.sign_in_details(u.sign_url) }
+        u.sel = .Some(move s)
+    }
     u.note("${std.text.join(u.keys.keys("app.message.copy"), "/")} to copy", "muted")
 }
 
@@ -583,6 +591,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         u.resume = .Some(move k)
         return if event is .None { Act.None } else { Act.Resume { event } }
     }
+    if !u.sign_url.is_empty() && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-url" } }
     if u.sel.is_some() {
         let s = u.sel.take() ?? return Act.None
         let what = s.input(data, keys)
@@ -595,13 +604,12 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         let k = pi.keys.next(mut typed, true) ?? return Act.None
         return if u.ext.press(k) is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
     }
-    if !u.sign_url.is_empty() && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-url" } }
     for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
     let now = std.sys.Clock.now()
     let empty = u.editor.text().is_empty()
     if keys.matches(data, "app.interrupt") && !u.editor.showing_menu() {
         if u.busy { return Act.Abort }
-        if empty && now - u.escaped < TWICE { u.escaped = 0; return Act.Command { line: "/tree" } }
+        if empty && now - u.escaped < TWICE && u.double_escape != "none" { u.escaped = 0; return Act.Command { line: "/${u.double_escape}" } }
         u.escaped = now
         return Act.None
     }
@@ -806,7 +814,8 @@ fn Ui.switch_mode(mut u: Ui, set: pi.settings.Settings, mode: str) needs { pi.Wo
 
 /// Lets the full screen take its input first; returns whether the program gets it.
 fn Ui.screen_input(mut u: Ui, data: str) -> bool needs { pi.Crew } {
-    let menu = u.sel.is_some() || u.ext.open.is_some() || u.editor.showing_menu()
+    let listed = if u.sel is .Some(s) { s.captures_viewport() } else { false }
+    let menu = listed || u.ext.open.is_some() || u.editor.showing_menu()
     if u.full.input(data, menu, pi.now_ms()) { return true }
     u.screen_signals()
     for (x, y) in u.full.clicks() {
@@ -888,6 +897,11 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
         u.draw()
         match u.step(mut p, FRAME_MS) {
             .Submit { text } => { u.queued.push(text.clone()); let _ = steer.try_send(text.clone()) }
+            .Picked { what } => match what {
+                .Cancel => { u.status = "Stopping"; stop.cancel() }
+                .Submit { text } => { let _ = steer.try_send(text.clone()) }
+                _ => (),
+            }
             .Abort => { u.status = "Stopping"; stop.cancel() }
             .Answer { line } => { let _ = answers.try_send(line.clone()) }
             .Quit => { quit.store(true, std.sync.Ordering.Release); stop.cancel() }
@@ -939,6 +953,11 @@ fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Cha
             o.text.clone()
         }
         .Command { line } => {
+            if line.starts_with("/mcp login ") && !a.host.mcp_replaced() {
+                let said = mcp_sign_in(mut a, line[11..].trim(), io, steer)
+                a.flush(io)
+                return said
+            }
             let .Some(o) = pi.commands.scripted(mut a, line, io) else { a.run(line.clone(), [], io, steer); return "" }
             a.flush(io)
             o.text.clone()
@@ -980,6 +999,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     io.close()
     while a.host.screen.len() > 0 { let s = a.host.screen.pop_linear() ?? break; s.close() }
     let done = back.pop() ?? blank()
+    if done.sel is .Some(s) { if s.status { done.sel = .None } }
     done.show_progress(false)
     done.ext.open = .None
     done.busy = false
@@ -1025,11 +1045,12 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     let _ = u.git.look(a.host.cwd, std.sys.Clock.now() / 1000000)
     f.branch = u.git.branch.clone()
     f.name = a.name.clone()
+    f.experimental = pi.footer.experimental()
     f.totals = pi.footer.totals(a.session)
     f.used = if f.totals.unmeasured { .None } else { .Some(pi.compact.size(a.messages)) }
     f.window = a.limits_model().context
     f.auto = a.auto_compact
-    f.model = a.model.id.clone()
+    f.model = if a.model.is_none() { "no-model" } else { a.model.id.clone() }
     f.provider = a.model.provider.clone()
     f.reasoning = a.model.has("r")
     f.thinking = a.thinking.clone()
@@ -1232,8 +1253,9 @@ fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given:
         let problem = pi.llama.login(a.models.dir, url, key)
         if !problem.is_empty() { u.note(problem, "error"); return "" }
         pi.commands.refresh(mut a)
+        let (said, bad) = pi.commands.after_login(mut a, id, "Saved the llama.cpp server")
         u.account(a)
-        u.note("Saved the llama.cpp server", "muted")
+        u.note(said, if bad { "error" } else { "muted" })
         return ""
     }
     let key = u.hidden_line(mut p, "API key for $id") ?? return ""
@@ -1241,8 +1263,9 @@ fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given:
     let problem = pi.login.save_key(a.models.dir, id, key)
     if !problem.is_empty() { u.note(problem, "error"); return "" }
     pi.commands.refresh(mut a)
+    let (said, bad) = pi.commands.after_login(mut a, id, "Saved the key of $id")
     u.account(a)
-    u.note("Saved the key of $id", "muted")
+    u.note(said, if bad { "error" } else { "muted" })
     if id == "radius" && u.offer_radius_mcp(mut p, a.models.dir) { "/reload" } else { "" }
 }
 
@@ -1273,7 +1296,7 @@ fn Ui.use_theme(mut u: Ui, files: Vec<str>, setting: str) needs { pi.World, std.
     // A pair and the system theme follow the terminal when it switches between light and dark.
     u.watching = setting.contains("/") || name == pi.theme.SYSTEM
     write(if u.watching { "\x1b[?2031h" } else { "\x1b[?2031l" })
-    match pi.theme.load_from(files, name, term, "") {
+    match pi.theme.load_from(files, name, term, "", u.truecolor) {
         .Ok(t) => u.style.theme = t.clone(),
         .Err(why) => u.note(why, "error"),
     }
@@ -1287,45 +1310,37 @@ fn Ui.save(mut u: Ui, a: pi.agent.Agent, keys: Vec<str>, value: str) needs { pi.
     if !wrong.is_empty() { u.note(wrong, "error") }
 }
 
-fn Ui.theme_menu(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
-    let names = pi.theme.available_from(a.themes)
-    let now = current_settings(a).theme_setting() ?? pi.theme.SYSTEM
-    let rows: Vec<pi.selector.Row> = []
-    for n in names { rows.push(pi.selector.Row { label: n.clone(), current: n == now }) }
-    let i = u.choose(mut p, "Theme", move rows) ?? return
-    u.save(a, ["theme"], pi.tool.quoted(names[i]))
-    u.use_theme(a.themes, names[i])
+fn Ui.pick_theme(mut u: Ui, a: pi.agent.Agent, name: str) needs { pi.World, std.tasks.Tasks } {
+    u.save(a, ["theme"], pi.tool.quoted(name))
+    u.use_theme(a.themes, name)
     u.redraw()
 }
 
-/// One row of `/settings`: the key path, the label, and the values it cycles through.
-const SETTINGS: str = "compaction.enabled=Auto compaction=true false
-hideThinkingBlock=Hide thinking=false true
-steeringMode=Steering messages=one-at-a-time all
-followUpMode=Follow-up messages=one-at-a-time all
-outputPad=Output padding=1 0
-markdown.mermaid=Mermaid diagrams=streaming off final
-terminal.showTerminalProgress=Terminal progress=false true
-enableSkillCommands=Skill commands=true false
-images.autoResize=Resize large images=true false
-images.blockImages=Block images=false true
-sessionShareDestination=Share destination=auto gist radius
-defaultProjectTrust=Trust of new projects=ask always never
-theme=Theme=
-tuiMode=TUI mode=fullscreen regular
-fullscreenScrollbar=Fullscreen scrollbar=auto always hidden
-fullscreenCopyOnSelect=Fullscreen copy on select=true false
-fullscreenExitOutput=Fullscreen exit output=transcript resume-hint
-fullscreenWheelScrollLines=Fullscreen wheel lines=auto 1 3 5";
-
-/// The value in effect for one row of `SETTINGS`, and the one choosing it gives ("" when it opens a menu).
-fn setting_cycle(set: pi.settings.Settings, line: str) -> (str, str) {
-    let parts = line.split("=")
-    let v = set.value(parts[0].split("."))
-    let choices = parts[2].split(" ")
-    let now = if parts[0] == "theme" { set.theme_setting() ?? pi.theme.SYSTEM } else if v.as_str() is .Some(s) { "$s" } else if v.is_null() { choices[0].clone() } else { v.encode() }
-    let k = choices.find_index({ c => c == now }) ?? 0
-    (now, if choices.len() > 1 { choices[(k + 1) % choices.len()].clone() } else { "" })
+/// The theme submenu: one theme, or one for each terminal appearance.
+fn Ui.theme_menu(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    let names = pi.theme.available_from(a.themes)
+    loop {
+        let setting = current_settings(a).theme_setting() ?? pi.theme.SYSTEM
+        if !setting.contains("/") {
+            let (what, list) = u.ask(mut p, pi.settings_screen.themes(names, setting, u.keys))
+            let .Chosen { at } = what else { return }
+            let value = list.rows[at].value.clone()
+            if value != pi.settings_screen.AUTOMATIC { u.pick_theme(a, value); return }
+            u.pick_theme(a, "$setting/$setting")
+            continue
+        }
+        let (what, list) = u.ask(mut p, pi.settings_screen.automatic(setting, u.keys))
+        let .Chosen { at } = what else { return }
+        let action = list.rows[at].value.clone()
+        let (light, dark) = pi.settings_screen.automatic_pair(setting)
+        if action == "apply" { return }
+        if action == "single" { u.pick_theme(a, if u.scheme == "light" { light } else { dark }); continue }
+        let lit = action == "light"
+        let (picked, themes) = u.ask(mut p, pi.settings_screen.side(names, if lit { "Light theme" } else { "Dark theme" }, if lit { light.clone() } else { dark.clone() }, u.keys))
+        let .Chosen { at: t } = picked else { continue }
+        let name = themes.rows[t].value.clone()
+        u.pick_theme(a, if lit { "$name/$dark" } else { "$light/$name" })
+    }
 }
 
 /// Lets the user decide whether the project's own settings and resources load, and saves it.
@@ -1343,28 +1358,34 @@ fn Ui.ask_trust(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs {
     u.note(if choice.trusted { "This project is trusted" } else { "This project is not trusted" }, "muted")
 }
 
+fn Ui.thinking_overrides(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    loop {
+        let models = a.models.available()
+        let (what, list) = u.ask(mut p, pi.settings_screen.thinking_models(current_settings(a), models, "${a.model.provider}/${a.model.id}", u.keys))
+        let .Chosen { at } = what else { return }
+        let key = list.rows[at].value.clone()
+        let found = models.find_index({ m => "${m.provider}/${m.id}" == key }) ?? continue
+        let (level, levels) = u.ask(mut p, pi.settings_screen.thinking_levels(current_settings(a), models[found], u.keys))
+        let .Chosen { at: l } = level else { continue }
+        let value = levels.rows[l].value.clone()
+        u.save(a, ["modelThinkingLevels", key.clone()], if pi.settings_screen.clears(value) { "" } else { pi.tool.quoted(value) })
+    }
+}
+
 fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
     let at: u64 = 0
     loop {
-        let set = current_settings(a)
-        let lines = SETTINGS.split("\n")
-        let rows: Vec<pi.selector.Row> = []
-        let next: Vec<str> = []
-        for line in lines {
-            let (now, then) = setting_cycle(set, line)
-            next.push(then)
-            rows.push(pi.selector.Row { label: line.split("=")[1].clone(), detail: now })
-        }
-        let s = pi.selector.Selector.new("Settings", move rows)
+        let s = pi.settings_screen.screen(current_settings(a))
         s.at = at
         let (what, back) = u.ask(mut p, move s)
         let .Chosen { at: i } = what else { return }
         at = back.at
-        let key = lines[i].split("=")[0].clone()
+        let key = back.rows[i].value.clone()
         if key == "theme" { u.theme_menu(a, mut p); continue }
-        let value = next[i].clone()
-        let bare = value == "true" || value == "false" || key == "outputPad" || (key == "fullscreenWheelScrollLines" && value != "auto")
-        u.save(a, key.split("."), if bare { value.clone() } else { pi.tool.quoted(value) })
+        if key == "modelThinkingLevels" { u.thinking_overrides(a, mut p); continue }
+        let written = pi.settings_screen.next(current_settings(a), key) ?? continue
+        u.save(a, key.split("."), written)
+        let value = std.text.replace(written, "\"", "")
         if key == "compaction.enabled" { a.auto_compact = value == "true"; u.facts.auto = a.auto_compact }
         if key == "hideThinkingBlock" { u.style.hide_thinking = value == "true"; u.redraw() }
         if key == "tuiMode" { u.switch_mode(current_settings(a), value) }
@@ -1373,6 +1394,9 @@ fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
         if key == "fullscreenWheelScrollLines" { u.full.s.view.wheel.set_lines((try std.num.parse_f64(value)).ok() ?? 0.0) }
         if key == "outputPad" { u.style.pad = if value == "0" { 0 } else { 1 }; u.redraw() }
         if key == "markdown.mermaid" { u.style.mermaid = value.clone(); u.redraw() }
+        if key == "doubleEscapeAction" { u.double_escape = current_settings(a).value(["doubleEscapeAction"]).as_str() ?? "tree" }
+        // The agent reads the queue and transport settings again.
+        pi.configure(mut a)
     }
 }
 
@@ -1760,15 +1784,20 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.recolor = false
     u.dirty = true
     let set = current_settings(a)
+    u.truecolor = set.value(["terminal", "trueColor"]).as_bool()
     u.use_theme(a.themes, set.theme_setting() ?? pi.theme.SYSTEM)
     u.style.pad = set.output_pad()
     u.style.hide_thinking = set.hide_thinking()
+    u.double_escape = set.value(["doubleEscapeAction"]).as_str() ?? "tree"
     u.style.links = u.caps.hyperlinks
     u.style.mermaid = set.mermaid()
     u.draw()
     let listing = pi.listing.of(a, set.quiet_startup(), verbose)
     if listing.header() { u.add(Item.Line { text: "${pi.ansi.BOLD}${u.paint("accent", "pi-blood")}\x1b[22m ${u.paint("muted", "${pi.VERSION} · /help shows commands and keys")}" }) }
+    let details = listing.details()
     u.add(Item.Resources { listing })
+    let notice = pi.commands.scope_notice(a, details, u.keys.keys("app.model.cycleForward"))
+    if !notice.is_empty() { u.add(Item.Line { text: u.paint("dim", notice) }) }
     for n in a.host.notes.clone() { if !listed(a, n) { u.note(n, "warning") } }
     if pi.crash.take(a.host.dir) is .Some(c) { u.note(pi.crash.notice(c), "warning") }
     if a.host.ask_trust { u.ask_trust(mut a, mut p) }
@@ -1867,12 +1896,23 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         if line.is_empty() || u.menu_command(mut a, mut p, line) { continue }
         let job = Job.Command { line: line.clone() }
         let status = "Working"
+        if line.starts_with("/mcp login ") && !a.host.mcp_replaced() { u.sel = .Some(pi.mcp_menu.sign_in_screen(line[11..].trim())) }
+        if line == "/mcp" && !a.host.mcp_replaced() {
+            let (after, left) = manage_mcp(mut a, move u, mut p)
+            u = move after
+            u.account(a)
+            if left { break }
+            continue
+        }
         if line.starts_with("!") {
             let quiet = line.starts_with("!!")
             let command = line[if quiet { 2 } else { 1 }..].trim()
             u.add(Item.Line { text: "${u.paint("bashMode", "$$")} ${pi.ansi.clean(command)}" })
             job = Job.Shell { command, keep: !quiet }
             status = "Running"
+        } else if !line.starts_with("/") && a.model.is_none() {
+            u.note(pi.model.NONE_SELECTED, "error")
+            continue
         } else if line == "/compact" || line.starts_with("/compact ") { job = Job.Compact { focus: line[8..].trim() }; status = "Compacting" }
         else if !line.starts_with("/") {
             let mine = first.clone()

@@ -60,19 +60,51 @@ pub struct Job { at: u64, name: str, args: str, cwd: str, home: str, limit_ns: u
 
 fn mutates(j: Job) -> bool { j.name == "edit" || j.name == "write" }
 
-/// Runs jobs and returns outcomes in order. Consecutive jobs run in parallel, except that an edit or
-/// write runs alone, so a call after it sees its result and two edits of one file never race.
+/// Runs jobs and returns outcomes in order. Consecutive jobs run in parallel. Edits and writes of one
+/// file, by any of its names, run one after the other, and no other kind of job runs beside an edit or write.
 pub fn run_all(jobs: Vec<Job>, stop: std.tasks.CancelSource) -> Vec<pi.tool.Outcome> needs { pi.Crew, std.tasks.Tasks } {
     let out: Vec<pi.tool.Outcome> = []
+    for _ in 0..jobs.len() { out.push(pi.tool.bad("Tool did not run")) }
     let at: u64 = 0
     while at < jobs.len() {
         let end = at + 1
-        if !mutates(jobs[at]) { while end < jobs.len() && !mutates(jobs[end]) { end += 1 } }
-        if end == at + 1 { out.push(run(jobs[at], stop)) } else {
-            for o in move std.tasks.par_map(jobs.view_of()[at..end], { j => run(j, stop) }) { out.push(o) }
+        while end < jobs.len() && mutates(jobs[end]) == mutates(jobs[at]) { end += 1 }
+        // The layer of a job: one more than that of the latest earlier job that shares a file with it.
+        let files: Vec<Vec<str>> = []
+        let layers: Vec<u64> = []
+        let deepest: u64 = 0
+        for i in at..end {
+            let keys = if mutates(jobs[i]) { touched(jobs[i]) } else { [] }
+            let layer: u64 = 0
+            for k in 0..files.len() { if files[k].any({ f => keys.contains(f) }) && layers[k] + 1 > layer { layer = layers[k] + 1 } }
+            files.push(keys)
+            layers.push(layer)
+            deepest = std.num.max<u64>(deepest, layer)
+        }
+        for layer in 0..deepest + 1 {
+            let now: Vec<u64> = []
+            for i in at..end { if layers[i - at] == layer { now.push(i) } }
+            if now.len() == 1 { out[now[0]] = run(jobs[now[0]], stop); continue }
+            let done = std.tasks.par_map(now.view_of(), { i => run(jobs[i], stop) })
+            for k in 0..now.len() { out[now[k]] = done[k].clone() }
         }
         at = end
     }
+    out
+}
+
+/// A change finishes once begun, so that nothing overtakes it; the call still counts as aborted.
+fn unless_aborted(o: pi.tool.Outcome, stop: std.tasks.CancelSource) -> pi.tool.Outcome {
+    if !o.failed && stop.is_cancelled() { pi.tool.bad("Operation aborted") } else { o }
+}
+
+/// The files an edit or write may change: an edit also finds its file under other spellings of the name.
+fn touched(j: Job) -> Vec<str> needs { pi.Crew } {
+    let v = std.json.Value.parse(if j.name == "edit" { pi.edit.prepare(j.args) } else { j.args.clone() }) ?? std.json.Value.Null
+    let given = pi.tool.text_at(v, "path")
+    if j.name == "write" { return [pi.paths.canonical(pi.tools.resolve(given, j.cwd, j.home))] }
+    let out: Vec<str> = []
+    for c in pi.paths.candidates(given, j.cwd, j.home) { out.push(pi.paths.canonical(c.path)) }
     out
 }
 
@@ -80,14 +112,16 @@ pub fn run_all(jobs: Vec<Job>, stop: std.tasks.CancelSource) -> Vec<pi.tool.Outc
 pub fn run_live(j: Job, stop: std.tasks.CancelSource, update: |str, str| -> ()) -> pi.tool.Outcome needs { pi.Crew } {
     let began = std.sys.Clock.now()
     let o = work(j, stop, update)
-    o.ms = (std.sys.Clock.now() - began) / 1000000
+    o.ended = std.sys.Clock.now()
+    o.ms = (o.ended - began) / 1000000
     o
 }
 
 fn run(j: Job, stop: std.tasks.CancelSource) -> pi.tool.Outcome needs { pi.Crew } {
     let began = std.sys.Clock.now()
     let o = work(j, stop, { (_: str, _: str) -> () => () })
-    o.ms = (std.sys.Clock.now() - began) / 1000000
+    o.ended = std.sys.Clock.now()
+    o.ms = (o.ended - began) / 1000000
     o
 }
 
@@ -108,7 +142,7 @@ fn work(j: Job, stop: std.tasks.CancelSource, update: |str, str| -> ()) -> pi.to
     }
     if stop.is_cancelled() { return pi.tool.bad("Operation aborted") }
     let given = pi.tool.text_at(v, "path")
-    if j.name == "write" { return pi.tools.write(pi.tools.resolve(given, j.cwd, j.home), pi.tool.text_at(v, "content"), given) }
+    if j.name == "write" { return unless_aborted(pi.tools.write(pi.tools.resolve(given, j.cwd, j.home), pi.tool.text_at(v, "content"), given), stop) }
     // A tool that needs an existing entry also finds it under the spellings macOS gives names.
     let list = pi.paths.candidates(if given.is_empty() { "." } else { given }, j.cwd, j.home)
     let got = pi.paths.find(list, { p => pi.paths.entry(p) }, { => false })
@@ -133,5 +167,5 @@ fn work(j: Job, stop: std.tasks.CancelSource, update: |str, str| -> ()) -> pi.to
             edits.push(pi.edit.Edit { old: pi.tool.text_at(e, "oldText"), new: pi.tool.text_at(e, "newText") })
         }
     }
-    pi.tools.edit(path, edits, found.spelling)
+    unless_aborted(pi.tools.edit(path, edits, found.spelling), stop)
 }
