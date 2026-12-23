@@ -1,0 +1,623 @@
+/// `coding-agent/test/compaction.test.ts`, `compaction-serialization.test.ts`, `compaction-nested-calls.test.ts`
+/// and `session-context-edit.test.ts`.
+namespace pi.parity.compaction
+
+fn usage(input: u64, output: u64, read: u64, write: u64) -> pi.message.Usage { pi.message.Usage { input, output, cache_read: read, cache_write: write } }
+
+fn reply(text: str, used: pi.message.Usage) -> pi.message.Message {
+    pi.message.Message.Assistant { reply: pi.message.Reply { api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5", blocks: [pi.message.Block.Text { text: text.clone() }], usage: used, stop: pi.message.Stop.Stop, at_ms: 1 } }
+}
+
+fn stopped(text: str, used: pi.message.Usage, stop: pi.message.Stop) -> pi.message.Message {
+    let m = reply(text, used)
+    if m is .Assistant { reply } {
+        let r = reply.clone()
+        r.stop = stop
+        return pi.message.Message.Assistant { reply: move r }
+    }
+    m
+}
+
+fn told(text: str) -> pi.message.Message { pi.message.Message.User { text: text.clone(), images: [], at_ms: 1 } }
+
+fn user(mut s: pi.session.Session, text: str) -> str needs { pi.World, std.tasks.Tasks } { s.add_message(told(text)) }
+
+fn says(mut s: pi.session.Session, text: str) -> str needs { pi.World, std.tasks.Tasks } { s.add_message(reply(text, usage(100, 50, 0, 0))) }
+
+fn used(mut s: pi.session.Session, text: str, u: pi.message.Usage) -> str needs { pi.World, std.tasks.Tasks } { s.add_message(reply(text, u)) }
+
+fn mem() -> pi.session.Session needs { pi.World, std.tasks.Tasks } { pi.parity.session_kit.mem() }
+
+fn branch_messages(s: pi.session.Session) -> Vec<pi.message.Message> {
+    let out: Vec<pi.message.Message> = []
+    for (_, m) in s.projection(s.leaf) { if m is .Some(x) { out.push(x.clone()) } }
+    out
+}
+
+fn text_of(m: pi.message.Message) -> str {
+    match m {
+        .User { text, .. } => text.clone(),
+        .Result { text, .. } => text.clone(),
+        .Assistant { reply } => reply.text(),
+    }
+}
+
+fn texts(all: Vec<pi.message.Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in all { out.push(text_of(m)) }
+    out
+}
+
+fn role(m: pi.message.Message) -> str {
+    match m { .User { .. } => "user", .Result { .. } => "toolResult", .Assistant { .. } => "assistant" }
+}
+
+fn roles(all: Vec<pi.message.Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in all { out.push(role(m)) }
+    out
+}
+
+fn cut(s: pi.session.Session, keep: u64) -> pi.compact.Cut {
+    let items = s.projection(s.leaf)
+    pi.compact.cut_point(s, items, 0, items.len(), keep)
+}
+
+fn prepare(s: pi.session.Session, keep: u64) -> Option<pi.compact.Prep> { pi.compact.prepare(s, s.leaf, keep, 0) }
+
+fn role_of_entry(s: pi.session.Session, at: u64) -> str {
+    let (i, _) = s.projection(s.leaf)[at]
+    pi.tool.text_at(s.value(i).get_view("message") ?? std.json.Value.Null, "role")
+}
+
+test "should calculate total context tokens from usage" {
+    assert usage(1000, 500, 200, 100).total() == 1800
+}
+
+test "should handle zero values" {
+    assert usage(0, 0, 0, 0).total() == 0
+}
+
+test "should find the last non-aborted assistant message usage" {
+    let all: Vec<pi.message.Message> = [told("Hello"), reply("Hi", usage(100, 50, 0, 0)), told("How are you?"), reply("Good", usage(200, 100, 0, 0))]
+    assert pi.compact.estimate(all).usage_tokens == 300
+}
+
+test "should skip aborted messages" {
+    let all: Vec<pi.message.Message> = [told("Hello"), reply("Hi", usage(100, 50, 0, 0)), told("How are you?"), stopped("Aborted", usage(300, 150, 0, 0), pi.message.Stop.Aborted)]
+    assert pi.compact.estimate(all).usage_tokens == 150
+}
+
+test "should skip all-zero assistant usage" {
+    let all: Vec<pi.message.Message> = [told("Hello"), reply("Hi", usage(100, 50, 0, 0)), told("continue"), reply("Partial", usage(0, 0, 0, 0))]
+    assert pi.compact.estimate(all).usage_tokens == 150
+}
+
+test "should return undefined if no assistant messages" {
+    let all: Vec<pi.message.Message> = [told("Hello")]
+    assert pi.compact.estimate(all).last_usage.is_none()
+}
+
+test "uses the last non-zero assistant usage as the context anchor" {
+    let all: Vec<pi.message.Message> = [told("Hello"), reply("Hi", usage(100, 50, 0, 0)), told("continue"), reply("Partial thinking", usage(0, 0, 0, 0))]
+    let got = pi.compact.estimate(all)
+    assert got.usage_tokens == 150
+    assert (got.last_usage ?? 9) == 1
+    assert got.trailing > 0
+    assert got.tokens == 150 + got.trailing
+}
+
+test "should return true when context exceeds threshold" {
+    let m = pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages")
+    let settings = "{\"reserveTokens\":10000,\"keepRecentTokens\":20000}"
+    assert pi.compact.full(95000, 100000, settings, m)
+    assert !pi.compact.full(89000, 100000, settings, m)
+}
+
+test "should return false when disabled" {
+    provide { pi.World } {
+        let full = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "ok", input: 95000 })
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [full], context: 100000, settings: "{\"compaction\":{\"enabled\":false,\"reserveTokens\":10000,\"keepRecentTokens\":20000}}" })?
+        assert r.requests.len() == 1
+        assert pi.parity.loop_kit.of(r, "compaction_start").len() == 0
+    }
+}
+
+test "should find cut point based on actual token differences" {
+    provide { pi.World } {
+        let s = mem()
+        for i in 0..10 {
+            let _ = user(mut s, "User $i")
+            let _ = used(mut s, "Assistant $i", usage(0, 100, (i + 1) * 1000, 0))
+        }
+        let got = cut(s, 2500)
+        assert role_of_entry(s, got.first) == "user" || role_of_entry(s, got.first) == "assistant"
+    }
+}
+
+test "should return startIndex if no valid cut points in range" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = says(mut s, "a")
+        assert cut(s, 1000).first == 0
+    }
+}
+
+test "should keep everything if all messages fit within budget" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "1")
+        let _ = used(mut s, "a", usage(0, 50, 500, 0))
+        let _ = user(mut s, "2")
+        let _ = used(mut s, "b", usage(0, 50, 1000, 0))
+        assert cut(s, 50000).first == 0
+    }
+}
+
+test "should indicate split turn when cutting at assistant message" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "Turn 1")
+        let _ = used(mut s, "A1", usage(0, 100, 1000, 0))
+        let _ = user(mut s, "Turn 2")
+        let later: Vec<(str, u64)> = [("A2-1", 5000), ("A2-2", 8000), ("A2-3", 10000)]
+        for (t, n) in later { let _ = used(mut s, t, usage(0, 100, n, 0)) }
+        let got = cut(s, 3000)
+        if role_of_entry(s, got.first) == "assistant" { assert (got.turn ?? 99) == 2 }
+    }
+}
+
+test "should budget context-visible custom message entries" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "hi")
+        let _ = says(mut s, "hello")
+        let _ = s.add_custom_message("test", pi.tool.quoted(std.text.repeat("x", 4000)), true)
+        let _ = says(mut s, "ok")
+        let tiny = cut(s, 1)
+        assert tiny.first == 3 && (tiny.turn ?? 99) == 2
+        let fits = cut(s, 2)
+        assert fits.first == 2 && fits.turn.is_none()
+    }
+}
+
+test "should fall back to the latest valid cut point before oversized trailing tool results" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "old history")
+        let _ = says(mut s, "old answer")
+        let _ = user(mut s, "read the large file")
+        let call = s.add_message(pi.message.Message.Assistant { reply: pi.message.Reply { api: "anthropic-messages", provider: "anthropic", model: "claude-sonnet-4-5", blocks: [pi.message.Block.Call { id: "call-1", name: "read", args: "{\"path\":\"big.txt\"}" }], stop: pi.message.Stop.ToolUse, at_ms: 1 } })
+        let _ = s.add_message(pi.message.Message.Result { call: "call-1", tool: "read", text: std.text.repeat("x", 8000), images: [], failed: false, at_ms: 1 })
+        let got = cut(s, 1000)
+        assert got.first == 3 && (got.turn ?? 99) == 2
+        let p = prepare(s, 1000) ?? pi.compact.Prep { first_kept: "" }
+        assert p.first_kept == call
+        assert texts(p.history) == ["old history", "old answer"]
+        assert texts(p.prefix) == ["read the large file"]
+    }
+}
+
+fn of(lines: Vec<str>) -> pi.session.Context needs { pi.World } { pi.parity.session_kit.of(lines).context() }
+
+fn u(id: str, parent: str, t: str) -> str { pi.parity.session_kit.user(id, parent, t) }
+
+fn a(id: str, parent: str, t: str) -> str { pi.parity.session_kit.answer(id, parent, t) }
+
+test "should load all messages when no compaction" {
+    provide { pi.World } {
+        let c = of([u("u1", "", "1"), a("a1", "u1", "a"), u("u2", "a1", "2"), a("a2", "u2", "b")])
+        assert c.messages.len() == 4
+        assert c.thinking == "off"
+        assert c.provider == "anthropic" && c.model == "claude-test"
+    }
+}
+
+test "should handle single compaction" {
+    provide { pi.World } {
+        let c = of([u("u1", "", "1"), a("a1", "u1", "a"), u("u2", "a1", "2"), a("a2", "u2", "b"), pi.parity.session_kit.compaction("c1", "a2", "Summary of 1,a,2,b", "u2"), u("u3", "c1", "3"), a("a3", "u3", "c")])
+        assert c.messages.len() == 5
+        assert text_of(c.messages[0]).contains("Summary of 1,a,2,b")
+    }
+}
+
+test "should handle multiple compactions (only latest matters)" {
+    provide { pi.World } {
+        let c = of([
+            u("u1", "", "1"), a("a1", "u1", "a"), pi.parity.session_kit.compaction("c1", "a1", "First summary", "u1"),
+            u("u2", "c1", "2"), a("b", "u2", "b"), u("u3", "b", "3"), a("c", "u3", "c"), pi.parity.session_kit.compaction("c2", "c", "Second summary", "u3"),
+            u("u4", "c2", "4"), a("d", "u4", "d"),
+        ])
+        assert c.messages.len() == 5
+        assert text_of(c.messages[0]).contains("Second summary")
+    }
+}
+
+test "should keep all messages when firstKeptEntryId is first entry" {
+    provide { pi.World } {
+        let c = of([u("u1", "", "1"), a("a1", "u1", "a"), pi.parity.session_kit.compaction("c1", "a1", "First summary", "u1"), u("u2", "c1", "2"), a("b", "u2", "b")])
+        assert c.messages.len() == 5
+    }
+}
+
+test "should track model and thinking level changes" {
+    provide { pi.World } {
+        let c = of([u("u1", "", "1"), pi.parity.session_kit.model("m1", "u1", "openai", "gpt-4"), a("a1", "m1", "a"), pi.parity.session_kit.thinking("t1", "a1", "high")])
+        assert c.provider == "anthropic" && c.model == "claude-test"
+        assert c.thinking == "high"
+    }
+}
+
+test "does not treat system messages as conversation history" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = s.add("message", "\"message\":{\"role\":\"system\",\"content\":\"\",\"sections\":{\"preamble\":\"current prompt\"},\"timestamp\":1}")
+        let _ = user(mut s, "one long turn")
+        let kept = says(mut s, "assistant suffix")
+        let p = prepare(s, 1) ?? pi.compact.Prep { first_kept: "" }
+        assert p.first_kept == kept
+        assert p.split
+        assert p.history.len() == 0
+        assert texts(p.prefix) == ["one long turn"]
+    }
+}
+
+test "should skip repeated compactions when kept messages still fit" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "user msg 1 (summarized by compaction1)")
+        let _ = says(mut s, "assistant msg 1")
+        let second = user(mut s, "user msg 2 - kept by compaction1")
+        let _ = says(mut s, "assistant msg 2")
+        let _ = user(mut s, "user msg 3 - kept by compaction1")
+        let _ = used(mut s, "assistant msg 3", usage(5000, 1000, 0, 0))
+        let _ = s.add_compaction("First summary", second, 10000, "")
+        let _ = user(mut s, "user msg 4 (new after compaction1)")
+        let _ = used(mut s, "assistant msg 4", usage(8000, 2000, 0, 0))
+        assert prepare(s, 20000).is_none()
+    }
+}
+
+test "should re-summarize previously kept messages when the recent window moves past them" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, std.text.repeat("user msg 1 (summarized by compaction1)", 4))
+        let _ = says(mut s, std.text.repeat("assistant msg 1 ", 4))
+        let second = user(mut s, std.text.repeat("user msg 2 - kept by compaction1 ", 12))
+        let _ = says(mut s, std.text.repeat("assistant msg 2 ", 12))
+        let _ = user(mut s, std.text.repeat("user msg 3 - kept by compaction1 ", 12))
+        let _ = used(mut s, std.text.repeat("assistant msg 3 ", 12), usage(5000, 1000, 0, 0))
+        let _ = s.add_compaction("First summary", second, 10000, "")
+        let _ = user(mut s, std.text.repeat("user msg 4 (new after compaction1) ", 12))
+        let _ = used(mut s, std.text.repeat("assistant msg 4 ", 12), usage(8000, 2000, 0, 0))
+        let p = prepare(s, 100) ?? pi.compact.Prep { first_kept: "" }
+        let summarized = std.text.join(texts(p.history), "\n")
+        assert summarized.contains("user msg 2 - kept by compaction1")
+        assert summarized.contains("user msg 3 - kept by compaction1")
+        assert !summarized.contains("First summary")
+        assert p.previous == "First summary"
+    }
+}
+
+/// A large version 1 session, as upstream's fixture is: no ids, tool calls and an index-based compaction.
+fn large() -> pi.session.Session needs { pi.World } {
+    let lines: Vec<str> = ["{\"type\":\"session\",\"id\":\"large\",\"timestamp\":\"2025-01-01T00:00:00Z\",\"cwd\":\"/tmp\"}"]
+    let at = "\"timestamp\":\"2025-01-01T00:00:00Z\""
+    for i in 0..300 {
+        lines.push("{\"type\":\"message\",$at,\"message\":{\"role\":\"user\",\"content\":\"question $i ${std.text.repeat("q", 300)}\",\"timestamp\":1}}")
+        lines.push("{\"type\":\"message\",$at,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c$i\",\"name\":\"read\",\"arguments\":{\"path\":\"f$i\"}}],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"claude-sonnet-4-5\",\"usage\":{\"input\":$i,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0},\"stopReason\":\"toolUse\",\"timestamp\":1}}")
+        lines.push("{\"type\":\"message\",$at,\"message\":{\"role\":\"toolResult\",\"toolCallId\":\"c$i\",\"toolName\":\"read\",\"content\":[{\"type\":\"text\",\"text\":\"${std.text.repeat("r", 400)}\"}],\"isError\":false,\"timestamp\":1}}")
+        if i == 100 { lines.push("{\"type\":\"compaction\",$at,\"summary\":\"earlier\",\"firstKeptEntryIndex\":2,\"tokensBefore\":1000}") }
+    }
+    pi.session.Session.parse(std.text.join(lines, "\n")) ?? pi.session.Session { id: "", path: "", cwd: "", header: "" }
+}
+
+test "should parse the large session" {
+    provide { pi.World } {
+        let s = large()
+        let messages: u64 = 0
+        for e in s.entries { if e.kind == "message" { messages += 1 } }
+        assert s.entries.len() > 100 && messages > 100
+    }
+}
+
+test "should find cut point in large session" {
+    provide { pi.World } {
+        let s = large()
+        let got = cut(s, 20000)
+        assert role_of_entry(s, got.first) == "user" || role_of_entry(s, got.first) == "assistant"
+    }
+}
+
+test "should load session correctly" {
+    provide { pi.World } {
+        let c = large().context()
+        assert c.messages.len() > 100
+        assert !c.model.is_empty()
+    }
+}
+
+// ---- serialization ----
+
+fn result(t: str) -> pi.message.Message { pi.message.Message.Result { call: "tc1", tool: "read", text: t.clone(), images: [], failed: false, at_ms: 1 } }
+
+test "should truncate long tool results" {
+    let out = pi.compact.serialize([result(std.text.repeat("x", 5000))])
+    assert out.contains("[Tool result]:")
+    assert out.contains("[... 3000 more characters truncated]")
+    assert !out.contains(std.text.repeat("x", 3000))
+    assert out.contains(std.text.repeat("x", 2000))
+}
+
+test "should not truncate short tool results" {
+    let short = std.text.repeat("x", 1500)
+    let out = pi.compact.serialize([result(short)])
+    assert out == "[Tool result]: $short"
+}
+
+test "should not truncate assistant or user messages" {
+    let long = std.text.repeat("y", 5000)
+    let out = pi.compact.serialize([told(long), reply(long, usage(0, 0, 0, 0))])
+    assert !out.contains("truncated")
+    assert out.contains(long)
+}
+
+test "should omit thinking" {
+    let m = pi.message.Message.Assistant { reply: pi.message.Reply { api: "anthropic", provider: "anthropic", model: "test", stop: pi.message.Stop.ToolUse, blocks: [
+        pi.message.Block.Thinking { text: "private reasoning", signature: "sig" }, pi.message.Block.Text { text: "visible reply" }, pi.message.Block.Call { id: "tc1", name: "read", args: "{\"path\":\"a.ts\"}" },
+    ] } }
+    assert pi.compact.serialize([m]) == "[Assistant]: visible reply\n\n[Assistant tool calls]: read(path=\"a.ts\")"
+}
+
+test "include files touched by nested calls recorded on tool results" {
+    let calls: Vec<pi.tool.Nested> = [
+        pi.tool.Nested { name: "read", status: "ok", input: "{\"path\":\"a.ts\"}" },
+        pi.tool.Nested { name: "edit", status: "ok", input: "{\"path\":\"b.ts\",\"edits\":[]}" },
+        pi.tool.Nested { name: "write", status: "ok", input: "{\"path\":\"c.ts\",\"content\":\"${std.text.repeat("x", 40000)}\"}" },
+    ]
+    let files = pi.compact.Files.new()
+    files.add(pi.message.Message.Result { call: "codemode-1", tool: "codemode", text: "", images: [], failed: false, at_ms: 0, nested: pi.tool.record(calls) })
+    let (read, changed) = files.lists()
+    assert read == ["a.ts"]
+    assert changed == ["b.ts"]
+}
+
+// ---- context edits ----
+
+fn replaced(mut s: pi.session.Session, target: str, content: str) -> str needs { pi.World, std.tasks.Tasks } {
+    match s.edit(target, content) { .Ok(id) => id.clone(), .Err(why) => why.clone() }
+}
+
+fn blocks(t: str) -> str { "[{\"type\":\"text\",\"text\":\"$t\"}]" }
+
+fn small(t: str) -> pi.message.Message { reply(t, usage(10, 1, 0, 0)) }
+
+fn content_of(s: pi.session.Session, id: str) -> str {
+    let m = s.value(s.at(id) ?? 0).get_view("replacement") ?? std.json.Value.Null
+    pi.tool.raw_at(m, "content")
+}
+
+test "omits a target only from model projection" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "request")
+        let said = s.add_message(small("partial"))
+        let out = s.add_message(pi.message.Message.Result { call: "call-1", tool: "read", text: "raw output", images: [], failed: true, at_ms: 1 })
+        let _ = replaced(mut s, said, "")
+        let _ = replaced(mut s, out, "")
+        let kept: u64 = 0
+        for i in s.branch() { if s.entries[i].kind == "message" { kept += 1 } }
+        assert kept == 3
+        assert roles(branch_messages(s)) == ["user"]
+        assert s.entries[s.at(out) ?? 0].raw.contains("raw output")
+    }
+}
+
+test "replaces only content and lets the latest edit win" {
+    provide { pi.World } {
+        let s = mem()
+        let target = s.add_message(small("original"))
+        let _ = replaced(mut s, target, blocks("first"))
+        let _ = replaced(mut s, target, "")
+        let _ = replaced(mut s, target, blocks("restored"))
+        let got = branch_messages(s)
+        assert roles(got) == ["assistant"] && texts(got) == ["restored"]
+        if got[0] is .Assistant { reply } { assert reply.usage.total() == 11 }
+        assert s.entries[s.at(target) ?? 0].raw.contains("original")
+    }
+}
+
+test "normalizes string replacements for array-only assistant and tool-result roles" {
+    provide { pi.World } {
+        let s = mem()
+        let said = s.add_message(small("original"))
+        let out = s.add_message(result("original result"))
+        let first = replaced(mut s, said, "\"assistant replacement\"")
+        let second = replaced(mut s, out, "\"result replacement\"")
+        assert content_of(s, first) == blocks("assistant replacement")
+        assert content_of(s, second) == blocks("result replacement")
+        let got = branch_messages(s)
+        assert roles(got) == ["assistant", "toolResult"]
+        assert texts(got) == ["assistant replacement", "result replacement"]
+    }
+}
+
+test "normalizes imported string replacements while projecting array-only roles" {
+    provide { pi.World } {
+        let s = pi.parity.session_kit.of([a("a1", "", "original"), pi.parity.session_kit.line("context_edit", "e1", "a1", "\"targetId\":\"a1\",\"replacement\":{\"content\":\"imported replacement\"}")])
+        let got = branch_messages(s)
+        assert roles(got) == ["assistant"] && texts(got) == ["imported replacement"]
+    }
+}
+
+test "keeps edits branch-relative" {
+    provide { pi.World } {
+        let s = mem()
+        let target = user(mut s, "original")
+        let _ = replaced(mut s, target, "\"edited\"")
+        assert texts(branch_messages(s)) == ["edited"]
+        let _ = s.move_to(target)
+        assert texts(branch_messages(s)) == ["original"]
+    }
+}
+
+fn summed(t: str) -> str { pi.session.summary_text(t) }
+
+test "uses a self-referencing compaction to retain no preceding entries" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "discarded")
+        let id = s.add_compaction("exact handoff", "", 100, "")
+        let _ = user(mut s, "after")
+        assert pi.tool.text_at(s.value(s.at(id) ?? 0), "firstKeptEntryId") == id
+        assert texts(branch_messages(s)) == [summed("exact handoff"), "after"]
+    }
+}
+
+test "applies post-compaction edits to retained pre-compaction entries" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "summarized")
+        let kept = user(mut s, "original retained")
+        let _ = s.add_compaction("summary", kept, 100, "")
+        let _ = replaced(mut s, kept, "\"edited retained\"")
+        assert texts(branch_messages(s)) == [summed("summary"), "edited retained"]
+    }
+}
+
+test "uses only the newest summary when a repeated compaction retains entries before the older compaction" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "summarized first")
+        let kept = user(mut s, "retained")
+        let _ = s.add_compaction("first summary", kept, 100, "")
+        let _ = s.add_message(small("after first compaction"))
+        let _ = s.add_compaction("second summary", kept, 80, "")
+        let _ = user(mut s, std.text.repeat("new tail ", 100))
+        let summaries: Vec<str> = []
+        for t in texts(branch_messages(s)) { if t.starts_with("The conversation history") { summaries.push(t.clone()) } }
+        assert summaries == [summed("second summary")]
+        assert (prepare(s, 1) ?? pi.compact.Prep { first_kept: "" }).previous == "second summary"
+    }
+}
+
+test "supports repeated retain-none compactions" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "discarded")
+        let _ = s.add_compaction("first handoff", "", 100, "")
+        let _ = user(mut s, "also discarded")
+        let second = s.add_compaction("second handoff", "", 50, "")
+        assert pi.tool.text_at(s.value(s.at(second) ?? 0), "firstKeptEntryId") == second
+        assert texts(branch_messages(s)) == [summed("second handoff")]
+    }
+}
+
+fn estimated(s: pi.session.Session) -> pi.estimate.Estimate { pi.compact.projected(s, s.leaf, 0) }
+
+test "does not trust pre-edit assistant usage for projected context estimates" {
+    provide { pi.World } {
+        let s = mem()
+        let large_ = user(mut s, std.text.repeat("discarded input ", 2000))
+        let said = s.add_message(reply("small answer", usage(10000, 1, 0, 0)))
+        let _ = replaced(mut s, large_, "")
+        assert estimated(s).usage_tokens == 0 && estimated(s).tokens < 100
+        let _ = replaced(mut s, said, "")
+        assert estimated(s).tokens == 0
+    }
+}
+
+test "uses assistant usage captured after the latest context edit" {
+    provide { pi.World } {
+        let s = mem()
+        let asked = user(mut s, "original")
+        let _ = replaced(mut s, asked, "\"edited\"")
+        let _ = s.add_message(reply("answer", usage(4000, 100, 0, 0)))
+        let _ = user(mut s, "next")
+        let got = estimated(s)
+        assert got.usage_tokens == 4100 && got.trailing == 1 && got.tokens == 4101
+    }
+}
+
+test "does not reuse post-edit assistant usage after a later compaction" {
+    provide { pi.World } {
+        let s = mem()
+        let asked = user(mut s, "small input")
+        let _ = replaced(mut s, asked, "\"edited input\"")
+        let _ = s.add_message(reply("answer", usage(50000, 1, 0, 0)))
+        let _ = s.add_compaction("small summary", asked, 50001, "")
+        assert estimated(s).usage_tokens == 0 && estimated(s).tokens < 100
+    }
+}
+
+test "does not advance past a boundary replacement of the candidate input" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "old request")
+        let _ = s.add_message(small("old answer"))
+        let asked = user(mut s, "original input")
+        let said = s.add_message(small("answered original input"))
+        let _ = replaced(mut s, asked, pi.tool.quoted(std.text.repeat("NEW-INSTRUCTION ", 100)))
+        let _ = replaced(mut s, said, "")
+        let _ = s.add_custom("bookkeeping", "{\"source\":\"test\"}")
+        let p = prepare(s, 1) ?? pi.compact.Prep { first_kept: "" }
+        assert p.first_kept == asked
+        assert !std.text.join(texts(p.history), "").contains("NEW-INSTRUCTION")
+        assert !std.text.join(texts(p.prefix), "").contains("NEW-INSTRUCTION")
+    }
+}
+
+test "does not let metadata move the cut past unsent boundary input" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, "old request")
+        let _ = s.add_message(small("old answer"))
+        let next = s.add_custom_message("next-work", pi.tool.quoted(std.text.repeat("UNSENT-INSTRUCTION ", 100)), false)
+        let _ = s.add_custom("bookkeeping", "{\"source\":\"test\"}")
+        let p = prepare(s, 1) ?? pi.compact.Prep { first_kept: "" }
+        assert p.first_kept == next
+        assert !std.text.join(texts(p.history), "").contains("UNSENT-INSTRUCTION")
+        assert !std.text.join(texts(p.prefix), "").contains("UNSENT-INSTRUCTION")
+    }
+}
+
+test "does not treat an omitted custom message as a recovery attempt" {
+    provide { pi.World } {
+        let s = mem()
+        let _ = user(mut s, std.text.repeat("unanswered input ", 100))
+        let extra = s.add_custom_message("temporary", "\"temporary context\"", false)
+        let _ = replaced(mut s, extra, "")
+        assert prepare(s, 1).is_none()
+    }
+}
+
+test "advances past input for an omitted assistant recovery suffix with metadata" {
+    provide { pi.World } {
+        let s = mem()
+        let asked = user(mut s, std.text.repeat("recovery input ", 100))
+        let attempt = s.add_message(small("failed attempt"))
+        let _ = replaced(mut s, attempt, "")
+        let _ = s.add_custom("bookkeeping", "{\"source\":\"test\"}")
+        let p = prepare(s, 1) ?? pi.compact.Prep { first_kept: "" }
+        assert p.first_kept == attempt
+        assert p.prefix.len() == 1 && text_of(p.prefix[0]).contains("recovery input")
+        assert !std.text.join(texts(p.history), "").contains("recovery input")
+        assert asked != attempt
+    }
+}
+
+test "prepares compaction from edited model content" {
+    provide { pi.World } {
+        let s = mem()
+        let omitted = user(mut s, std.text.repeat("OMIT-ME ", 100))
+        let _ = s.add_message(small(std.text.repeat("old answer ", 100)))
+        let _ = replaced(mut s, omitted, "")
+        let _ = user(mut s, "keep")
+        let _ = s.add_message(small("suffix"))
+        let found = prepare(s, 1)
+        assert found.is_some()
+        let p = found ?? pi.compact.Prep { first_kept: "" }
+        assert !std.text.join(texts(p.history), "").contains("OMIT-ME")
+        assert !std.text.join(texts(p.prefix), "").contains("OMIT-ME")
+    }
+}
