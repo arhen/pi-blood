@@ -7,6 +7,8 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
+// Anthropic takes text content as a string or as blocks.
+const said = (message) => typeof message.content === "string" ? message.content : message.content.at(-1).text;
 const root = resolve(import.meta.dirname, "..");
 const pi = join(root, "pi");
 const mcpServer = join(root, "test/mcp-server.mjs");
@@ -42,14 +44,17 @@ const shapes = {
 	google(r) {
 		const parts = [];
 		if (r.text) parts.push({ text: r.text });
-		for (const [name, args] of r.calls ?? []) parts.push({ functionCall: { name, args }, thoughtSignature: "SIG" });
+		for (const [name, args] of r.calls ?? []) parts.push({ functionCall: { name, args }, thoughtSignature: "SIGN" });
 		return sse([{ candidates: [{ content: { parts } }] }, { candidates: [{ finishReason: "STOP" }], usageMetadata: { promptTokenCount: 20, candidatesTokenCount: 5 } }]);
 	},
 };
 const model = createServer((req, res) => {
 	let body = "";
 	req.on("data", (d) => (body += d)).on("end", async () => {
-		seen.push({ url: req.url, headers: req.headers, body: JSON.parse(body) });
+		const sent = JSON.parse(body);
+		// Effort markers of models with mid-conversation effort are not part of the conversation.
+		if (req.url.includes("/messages")) sent.messages = sent.messages.filter((m) => m.role !== "system");
+		seen.push({ url: req.url, headers: req.headers, body: sent });
 		const r = script.shift() ?? { text: "(script ran out)" };
 		if (r.status) return res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: r.error } }));
 		const shape = req.url.includes("/messages") ? "anthropic" : req.url.includes("/responses") ? "responses" : req.url.includes("GenerateContent") ? "google" : "completions";
@@ -129,7 +134,7 @@ const tests = {
 			assert.ok(sent.includes("out\\n"), sent);
 			if (api === "openai-responses") assert.ok(sent.includes('"encrypted_content":"ENC"') && sent.includes('"call_id":"call0"'));
 			if (api === "openai-completions") assert.ok(sent.includes('"tool_call_id":"c0"') && sent.includes('"reasoning_content":"deep"') && seen[1].headers.authorization === "Bearer secret");
-			if (api === "google-generative-ai") assert.ok(sent.includes('"thoughtSignature":"SIG"') && sent.includes('"functionResponse"') && seen[1].headers["x-goog-api-key"] === "secret");
+			if (api === "google-generative-ai") assert.ok(sent.includes('"thoughtSignature":"SIGN"') && sent.includes('"functionResponse"') && seen[1].headers["x-goog-api-key"] === "secret");
 		}
 	},
 	async "overload is retried and a bad request is not"() {
@@ -257,7 +262,7 @@ export default function (pi) {
 		assert.deepEqual(got.slice(0, 3), ["2shell", "no rm", "a [gone]"]);
 		assert.match(got[3], /\["5shell","no rm"\]/);
 		assert.ok(seen[0].body.system[0].text.endsWith("EXTRA"));
-		assert.equal(seen[2].body.messages.at(-1).content[0].text, "from command you");
+		assert.equal(said(seen[2].body.messages.at(-1)), "from command you");
 		assert.equal(r.out, "command ran\n");
 	},
 	async "pi can write an extension for itself and reload it"() {
@@ -280,8 +285,8 @@ export default function (pi) {
 		const system = seen[0].body.system[0].text;
 		assert.ok(system.includes("PROJECT RULES") && system.includes("<name>sk</name>"));
 		await run(at, ["-p", ...M, "/greet Ann", "/skill:sk now"]);
-		assert.equal(seen[2].body.messages.at(-1).content[0].text, "Say hi to Ann");
-		assert.match(seen[3].body.messages.at(-1).content[0].text, /SKILL BODY\n<\/skill>\n\nnow$/);
+		assert.equal(said(seen[2].body.messages.at(-1)), "Say hi to Ann");
+		assert.match(said(seen[3].body.messages.at(-1)), /SKILL BODY\n<\/skill>\n\nnow$/);
 	},
 	async "store() survives in the session"() {
 		const at = setup();
@@ -297,9 +302,9 @@ export default function (pi) {
 		const r = await run(at, ["-p", "--model", "mine/small", big, "next"]);
 		assert.equal(r.out, "two\n", r.err);
 		assert.match(seen[1].body.system[0].text, /summarization assistant/);
-		assert.match(seen[2].body.messages[0].content[0].text, /SUMMARY/);
+		assert.match(said(seen[2].body.messages[0]), /SUMMARY/);
 		await run(at, ["-p", "-c", "after"]);
-		assert.match(seen[3].body.messages[0].content[0].text, /SUMMARY/);
+		assert.match(said(seen[3].body.messages[0]), /SUMMARY/);
 	},
 	async "rpc: prompts, state, steering and abort"() {
 		const at = setup();
@@ -332,7 +337,7 @@ export default function (pi) {
 		mkdirSync(join(at.cwd, ".git"));
 		plays({ calls: [["codemode", { code: "return [await tools.grep({ pattern: 'TODO' }), await tools.find({ pattern: '*.ts' }), await tools.find({ pattern: 'src/*.ts' })]" }], ["read", { path: "p.png" }]] }, { text: "ok" });
 		await run(at, ["-p", ...M, "@src/a.ts", "look"]);
-		assert.match(seen[0].body.messages[0].content[0].text, /<file name=".*a\.ts">\nlet x/);
+		assert.match(said(seen[0].body.messages[0]), /<file name=".*a\.ts">\nlet x/);
 		const blocks = seen[1].body.messages.at(-1).content;
 		assert.deepEqual(JSON.parse(blocks[0].content.split("Output:\n")[1]), ["src/a.ts:2: TODO here", "src/a.ts\nsrc/deep/b.ts", "src/a.ts"]);
 		assert.equal(blocks[1].content.at(-1).source.media_type, "image/png");
@@ -354,8 +359,8 @@ export default function (pi) {
 		assert.match(s, /✓ bash \$ sleep 0\.8; echo ran\n {2}ran/);
 		assert.match(s, / also this\n[\s\S]*steered/);
 		assert.match(s, /~\/work · claude-opus-5-5 \(medium\)/);
-		assert.ok(seen[0].body.messages[0].content[0].text.includes("NOTE BODY"));
-		assert.equal(seen[1].body.messages.at(-1).content.at(-1).text, "also this");
+		assert.ok(said(seen[0].body.messages[0]).includes("NOTE BODY"));
+		assert.equal(said(seen[1].body.messages.at(-1)), "also this");
 		s = await tui(at, "/wa", "@0.1");
 		assert.match(s, /› \/wave {2}Waves/);
 		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.2", "/resume\\r", "@0.4", "\\r", "@0.4");
