@@ -1,0 +1,401 @@
+namespace pi.tool_row
+
+// A tool call and its result as the screen shows them, with upstream's rules for what is collapsed.
+
+pub struct Row {
+    name: str,
+    /// The arguments as JSON text.
+    args: str,
+    /// What an extension draws for the call, or "".
+    shown: str = "",
+    /// The result, or what has come in so far.
+    text: str = "",
+    /// An extension drew `text`.
+    custom: bool = false,
+    details: str = "",
+    failed: bool = false,
+    done: bool = true,
+    /// Milliseconds it took, or has taken so far, when known.
+    ms: Option<u64> = .None,
+    /// The diff an edit will make, or why it cannot be made, known before the result is.
+    preview: str = "",
+    preview_error: str = "",
+}
+
+const ARGS_CHARS: u64 = 100;
+const BASH_LINES: u64 = 5;
+const DIFF_CELLS: u64 = 250000;
+
+fn bold(st: pi.view.Style, text: str) -> str { "${pi.ansi.BOLD}${st.theme.fg("toolTitle", text)}\x1b[22m" }
+
+fn text_of(v: std.json.Value, key: str) -> str { pi.tool.text_at(v, key) }
+
+fn clean(text: str) -> str { pi.ansi.clean(text).replace("\t", "   ") }
+
+/// `4.2s` below a minute, then `1m 30s` and `2h 3m 4s`.
+pub fn duration(ms: u64) -> str {
+    if ms < 60000 {
+        let tenths = (ms + 50) / 100
+        return "${tenths / 10}.${tenths % 10}s"
+    }
+    let s = ms / 1000
+    if s < 3600 { return "${s / 60}m ${s % 60}s" }
+    "${s / 3600}h ${s % 3600 / 60}m ${s % 60}s"
+}
+
+fn number(v: std.json.Value) -> Option<i64> {
+    if v.as_i64() is .Some(n) { return .Some(n) }
+    let s = v.as_str() ?? return .None
+    let p = std.json.Value.parse(s.trim()) ?? return .None
+    p.as_i64()
+}
+
+fn argument(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    let found = v.get_view(key) ?? return .None
+    if found is .Null { .None } else { .Some(found.to_owned()) }
+}
+
+/// `:25-37` for the lines a `read` asks for; "" when it asks for all, or for no lines that make sense.
+pub fn line_range(args: std.json.Value) -> str {
+    let offset = argument(args, "offset")
+    let limit = argument(args, "limit")
+    if offset.is_none() && limit.is_none() { return "" }
+    let start: i64 = 1
+    if offset is .Some(o) { start = number(o) ?? return "" }
+    let asked = limit ?? return ":$start"
+    let count = number(asked) ?? return ""
+    let end = start + count - 1
+    if end == 0 { ":$start" } else { ":$start-$end" }
+}
+
+/// Instruction files, skills and pi-blood's own documents show as one line until expanded.
+fn compact_read(path: str, st: pi.view.Style) -> Option<(str, str)> {
+    if path.is_empty() { return .None }
+    let full = pi.paths.resolve(path, st.cwd, st.home)
+    let file = pi.context.leaf(full)
+    if file == "SKILL.md" {
+        let dir = std.path.parent(full) ?? ""
+        return .Some(("skill", pi.context.leaf(dir)))
+    }
+    if !st.docs.is_empty() && full.starts_with("${st.docs}/") { return .Some(("docs", full[st.docs.len() + 1..].clone())) }
+    let instructions: Vec<str> = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"]
+    if instructions.contains(file) {
+        return .Some(("resource", pi.paths.cwd_relative(full, st.cwd, st.home) ?? full.clone()))
+    }
+    .None
+}
+
+fn pairs(v: std.json.Value) -> Vec<(str, std.json.Value)> {
+    let out: Vec<(str, std.json.Value)> = []
+    match v {
+        .Object { keys, .. } => for i in 0..keys.len() { if v.get_view(keys[i]) is .Some(x) { out.push((keys[i].clone(), x.to_owned())) } },
+        .Null => {}
+        _ => out.push(("args", v.clone())),
+    }
+    out
+}
+
+fn expand_hint(st: pi.view.Style) -> str { "${st.expand_key} to expand" }
+
+/// The title line, without its mark, and any further title lines.
+fn title(r: Row, v: std.json.Value, st: pi.view.Style) -> Vec<str> {
+    if !r.shown.is_empty() {
+        let out: Vec<str> = []
+        for l in clean(r.shown).trim().split("\n") { out.push(l.clone()) }
+        return out
+    }
+    let name = r.name.clone()
+    let asked = if text_of(v, "path").is_empty() { text_of(v, "file_path") } else { text_of(v, "path") }
+    let path = pi.paths.shorten_home(clean(asked), st.home)
+    if name == "bash" || name == "powershell" {
+        let command = clean(text_of(v, "command"))
+        let lines = command.trim().split("\n")
+        let timeout = if argument(v, "timeout") is .Some(t) { st.theme.fg("muted", " (timeout ${t.encode()}s)") } else { "" }
+        let out: Vec<str> = []
+        if st.expanded { for l in lines { out.push(if out.len() == 0 { "${bold(st, name)} $$ $l" } else { l.clone() }) } }
+        else { out.push("${bold(st, name)} $$ ${if lines.len() > 1 { "${lines[0]} …" } else if command.is_empty() { "..." } else { lines[0].clone() }}") }
+        out[out.len() - 1].push(timeout)
+        return out
+    }
+    if name == "read" {
+        let range = st.theme.fg("warning", line_range(v))
+        if !st.expanded {
+            if compact_read(asked, st) is .Some(c) {
+                let hint = st.theme.fg("dim", " (${expand_hint(st)})")
+                if c.0 == "skill" { return ["${st.theme.fg("customMessageLabel", "${pi.ansi.BOLD}[skill]\x1b[22m")} ${st.theme.fg("customMessageText", clean(c.1))}$range$hint"] }
+                return ["${bold(st, "read ${c.0}")} ${st.theme.fg("accent", clean(c.1))}$range$hint"]
+            }
+        }
+        return ["${bold(st, name)} $path$range"]
+    }
+    if name == "edit" || name == "write" || name == "ls" { return ["${bold(st, name)} $path"] }
+    if name == "grep" || name == "find" {
+        let what = clean(text_of(v, "pattern"))
+        let at = if path.is_empty() { "." } else { path.clone() }
+        return ["${bold(st, name)} ${if name == "grep" { "/$what/" } else { what }} ${st.theme.fg("muted", "in $at")}"]
+    }
+    if name == "codemode" {
+        let code = clean(text_of(v, "code")).trim().split("\n")
+        return ["${bold(st, name)} ${if code.len() > 1 { "${code[0]} …" } else { code[0].clone() }}"]
+    }
+    let args = pairs(v)
+    if args.len() == 0 { return [bold(st, name)] }
+    if st.expanded {
+        let out: Vec<str> = [bold(st, name)]
+        for (key, value) in args {
+            let shown = value.as_str() ?? value.encode()
+            let lines = clean(shown).split("\n")
+            for i in 0..lines.len() { out.push(st.theme.fg("muted", if i == 0 { "  $key: ${lines[i]}" } else { "    ${lines[i]}" })) }
+        }
+        return out
+    }
+    let joined: Vec<str> = []
+    for (key, value) in args { joined.push("$key=${value.encode()}") }
+    let line = clean(std.text.join(joined, " "))
+    let cut = if line.len() > ARGS_CHARS { "${line[0..line.floor_char_boundary(ARGS_CHARS - 3)]}..." } else { line }
+    ["${bold(st, name)} ${st.theme.fg("muted", cut)}"]
+}
+
+/// Lines of a result without the blank ones at the end.
+fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in clean(text).trim_end().split("\n") { out.push(l.clone()) }
+    if out.len() == 1 && out[0].is_empty() { out.clear() }
+    out
+}
+
+fn wrapped(text: str, width: u64, token: str, st: pi.view.Style) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines_of(text) { for w in move pi.ansi.wrap(l, width, 0) { out.push(st.theme.fg(token, w)) } }
+    out
+}
+
+/// The first `most` lines, or all when expanded, and how many are left out.
+fn head(all: Vec<str>, most: u64, total: bool, token: str, width: u64, st: pi.view.Style, mut out: Vec<str>) {
+    let shown = if st.expanded { all.len() } else { std.num.min<u64>(most, all.len()) }
+    for i in 0..shown { for w in move pi.ansi.wrap(all[i], width, 0) { out.push(st.theme.fg(token, w)) } }
+    if shown < all.len() {
+        let count = if total { "${all.len() - shown} more lines, ${all.len()} total" } else { "${all.len() - shown} more lines" }
+        out.push(st.theme.fg("muted", "… $count (${expand_hint(st)})"))
+    }
+}
+
+/// The end of command output says how it went, so that is what stays when collapsed.
+fn shell(r: Row, width: u64, st: pi.view.Style, mut out: Vec<str>) {
+    let d = std.json.Value.parse(r.details) ?? std.json.Value.Null
+    let file = text_of(d, "fullOutputPath")
+    let broken = text_of(d, "fullOutputError")
+    let cut = std.json.Value.parse(pi.tool.raw_at(d, "truncation")) ?? std.json.Value.Null
+    let truncated = pi.tool.flag_at(cut, "truncated", false)
+    let output = clean(r.text).trim()
+    let marker = if file.is_empty() { broken.clone() } else { file.clone() }
+    // The note at the end of the model's text says what the warning below says.
+    if truncated && !marker.is_empty() && output.ends_with("]") {
+        let at = output.rfind("\n\n[") ?? output.len()
+        if at < output.len() && output[at..].contains(marker) { output = output[0..at].trim_end() }
+    }
+    let token = if r.failed { "error" } else { "toolOutput" }
+    let all = wrapped(output, width, token, st)
+    let from = if st.expanded || !r.custom && all.len() <= BASH_LINES { 0 } else if all.len() > BASH_LINES { all.len() - BASH_LINES } else { 0 }
+    if from > 0 { out.push(st.theme.fg("muted", "… $from earlier lines (${expand_hint(st)})")) }
+    for i in from..all.len() { out.push(all[i].clone()) }
+    let warnings: Vec<str> = []
+    if !file.is_empty() { warnings.push("Full output: $file") } else if !broken.is_empty() { warnings.push("Could not save the full output: $broken") }
+    if truncated {
+        let shown = pi.tool.count_at(cut, "outputLines", 0)
+        if text_of(cut, "truncatedBy") == "lines" { warnings.push("Truncated: showing $shown of ${pi.tool.count_at(cut, "totalLines", 0)} lines") }
+        else { warnings.push("Truncated: $shown lines shown (${pi.truncate.size(pi.tool.count_at(cut, "maxBytes", pi.truncate.MAX_BYTES))} limit)") }
+    }
+    if warnings.len() > 0 { out.push(""); for w in move pi.ansi.wrap("[${std.text.join(warnings, ". ")}]", width, 1) { out.push(st.theme.fg("warning", w)) } }
+}
+
+fn read_result(r: Row, width: u64, st: pi.view.Style, mut out: Vec<str>) {
+    if !st.expanded && !r.failed { return }
+    // An error says the same in every language, so it is not highlighted.
+    for l in move wrapped(r.text.clone(), width, "toolOutput", st) { out.push(l) }
+    let d = std.json.Value.parse(r.details) ?? std.json.Value.Null
+    if d.get_view("truncation") is .Some(t) {
+        if !pi.tool.flag_at(t, "truncated", false) { return }
+        let limit = pi.truncate.size(pi.tool.count_at(t, "maxBytes", pi.truncate.MAX_BYTES))
+        let shown = pi.tool.count_at(t, "outputLines", 0)
+        let note = if pi.tool.flag_at(t, "firstLineExceedsLimit", false) { "First line exceeds $limit limit" }
+            else if text_of(t, "truncatedBy") == "lines" { "Truncated: showing $shown of ${pi.tool.count_at(t, "totalLines", 0)} lines (${pi.tool.count_at(t, "maxLines", pi.truncate.MAX_LINES)} line limit)" }
+            else { "Truncated: $shown lines shown ($limit limit)" }
+        out.push(st.theme.fg("warning", "[$note]"))
+    }
+}
+
+const SPACE: u8 = 32;
+const TAB: u8 = 9;
+
+fn blank(b: u8) -> bool { b == SPACE || b == TAB }
+
+fn wordy(c: u64) -> bool { c > 127 || c == 95 || c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 }
+
+/// Words and punctuation, each with the space that follows it.
+fn words(s: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let start = at
+        if !blank(s.byte(at)) {
+            let first = std.text.decode_char(s, at)
+            at += first.len
+            while wordy(first.c.to_u64()) && at < s.len() {
+                let next = std.text.decode_char(s, at)
+                if !wordy(next.c.to_u64()) { break }
+                at += next.len
+            }
+        }
+        let body = s[start..at].clone()
+        let after = at
+        while at < s.len() && blank(s.byte(at)) { at += 1 }
+        out.push((body, s[after..at].clone()))
+    }
+    out
+}
+
+/// One side of a changed line, with the words the other side does not have in inverse.
+fn marked(all: Vec<(str, str)>, kept: Vec<bool>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < all.len() {
+        if kept[i] { out.push("${all[i].0}${all[i].1}"); i += 1; continue }
+        let run = ""
+        while i < all.len() && !kept[i] { run.push("${all[i].0}${all[i].1}"); i += 1 }
+        out.push("\x1b[7m$run\x1b[27m")
+    }
+    out
+}
+
+fn intra(old: str, new: str) -> (str, str) {
+    let same: u64 = 0
+    while same < old.len() && same < new.len() && old.byte(same) == new.byte(same) && blank(old.byte(same)) { same += 1 }
+    let indent = old[0..same].clone()
+    let a = words(old[same..].clone())
+    let b = words(new[same..].clone())
+    if (a.len() + 1) * (b.len() + 1) > DIFF_CELLS { return (old.clone(), new.clone()) }
+    let cols = b.len() + 1
+    let best: Vec<u64> = []
+    for _ in 0..(a.len() + 1) * cols { best.push(0) }
+    for n in 0..a.len() {
+        let i = a.len() - 1 - n
+        for m in 0..b.len() {
+            let j = b.len() - 1 - m
+            best[i * cols + j] = if a[i].0 == b[j].0 { best[(i + 1) * cols + j + 1] + 1 } else { std.num.max<u64>(best[(i + 1) * cols + j], best[i * cols + j + 1]) }
+        }
+    }
+    let left: Vec<bool> = []
+    for _ in 0..a.len() { left.push(false) }
+    let right: Vec<bool> = []
+    for _ in 0..b.len() { right.push(false) }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < a.len() && j < b.len() {
+        if a[i].0 == b[j].0 { left[i] = true; right[j] = true; i += 1; j += 1 }
+        else if best[(i + 1) * cols + j] >= best[i * cols + j + 1] { i += 1 }
+        else { j += 1 }
+    }
+    ("$indent${marked(a, left)}", "$indent${marked(b, right)}")
+}
+
+/// The sign, line number and content of one line of a display diff.
+fn parts(line: str) -> Option<(str, str, str)> {
+    if line.is_empty() { return .None }
+    let sign = line[0..1].clone()
+    if sign != "+" && sign != "-" && sign != " " { return .None }
+    let at: u64 = 1
+    while at < line.len() && line.byte(at) == SPACE { at += 1 }
+    while at < line.len() && line.byte(at) >= 48 && line.byte(at) <= 57 { at += 1 }
+    if at >= line.len() || line.byte(at) != SPACE { return .None }
+    .Some((sign, line[1..at].clone(), line[at + 1..].clone()))
+}
+
+/// A display diff in color; a line that was changed, not just added or removed, shows which words.
+pub fn diff_lines(text: str, st: pi.view.Style) -> Vec<str> {
+    let lines: Vec<str> = []
+    for l in text.split("\n") { lines.push(pi.ansi.clean(l)) }
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let p = parts(lines[i]) ?? { out.push(st.theme.fg("toolDiffContext", lines[i])); i += 1; continue }
+        if p.0 != "-" {
+            let token = if p.0 == "+" { "toolDiffAdded" } else { "toolDiffContext" }
+            out.push(st.theme.fg(token, "${p.0}${p.1} ${p.2.replace("\t", "   ")}"))
+            i += 1
+            continue
+        }
+        let removed: Vec<(str, str)> = []
+        let added: Vec<(str, str)> = []
+        while i < lines.len() {
+            let q = parts(lines[i]) ?? break
+            if q.0 != "-" { break }
+            removed.push((q.1.clone(), q.2.replace("\t", "   ")))
+            i += 1
+        }
+        while i < lines.len() {
+            let q = parts(lines[i]) ?? break
+            if q.0 != "+" { break }
+            added.push((q.1.clone(), q.2.replace("\t", "   ")))
+            i += 1
+        }
+        if removed.len() == 1 && added.len() == 1 {
+            let (a, b) = intra(removed[0].1, added[0].1)
+            out.push(st.theme.fg("toolDiffRemoved", "-${removed[0].0} $a"))
+            out.push(st.theme.fg("toolDiffAdded", "+${added[0].0} $b"))
+            continue
+        }
+        for (n, body) in removed { out.push(st.theme.fg("toolDiffRemoved", "-$n $body")) }
+        for (n, body) in added { out.push(st.theme.fg("toolDiffAdded", "+$n $body")) }
+    }
+    out
+}
+
+fn diff_into(text: str, width: u64, st: pi.view.Style, mut out: Vec<str>) {
+    for l in move diff_lines(text, st) { for w in move pi.ansi.wrap(l, width, 0) { out.push(w) } }
+}
+
+fn body(r: Row, v: std.json.Value, width: u64, st: pi.view.Style, mut out: Vec<str>) {
+    let token = if r.failed { "error" } else { "toolOutput" }
+    if r.name == "edit" && !r.custom {
+        let d = std.json.Value.parse(r.details) ?? std.json.Value.Null
+        let made = text_of(d, "diff")
+        if r.done && !r.failed { diff_into(if made.is_empty() { r.preview.clone() } else { made }, width, st, mut out) }
+        else if r.done { for l in move wrapped(r.text.clone(), width, "error", st) { out.push(l) } }
+        else if !r.preview_error.is_empty() { for l in move wrapped(r.preview_error.clone(), width, "error", st) { out.push(l) } }
+        else if !r.preview.is_empty() { diff_into(r.preview, width, st, mut out) }
+        return
+    }
+    if r.name == "write" {
+        let content = text_of(v, "content").replace("\r", "")
+        head(lines_of(content), 10, true, "toolOutput".clone(), width, st, mut out)
+        if r.failed || r.custom { for l in move wrapped(r.text.clone(), width, token, st) { out.push(l) } }
+        return
+    }
+    if (r.name == "bash" || r.name == "powershell") && !r.custom { shell(r, width, st, mut out); return }
+    if r.name == "read" && !r.custom { read_result(r, width, st, mut out); return }
+    let most = if r.name == "grep" { 15 } else if r.name == "find" || r.name == "ls" { 20 } else { 10 }
+    head(lines_of(r.text), most, false, token, width, st, mut out)
+}
+
+/// A call with its mark, and under it as much of the result as is shown.
+pub fn lines(r: Row, st: pi.view.Style) -> Vec<str> {
+    let v = std.json.Value.parse(r.args) ?? std.json.Value.Null
+    let mark = if !r.done { st.theme.fg("warning", "●") } else if r.failed { st.theme.fg("error", "✗") } else { st.theme.fg("success", "✓") }
+    let out: Vec<str> = []
+    for l in title(r, v, st) {
+        if out.len() == 0 { out.push(pi.ansi.fit("$mark $l", st.width - 1)) }
+        else { for w in move pi.ansi.wrap(l, st.width - 2, 0) { out.push("  $w") } }
+    }
+    let width = if st.width > 3 { st.width - 2 } else { 1 }
+    let under: Vec<str> = []
+    body(r, v, width, st, mut under)
+    let shell_tool = r.name == "bash" || r.name == "powershell"
+    if r.ms is .Some(ms) {
+        if shell_tool && !r.done { under.push(st.theme.fg("muted", "Elapsed ${duration(ms)}")) }
+        else if shell_tool { under.push(st.theme.fg("muted", "Took ${duration(ms)}")) }
+        else if r.done && ms >= 1000 { out[0].push(st.theme.fg("dim", " ${duration(ms)}")) }
+    }
+    for l in under { out.push("  $l") }
+    out
+}
