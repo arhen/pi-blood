@@ -6,82 +6,397 @@ fn wrong(text: str) -> u8 needs { pi.World, std.tasks.Tasks } { std.sys.Stdio.ep
 
 /// `pi mcp ...` and `pi auth ...`, which work without a session.
 pub fn run(argv: Vec<str>, dir: str, cwd: str, home: str) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
-    let verb = if argv.len() > 1 { argv[1].clone() } else { "" }
-    if argv[0] == "auth" { return auth(argv, verb, dir)? }
-    if verb == "list" { return list(dir, cwd, home)? }
-    if verb == "login" || verb == "logout" {
-        if argv.len() < 3 { return wrong("usage: pi mcp $verb <server>") }
-        let h = pi.host.Host.new(cwd, home, dir)
-        defer h.close()
-        h.trusted = pi.settings.Settings.load(dir).trusted.contains(cwd)
-        h.reload(true, false)
-        let bad = if verb == "login" { h.sign_in(argv[2], { s => std.sys.Stdio.eprintln(s) }) } else { h.sign_out(argv[2]) }
-        if !bad.is_empty() { return wrong(bad) }
-        say(if verb == "login" { "Signed in to ${argv[2]}" } else { "Signed out of ${argv[2]}" })?
-        return 0
-    }
-    if verb != "add" && verb != "remove" { return wrong("usage: pi mcp <add|remove|list|login|logout>") }
-    let name = ""
-    let file = "$dir/mcp.json"
-    let url = ""
-    let env: Vec<str> = []
-    let headers: Vec<str> = []
-    let command: Vec<str> = []
-    let i: u64 = 2
-    while i < argv.len() {
-        let a = argv[i].clone()
-        i += 1
-        if a == "--" { while i < argv.len() { command.push(argv[i].clone()); i += 1 }; break }
-        if a == "-l" || a == "--local" { file = "$cwd/.pi-blood/mcp.json"; continue }
-        if a == "--url" || a == "--env" || a == "--header" || a == "--bearer-token-env-var" {
-            if i == argv.len() { return wrong("$a needs a value") }
-            let v = argv[i].clone()
-            i += 1
-            if a == "--url" { url = v }
-            else if a == "--bearer-token-env-var" { headers.push("Authorization:Bearer $${$v}") }
-            else if a == "--env" { if !v.contains("=") { return wrong("--env needs KEY=VALUE") }; env.push(v) }
-            else { if !v.contains(":") { return wrong("--header needs 'Name: value'") }; headers.push(v) }
-            continue
-        }
-        if a.starts_with("-") { return wrong("unknown option $a") }
-        if name.is_empty() { name = a } else { command.push(a) }
-    }
-    if name.is_empty() { return wrong("name the server") }
-    if verb == "remove" {
-        let v = std.json.Value.parse(std.sys.Fs.read_text(file) ?? "{}") ?? std.json.Value.Null
-        let known = if v.get_view("mcpServers") is .Some(s) { s.get_view(name).is_some() } else { false }
-        if !known { return wrong("$file has no server $name") }
-        let problem = pi.settings.put(file, ["mcpServers", name.clone()], "")
-        if !problem.is_empty() { return wrong(problem) }
-        say("Removed $name from $file")?
-        return 0
-    }
-    if url.is_empty() == (command.len() == 0) { return wrong("give either --url <url> or -- <command>") }
-    let entry = ""
-    if !url.is_empty() {
-        entry = "{\"url\":${pi.tool.quoted(url)}${members("headers", headers, ":")}}"
-    } else {
-        let args: Vec<str> = []
-        for k in 1..command.len() { args.push(pi.tool.quoted(command[k])) }
-        entry = "{\"command\":${pi.tool.quoted(command[0])},\"args\":[${std.text.join(args, ",")}]${members("env", env, "=")}}"
-    }
-    let trial = pi.mcp.Loaded { servers: [], problems: [] }
-    pi.mcp.load("{\"mcpServers\":{${pi.tool.quoted(name)}:$entry}}", file, mut trial)
-    if trial.problems.len() > 0 { return wrong(trial.problems[0]) }
-    let problem = pi.settings.put(file, ["mcpServers", name.clone()], entry)
-    if !problem.is_empty() { return wrong(problem) }
-    say("Added $name to $file")?
-    0
+    if argv[0] == "auth" { return auth(argv, if argv.len() > 1 { argv[1].clone() } else { "" }, dir)? }
+    let rest: Vec<str> = []
+    for i in 1..argv.len() { rest.push(argv[i].clone()) }
+    let done = mcp(rest, dir, cwd, home)
+    let text = std.text.join(done.out, "\n")
+    if done.code == 0 || (rest.len() > 0 && rest[0] == "list" && done.out.len() > 1) { say(text)? } else { std.sys.Stdio.eprintln(text) }
+    done.code
 }
 
-fn members(key: str, pairs: Vec<str>, split: str) -> str {
-    if pairs.len() == 0 { return "" }
+/// What a `pi mcp` command printed; a failed `list` still prints its report to standard output.
+pub struct Ran { code: u8, out: Vec<str> }
+
+fn failed(text: str) -> Ran { Ran { code: 1, out: [text.clone()] } }
+
+const HELP: str = "Usage:
+  pi mcp add <server> [options] -- <command> [args...]
+  pi mcp add <server> [options] --url <url>
+  pi mcp remove <server> [-l]
+  pi mcp list [--json]
+  pi mcp login <server> [-l] [--timeout <seconds>]
+  pi mcp logout <server> [-l]
+
+Configure and check MCP servers and sign in to OAuth servers without starting a session.
+Reads ~/.pi-blood/mcp.json and, in trusted projects, .pi-blood/mcp.json.
+
+Options for add, remove, login, and logout:
+  -l, --local             Use .pi-blood/mcp.json in the current project instead of the global file
+
+Options for add:
+  --url <url>             Streamable HTTP server URL (instead of a command)
+  --env <KEY=VALUE>       Environment variable for a stdio server (repeatable)
+  --cwd <dir>             Working directory for a stdio server
+  --header <KEY=VALUE>    HTTP header (repeatable)
+  --bearer-token-env-var <NAME>
+                          Send \"Authorization: Bearer $${NAME}\"
+  --oauth-client-id <id>  Pre-registered OAuth client id
+  --oauth-client-secret <secret>
+                          OAuth client secret (may be $${NAME} or !command)
+  --oauth-callback-port <port>
+                          Fixed OAuth callback port
+  --oauth-client-name <name>
+                          Client name sent when registering with the OAuth server
+  --oauth-client-registration <mode>
+                          auto (default), cimd, or dcr
+  --exposure <mode>       codemode (default), deferred, direct, or hidden
+  --description <text>    What the server offers, shown in the system prompt
+
+Other options:
+  --json                  Print the list as JSON
+  --timeout <seconds>     Time limit for the whole sign-in (default: 300)";
+
+const HINT: str = "Use \"pi mcp --help\" for usage.";
+
+struct Options { positional: Vec<str> = [], values: Vec<(str, str)> = [], problem: str = "" }
+
+fn Options.get(o: Options, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for (k, v) in o.values { if k == name { found = .Some(v.clone()) } }
+    found
+}
+
+fn Options.all(o: Options, name: str) -> Vec<str> {
     let out: Vec<str> = []
-    for p in pairs {
-        let at = p.find(split) ?? continue
-        out.push("${pi.tool.quoted(p[0..at])}:${pi.tool.quoted(p[at + 1..].trim())}")
+    for (k, v) in o.values { if k == name { out.push(v.clone()) } }
+    out
+}
+
+/// `flags` and `valued` name the options, space separated. `--`, or `most` positional arguments, end
+/// them, so that a server command keeps its own options.
+fn options(args: Vec<str>, from: u64, flags: str, valued: str, most: u64) -> Options {
+    let o = Options {}
+    let i = from
+    while i < args.len() {
+        let typed = args[i].clone()
+        let a = if typed == "-l" { "--local" } else { typed.clone() }
+        if a == "--" || o.positional.len() >= most {
+            for k in (if a == "--" { i + 1 } else { i })..args.len() { o.positional.push(args[k].clone()) }
+            break
+        }
+        i += 1
+        if !a.starts_with("-") { o.positional.push(a); continue }
+        let name = if a.starts_with("--") { a[2..].clone() } else { "" }
+        if !name.is_empty() && " $flags ".contains(" $name ") { o.values.push((name, "")); continue }
+        if name.is_empty() || !" $valued ".contains(" $name ") { o.problem = "Unknown option $typed.\n$HINT"; break }
+        if i == args.len() { o.problem = "$a needs a value."; break }
+        o.values.push((name, args[i].clone()))
+        i += 1
     }
-    ",\"$key\":{${std.text.join(out, ",")}}"
+    o
+}
+
+pub fn mcp(args: Vec<str>, dir: str, cwd: str, home: str) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let verb = if args.len() > 0 { args[0].clone() } else { "help" }
+    if verb == "help" || args.contains("--help") || args.contains("-h") { return Ran { code: 0, out: [HELP.clone()] } }
+    if verb == "add" { return add(args, dir, cwd) }
+    if verb == "remove" { return remove(args, dir, cwd) }
+    if verb == "list" { return list(args, dir, cwd, home) }
+    if verb == "login" || verb == "logout" { return sign(args, verb, dir, cwd, home) }
+    failed("Unknown mcp command \"$verb\".\n$HINT")
+}
+
+fn trusted(dir: str, cwd: str) -> bool needs { pi.World, std.tasks.Tasks } { pi.settings.Settings.load(dir).trusted.contains(cwd) }
+
+/// Object members from `KEY=VALUE` pairs, or what is wrong with one.
+fn pairs(option: str, list: Vec<str>, mut into: Vec<(str, str)>) -> str {
+    for pair in list {
+        let at = pair.find("=") ?? 0
+        if at == 0 { return "--$option expects KEY=VALUE, got \"$pair\"." }
+        into.push((pair[0..at].clone(), pair[at + 1..].clone()))
+    }
+    ""
+}
+
+fn object(members: Vec<(str, str)>) -> str {
+    let out: Vec<str> = []
+    for (k, v) in members { out.push("${pi.tool.quoted(k)}:$v") }
+    "{${std.text.join(out, ",")}}"
+}
+
+fn text_object(members: Vec<(str, str)>) -> str {
+    let out: Vec<(str, str)> = []
+    for (k, v) in members { out.push((k.clone(), pi.tool.quoted(v))) }
+    object(out)
+}
+
+fn add(args: Vec<str>, dir: str, cwd: str) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let usage = "Usage: pi mcp add <server> [options] (--url <url> | -- <command> [args...])\n$HINT"
+    let o = options(args, 1, "local", "url env cwd header bearer-token-env-var oauth-client-id oauth-client-secret oauth-callback-port oauth-client-name oauth-client-registration exposure description", 2)
+    if !o.problem.is_empty() { return failed(o.problem) }
+    let url = o.get("url")
+    if o.positional.len() == 0 || url.is_none() == (o.positional.len() == 1) { return failed(usage) }
+    let name = o.positional[0].clone()
+    let wrong: Vec<str> = if url.is_none() {
+        ["header", "bearer-token-env-var", "oauth-client-id", "oauth-client-secret", "oauth-callback-port", "oauth-client-name", "oauth-client-registration"]
+    } else { ["env", "cwd"] }
+    for option in wrong {
+        if o.get(option).is_some() { return failed("--$option only applies to ${if url.is_none() { "HTTP servers (--url)" } else { "stdio servers" }}.") }
+    }
+    let entry: Vec<(str, str)> = []
+    let authorized = false
+    if url is .Some(address) {
+        let headers: Vec<(str, str)> = []
+        let problem = pairs("header", o.all("header"), mut headers)
+        if !problem.is_empty() { return failed(problem) }
+        if o.get("bearer-token-env-var") is .Some(v) { headers.push(("Authorization", "Bearer $${$v}")) }
+        for (k, _) in headers { if std.text.lower(k) == "authorization" { authorized = true } }
+        let oauth: Vec<(str, str)> = []
+        for (option, key) in [("oauth-client-id", "clientId"), ("oauth-client-secret", "clientSecret"), ("oauth-client-name", "clientName"), ("oauth-client-registration", "clientRegistration")] {
+            if o.get(option) is .Some(v) { oauth.push((key.clone(), pi.tool.quoted(v))) }
+        }
+        if o.get("oauth-callback-port") is .Some(v) {
+            let port = std.num.parse_u64(v) ?? 0
+            oauth.push(("callbackPort", "$port"))
+        }
+        entry.push(("url", pi.tool.quoted(address)))
+        if headers.len() > 0 { entry.push(("headers", text_object(headers))) }
+        if oauth.len() > 0 { entry.push(("oauth", object(oauth))) }
+    } else {
+        let env: Vec<(str, str)> = []
+        let problem = pairs("env", o.all("env"), mut env)
+        if !problem.is_empty() { return failed(problem) }
+        entry.push(("command", pi.tool.quoted(o.positional[1])))
+        let rest: Vec<str> = []
+        for k in 2..o.positional.len() { rest.push(pi.tool.quoted(o.positional[k])) }
+        if rest.len() > 0 { entry.push(("args", "[${std.text.join(rest, ",")}]")) }
+        if env.len() > 0 { entry.push(("env", text_object(env))) }
+        if o.get("cwd") is .Some(v) { entry.push(("cwd", pi.tool.quoted(v))) }
+    }
+    for key in ["exposure", "description"] { if o.get(key) is .Some(v) { entry.push((key.clone(), pi.tool.quoted(v))) } }
+    let json = object(entry)
+    let parsed = std.json.Value.parse(json) ?? std.json.Value.Null
+    let invalid = pi.mcp.check_server(name, parsed)
+    if !invalid.is_empty() { return failed(invalid) }
+    let local = o.get("local").is_some()
+    let file = if local { "$cwd/.pi-blood/mcp.json" } else { "$dir/mcp.json" }
+    let replaced = defines(file, name)
+    let problem = pi.settings.put(file, ["mcpServers", name.clone()], json)
+    if !problem.is_empty() { return failed("Could not update $file: $problem") }
+    let out: Vec<str> = ["${if replaced { "Replaced" } else { "Added" }} ${if local { "project" } else { "global" }} MCP server \"$name\" in $file."]
+    if local && !trusted(dir, cwd) { out.push("The project is not trusted, so $file is ignored until you start pi in the project and trust it.") }
+    out.push("Check it with: pi mcp list${if url.is_some() && !authorized { ". If it requires sign-in: pi mcp login $name" } else { "" }}")
+    Ran { code: 0, out }
+}
+
+fn defines(file: str, name: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(file) ?? return false
+    let body = if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text }
+    let v = std.json.Value.parse(body) ?? return false
+    let .Some(servers) = v.get_view("mcpServers") else { return false }
+    servers.get_view(name).is_some()
+}
+
+fn loaded(dir: str, cwd: str, project: bool) -> pi.mcp.Loaded needs { pi.World, std.tasks.Tasks } {
+    let into = pi.mcp.Loaded { servers: [], problems: [] }
+    let global = std.sys.Fs.read_text("$dir/mcp.json") ?? ""
+    if !global.is_empty() { pi.mcp.load(global, "$dir/mcp.json", false, mut into) }
+    let local = if project { std.sys.Fs.read_text("$cwd/.pi-blood/mcp.json") ?? "" } else { "" }
+    if !local.is_empty() { pi.mcp.load(local, "$cwd/.pi-blood/mcp.json", true, mut into) }
+    into
+}
+
+fn remove(args: Vec<str>, dir: str, cwd: str) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let o = options(args, 1, "local", "", 9999)
+    if !o.problem.is_empty() { return failed(o.problem) }
+    if o.positional.len() != 1 { return failed("Usage: pi mcp remove <server> [-l]\n$HINT") }
+    let name = o.positional[0].clone()
+    let local = o.get("local").is_some()
+    let file = if local { "$cwd/.pi-blood/mcp.json" } else { "$dir/mcp.json" }
+    let scope = if local { "project" } else { "global" }
+    if defines(file, name) {
+        let problem = pi.settings.put(file, ["mcpServers", name.clone()], "")
+        if !problem.is_empty() { return failed("Could not update $file: $problem") }
+        return Ran { code: 0, out: ["Removed $scope MCP server \"$name\" from $file."] }
+    }
+    let elsewhere = ""
+    for c in loaded(dir, cwd, true).servers {
+        if c.name == name && c.project != local { elsewhere = " It is defined in ${c.file}; ${if c.project { "use --local" } else { "omit --local" }}." }
+    }
+    failed("No $scope MCP server named \"$name\" in $file.$elsewhere")
+}
+
+fn untrusted_note(dir: str, cwd: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let file = "$cwd/.pi-blood/mcp.json"
+    if trusted(dir, cwd) || !(std.sys.Fs.exists(file) ?? false) { return "" }
+    "$file is ignored because the project is not trusted. Start pi in the project to trust it."
+}
+
+struct Report { name: str, scope: str, source: str, project_override: str, enabled: bool, exposure: str, transport: str, provider: str, state: str, tools: Vec<str>, shown: Vec<str>, overrides: Vec<(str, str)>, resources: bool, error: str }
+
+fn reach_name(r: pi.tool.Reach) -> str {
+    match r { .Direct => "direct", .Codemode => "codemode", .Deferred => "deferred", .Hidden => "hidden" }
+}
+
+fn report(h: pi.host.Host, i: u64) -> Report {
+    let s = h.servers[i]
+    let c = s.config
+    let words: Vec<str> = [c.command.clone()]
+    for a in c.args { words.push(a.clone()) }
+    let r = Report {
+        name: c.name.clone(), scope: if c.project { "project" } else { "global" }, source: c.file.clone(),
+        project_override: c.override_file.clone(), enabled: c.enabled, exposure: reach_name(c.reach),
+        transport: if c.url.is_empty() { std.text.join(words, " ") } else { c.url.clone() }, provider: c.auth_provider.clone(),
+        state: if !c.enabled { "disabled" } else {
+            match s.state { .Ready => "connected", .SignIn => "needs-auth", .Failed => "failed", .Idle => "disconnected" }
+        },
+        tools: [], shown: [], overrides: [], resources: false, error: "",
+    }
+    if !c.enabled { return r }
+    for t in s.listed {
+        let reach = reach_name(pi.mcp.reach_of(c, t))
+        r.tools.push(t.clone())
+        if reach == r.exposure { r.shown.push(t.clone()); continue }
+        r.shown.push("$t [$reach]")
+        r.overrides.push((t.clone(), reach))
+    }
+    r.resources = s.state == pi.mcp.State.Ready && s.resources
+    if s.state == pi.mcp.State.Failed { r.error = s.error.clone() }
+    r
+}
+
+fn as_json(r: Report) -> str {
+    let out: Vec<(str, str)> = [("name", pi.tool.quoted(r.name)), ("scope", pi.tool.quoted(r.scope)), ("source", pi.tool.quoted(r.source))]
+    if !r.project_override.is_empty() { out.push(("override", pi.tool.quoted(r.project_override))) }
+    out.push(("enabled", if r.enabled { "true" } else { "false" }))
+    out.push(("exposure", pi.tool.quoted(r.exposure)))
+    out.push(("transport", pi.tool.quoted(r.transport)))
+    if !r.provider.is_empty() { out.push(("authProvider", pi.tool.quoted(r.provider))) }
+    out.push(("state", pi.tool.quoted(r.state)))
+    let tools: Vec<str> = []
+    for t in r.tools { tools.push(pi.tool.quoted(t)) }
+    out.push(("tools", "[${std.text.join(tools, ",")}]"))
+    if r.overrides.len() > 0 { out.push(("toolExposure", text_object(r.overrides))) }
+    if r.resources { out.push(("resources", "true")) }
+    if !r.error.is_empty() { out.push(("error", pi.tool.quoted(r.error))) }
+    object(out)
+}
+
+fn session(dir: str, cwd: str, home: str) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let h = pi.host.Host.new(cwd, home, dir)
+    h.trusted = trusted(dir, cwd)
+    h.reload(true, false)
+    h
+}
+
+fn list(args: Vec<str>, dir: str, cwd: str, home: str) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let o = options(args, 1, "json", "", 9999)
+    if !o.problem.is_empty() { return failed(o.problem) }
+    if o.positional.len() > 0 { return failed("Usage: pi mcp list [--json]\n$HINT") }
+    let h = session(dir, cwd, home)
+    defer h.close()
+    let problems = h.notes.clone()
+    let note = untrusted_note(dir, cwd)
+    h.connect(false)
+    let reports: Vec<Report> = []
+    for i in 0..h.servers.len_linear() { reports.push(report(h, i)) }
+    let code: u8 = if problems.len() > 0 { 1 } else { 0 }
+    for r in reports { if r.enabled && r.state != "connected" { code = 1 } }
+    let out: Vec<str> = []
+    if o.get("json").is_some() {
+        let servers: Vec<str> = []
+        for r in reports { servers.push(as_json(r)) }
+        let errors: Vec<str> = []
+        for p in problems { errors.push(pi.tool.quoted(p)) }
+        let tail = if note.is_empty() { "" } else { ",\"note\":${pi.tool.quoted(note)}" }
+        let json = "{\"servers\":[${std.text.join(servers, ",")}],\"errors\":[${std.text.join(errors, ",")}]$tail}"
+        out.push(std.json.format_pretty(json) ?? json.clone())
+        return Ran { code, out }
+    }
+    if reports.len() == 0 && problems.len() == 0 { out.push("No MCP servers configured. Add them to $dir/mcp.json or .pi-blood/mcp.json.") }
+    for r in reports {
+        let n = r.tools.len()
+        let state = if r.state == "connected" { "connected, $n tool${if n == 1 { "" } else { "s" }}" }
+            else if r.state == "needs-auth" { "needs sign-in" } else { r.state.clone() }
+        out.push("${r.name}: $state (${r.exposure}, ${r.scope})")
+        out.push("  ${r.transport}")
+        if !r.project_override.is_empty() { out.push("  project override: ${r.project_override}") }
+        if r.state == "needs-auth" {
+            out.push(if r.provider.is_empty() { "  sign in with: pi mcp login ${r.name}" } else { "  sign in with: /login ${r.provider} in pi" })
+        }
+        if r.shown.len() > 0 { out.push("  tools: ${std.text.join(r.shown, ", ")}") }
+        if r.resources { out.push("  offers resources") }
+        if !r.error.is_empty() { out.push("  ${std.text.replace(r.error, "\n", "\n  ")}") }
+    }
+    for p in problems { out.push("config error: $p") }
+    if !note.is_empty() { out.push(note) }
+    // The report goes to standard output even when something is wrong.
+    Ran { code, out }
+}
+
+/// Levenshtein distance, to suggest a configured name for a mistyped one.
+fn distance(a: str, b: str) -> u64 {
+    let row: Vec<u64> = []
+    for j in 0..b.len() + 1 { row.push(j) }
+    for i in 1..a.len() + 1 {
+        let diagonal = row[0]
+        row[0] = i
+        for j in 1..b.len() + 1 {
+            let above = row[j]
+            let change: u64 = if a.byte(i - 1) == b.byte(j - 1) { 0 } else { 1 }
+            row[j] = std.num.min<u64>(std.num.min<u64>(above + 1, row[j - 1] + 1), diagonal + change)
+            diagonal = above
+        }
+    }
+    row[b.len()]
+}
+
+fn sign(args: Vec<str>, verb: str, dir: str, cwd: str, home: str) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let o = options(args, 1, "local", if verb == "login" { "timeout" } else { "" }, 9999)
+    if !o.problem.is_empty() { return failed(o.problem) }
+    if o.positional.len() != 1 { return failed("Usage: pi mcp $verb <server> [-l]\n$HINT") }
+    let name = o.positional[0].clone()
+    let h = session(dir, cwd, home)
+    defer h.close()
+    let names: Vec<str> = []
+    let found: Option<u64> = .None
+    for i in 0..h.servers.len_linear() {
+        names.push(h.servers[i].config.name.clone())
+        if h.servers[i].config.name == name { found = .Some(i) }
+    }
+    let .Some(k) = found else {
+        let close = ""
+        for n in names { if close.is_empty() && distance(n, name) <= 2 { close = " Did you mean \"$n\"?" } }
+        let note = untrusted_note(dir, cwd)
+        return failed("No MCP server named \"$name\".$close${if note.is_empty() { "" } else { " $note" }} Configured: ${if names.len() == 0 { "none" } else { std.text.join(names, ", ") }}.")
+    }
+    let c = h.servers[k].config.clone()
+    if o.get("local").is_some() && !c.project { return failed("MCP server \"$name\" is defined in ${c.file}, not in the project; omit --local.") }
+    if !c.auth_provider.is_empty() { return failed("MCP server \"$name\" uses the credentials of provider \"${c.auth_provider}\". Run \"pi auth $verb ${c.auth_provider}\".") }
+    if !pi.mcp.signs_in(c) { return failed("MCP server \"$name\" does not use OAuth. Only HTTP servers without an Authorization header do.") }
+    if verb == "logout" {
+        if !pi.oauth.stored(h.dir, c) { return Ran { code: 0, out: ["No stored credentials for MCP server \"$name\"."] } }
+        let problem = pi.oauth.sign_out(h.dir, c)
+        if !problem.is_empty() { return failed(problem) }
+        return Ran { code: 0, out: ["Signed out of MCP server \"$name\"."] }
+    }
+    let seconds: u64 = 300
+    if o.get("timeout") is .Some(t) {
+        seconds = std.num.parse_u64(t) ?? 0
+        if seconds == 0 { return failed("--timeout must be a positive number of seconds.") }
+    }
+    // Connecting first answers whether a sign-in is needed.
+    h.connect_one(k)
+    if h.servers[k].state == pi.mcp.State.Ready { return Ran { code: 0, out: ["Already signed in to MCP server \"$name\" (${h.servers[k].listed.len()} tools)."] } }
+    if h.servers[k].state != pi.mcp.State.SignIn { return failed("MCP server \"$name\" failed to connect: ${h.servers[k].error}") }
+    let wrong = pi.oauth.sign_in(h.dir, c, seconds, h.stop, { s => std.sys.Stdio.eprintln(s) })
+    if wrong == "cancelled" || wrong == "timed out" { return failed("Sign-in to MCP server \"$name\" was cancelled or not completed within $seconds seconds.") }
+    if !wrong.is_empty() { return failed("Sign-in to MCP server \"$name\" failed: $wrong") }
+    h.servers[k].state = pi.mcp.State.Idle
+    h.connect_one(k)
+    if h.servers[k].state != pi.mcp.State.Ready { return failed("Signed in, but MCP server \"$name\" failed to connect: ${h.servers[k].error}") }
+    Ran { code: 0, out: ["Signed in to MCP server \"$name\" (${h.servers[k].listed.len()} tools)."] }
 }
 
 /// One line per server: state, tools, and what went wrong.
@@ -97,23 +412,6 @@ pub fn status(h: pi.host.Host) -> str {
         out.push("${s.config.name}: $state (${s.config.file})\n")
     }
     if out.is_empty() { "No MCP servers. Add one with: pi mcp add <name> -- <command>\n" } else { out }
-}
-
-fn list(dir: str, cwd: str, home: str) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
-    let h = pi.host.Host.new(cwd, home, dir)
-    defer h.close()
-    h.trusted = pi.settings.Settings.load(dir).trusted.contains(cwd)
-    h.reload(true, false)
-    let bad = h.notes.len() > 0
-    for n in h.notes { std.sys.Stdio.eprintln("pi: $n") }
-    h.connect_all()
-    std.sys.Stdio.write_out(status(h))?
-    for i in 0..h.servers.len_linear() {
-        let name = h.servers[i].config.name.clone()
-        if h.servers[i].config.enabled && h.servers[i].state != pi.mcp.State.Ready { bad = true }
-        for d in h.defs { if d.server == name { say("  ${d.remote}  ->  ${d.name}")? } }
-    }
-    if bad { 1 } else { 0 }
 }
 
 fn auth(argv: Vec<str>, verb: str, dir: str) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
