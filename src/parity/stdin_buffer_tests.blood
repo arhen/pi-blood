@@ -1,0 +1,316 @@
+namespace pi.parity.stdin_buffer
+
+/// A buffer with a clock that only `wait` moves, and what came out of it.
+struct Run { b: pi.keys.Buffer, now: u64 = 0, seqs: Vec<str> = [], pastes: Vec<str> = [] }
+
+fn run() -> Run { Run { b: pi.keys.Buffer { wait_ms: 10 } } }
+
+fn defaults() -> Run { Run { b: pi.keys.Buffer {} } }
+
+fn Run.take(mut r: Run, got: Vec<pi.keys.Input>) {
+    for x in got { match x { .Data { s } => r.seqs.push(s.clone()), .Paste { s } => r.pastes.push(s.clone()) } }
+}
+
+fn Run.feed(mut r: Run, data: str) { let got = r.b.feed(data, r.now); r.take(got) }
+
+fn Run.wait(mut r: Run, ms: u64) { r.now += ms; let got = r.b.tick(r.now); r.take(got) }
+
+fn after(chunks: Vec<str>) -> Run {
+    let r = run()
+    for c in chunks { r.feed(c) }
+    r
+}
+
+fn gives(chunks: Vec<str>, want: Vec<str>) { assert after(chunks).seqs == want }
+
+test "should pass through regular characters immediately" { gives(["a"], ["a"]) }
+test "should pass through multiple regular characters" { gives(["abc"], ["a", "b", "c"]) }
+test "should handle unicode characters" { gives(["hello 世界"], ["h", "e", "l", "l", "o", " ", "世", "界"]) }
+test "should pass through complete mouse SGR sequences" { gives(["\x1b[<35;20;5m"], ["\x1b[<35;20;5m"]) }
+test "should pass through complete arrow key sequences" { gives(["\x1b[A"], ["\x1b[A"]) }
+test "should pass through complete function key sequences" { gives(["\x1b[11~"], ["\x1b[11~"]) }
+test "should pass through meta key sequences" { gives(["\x1ba"], ["\x1ba"]) }
+test "should pass through SS3 sequences" { gives(["\x1bOA"], ["\x1bOA"]) }
+
+test "should buffer incomplete mouse SGR sequence" {
+    let r = after(["\x1b"])
+    assert r.seqs.len() == 0 && r.b.buffered() == "\x1b"
+    r.feed("[<35")
+    assert r.seqs.len() == 0 && r.b.buffered() == "\x1b[<35"
+    r.feed(";20;5m")
+    assert r.seqs == ["\x1b[<35;20;5m"] && r.b.buffered() == ""
+}
+
+test "should buffer incomplete CSI sequence" {
+    let r = after(["\x1b["])
+    assert r.seqs.len() == 0
+    r.feed("1;")
+    assert r.seqs.len() == 0
+    r.feed("5H")
+    assert r.seqs == ["\x1b[1;5H"]
+}
+
+test "should buffer split across many chunks" { gives(["\x1b", "[", "<", "3", "5", ";", "2", "0", ";", "5", "m"], ["\x1b[<35;20;5m"]) }
+
+test "should flush incomplete sequence after timeout" {
+    let r = after(["\x1b[<35"])
+    assert r.seqs.len() == 0
+    r.wait(15)
+    assert r.seqs == ["\x1b[<35"]
+}
+
+test "should flush a lone ESC as Escape when CR arrives after the timeout" {
+    let r = after(["\x1b"])
+    r.wait(20)
+    r.feed("\r")
+    assert r.seqs == ["\x1b", "\r"] && pi.keys.matches(r.seqs[0], "escape")
+}
+
+test "should merge ESC + CR split across chunks within a larger timeout" {
+    let r = Run { b: pi.keys.Buffer { escape_ms: 100 } }
+    r.feed("\x1b")
+    r.wait(20)
+    r.feed("\r")
+    assert r.seqs == ["\x1b\r"] && pi.keys.matches(r.seqs[0], "alt+enter")
+}
+
+test "does not apply the sequence timeout to a lone ESC" {
+    let r = Run { b: pi.keys.Buffer { wait_ms: 100 } }
+    r.feed("\x1b")
+    r.wait(20)
+    r.feed("\r")
+    assert r.seqs == ["\x1b", "\r"] && pi.keys.matches(r.seqs[0], "escape")
+}
+
+test "keeps fragmented mouse sequences buffered across delayed chunks by default" {
+    let r = defaults()
+    r.feed("\x1b[")
+    r.wait(20)
+    assert r.seqs.len() == 0
+    r.feed("<65;48;39M")
+    assert r.seqs == ["\x1b[<65;48;39M"]
+}
+
+test "keeps delayed terminal replies intact at every split after their reply header" {
+    let replies: Vec<(str, str)> = [
+        ("\x1b]4;1;", "\x1b]4;1;rgb:eaea/6c6c/6d6d\x07"),
+        ("\x1b]10;", "\x1b]10;rgb:ffff/ffff/ffff\x1b\\"),
+        ("\x1b]11;", "\x1b]11;rgb:0000/0000/0000\x07"),
+        ("\x1b]4;1;", "\x1b]4;1;rgb:6464/6464/4d4d\x07"),
+        ("\x1bP>|", "\x1bP>|Ghostty 1.3.1\x1b\\"),
+        ("\x1b_Gi=1;", "\x1b_Gi=1;OK\x1b\\"),
+        ("\x1b]7501;?", "\x1b]7501;?\x1b\\"),
+    ]
+    for (header, reply) in replies {
+        for split in header.len()..reply.len() {
+            let r = defaults()
+            r.feed(reply[0..split].clone())
+            r.wait(5000)
+            r.feed("${reply[split..]}x")
+            assert r.seqs == [reply.clone(), "x"]
+            assert !pi.keys.matches(r.seqs[0], "ctrl+g")
+        }
+    }
+}
+
+test "keeps an OSC reply buffered across multiple expired sequence timeouts" {
+    let r = after(["\x1b]4;1;rgb:eaea/6c"])
+    r.wait(100)
+    assert r.seqs.len() == 0
+    r.feed("6c/6d6d")
+    r.wait(100)
+    assert r.seqs.len() == 0
+    r.feed("\x07")
+    assert r.seqs == ["\x1b]4;1;rgb:eaea/6c6c/6d6d\x07"]
+}
+
+test "still times out bare string introducers as Alt keys" {
+    let r = run()
+    for prefix in ["\x1b]", "\x1bP", "\x1b_"] { r.feed(prefix); r.wait(10) }
+    assert r.seqs == ["\x1b]", "\x1bP", "\x1b_"]
+}
+
+test "recovers batched legacy Alt input within the sequence timeout" {
+    for ambiguous in ["\x1b]a", "\x1b]1", "\x1b]10", "\x1b]0;title", "\x1b]4;", "\x1b]4;a;", "\x1bPa", "\x1bP>", "\x1b_a", "\x1b_G", "\x1b_Gi=1"] {
+        let r = defaults()
+        r.feed(ambiguous)
+        r.wait(20)
+        r.feed("x\r\x03\x04")
+        r.wait(49)
+        assert r.seqs.len() == 0
+        r.wait(1)
+        let want: Vec<str> = [ambiguous[0..2].clone()]
+        for i in 2..ambiguous.len() { want.push(ambiguous[i..i + 1].clone()) }
+        for s in ["x", "\r", "\x03", "\x04"] { want.push(s.clone()) }
+        assert r.seqs == want && r.b.buffered() == ""
+        r.feed("y\r\x03\x04")
+        let tail: Vec<str> = []
+        for i in r.seqs.len() - 4..r.seqs.len() { tail.push(r.seqs[i].clone()) }
+        assert tail == ["y", "\r", "\x03", "\x04"]
+    }
+}
+
+test "recognizes a reply header assembled within the ambiguous-input timeout" {
+    let r = after(["\x1b]1"])
+    r.wait(5)
+    r.feed("0;")
+    r.wait(5000)
+    assert r.seqs.len() == 0
+    r.feed("rgb:ffff/ffff/ffff\x1b\\")
+    assert r.seqs == ["\x1b]10;rgb:ffff/ffff/ffff\x1b\\"]
+}
+
+test "recovers from an unterminated reply when a new escape sequence arrives" {
+    let r = after(["\x1b]4;1;rgb:eaea/6c"])
+    r.wait(100)
+    r.feed("\x1b")
+    r.wait(100)
+    r.feed("[Ahello")
+    assert r.seqs == ["\x1b[A", "h", "e", "l", "l", "o"]
+}
+
+test "discards a canceled reply without swallowing subsequent input" { gives(["\x1b]11;rgb:0000\x18x", "\x1b]11;rgb:0000\x1ax"], ["x", "x"]) }
+test "should handle characters followed by escape sequence" { gives(["abc\x1b[A"], ["a", "b", "c", "\x1b[A"]) }
+test "should handle escape sequence followed by characters" { gives(["\x1b[Aabc"], ["\x1b[A", "a", "b", "c"]) }
+test "should handle multiple complete sequences" { gives(["\x1b[A\x1b[B\x1b[C"], ["\x1b[A", "\x1b[B", "\x1b[C"]) }
+
+test "should handle partial sequence with preceding characters" {
+    let r = after(["abc\x1b[<35"])
+    assert r.seqs == ["a", "b", "c"] && r.b.buffered() == "\x1b[<35"
+    r.feed(";20;5m")
+    assert r.seqs == ["a", "b", "c", "\x1b[<35;20;5m"]
+}
+
+test "should handle Kitty CSI u press events" { gives(["\x1b[97u"], ["\x1b[97u"]) }
+test "should handle Kitty CSI u release events" { gives(["\x1b[97;1:3u"], ["\x1b[97;1:3u"]) }
+test "should handle batched Kitty press and release" { gives(["\x1b[97u\x1b[97;1:3u"], ["\x1b[97u", "\x1b[97;1:3u"]) }
+test "should handle multiple batched Kitty events" { gives(["\x1b[97u\x1b[97;1:3u\x1b[98u\x1b[98;1:3u"], ["\x1b[97u", "\x1b[97;1:3u", "\x1b[98u", "\x1b[98;1:3u"]) }
+test "should handle Kitty arrow keys with event type" { gives(["\x1b[1;1:1A"], ["\x1b[1;1:1A"]) }
+test "should handle Kitty functional keys with event type" { gives(["\x1b[3;1:3~"], ["\x1b[3;1:3~"]) }
+test "should split ESC+ESC+CSI into standalone ESC and the CSI sequence (WezTerm Escape key regression)" { gives(["\x1b\x1b[27;129:3u"], ["\x1b", "\x1b[27;129:3u"]) }
+test "should split ESC+ESC+CSI with no modifier (no num_lock)" { gives(["\x1b\x1b[27;1:3u"], ["\x1b", "\x1b[27;1:3u"]) }
+test "should still emit ESC+ESC as a single sequence when not followed by a new escape" { gives(["\x1b\x1b"], ["\x1b\x1b"]) }
+test "should handle plain characters mixed with Kitty sequences" { gives(["a\x1b[97;1:3u"], ["a", "\x1b[97;1:3u"]) }
+test "should drop raw duplicate character after matching Kitty printable sequence" { gives(["\x1b[224uà"], ["\x1b[224u"]) }
+test "should drop raw duplicate character after matching Kitty printable sequence across chunks" { gives(["\x1b[64u", "@"], ["\x1b[64u"]) }
+test "should keep non-matching plain character after Kitty printable sequence" { gives(["\x1b[97ub"], ["\x1b[97u", "b"]) }
+test "should keep raw character after modified Kitty printable sequence" { gives(["\x1b[64;3u@"], ["\x1b[64;3u", "@"]) }
+test "should handle rapid typing simulation with Kitty protocol" { gives(["\x1b[104u\x1b[104;1:3u\x1b[105u\x1b[105;1:3u"], ["\x1b[104u", "\x1b[104;1:3u", "\x1b[105u", "\x1b[105;1:3u"]) }
+test "should handle mouse press event" { gives(["\x1b[<0;10;5M"], ["\x1b[<0;10;5M"]) }
+test "should handle mouse release event" { gives(["\x1b[<0;10;5m"], ["\x1b[<0;10;5m"]) }
+test "should handle mouse move event" { gives(["\x1b[<35;20;5m"], ["\x1b[<35;20;5m"]) }
+test "should handle split mouse events" { gives(["\x1b[<3", "5;1", "5;", "10m"], ["\x1b[<35;15;10m"]) }
+test "should handle multiple mouse events" { gives(["\x1b[<35;1;1m\x1b[<35;2;2m\x1b[<35;3;3m"], ["\x1b[<35;1;1m", "\x1b[<35;2;2m", "\x1b[<35;3;3m"]) }
+test "should handle old-style mouse sequence (ESC[M + 3 bytes)" { gives(["\x1b[M abc"], ["\x1b[M ab", "c"]) }
+
+test "should buffer incomplete old-style mouse sequence" {
+    let r = after(["\x1b[M"])
+    assert r.b.buffered() == "\x1b[M"
+    r.feed(" a")
+    assert r.b.buffered() == "\x1b[M a"
+    r.feed("b")
+    assert r.seqs == ["\x1b[M ab"]
+}
+
+test "should handle empty input" { gives([""], [""]) }
+
+test "should handle lone escape character with timeout" {
+    let r = after(["\x1b"])
+    assert r.seqs.len() == 0
+    r.wait(15)
+    assert r.seqs == ["\x1b"]
+}
+
+test "flushes a lone escape promptly with the longer default sequence timeout" {
+    let r = defaults()
+    r.feed("\x1b")
+    r.wait(20)
+    assert r.seqs == ["\x1b"]
+}
+
+test "should handle lone escape character with explicit flush" {
+    let r = after(["\x1b"])
+    assert r.seqs.len() == 0 && r.b.flush() == ["\x1b"]
+}
+
+test "should handle very long sequences" {
+    let long = "\x1b[${"1;".repeat(50)}H"
+    gives([long.clone()], [long.clone()])
+}
+
+test "should flush incomplete sequences" {
+    let r = after(["\x1b[<35"])
+    assert r.b.flush() == ["\x1b[<35"] && r.b.buffered() == ""
+}
+
+test "should return empty array if nothing to flush" { let r = run(); assert r.b.flush().len() == 0 }
+
+test "should emit flushed data via timeout" {
+    let r = after(["\x1b[<35"])
+    assert r.seqs.len() == 0
+    r.wait(15)
+    assert r.seqs == ["\x1b[<35"]
+}
+
+test "should clear buffered content without emitting" {
+    let r = after(["\x1b[<35"])
+    assert r.b.buffered() == "\x1b[<35"
+    r.b.clear()
+    assert r.b.buffered() == "" && r.seqs.len() == 0
+}
+
+test "should emit paste event for complete bracketed paste" {
+    let r = after(["\x1b[200~hello world\x1b[201~"])
+    assert r.pastes == ["hello world"] && r.seqs.len() == 0
+}
+
+test "should handle paste arriving in chunks" {
+    let r = after(["\x1b[200~"])
+    assert r.pastes.len() == 0
+    r.feed("hello ")
+    assert r.pastes.len() == 0
+    r.feed("world\x1b[201~")
+    assert r.pastes == ["hello world"] && r.seqs.len() == 0
+}
+
+test "should find an end marker split across chunks at any position" {
+    let input = "\x1b[200~ab\x1b[201~c"
+    for size in 1..=input.len() {
+        let r = run()
+        let i: u64 = 0
+        while i < input.len() {
+            r.feed(input[i..std.num.min<u64>(i + size, input.len())].clone())
+            i += size
+        }
+        assert r.pastes == ["ab"] && r.seqs == ["c"]
+    }
+}
+
+test "should handle paste with input before and after" {
+    let r = after(["a", "\x1b[200~pasted\x1b[201~", "b"])
+    assert r.seqs == ["a", "b"] && r.pastes == ["pasted"]
+}
+
+test "should handle paste with newlines" {
+    let r = after(["\x1b[200~line1\nline2\nline3\x1b[201~"])
+    assert r.pastes == ["line1\nline2\nline3"] && r.seqs.len() == 0
+}
+
+test "should handle paste with unicode" {
+    let r = after(["\x1b[200~Hello 世界 🎉\x1b[201~"])
+    assert r.pastes == ["Hello 世界 🎉"] && r.seqs.len() == 0
+}
+
+test "should clear buffer on destroy" {
+    let r = after(["\x1b[<35"])
+    assert r.b.buffered() == "\x1b[<35"
+    r.b.clear()
+    assert r.b.buffered() == ""
+}
+
+test "should clear pending timeouts on destroy" {
+    let r = after(["\x1b[<35"])
+    r.b.clear()
+    r.wait(15)
+    assert r.seqs.len() == 0
+}
