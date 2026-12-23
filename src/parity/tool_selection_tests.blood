@@ -77,3 +77,120 @@ test "propagates noTools through service-based session creation" {
         assert active.len() == 0 && prompt.contains("<tools>\n(none)\n") && !prompt.contains("- read:")
     }
 }
+
+const TOOLS: str = r#"const tool = (name, extra) => ({ name, description: name, parameters: { type: "object", properties: {} }, execute: () => "ok", ...extra });
+export default function (pi) {
+"#;
+
+/// The active tool names of a session whose extension registers these tools.
+fn active_with(registers: str, argv: Vec<str>, default_tools: str) -> (Vec<str>, Vec<str>, str) needs { pi.World, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.new() ?? return ([], [], "")
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    let _ = try std.sys.Fs.make_dir_all("$dir/extensions")
+    let _ = try std.sys.Fs.write("$dir/extensions/tools.js", std.bytes.of_str("$TOOLS$registers\n};\n"))
+    let _ = try std.sys.Fs.write("$dir/settings.json", std.bytes.of_str("{\"defaultTools\":$default_tools}"))
+    let h = pi.host.Host.new(dir, dir, dir)
+    defer h.close()
+    h.default_tools = pi.settings.Settings.load(dir).default_tools()
+    pi.choose_tools(mut h, pi.args.parse(argv))
+    h.reload(false, true)
+    let active: Vec<str> = []
+    for d in h.declared() { if d.reach == pi.tool.Reach.Direct { active.push(d.name.clone()) } }
+    active.sort()
+    let all: Vec<str> = []
+    for d in h.defs { all.push(d.name.clone()) }
+    all.sort()
+    let m = pi.model.Model { provider: "p", id: "m", name: "m", api: "faux", base: "" }
+    (active, all, pi.context.system(pi.context.Resources {}, h, "", "", m))
+}
+
+const BOTH: str = r#"pi.registerTool(tool("inactive_tool", { defaultActive: false }));
+pi.registerTool(tool("active_tool"));"#;
+
+test "activates an inactive extension tool with +name" {
+    provide { pi.World } {
+        let (active, _, _) = active_with(r#"pi.registerTool(tool("inactive_tool", { defaultActive: false }));"#, [], r#"["+inactive_tool","-write"]"#)
+        assert active == ["bash", "edit", "inactive_tool", "read"]
+    }
+}
+
+test "applies +name and -name tool options to the default selection" {
+    provide { pi.World } {
+        let (active, _, _) = active_with(BOTH, ["--tools", "+inactive_tool,-write"], r#"["+grep"]"#)
+        assert active == ["active_tool", "bash", "edit", "grep", "inactive_tool", "read"]
+        let (only, _, _) = active_with(BOTH, ["--no-tools", "--tools", "+inactive_tool"], r#"["read"]"#)
+        assert only == ["inactive_tool"]
+    }
+}
+
+const SNIPPETS: str = r#"pi.registerTool(tool("ask_question", { promptSnippet: "Ask a question" }));
+pi.registerTool(tool("dynamic_tool", { promptSnippet: "Run dynamic test behavior" }));"#;
+
+test "allows only explicitly listed built-in and extension tools" {
+    provide { pi.World } {
+        let (active, all, prompt) = active_with(SNIPPETS, ["--tools", "read,dynamic_tool"], r#"[]"#)
+        assert all == ["dynamic_tool", "read"] && active == ["dynamic_tool", "read"]
+        assert prompt.contains("- read: Read file contents") && prompt.contains("- dynamic_tool: Run dynamic test behavior")
+        assert !prompt.contains("- bash:") && !prompt.contains("- edit:")
+    }
+}
+
+test "filters built-in and extension tools from available and active tools" {
+    provide { pi.World } {
+        let (active, all, prompt) = active_with(SNIPPETS, ["--exclude-tools", "read,ask_question"], r#"["read","bash","edit","write"]"#)
+        assert !all.contains("read") && !all.contains("ask_question") && all.contains("bash") && all.contains("dynamic_tool")
+        assert active == ["bash", "dynamic_tool", "edit", "write"]
+        assert !prompt.contains("- read:") && !prompt.contains("ask_question")
+        assert prompt.contains("- dynamic_tool: Run dynamic test behavior")
+    }
+}
+
+const INACTIVE: str = r#"pi.registerTool(tool("inactive_tool", { defaultActive: false }));"#;
+
+fn declared(a: pi.agent.Agent) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in a.host.declared() { if d.reach == pi.tool.Reach.Direct { out.push(d.name.clone()) } }
+    out.sort()
+    out
+}
+
+/// The active tools before and after `/reload` reads another `defaultTools`.
+fn reloaded(argv: Vec<str>, before: str, after: str) -> (Vec<str>, Vec<str>) needs { pi.World, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.new() ?? return ([], [])
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    let _ = try std.sys.Fs.make_dir_all("$dir/extensions")
+    let _ = try std.sys.Fs.write("$dir/extensions/tools.js", std.bytes.of_str("$TOOLS$INACTIVE\n};\n"))
+    let _ = try std.sys.Fs.write("$dir/settings.json", std.bytes.of_str(before))
+    let h = pi.host.Host.new(dir, dir, dir)
+    pi.choose_tools(mut h, pi.args.parse(argv))
+    let m = pi.model.Model { provider: "p", id: "m", name: "m", api: "faux", base: "" }
+    let a = pi.agent.Agent.new(move h, pi.model.Registry.load(dir), m, "off", pi.session.Session.new("", dir, "", ""))
+    defer a.close()
+    a.mcp = false
+    a.reload()
+    let first = declared(a)
+    let _ = try std.sys.Fs.write("$dir/settings.json", std.bytes.of_str(after))
+    a.reload()
+    (first, declared(a))
+}
+
+test "keeps tools removed by -name tool options removed on reload" {
+    provide { pi.World } {
+        let (first, second) = reloaded(["--tools", "-bash,+grep"], r#"{"defaultTools":["read"]}"#, r#"{"defaultTools":["read","bash","inactive_tool"]}"#)
+        assert first == ["grep", "read"]
+        assert second == ["grep", "inactive_tool", "read"]
+    }
+}
+
+test "keeps explicit tool options on reload" {
+    provide { pi.World } {
+        let (_, allowed) = reloaded(["--tools", "read"], "{}", r#"{"defaultTools":["+grep"]}"#)
+        assert allowed == ["read"]
+        let (_, builtinless) = reloaded(["--no-builtin-tools"], "{}", r#"{"defaultTools":["+grep"]}"#)
+        assert builtinless.len() == 0
+        let (_, excluded) = reloaded(["--exclude-tools", "grep"], "{}", r#"{"defaultTools":["+grep","+inactive_tool"]}"#)
+        assert excluded == ["bash", "edit", "inactive_tool", "read", "write"]
+    }
+}

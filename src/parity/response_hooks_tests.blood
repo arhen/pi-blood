@@ -1,0 +1,77 @@
+namespace pi.parity.response_hooks
+
+/// Streams one reply of `api` from a server that always answers with `turn`, with one provider retry.
+fn streamed(api: str, turn: pi.parity.media_mock.Turn, observe: bool) -> (pi.message.Reply, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let m = pi.parity.ai_mock.model("test-provider", "test-model", api)
+    m.base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let q = pi.parity.ai_mock.question([pi.parity.ai_mock.user("hi")])
+    q.max_retries = 1
+    q.observe = observe
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { pi.parity.media_mock.serve(listener, [turn.clone()], done) }
+        let (reply, _) = pi.provider.stream(m, q, "test-key", io)
+        done.store(true, std.sync.Ordering.Release)
+        (reply, std.tasks.Task.join_ok(move server).len())
+    }
+}
+
+fn header(list: Vec<(str, str)>, name: str) -> str {
+    for (n, v) in list { if n == name { return v.clone() } }
+    ""
+}
+
+test "each provider API reports each failed attempt to onResponse" {
+    provide { pi.World } {
+        for api in ["openai-completions", "openai-responses", "azure-openai-responses", "anthropic-messages", "google-generative-ai"] {
+            let limited = pi.parity.media_mock.Turn { status: 429, headers: "retry-after: 0\r\nx-request-id: req-1\r\n", body: r#"{"error":{"message":"rate limited"}}"# }
+            let (reply, requests) = streamed(api, limited, false)?
+            assert reply.stop == pi.message.Stop.Error && requests == 2
+            assert reply.responses.len() == 2 && reply.responses.all({ r => r.0 == 429 })
+            assert header(reply.responses[0].1, "retry-after") == "0" && header(reply.responses[0].1, "x-request-id") == "req-1"
+        }
+    }
+}
+
+test "forwards parsed wire events in order before converting them" {
+    provide { pi.World } {
+        let wire: Vec<str> = [r#"{"type":"start"}"#, r#"{"type":"text_start","contentIndex":0}"#, r#"{"type":"text_delta","contentIndex":0,"delta":"Hello","gatewayField":"upstream-value"}"#, r#"{"type":"text_end","contentIndex":0,"content":"Hello"}"#, r#"{"type":"done","reason":"stop","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"responseId":"resp_1"}"#]
+        let body = ""
+        for e in wire { body.push("data: $e\n\n") }
+        let (reply, _) = streamed("pi-messages", pi.parity.media_mock.Turn { body }, true)?
+        assert reply.raw == wire
+        assert reply.stop == pi.message.Stop.Stop && reply.response_id == "resp_1" && reply.response_model == ""
+        assert reply.blocks.len() == 1 && reply.blocks[0] is .Text { text } && text == "Hello"
+    }
+}
+
+const PROBE: str = r#"export default (p) => {
+  const seen = [];
+  p.on("after_provider_response", (e) => seen.push(e.type + " " + e.status + " " + e.headers["x-pi-gateway-upstream-provider"]));
+  p.on("provider_stream_event", (e) => seen.push(e.type + " " + e.data.type));
+  p.registerCommand("seen", { handler: async (args, ctx) => seen.join(",") });
+};"#;
+
+test "extensions hear after_provider_response and provider_stream_event" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        let agent = pi.agent.Agent.new(move h, pi.model.Registry.load(tmp.path()), pi.model.Model { provider: "p", id: "m", name: "m", api: "pi-messages", base: "" }, "off", pi.session.Session.new("", tmp.path(), "", ""))
+        defer agent.close()
+        pi.parity.extensions_input_event.load(mut agent.host, tmp.path(), [PROBE])
+        agent.sync()
+        assert agent.host.ext.hears("after_provider_response") && agent.host.ext.hears("provider_stream_event")
+        let reply = pi.message.Reply { api: "pi-messages", provider: "p", model: "m", responses: [(200, [("x-pi-gateway-upstream-provider", "anthropic")])], raw: [r#"{"type":"start"}"#] }
+        agent.provider_heard(reply)
+        let got = agent.host.command("seen", "") ?? return
+        assert got.text == "after_provider_response 200 anthropic,provider_stream_event start"
+    }
+}

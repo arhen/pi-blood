@@ -19,6 +19,7 @@ enum Item {
     Summary { kind: str, text: str },
     Note { text: str, token: str },
     Line { text: str },
+    Resources { listing: pi.listing.Listing },
 }
 
 /// The screen: finished output scrolls away above a small live region (streaming text, status, editor,
@@ -116,6 +117,7 @@ fn Ui.draws(u: Ui, item: Item) -> Vec<str> {
         .Summary { kind, text } => pi.view.summary(kind, text, u.style),
         .Note { text, token } => pi.view.note(text, token, u.style),
         .Line { text } => [text.clone()],
+        .Resources { listing } => pi.listing.draw(listing, u.style),
     }
 }
 
@@ -969,8 +971,34 @@ outputPad=Output padding=1 0
 enableSkillCommands=Skill commands=true false
 images.autoResize=Resize large images=true false
 images.blockImages=Block images=false true
+sessionShareDestination=Share destination=auto gist radius
 defaultProjectTrust=Trust of new projects=ask always never
 theme=Theme=";
+
+/// The value in effect for one row of `SETTINGS`, and the one choosing it gives ("" when it opens a menu).
+fn setting_cycle(set: pi.settings.Settings, line: str) -> (str, str) {
+    let parts = line.split("=")
+    let v = set.value(parts[0].split("."))
+    let choices = parts[2].split(" ")
+    let now = if parts[0] == "theme" { set.theme_setting() ?? pi.theme.SYSTEM } else if v.as_str() is .Some(s) { "$s" } else if v.is_null() { choices[0].clone() } else { v.encode() }
+    let k = choices.find_index({ c => c == now }) ?? 0
+    (now, if choices.len() > 1 { choices[(k + 1) % choices.len()].clone() } else { "" })
+}
+
+/// Lets the user decide whether the project's own settings and resources load, and saves it.
+fn Ui.ask_trust(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    let found = pi.trust.entry(a.host.dir, a.host.cwd)
+    let saved: Option<(str, bool)> = match found { .Ok(e) => e.clone(), .Err(_) => .None }
+    let chooser = pi.trust.selector(a.host.cwd, saved, a.host.trusted)
+    let was = a.host.trusted
+    let i = u.choose(mut p, "Trust project folder? ${a.host.cwd}", plain_rows(chooser.labels())) ?? return
+    let choice = chooser.options[i].clone()
+    let wrong = pi.trust.set_many(a.host.dir, choice.updates)
+    if !wrong.is_empty() { u.note(wrong, "error"); return }
+    a.host.trusted = choice.trusted
+    if was != choice.trusted { a.reload(); u.refresh(a) }
+    u.note(if choice.trusted { "This project is trusted" } else { "This project is not trusted" }, "muted")
+}
 
 fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
     let at: u64 = 0
@@ -980,14 +1008,9 @@ fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
         let rows: Vec<pi.selector.Row> = []
         let next: Vec<str> = []
         for line in lines {
-            let parts = line.split("=")
-            let keys = parts[0].split(".")
-            let v = set.value(keys)
-            let choices = parts[2].split(" ")
-            let now = if parts[0] == "theme" { set.theme_setting() ?? pi.theme.SYSTEM } else if v.as_str() is .Some(s) { "$s" } else if v.is_null() { choices[0].clone() } else { v.encode() }
-            let k = choices.find_index({ c => c == now }) ?? 0
-            next.push(if choices.len() > 1 { choices[(k + 1) % choices.len()].clone() } else { "" })
-            rows.push(pi.selector.Row { label: parts[1].clone(), detail: now })
+            let (now, then) = setting_cycle(set, line)
+            next.push(then)
+            rows.push(pi.selector.Row { label: line.split("=")[1].clone(), detail: now })
         }
         let s = pi.selector.Selector.new("Settings", move rows)
         s.at = at
@@ -1206,6 +1229,7 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     if line == "/model" { u.model_menu(mut a, mut p, ""); return true }
     if line.starts_with("/model ") && pi.commands.find_model(a, line[7..].trim()) is .None { u.model_menu(mut a, mut p, line[7..].trim()); return true }
     if line == "/settings" { u.settings_menu(mut a, mut p); return true }
+    if line == "/trust" { u.ask_trust(mut a, mut p); return true }
     if line == "/theme" { u.theme_menu(a, mut p); return true }
     if line == "/resume" { u.resume_menu(mut a, mut p); return true }
     if line.starts_with("/hide-thinking ") { u.save(a, ["hideThinkingBlock"], line[15..].clone()); return true }
@@ -1239,7 +1263,16 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
         let .Chosen { at } = what else { return true }
         let (i, text, _) = found[at].clone()
         let parent = a.session.entries[i].parent.clone()
-        if line == "/tree" { if !a.go_to(parent) { u.note("Cancelled by an extension", "muted"); return true } }
+        if line == "/tree" {
+            let summary = !pi.settings.Settings.load(a.host.dir).value(["branchSummary", "skipPrompt"]).as_bool().unwrap_or(false)
+                && u.choose(mut p, "Summarize the branch you leave?", [row("No summary"), row("Summarize")]) == .Some(1)
+            let stop = std.tasks.CancelSource.new()
+            let quiet = pi.agent.Io.new(pi.agent.Out.None, stop)
+            let moved = pi.branch.navigate(mut a, a.session.entries[i].id.clone(), summary, "", false, "", quiet)
+            quiet.close()
+            std.tasks.CancelSource.close(move stop)
+            if moved.cancelled || !moved.error.is_empty() { u.note(if moved.error.is_empty() { "Cancelled" } else { moved.error.clone() }, "muted"); return true }
+        }
         else {
             if !a.allowed("session_before_fork", ",\"entryId\":${pi.tool.quoted(a.session.entries[i].id)},\"position\":\"before\"") { u.note("Cancelled by an extension", "muted"); return true }
             let dir = if a.session.path.is_empty() { "" } else { a.sessions.clone() }
@@ -1256,24 +1289,9 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
 
 const KEYS_HELP: str = "enter send · shift+enter, ctrl+j or \\ enter new line · esc stop, twice to go back · ctrl+c clear, twice to quit
 shift+tab thinking level · ctrl+p next model · ctrl+l models · ctrl+o expand · ctrl+t thinking · ctrl+g editor · ctrl+v paste image · ctrl+z suspend
-alt+enter send after the reply · alt+up take it back · @path attaches a file · !command runs a shell command · !!command keeps it out";
+alt+enter send after the reply · alt+up take it back · @path names a file · !command runs a shell command · !!command keeps it out";
 
 // ---- the program ----
-
-fn attached(text: str, cwd: str, home: str, shrink: bool, limits: pi.images.Limits, mut images: Vec<pi.tool.Image>) -> str needs { pi.World, std.tasks.Tasks } {
-    let extra = ""
-    for w in text.split(" ") {
-        for word in w.split("\n") {
-            if !word.starts_with("@") || word.len() < 2 { continue }
-            let path = pi.tools.resolve(word[1..].clone(), cwd, home)
-            let o = pi.tools.read(path, 0, .None, "", shrink, limits)
-            if o.failed { continue }
-            for i in o.images { images.push(i.clone()) }
-            extra.push("\n\n<file name=\"$path\">\n${o.text}\n</file>")
-        }
-    }
-    "$text$extra"
-}
 
 /// Bracketed paste, keys like shift+enter told apart, and the questions about the terminal.
 const ENTER_SCREEN: str = "\x1b[?2004h\x1b[>1u";
@@ -1295,8 +1313,20 @@ fn Ui.announce(mut u: Ui, a: pi.agent.Agent, mut back: pi.program.Resume, flags:
     if back.report(command, seconds()) is .Some(s) { let _ = try std.sys.Stdio.write_out(s) }
 }
 
+/// Puts the new listing where the startup one is.
+fn Ui.relist(mut u: Ui, a: pi.agent.Agent, move listing: pi.listing.Listing) {
+    let k = u.log.find_index({ i => i is .Resources { .. } }) ?? return
+    u.log[k] = Item.Resources { listing }
+    u.redraw()
+}
+
+/// Whether the startup listing already shows this note.
+fn listed(a: pi.agent.Agent, note: str) -> bool {
+    a.res.diagnostics.find_index({ d => note == "Warning: ${d.path}: ${d.message}" }).is_some()
+}
+
 /// The interactive terminal: one prompt at a time, with the agent on this task.
-pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool, verbose: bool) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move tty)
     let mode = std.sys.Tty.raw_mode(tty)?
@@ -1320,12 +1350,12 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.style.pad = set.output_pad()
     u.style.hide_thinking = set.hide_thinking()
     u.draw()
-    u.add(Item.Line { text: "${pi.ansi.BOLD}${u.paint("accent", "pi-blood")}\x1b[22m ${u.paint("muted", "${pi.VERSION} · /help shows commands and keys")}" })
-    for f in a.res.files { u.note("Read ${f.0}", "muted") }
-    if a.host.ext.files.len() > 0 { u.note("${a.host.ext.files.len()} extensions loaded", "muted") }
-    for n in a.host.notes.clone() { u.note(n, "warning") }
+    let listing = pi.listing.of(a, set.quiet_startup(), verbose)
+    if listing.header() { u.add(Item.Line { text: "${pi.ansi.BOLD}${u.paint("accent", "pi-blood")}\x1b[22m ${u.paint("muted", "${pi.VERSION} · /help shows commands and keys")}" }) }
+    u.add(Item.Resources { listing })
+    for n in a.host.notes.clone() { if !listed(a, n) { u.note(n, "warning") } }
     if pi.crash.take(a.host.dir) is .Some(c) { u.note(pi.crash.notice(c), "warning") }
-    if !a.host.trusted && (std.sys.Fs.exists("${a.host.cwd}/.pi-blood") ?? false) && a.host.notes.find_index({ n => n.contains("/trust") }) is .None { u.note("This project has its own pi-blood resources. They stay off until you run /trust.", "warning") }
+    if a.host.ask_trust { u.ask_trust(mut a, mut p) }
     a.host.notes.clear()
     if !broken.is_empty() { u.note(broken, "warning") }
     for w in pi.ext.bound(a.host.ext.shortcuts, a.host.ext.keys).1 { u.note(w, "warning") }
@@ -1422,13 +1452,13 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         else if !line.starts_with("/") {
             let mine = first.clone()
             first.clear()
-            let text = attached(line, a.host.cwd, a.host.home, a.host.shrink, a.host.limits, mut mine)
-            job = Job.Prompt { text, images: mine }
+            job = Job.Prompt { text: line.clone(), images: mine }
         }
         let (after, answer, left) = during(mut a, move u, job, status)
         u = move after
         if !answer.is_empty() { if job is .Shell { .. } { u.add(Item.Shell { text: answer.clone() }) } else { u.note(answer, "muted") } }
         if job is .Command { .. } { u.account(a) }
+        if line == "/reload" { u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose)) }
         if job is .Prompt { .. } && a.messages.len() > 0 {
             if a.messages[a.messages.len() - 1] is .Assistant { reply } { if pi.bug.suggests(reply.stop, reply.error) { u.note(pi.bug.HINT, "muted") } }
         }
