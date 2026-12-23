@@ -305,3 +305,120 @@ test "holds the first prompt for servers with direct tools" {
         assert names(h, true).contains("mcp__docs__search")
     }
 }
+
+test "exposes codemode-only MCP tools through codemode and hides them from the model" {
+    provide { pi.World } {
+        let (h, d) = start(Setup { on: "\"tools/call\":[{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"structuredContent\":{\"hits\":[\"a\"]}}},{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"ok\"}],\"structuredContent\":{\"hits\":[\"b\"]}}},{\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"server exploded\"}],\"isError\":true}},{\"result\":{\"content\":[{\"type\":\"image\",\"data\":\"iVBORw0KGgo=\",\"mimeType\":\"image/png\"}]}}]" }, all(), all())
+        defer h.close()
+        let r = script(mut h, "const [a, b] = await Promise.allSettled([tools.mcp__docs__search({ query: 'mcp' }), tools.mcp__docs__search({ query: 'pi' })]);\nconst failure = await tools.mcp__docs__fail({});\nconst shot = await tools.mcp__docs__shot({});\nimage(shot.content[0]);\nreturn { hits: [...a.value.structuredContent.hits, ...b.value.structuredContent.hits], failed: failure.isError, failure: failure.content[0].text, found: ALL_TOOLS.filter((tool) => tool.name.includes('search')).map((tool) => tool.name) };")
+        assert !r.failed && r.images.len() == 1 && r.images[0].data == "iVBORw0KGgo="
+        assert r.text.contains(r#"{"hits":["a","b"],"failed":true,"failure":"server exploded","found":["mcp__docs__search"]}"#)
+        assert std.text.join(names(h, true), " ").contains("codemode") && remote(h, true) == ""
+        assert remote(h, false) == "mcp__docs__search mcp__docs__fail mcp__docs__shot"
+        for def in h.defs { if def.name == "codemode" { assert !def.about.contains("mcp__docs") && !def.about.contains("Shared MCP Types:") } }
+        assert ran(d) == r#"search:{"query":"mcp"} search:{"query":"pi"} fail:{} shot:{}"#
+    }
+}
+
+test "describes the server with its configured description and returns its instructions to scripts" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { more: ",\"description\":\"Search the product docs\"", instructions: "Always search before reading." }, all(), all())
+        defer h.close()
+        let r = script(mut h, "const docs = await describeNamespace('mcp__docs');\nconst aliases = await Promise.all(['docs', 'mcp__docs'].map((name) => describeNamespace(name)));\nreturn { docs, sameForAliases: aliases.every((alias) => JSON.stringify(alias) === JSON.stringify(docs)), none: (await describeNamespace('mcp__nope')) === undefined };")
+        assert returned(r) == r#"{"docs":{"name":"mcp__docs","description":"Search the product docs","instructions":"Always search before reading.","tools":["mcp__docs__search","mcp__docs__fail","mcp__docs__shot"]},"sameForAliases":true,"none":true}"#
+        for def in h.defs { if def.name == "codemode" || def.name == "tool_search" { assert !def.about.contains("mcp__docs") && !def.about.contains("Always search") } }
+        assert h.section().contains("- mcp__docs: Search the product docs")
+        assert h.mcp_section() == ""
+    }
+}
+
+test "tells scripts what directly exposed MCP tools resolve to" {
+    provide { pi.World } {
+        let search = r#"{"name":"search","description":"Search the docs","inputSchema":{"type":"object"},"outputSchema":{"type":"object","properties":{"hits":{"type":"array"}}}}"#
+        let (h, _) = start(Setup { exposure: "direct", tools: "$search,$FAIL" }, all(), all())
+        defer h.close()
+        h.connect(true)
+        let found: u64 = 0
+        for def in h.declared() {
+            if def.name == "mcp__docs__search" { found += 1; assert def.about.contains("Codemode: `tools.mcp__docs__search(args)` resolves to `{ content, structuredContent?: { hits }, isError? }`.") }
+            if def.name == "mcp__docs__fail" { found += 1; assert def.about.contains("Codemode: `tools.mcp__docs__fail(args)` resolves to `{ content, structuredContent?, isError? }`.") }
+        }
+        assert found == 2
+    }
+}
+
+test "does not hold the first prompt for codemode servers that are still connecting" {
+    provide { pi.World } {
+        // The server never answers `initialize`; what a turn does before its first request returns at once.
+        let (h, _) = start(Setup { on: "\"initialize\":[{\"silent\":true}]" }, all(), all())
+        defer h.close()
+        let began = std.sys.Clock.now()
+        h.connect(true)
+        assert std.sys.Clock.now() - began < 2000000000
+        assert names(h, true).contains("codemode") && remote(h, false) == ""
+    }
+}
+
+test "leaves servers with only direct tools out of the servers section" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "direct" }, all(), all())
+        defer h.close()
+        h.connect(true)
+        assert h.mcp_section() == ""
+    }
+}
+
+test "waits for a connecting server before a script looks up tools" {
+    provide { pi.World } {
+        let (h, _) = start(Setup {}, all(), all())
+        defer h.close()
+        let r = script(mut h, "return await api('mcp__docs');")
+        assert !r.failed && r.text.contains("mcp__docs__search")
+    }
+}
+
+test "waits for servers whose script identifiers differ from their names" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let script_of = "{\"log\":${pi.tool.quoted("$d/log")},\"on\":{\"tools/list\":[{\"result\":{\"tools\":[$SEARCH]}}],\"tools/call\":[{\"result\":{\"content\":[]}}]}}"
+        let _ = try std.sys.Fs.write("$d/mcp.json", std.bytes.of_str("{\"mcpServers\":{\"slow-docs\":{\"command\":\"node\",\"args\":[${pi.tool.quoted("${pi.here()}/test/fake-mcp.mjs")},${pi.tool.quoted(script_of)}]}}}"))
+        let h = pi.host.Host.new(d, d, d)
+        defer h.close()
+        h.reload(true, false)
+        let r = script(mut h, "await tools.mcp__slow_docs__search({ query: 'q' });\nconst names = ['slow-docs', 'slow_docs', 'mcp__slow-docs', 'mcp__slow_docs'];\nreturn [...new Set(await Promise.all(names.map(async (name) => (await describeNamespace(name))?.name)))];")
+        assert !r.failed && returned(r) == r#"["mcp__slow_docs"]"#
+        assert ran(d) == r#"search:{"query":"q"}"#
+    }
+}
+
+test "finds tools from scripts with searchTools() and describeTool()" {
+    provide { pi.World } {
+        let (h, d) = start(Setup { on: "\"tools/call\":[{\"result\":{\"content\":[],\"structuredContent\":{\"hits\":[\"x\"]}}}]" }, all(), all())
+        defer h.close()
+        let r = script(mut h, "const [match] = await searchTools('search the docs', { limit: 1 });\nconst none = await searchTools('docs', { namespace: 'mcp__other' });\nconst declaration = await describeTool(match.name);\nconst result = await tools[match.name]({ query: 'found' });\nreturn { name: match.name, sameAsAllTools: ALL_TOOLS.find((tool) => tool.name === match.name).description === match.description, none: none.length, declared: declaration.includes('codemode tool declaration:'), missing: (await describeTool('nope')) === undefined, hits: result.structuredContent.hits };")
+        assert !r.failed
+        assert returned(r) == r#"{"name":"mcp__docs__search","sameAsAllTools":true,"none":0,"declared":true,"missing":true,"hits":["x"]}"#
+        assert ran(d) == r#"search:{"query":"found"}"#
+    }
+}
+
+test "finds nothing to load when every matching tool is already declared" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "direct", more: ",\"toolExposure\":{\"nothing\":\"deferred\"}" }, all(), all())
+        defer h.close()
+        h.connect_all()
+        assert call(mut h, "tool_search", r#"{"query":"docs"}"#).text == "No matching tools found."
+    }
+}
+
+test "declares tools tool_search loaded again after /reload" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "deferred" }, all(), all())
+        defer h.close()
+        let loaded = call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#)
+        assert loaded.text == "Loaded 1 tool. They are available from your next call:\n- mcp__docs__search: Search the docs"
+        h.reload(true, false)
+        h.connect_all()
+        assert remote(h, true) == "mcp__docs__search"
+    }
+}
