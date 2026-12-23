@@ -54,6 +54,8 @@ const model = createServer((req, res) => {
 		const sent = JSON.parse(body);
 		// Effort markers of models with mid-conversation effort are not part of the conversation.
 		if (req.url.includes("/messages")) sent.messages = sent.messages.filter((m) => m.role !== "system");
+		const names = req.rawHeaders.filter((_, i) => i % 2 === 0).map((n) => n.toLowerCase());
+		if (new Set(names).size !== names.length) return res.writeHead(400).end("a header was sent twice: " + names);
 		seen.push({ url: req.url, headers: req.headers, body: sent });
 		const r = script.shift() ?? { text: "(script ran out)" };
 		if (r.status) return res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: r.error } }));
