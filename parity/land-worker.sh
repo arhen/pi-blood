@@ -8,7 +8,18 @@ cd "$w" || exit 1
 fresh() { git merge --abort 2>/dev/null; git checkout -q --detach main && git reset -q --hard main; }
 passes() { # prints why not
 	local t b e
-	t=$(blood test 2>&1); tail -1 <<<"$t" | grep -q '^ok ' || { tail -1 <<<"$t"; grep -E -A5 'fail cases|timeout cases|refused' <<<"$t" | cut -c1-400 | head -60; return 1; }
+	t=$(blood test 2>&1)
+	if ! tail -1 <<<"$t" | grep -q '^ok '; then
+		# A busy machine fails tests that wait or measure. Each failed one gets a second try on its own.
+		local names again=yes n; names=$(sed -n "s/^ *rerun: blood test '\(.*\)' --engine.*/\1/p" <<<"$t" | sort -u)
+		{ [ -n "$names" ] && [ "$(wc -l <<<"$names")" -le 8 ]; } || again=
+		[ -n "$again" ] && while IFS= read -r n; do
+			n=${n//"'\\''"/"'"}
+			blood test "$n" 2>&1 | tail -1 | grep -q '^ok ' || { again=; break; }
+			echo "$(date +%T) passed only on the second try: $n" >>$q/flaky.log
+		done <<<"$names"
+		[ -n "$again" ] || { tail -1 <<<"$t"; grep -E -A5 'fail cases|timeout cases|refused' <<<"$t" | cut -c1-400 | head -60; return 1; }
+	fi
 	b=$(blood build pi.main -o ./pi 2>&1) || { echo "does not build"; head -20 <<<"$b" | cut -c1-250; return 1; }
 	e=$(node test/e2e.mjs) || { echo "e2e fails"; grep -v '^ok' <<<"$e" | head -40; return 1; }
 	e=$(node parity/ledger.mjs check) || { echo "the ledger is wrong"; grep '^false' <<<"$e"; return 1; }

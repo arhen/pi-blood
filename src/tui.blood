@@ -27,6 +27,15 @@ enum Item {
 struct Ui {
     cols: u64 = 80,
     rows: u64 = 24,
+    /// The full-screen interface, when the settings ask for it.
+    full: pi.screen.Full = pi.screen.Full.off(),
+    /// Where the live region's part that stays on screen begins.
+    dock_at: u64 = 0,
+    /// The editor's first row below `dock_at`.
+    editor_top: u64 = 0,
+    rewrap: bool = false,
+    /// A run showed an address to open: its sign-in has the copy key, not the last answer.
+    linked: bool = false,
     ready: Vec<str> = [],
     log: Vec<Item> = [],
     /// The last status, still in the live region: the next one replaces it.
@@ -83,12 +92,6 @@ struct Ui {
     dirty: bool = true,
     /// The sign-in address shown by the running job.
     sign_url: str = "",
-    /// The full-screen interface, when the settings ask for it.
-    full: pi.screen.Full = pi.screen.Full.off(),
-    /// Where the live region's part that stays on screen begins.
-    dock_at: u64 = 0,
-    /// The editor's first row below `dock_at`.
-    editor_top: u64 = 0,
 }
 
 enum Act {
@@ -256,6 +259,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if line.starts_with("{\"type\":\"agent_end\"") || line.starts_with("{\"type\":\"turn_end\"") { return }
     let v = std.json.Value.parse(line) ?? return
     let kind = pi.tool.text_at(v, "type")
+    if kind == "extension_notice" && line.contains("http") { u.linked = true }
     // A nested call shows on the row of the call that made it.
     if !pi.tool.text_at(v, "parentToolCallId").is_empty() { return }
     u.dirty = true
@@ -416,8 +420,8 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         for l in pi.ansi.clean(t.partial).trim_end().split("\n") { lines.push(u.paint("dim", pi.ansi.fit("  $l", u.cols - 1))) }
         tail(lines, 5, mut out)
     }
-    u.dock_at = out.len()
     if u.busy {
+        u.dock_at = out.len()
         let secs = (std.sys.Clock.now() - u.began) / 1000000000
         let spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
         let at = (std.sys.Clock.now() / 80000000 % 10) * 3
@@ -426,6 +430,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         for q in u.queued { out.push(pi.ansi.fit(u.paint("dim", "  next: ${first_line(q)}"), u.cols - 1)) }
         for q in u.follow { out.push(pi.ansi.fit(u.paint("dim", "  later: ${first_line(q)}"), u.cols - 1)) }
     }
+    if !u.busy { u.dock_at = out.len() }
     if u.resume.is_some() {
         let k = u.resume.take()
         if k is .Some(shown) {
@@ -471,7 +476,7 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
     let size = try std.os.term_winsize(1)
     if size is .Ok(w) {
         let cols = std.num.max<u64>(w.cols.to_u64(), 20)
-        if cols != u.cols { u.cols = cols; u.dirty = true; u.redraw() }
+        if cols != u.cols { u.cols = cols; u.dirty = true; u.rewrap = true }
         u.rows = std.num.max<u64>(w.rows.to_u64(), 8)
         u.style.width = u.cols
     } else {
@@ -480,6 +485,8 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
         u.style.width = u.cols
     }
     u.full.s.resize(u.cols, u.rows)
+    // A new width wraps the conversation again. Not during a run, whose finished blocks are not in the log yet.
+    if u.rewrap && !u.busy { u.rewrap = false; if !u.log.is_empty() { u.redraw() } }
     if !u.dirty && !u.busy && !(u.full.on && u.full.due() == .Some(0)) { return }
     u.dirty = false
     let (lines, row, col, cursor) = u.live()
@@ -554,7 +561,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         let k = pi.keys.next(mut typed, true) ?? return Act.None
         return if u.ext.press(k) is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
     }
-    if keys.matches(data, "app.message.copy") { return Act.Command { line: if u.sign_url.is_empty() { "/copy-key" } else { "/copy-url" } } }
+    if !u.sign_url.is_empty() && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-url" } }
     for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
     let now = std.sys.Clock.now()
     let empty = u.editor.text().is_empty()
@@ -582,6 +589,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if !history && keys.matches(data, "app.model.cycleForward") { return Act.Cycle { by: 1 } }
     if !history && keys.matches(data, "app.model.cycleBackward") { return Act.Cycle { by: -1 } }
     if keys.matches(data, "app.model.select") { return Act.Model }
+    if !(u.busy && u.linked) && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-key" } }
     if keys.matches(data, "app.tools.expand") {
         u.style.expanded = !u.style.expanded
         u.redraw()
@@ -900,6 +908,7 @@ fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Cha
 fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str, bool) needs { pi.World, std.tasks.Tasks } {
     let u = move ui
     u.busy = true
+    u.linked = false
     u.progress = current_settings(a).show_terminal_progress()
     u.status = status.clone()
     u.began = std.sys.Clock.now()
@@ -1581,7 +1590,7 @@ fn listed(a: pi.agent.Agent, note: str) -> bool {
 }
 
 /// The interactive terminal: one prompt at a time, with the agent on this task.
-pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool, verbose: bool, tui_mode: str = "") -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool, verbose: bool) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move tty)
     pi.screen.guard()
@@ -1596,7 +1605,8 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.status_setting = std.sys.Env.var("PI_PROGRAM_STATUS") ?? ""
     u.fallback = .Some(pi.terminal.fallback_size(std.sys.Env.var("COLUMNS") ?? "", std.sys.Env.var("LINES") ?? ""))
     let early = current_settings(a)
-    if (if tui_mode.is_empty() { early.tui_mode() } else { tui_mode.clone() }) == "fullscreen" {
+    let asked = pi.args.parse(std.os.args()).tui_mode
+    if (if asked.is_empty() { early.tui_mode() } else { asked }) == "fullscreen" {
         u.go_full(early)
         pi.screen.guard(true)
     } else { u.go_inline() }
