@@ -24,6 +24,11 @@ pub struct Ask {
     service_tier: str = "",
     /// Sampling parameters as a JSON object; its members override the request's.
     sampling: str = "",
+    /// Retries of a refused request inside this call; 0 leaves retrying to the agent.
+    max_retries: u64 = 0,
+    max_retry_delay_ms: u64 = 60000,
+    /// How many of them are used up.
+    retried: u64 = 0,
 }
 
 /// Providers reject a tool call without its result, which an abort or crash can leave behind.
@@ -224,6 +229,7 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
     let .Some(req) = request(m, q, auth) else { f.refuse("The API key or a configured header contains characters a header cannot hold."); return (f.r.clone(), false) }
     let token = io.stop.token()
     let stopped = false
+    let refused: Option<pi.provider_retry.Failure> = .None
     // Only the user can configure a cleartext provider, so it is one they run themselves.
     let plain = req.url.starts_with("http://")
     let local = http.StreamConfig { allow_http: plain, allow_private_ips: plain }
@@ -233,7 +239,8 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         if !s.is_ok() {
             let raw = s.read_all_text()?
             if m.api == "pi-messages" { pi.pi_messages.failed(mut f, req.url, s.status(), raw) }
-            else { f.refuse(if codex { pi.codex.http_failure(s.status(), raw, pi.now_ms()) } else { http_failure(s.status(), raw) }) }
+            else { f.refuse(if codex { pi.codex.http_failure(s.status(), raw, pi.now_ms()) } else if chat || responses { pi.error_body.refused(m, s.status(), raw) } else { http_failure(s.status(), raw) }) }
+            refused = .Some(pi.provider_retry.failure(s.status(), f.r.error, s))
         } else {
             let parser = http.SseParser.new()
             loop {
@@ -280,6 +287,18 @@ pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.messa
         http.ClientError.Response { method, url, status, headers, body, kind } => "Connection error: ${http.ClientError.Response { method, url, status, headers, body, kind }.describe()}",
     }
     if !problem.is_empty() { f.settle(); f.refuse(problem) }
+    if refused is .Some(why) && !io.stop.is_cancelled() {
+        let policy = pi.provider_retry.Policy { max_retries: q.max_retries, max_delay_ms: q.max_retry_delay_ms, base_ms: if codex { 1000 } else { 500 } }
+        match pi.provider_retry.next(policy, why, q.retried, token) {
+            .Again => {
+                let again = q.clone()
+                again.retried += 1
+                return stream(m, again, key, io)
+            }
+            .TooLong(limit) => f.r.error = if codex { limit.clone() } else { "$limit. ${f.r.error}" }
+            .Stop => {}
+        }
+    }
     if stopped || io.stop.is_cancelled() {
         f.r.stop = pi.message.Stop.Aborted
         f.r.error = "Request was aborted"
