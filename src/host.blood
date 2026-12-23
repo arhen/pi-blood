@@ -31,6 +31,15 @@ pub linear struct Host {
     store: Map<str, str>,
     /// Store writes not yet in the session file, as custom entry data.
     writes: Vec<str>,
+    /// The tools `tool_search` loaded on this branch, each with the reach it had before.
+    loaded: Vec<(str, pi.tool.Reach)>,
+    /// Loads not yet in the session file.
+    loads: Vec<str>,
+    /// How long the first prompt, and a script that looks tools up, waits for a server that is still
+    /// connecting.
+    startup_ms: u64,
+    /// Whether a prompt already waited for the servers with direct tools.
+    waited: bool,
     /// The `models.*` calls of the running script.
     ran: Vec<pi.codemode_models.Ran>,
     /// What those calls cost and the session file does not have yet: provider, model, usage as JSON and as numbers.
@@ -39,8 +48,6 @@ pub linear struct Host {
     label_tokens: Vec<(str, str)>,
     /// The session's id, for the gateways that route by it.
     session: str,
-    /// The tools `tool_search` loaded.
-    loaded: Vec<str>,
     /// Problems worth telling the user once.
     notes: Vec<str>,
     codemode: bool,
@@ -57,6 +64,8 @@ pub linear struct Host {
     no_builtin: bool,
     /// Cancelled when the user stops the current run.
     stop: std.tasks.CancelSource,
+    /// The extensions packages and settings name; without it the two conventional directories are scanned.
+    extension_files: Option<Vec<str>> = .None,
     /// The `PI_*` variables that tell a command of the model which session runs it.
     session_env: Vec<(str, str)> = [],
     /// Whether images are resized, and to what: the `images.autoResize` setting and the model's limits.
@@ -73,7 +82,7 @@ pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
     Host {
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [],
         servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), live: Vec.new_linear<pi.agent.Io>(), answers, post, store: Map.new<str, str>(),
-        writes: [], loaded: [], caller: "", made: 0, record: pi.nested.Record {}, ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
+        writes: [], loaded: [], caller: "", made: 0, record: pi.nested.Record {}, loads: [], startup_ms: 10000, waited: false, ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
         default_tools: .None, tool_changes: [], no_builtin: false, stop: std.tasks.CancelSource.new(),
     }
 }
@@ -105,7 +114,11 @@ fn wanted(only: Vec<str>, without: Vec<str>, name: str) -> bool {
 /// Adds or replaces a tool, unless the user filtered it out.
 pub fn Host.offer(mut h: Host, move d: pi.tool.Def) {
     // A tool `tool_search` loaded stays declared, however often its server lists it again.
-    if h.loaded.contains(d.name) { d.reach = pi.tool.Reach.Direct }
+    for i in 0..h.loaded.len() {
+        if h.loaded[i].0 != d.name { continue }
+        h.loaded[i].1 = d.reach
+        d.reach = pi.tool.Reach.Direct
+    }
     if !wanted(h.only, h.without, d.name) { return }
     // An MCP tool that `--tools` does not name stays callable from scripts, but is not declared.
     if h.only.len() > 0 && d.reach == pi.tool.Reach.Direct && (d.name.starts_with("mcp__") || is_resource_tool(d.name)) {
@@ -153,6 +166,7 @@ fn Host.offer_builtin(mut h: Host, move d: pi.tool.Def) {
 pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, std.tasks.Tasks } {
     h.defs.clear()
     h.notes.clear()
+    h.waited = false
     for d in move pi.builtin.defs() { h.offer_builtin(move d) }
     let cfg = pi.mcp.Loaded { servers: [], problems: [] }
     if mcp {
@@ -183,15 +197,20 @@ pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, s
     }
     h.ext.free()
     h.ext = pi.ext.Extensions.none()
-    let dirs: Vec<str> = []
-    if extensions {
-        if h.trusted { dirs.push("${h.cwd}/.pi-blood/extensions") }
-        for p in pi.settings.Settings.open(h.dir, h.cwd, h.trusted).paths("extensions", h.home) { if p.starts_with("/") { dirs.push(p.clone()) } }
-        dirs.insert(0, "${h.dir}/extensions") ?? {}
+    if h.extension_files is .Some(files) {
+        // Packages, settings, directories and `-e` are already resolved, `--no-extensions` included.
+        if extensions { h.load_extension_files(files.clone()) }
+    } else {
+        let dirs: Vec<str> = []
+        if extensions {
+            if h.trusted { dirs.push("${h.cwd}/.pi-blood/extensions") }
+            for p in pi.settings.Settings.open(h.dir, h.cwd, h.trusted).paths("extensions", h.home) { if p.starts_with("/") { dirs.push(p.clone()) } }
+            dirs.insert(0, "${h.dir}/extensions") ?? {}
+        }
+        // `-e` loads even with `--no-extensions`.
+        for p in h.extra_extensions { dirs.push(p.clone()) }
+        if dirs.len() > 0 { h.load_extensions(dirs) }
     }
-    // `-e` loads even with `--no-extensions`.
-    for p in h.extra_extensions { dirs.push(p.clone()) }
-    if dirs.len() > 0 { h.load_extensions(dirs) }
     h.codemode = h.has("codemode")
     let indirect = false
     for i in 0..h.servers.len_linear() {
@@ -245,9 +264,9 @@ pub fn Host.connect_one(mut h: Host, i: u64) needs { pi.World, std.tasks.Tasks }
     match tried { .Ok(_) => h.list_tools(i), .Err(e) => h.fault(i, e) }
 }
 
-pub fn Host.connect(mut h: Host, direct_only: bool) needs { pi.World, std.tasks.Tasks } {
+/// Starts every enabled server that is not connected, so their handshakes run side by side.
+fn Host.start(mut h: Host) needs { pi.World, std.tasks.Tasks } {
     let home = h.home.clone()
-    let ids: Vec<(u64, u64)> = []
     for i in 0..h.servers.len_linear() {
         let c = h.servers[i].config
         // `pi mcp login` in another process stores new tokens, which the next turn uses.
@@ -256,23 +275,104 @@ pub fn Host.connect(mut h: Host, direct_only: bool) needs { pi.World, std.tasks.
             if !stored.is_empty() && stored != h.servers[i].bearer { h.servers[i].state = pi.mcp.State.Idle }
         }
         if !c.enabled || h.servers[i].state != pi.mcp.State.Idle { continue }
-        if direct_only {
-            let direct = c.reach == pi.tool.Reach.Direct
-            for (_, r) in c.tool_reach { if r == pi.tool.Reach.Direct { direct = true } }
-            if !direct { continue }
-        }
-        let begun = try h.servers[i].begin(home)
-        match begun {
-            .Ok(id) => ids.push((i, id)),
+        if (try h.servers[i].start(home)) is .Err(e) { h.fault(i, e) }
+    }
+}
+
+/// Finishes the started connections, each waiting until its entry of `until` (see `Server.join`).
+fn Host.settle(mut h: Host, until: Vec<u64>) needs { pi.World, std.tasks.Tasks } {
+    let home = h.home.clone()
+    for i in 0..h.servers.len_linear() {
+        if h.servers[i].state != pi.mcp.State.Idle || h.servers[i].pending.is_none() { continue }
+        let joined = try h.servers[i].join(until[i], home)
+        match joined {
+            .Ok(done) => if done { h.list_tools(i) },
             .Err(e) => h.fault(i, e),
         }
     }
-    for (i, id) in ids {
-        let ready = try h.servers[i].finish(id, home)
-        if ready is .Err(e) { h.fault(i, e); continue }
-        h.list_tools(i)
-    }
     h.expose_resources()
+}
+
+fn direct(c: pi.mcp.Config) -> bool {
+    if c.reach == pi.tool.Reach.Direct { return true }
+    for (_, r) in c.tool_reach { if r == pi.tool.Reach.Direct { return true } }
+    false
+}
+
+/// Connects every enabled server. With `direct_only`, the start of a turn: every server starts, but only
+/// the first turn waits, and only for those whose tools the model must see declared.
+pub fn Host.connect(mut h: Host, direct_only: bool) needs { pi.World, std.tasks.Tasks } {
+    h.start()
+    let until: Vec<u64> = []
+    for i in 0..h.servers.len_linear() {
+        let s = h.servers[i]
+        let shown = direct(s.config) || h.wanted_by_search(s.config.name)
+        until.push(if !direct_only { std.u32.MAX_U64 } else if shown && !h.waited { s.started + h.startup_ms * 1000000 } else { 0 })
+    }
+    h.settle(until)
+    if !direct_only || h.waited { return }
+    h.waited = true
+    for i in 0..h.servers.len_linear() {
+        let s = h.servers[i]
+        if s.config.enabled && direct(s.config) && s.state == pi.mcp.State.Idle {
+            h.notes.push("MCP servers are still connecting; their tools become available once connected.")
+            return
+        }
+    }
+}
+
+fn flat(text: str) -> str { std.text.replace(plain(text), ".", "") }
+
+/// Connects what a script needs: the servers it names, however long their timeout allows, and, when it
+/// looks tools up, the others that started recently. Returns the namespaces that were not connected.
+pub fn Host.connect_for(mut h: Host, code: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    h.start()
+    let text = flat(code)
+    let looks = text.contains("alltools") || text.contains("searchtools") || text.contains("describetool") || text.contains("api(")
+    let until: Vec<u64> = []
+    let pending: Vec<str> = []
+    for i in 0..h.servers.len_linear() {
+        let s = h.servers[i]
+        let c = s.config
+        let space = pi.mcp.namespace_of(c.name)
+        if c.enabled && s.state != pi.mcp.State.Ready { pending.push(space.clone()) }
+        let named = text.contains(flat(space)) || code.contains("\"${c.name}\"") || code.contains("'${c.name}'")
+        until.push(if named { std.u32.MAX_U64 } else if looks { s.started + h.startup_ms * 1000000 } else { 0 })
+    }
+    h.settle(until)
+    h.refresh_tools()
+    pending
+}
+
+/// Lists again the servers whose tools changed.
+fn Host.refresh_tools(mut h: Host) needs { pi.World, std.tasks.Tasks } {
+    for i in 0..h.servers.len_linear() { h.servers[i].poll() }
+    for i in 0..h.servers.len_linear() { if h.servers[i].stale { h.list_tools(i) } }
+}
+
+/// Why a script cannot call `name`, when it names a tool of a configured server.
+fn Host.missing(h: Host, name: str) -> Option<str> {
+    let parts = name.split("__")
+    if parts.len() < 3 || plain(parts[0]) != "mcp" { return .None }
+    for i in 0..h.servers.len_linear() {
+        let s = h.servers[i]
+        if !s.config.enabled || plain(s.config.name) != plain(parts[1]) { continue }
+        let space = pi.mcp.namespace_of(s.config.name)
+        let why = match s.state {
+            .Failed => "$space failed to connect: ${s.error}",
+            .SignIn => "$space needs a sign-in: /mcp login ${s.config.name}",
+            .Idle => "$space is still connecting",
+            .Ready => {
+                let tools: Vec<str> = []
+                for d in h.defs { if d.server == s.config.name { tools.push(d.name.clone()) } }
+                let more = if tools.len() > 10 { ", ..." } else { "" }
+                tools.truncate(10)
+                if tools.len() == 0 { "$space has no tools" } else { "$space has no such tool. Its tools: ${std.text.join(tools, ", ")}$more" }
+            }
+        }
+        return .Some("Tool \"$name\" is not available: $why")
+    }
+    .None
 }
 
 /// Once servers are connected, the resource tools follow those that have resources.
@@ -304,8 +404,7 @@ fn Host.dropped(mut h: Host, i: u64, e: pi.mcp.Failure) needs { pi.World, std.ta
 
 pub fn Host.connect_all(mut h: Host) needs { pi.World, std.tasks.Tasks } {
     h.connect(false)
-    for i in 0..h.servers.len_linear() { h.servers[i].poll() }
-    for i in 0..h.servers.len_linear() { if h.servers[i].stale { h.list_tools(i) } }
+    h.refresh_tools()
 }
 
 fn Host.fault(mut h: Host, i: u64, e: pi.mcp.Failure) needs { pi.World, std.tasks.Tasks } {
@@ -440,11 +539,16 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
     for i in 0..calls.len() {
         out.push(pi.tool.bad("Tool did not run"))
         let c = calls[i]
-        let .Some(d) = h.locate(c.name) else { out[i] = pi.tool.bad("Tool ${c.name} not found"); continue }
+        let .Some(d) = h.locate(c.name) else {
+            let why: Option<str> = if nested { h.missing(c.name) } else { .None }
+            out[i] = pi.tool.bad(why ?? "Tool ${c.name} not found")
+            continue
+        }
         if !nested && d.reach != pi.tool.Reach.Direct {
             out[i] = pi.tool.bad(if h.codemode { "Tool ${d.name} is not available as a direct tool call: call it from a codemode script, as `await tools.${pi.declare.ident(d.name)}(args)`" } else { "Tool ${d.name} not found" })
             continue
         }
+        if nested && d.reach == pi.tool.Reach.Direct && h.ext.inactive.contains(d.name) { out[i] = pi.tool.bad("Tool ${c.name} not found"); continue }
         if nested && d.name == "codemode" { out[i] = pi.tool.bad("Scripts cannot start other scripts"); continue }
         let (args, problem) = pi.json_repair.tool_arguments(c.args)
         if !problem.is_empty() { out[i] = pi.tool.bad("Invalid arguments for tool \"${d.name}\": $problem"); continue }
@@ -473,7 +577,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
                 let .Some(k) = h.server(d.server) else { continue }
                 // A connection that dropped is opened again on the next call.
                 if h.servers[k].state == pi.mcp.State.Idle { h.connect(false) }
-                let sent = try h.servers[k].send("tools/call", pi.mcp.call_params(d.remote, args))
+                let sent = try h.servers[k].send_until("tools/call", pi.mcp.call_params(d.remote, args), h.stop.token())
                 match sent {
                     .Ok(id) => waits.push((i, k, id)),
                     .Err(e) => { out[i] = pi.tool.bad("MCP server ${d.server}: ${e.text}"); h.dropped(k, e) },
@@ -561,13 +665,42 @@ fn Host.search(mut h: Host, query: str, limit: u64) -> pi.tool.Outcome {
     for (_, i) in hits {
         if n == limit { break }
         n += 1
+        h.loaded.push((h.defs[i].name.clone(), h.defs[i].reach))
+        h.loads.push(h.defs[i].name.clone())
         h.defs[i].reach = pi.tool.Reach.Direct
-        h.loaded.push(h.defs[i].name.clone())
         let about = h.defs[i].about.trim()
         let cut = about.find("\n") ?? about.len()
         text.push("\n- ${h.defs[i].name}: ${about[0..cut].trim_end()}")
     }
     pi.tool.ok(if n == 0 { "No matching tools found." } else { "Loaded $n tool${if n == 1 { "" } else { "s" }}. They are available from your next call:$text" })
+}
+
+/// The loads of the branch the conversation is now on, in place of those of the branch it left.
+pub fn Host.restore(mut h: Host, names: Vec<str>) {
+    for (name, reach) in h.loaded {
+        for i in 0..h.defs.len() { if h.defs[i].name == name { h.defs[i].reach = reach } }
+    }
+    h.loaded.clear()
+    h.loads.clear()
+    for name in names {
+        // `--tools` also filters what an earlier run of the session loaded.
+        if h.only.len() > 0 && !h.only.contains("tool_search") && !wanted(h.only, h.without, name) { continue }
+        // A tool whose server is not connected yet is declared when it lists it.
+        let was = pi.tool.Reach.Deferred
+        for i in 0..h.defs.len() {
+            if h.defs[i].name != name { continue }
+            was = h.defs[i].reach
+            h.defs[i].reach = pi.tool.Reach.Direct
+        }
+        h.loaded.push((name.clone(), was))
+    }
+}
+
+/// True when `tool_search` loaded a tool of this server.
+fn Host.wanted_by_search(h: Host, server: str) -> bool {
+    let prefix = plain("mcp__${server}__")
+    for (name, _) in h.loaded { if plain(name).starts_with(prefix) { return true } }
+    false
 }
 
 // ---- codemode store ----
@@ -687,8 +820,11 @@ pub fn Host.section(h: Host) -> str {
             searched = searched_only(h.servers[i].config)
         }
         if searched || (!server && !named.contains(s.name)) { continue }
-        // Not marked as connecting: a server connects at the first script, and the prompt must not change then.
-        cat.spaces.push(pi.discovery.Space { name: s.name.clone(), about: s.about.clone(), instructions: s.instructions.clone() })
+        let pending = false
+        for i in 0..h.servers.len_linear() {
+            if pi.mcp.namespace_of(h.servers[i].config.name) == s.name { pending = h.servers[i].starting() }
+        }
+        cat.spaces.push(pi.discovery.Space { name: s.name.clone(), about: s.about.clone(), instructions: s.instructions.clone(), pending })
     }
     pi.discovery.section(cat, h.inline_budget, inline)
 }

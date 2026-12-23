@@ -23,6 +23,111 @@ fn refreshed(dir: str, answer: str) -> (str, str, u64) needs { pi.World, std.tas
     }
 }
 
+/// The config of [[config]] with `rest` added, with requests sent to the server at `base`.
+fn config_with(base: str, rest: str) -> str {
+    let whole = std.text.replace(config(), "https://radius.example/v1", "$base/v1")
+    "${whole[0..whole.len() - 1]},$rest}"
+}
+
+fn of_kind(dir: str, kind: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    pi.classify.listed(pi.model.Registry.load(dir), kind, "radius")
+}
+
+const DECISION: str = r#""decision":[{"id":"jev-latest","name":"TypeSafe: Jev Latest","input":["text"],"cost":{"input":0.1,"output":0.2,"cacheRead":0,"cacheWrite":0},"contextWindow":262144}]"#;
+
+test "exposes classifier models from /v1/config without listing them in getModels()" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            assert pi.login.save_key(dir, "radius", "radius-key") == ""
+            let answer = r#"{"answers":{"approved":{"type":"bool","probability":0.91}},"usage":{"input":50,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":51,"cost":{"input":0.00001,"output":0,"cacheRead":0,"cacheWrite":0,"total":0.00001}}}"#
+            let (listener, base) = pi.parity.login.open()?
+            defer std.sys.Net.close_quiet(move listener)
+            pi.parity.login.point(base)
+            let replies: Vec<(u16, str)> = [(200u16, config_with(base, DECISION)), (200u16, answer.clone())]
+            let sent = scope {
+                let server = fork { pi.parity.login.serve(listener, replies) }
+                assert pi.radius.refresh(dir) == ""
+                assert ids(dir) == "balanced,organization-only"
+                let found = of_kind(dir, "classifier")
+                assert found.len() == 1 && found[0].id == "jev-latest" && found[0].api == "pi-decision"
+                assert found[0].provider == "radius" && found[0].base == "$base/v1" && found[0].context == 262144
+                let context = std.json.Value.parse(r#"{"state":{"ok":true},"questions":{"approved":{"type":"bool","instructions":"Approved?","criteria":{"true":"yes","false":"no"}}}}"#) ?? std.json.Value.Null
+                let stop = std.tasks.CancelSource.new()
+                let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+                let out = pi.classify.classify_configured(pi.model.Registry.load(dir), found[0], context, pi.classify.Options {}, io)
+                io.close()
+                std.tasks.CancelSource.close(move stop)
+                assert out.stop == pi.message.Stop.Stop
+                assert pi.parity.openai_support.at(out.answers, "approved.type") == "\"bool\""
+                assert pi.parity.openai_support.at(out.answers, "approved.probability") == "0.91"
+                std.tasks.Task.join_ok(move server).len()
+            }
+            assert sent == 2
+            // Restored from the cache, with the server gone.
+            let cached = of_kind(dir, "classifier")
+            assert cached.len() == 1 && cached[0].id == "jev-latest" && cached[0].context == 262144 && cached[0].input == 100 && cached[0].output == 200
+        }
+    }
+}
+
+test "exposes image models from /v1/config without listing them in getModels()" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            assert pi.login.save_key(dir, "radius", "radius-key") == ""
+            let listed = r#""images":[{"id":"nano-banana","name":"Nano Banana","input":["text","image"],"output":["image","text"],"cost":{"input":0.3,"output":2.5,"cacheRead":0.03,"cacheWrite":0.083333}}]"#
+            let answer = r#"{"output":[{"type":"image","data":"iVBORw0KGgo=","mimeType":"image/png"}],"usage":{"input":12,"output":1290,"cacheRead":0,"cacheWrite":0,"totalTokens":1302,"cost":{"input":0.000004,"output":0.003225,"cacheRead":0,"cacheWrite":0,"total":0.003229,"totalFromProvider":true}},"responseId":"gen-img-radius-1"}"#
+            let (listener, base) = pi.parity.login.open()?
+            defer std.sys.Net.close_quiet(move listener)
+            pi.parity.login.point(base)
+            let replies: Vec<(u16, str)> = [(200u16, config_with(base, listed)), (200u16, answer.clone())]
+            let sent = scope {
+                let server = fork { pi.parity.login.serve(listener, replies) }
+                assert pi.radius.refresh(dir) == ""
+                assert ids(dir) == "balanced,organization-only"
+                let found = of_kind(dir, "image")
+                assert found.len() == 1 && found[0].id == "nano-banana" && found[0].api == "pi-image"
+                assert found[0].provider == "radius" && found[0].base == "$base/v1"
+                assert pi.codemode_models.info("image", found[0]).contains(r#""input":["text","image"],"output":["image","text"]"#)
+                let context = std.json.Value.parse(r#"{"input":[{"type":"text","text":"A fox"}]}"#) ?? std.json.Value.Null
+                let stop = std.tasks.CancelSource.new()
+                let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+                let out = pi.classify.images_configured(pi.model.Registry.load(dir), found[0], context, pi.classify.Options {}, io)
+                io.close()
+                std.tasks.CancelSource.close(move stop)
+                assert out.stop == pi.message.Stop.Stop && out.response_id == "gen-img-radius-1" && out.output.len() == 1
+                assert out.output[0] is .Image { data, mime } && data == "iVBORw0KGgo=" && mime == "image/png"
+                std.tasks.Task.join_ok(move server).len()
+            }
+            assert sent == 2
+            let cached = of_kind(dir, "image")
+            assert cached.len() == 1 && cached[0].id == "nano-banana" && pi.codemode_models.info("image", cached[0]).contains(r#""output":["image","text"]"#)
+        }
+    }
+}
+
+test "skips image models whose output omits image and filters unknown modalities" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            assert pi.login.save_key(dir, "radius", "radius-key") == ""
+            let listed = r#""images":[{"id":"text-only-bad","name":"Not An Image Model","input":["text"],"output":["text"],"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}},{"id":"valid-with-extra","name":"Valid Image Model","input":["text","audio","image"],"output":["image","video","text"],"cost":{"input":0.3,"output":2.5,"cacheRead":0,"cacheWrite":0}}]"#
+            let (problem, _, _) = refreshed(dir, config_with("https://radius.example", listed))?
+            assert problem == ""
+            let found = of_kind(dir, "image")
+            assert found.len() == 1 && found[0].id == "valid-with-extra"
+            assert pi.codemode_models.info("image", found[0]).contains(r#""input":["text","image"],"output":["image","text"]"#)
+        }
+    }
+}
+
 test "ships a static public catalog for the default gateway" {
     provide { pi.World } {
         let tmp = std.r#test.TempDir.new()?

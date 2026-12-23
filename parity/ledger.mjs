@@ -15,6 +15,8 @@ const REASONS = {
 	"js-api": "tests a TypeScript SDK/component API with no behavior a user of the program can see",
 	live: "needs a real provider account",
 	windows: "Windows only",
+	service: "talks to a service upstream runs for its own releases (usage analytics); pi-blood sends nothing home",
+	"helper-binary": "downloads or drives a helper program (fd, rg) whose job pi-blood does itself; the job's results are tested elsewhere",
 	repo: "tests upstream's own repository, docs, generators or release files",
 	"user-dropped": "belongs to something the user excluded (durable, chord, signing in with a Claude account)",
 };
