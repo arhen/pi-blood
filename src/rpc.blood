@@ -14,8 +14,8 @@ fn model_json(m: pi.model.Model) -> str {
 
 fn flag(b: bool) -> str { if b { "true" } else { "false" } }
 
-fn state(a: pi.agent.Agent, busy: bool) -> str {
-    "{\"model\":${model_json(a.model)},\"thinkingLevel\":\"${a.thinking}\",\"isStreaming\":${flag(busy)},\"isCompacting\":false,\"steeringMode\":\"all\",\"followUpMode\":\"all\",\"sessionFile\":${if a.session.path.is_empty() { "null" } else { pi.tool.quoted(a.session.path) }},\"sessionId\":\"${a.session.id}\",\"sessionName\":${if a.name.is_empty() { "null" } else { pi.tool.quoted(a.name) }},\"autoCompactionEnabled\":${flag(a.auto_compact)},\"messageCount\":${a.messages.len()},\"pendingMessageCount\":0}"
+fn state(a: pi.agent.Agent, busy: bool, compacting: bool, pending: u64) -> str {
+    "{\"model\":${model_json(a.model)},\"thinkingLevel\":\"${a.thinking}\",\"isStreaming\":${flag(busy)},\"isCompacting\":${flag(compacting)},\"steeringMode\":\"${a.steering_mode}\",\"followUpMode\":\"${a.follow_up_mode}\"${if a.session.path.is_empty() { "" } else { ",\"sessionFile\":${pi.tool.quoted(a.session.path)}" }},\"sessionId\":\"${a.session.id}\"${if a.name.is_empty() { "" } else { ",\"sessionName\":${pi.tool.quoted(a.name)}" }},\"autoCompactionEnabled\":${flag(a.auto_compact)},\"messageCount\":${a.messages.len()},\"pendingMessageCount\":$pending}"
 }
 
 fn messages(a: pi.agent.Agent) -> str {
@@ -29,21 +29,106 @@ fn messages(a: pi.agent.Agent) -> str {
     out.to_str() ?? "{}"
 }
 
+fn listed(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in all { out.push(pi.tool.quoted(s)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn cleared(q: pi.agent.Queues) -> str { "{\"steering\":${listed(q.steering)},\"followUp\":${listed(q.follow_up)}}" }
+
+/// The text of each user message of the session, with its entry.
+fn fork_points(a: pi.agent.Agent) -> str {
+    let out: Vec<str> = []
+    for e in a.session.entries {
+        if e.kind != "message" { continue }
+        let v = std.json.Value.parse(e.raw) ?? continue
+        let m = v.get_view("message") ?? continue
+        if pi.tool.text_at(m, "role") != "user" { continue }
+        let text = if pi.message.Message.read(m) is .Some(.User { text, .. }) { text.clone() } else { continue }
+        out.push("{\"entryId\":\"${e.id}\",\"text\":${pi.tool.quoted(text)}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn tree(s: pi.session.Session, id: str) -> str {
+    let out: Vec<str> = []
+    let labels = s.labels()
+    for child in s.children(id) {
+        let i = s.at(child) ?? continue
+        let label = if labels.contains(child) { let (name, when) = labels.get(child) ?? ("", ""); ",\"label\":${pi.tool.quoted(name)},\"labelTimestamp\":\"$when\"" } else { "" }
+        out.push("{\"entry\":${s.entries[i].raw},\"children\":${tree(s, child)}$label}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn stats(a: pi.agent.Agent) -> str {
+    let users: u64 = 0
+    let replies: u64 = 0
+    let results: u64 = 0
+    let calls: u64 = 0
+    for e in a.session.entries {
+        if e.kind != "message" { continue }
+        let v = std.json.Value.parse(e.raw) ?? continue
+        let m = pi.message.Message.read(v.get_view("message") ?? continue) ?? continue
+        match m {
+            .User { .. } => users += 1,
+            .Assistant { reply } => { replies += 1; calls += reply.calls().len() }
+            .Result { .. } => results += 1,
+        }
+    }
+    let u = a.usage
+    let used = pi.compact.size(a.messages)
+    let window = a.model.context
+    let percent = if window > 0 { ",\"contextUsage\":{\"tokens\":$used,\"contextWindow\":$window,\"percent\":${used.to_f64() * 100.0 / window.to_f64()}}" } else { "" }
+    "{${if a.session.path.is_empty() { "" } else { "\"sessionFile\":${pi.tool.quoted(a.session.path)}," }}\"sessionId\":\"${a.session.id}\",\"userMessages\":$users,\"assistantMessages\":$replies,\"toolCalls\":$calls,\"toolResults\":$results,\"totalMessages\":${users + replies + results},\"tokens\":{\"input\":${u.input},\"output\":${u.output},\"cacheRead\":${u.cache_read},\"cacheWrite\":${u.cache_write},\"total\":${u.total()}},\"cost\":${pi.message.dollars(u.cost())}$percent}"
+}
+
+fn commands(a: pi.agent.Agent) -> str {
+    let out: Vec<str> = []
+    for (n, about) in a.host.ext.commands { out.push("{\"name\":${pi.tool.quoted(n)},\"description\":${pi.tool.quoted(about)},\"source\":\"extension\"}") }
+    for t in a.res.templates { out.push("{\"name\":${pi.tool.quoted(t.name)},\"description\":${pi.tool.quoted(t.about)},\"source\":\"prompt\"}") }
+    for s in a.res.skills { out.push("{\"name\":${pi.tool.quoted("skill:${s.name}")},\"description\":${pi.tool.quoted(s.about)},\"source\":\"skill\"}") }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// Keeps a queue mode for this run and for later ones.
+fn set_mode(mut a: pi.agent.Agent, steering: bool, mode: str) needs { pi.World, std.tasks.Tasks } {
+    if steering { a.steering_mode = mode.clone() } else { a.follow_up_mode = mode.clone() }
+    let set = pi.settings.Settings.open(a.host.dir, a.host.cwd, a.host.trusted)
+    let _ = set.set([if steering { "steeringMode" } else { "followUpMode" }], pi.tool.quoted(mode))
+}
+
 /// Answers a command that only needs the agent at rest.
 fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
     let id = pi.tool.raw_at(v, "id")
     let kind = pi.tool.text_at(v, "type")
-    if kind == "get_state" { return yes(id, kind, state(a, false)) }
+    if kind == "get_state" { return yes(id, kind, state(a, false, false, a.pending())) }
     if kind == "get_messages" { return yes(id, kind, messages(a)) }
     if kind == "set_model" {
         let name = pi.tool.text_at(v, "modelId")
-        let .Some(m) = a.models.find(name, pi.tool.text_at(v, "provider")) else { return no(id, kind, "Model not found: $name") }
-        a.set_model(m)
-        return yes(id, kind, model_json(m))
+        let provider = pi.tool.text_at(v, "provider")
+        for m in a.models.all() {
+            if m.id == name && m.provider == provider && !a.models.key(m).is_empty() {
+                a.set_model(m)
+                return yes(id, kind, model_json(m))
+            }
+        }
+        return no(id, kind, "Model not found: $provider/$name")
     }
-    if kind == "get_available_models" {
+    if kind == "get_available_models" || kind == "cycle_model" {
+        let all: Vec<pi.model.Model> = []
+        for m in a.models.all() { if !a.models.key(m).is_empty() { all.push(m.clone()) } }
+        if kind == "cycle_model" {
+            if all.len() < 2 { return yes(id, kind, "null") }
+            let at: u64 = 0
+            for i in 0..all.len() { if all[i].id == a.model.id && all[i].provider == a.model.provider { at = i } }
+            a.set_model(all[(at + 1) % all.len()])
+            a.set_thinking(a.thinking.clone())
+            return yes(id, kind, "{\"model\":${model_json(a.model)},\"thinkingLevel\":\"${a.thinking}\",\"isScoped\":false}")
+        }
         let out: Vec<str> = []
-        for m in a.models.all() { if !a.models.key(m).is_empty() { out.push(model_json(m)) } }
+        for m in all { out.push(model_json(m)) }
         return yes(id, kind, "{\"models\":[${std.text.join(out, ",")}]}")
     }
     if kind == "set_thinking_level" {
@@ -52,26 +137,55 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
         a.set_thinking(level)
         return yes(id, kind, "")
     }
-    if kind == "compact" {
-        let problem = pi.compact.run(mut a, "manual", pi.tool.text_at(v, "customInstructions"), io)
-        return if problem.is_empty() { yes(id, kind, "") } else { no(id, kind, problem) }
+    if kind == "cycle_thinking_level" {
+        let levels = a.model.thinking_levels()
+        if levels.len() < 2 { return yes(id, kind, "null") }
+        let at: u64 = 0
+        for i in 0..levels.len() { if levels[i] == a.thinking { at = i } }
+        a.set_thinking(levels[(at + 1) % levels.len()].clone())
+        return yes(id, kind, "{\"level\":\"${a.thinking}\"}")
+    }
+    if kind == "get_available_thinking_levels" { return yes(id, kind, "{\"levels\":${listed(a.model.thinking_levels())}}") }
+    if kind == "set_steering_mode" || kind == "set_follow_up_mode" {
+        let mode = pi.tool.text_at(v, "mode")
+        if mode != "all" && mode != "one-at-a-time" { return no(id, kind, "Unknown queue mode: $mode") }
+        set_mode(mut a, kind == "set_steering_mode", mode)
+        return yes(id, kind, "")
+    }
+    if kind == "steer" || kind == "follow_up" {
+        a.enqueue(kind == "follow_up", pi.tool.text_at(v, "message"))
+        io.emit(a.queue_event())
+        return yes(id, kind, "{\"disposition\":\"queued\"}")
+    }
+    if kind == "clear_queue" {
+        let taken = a.clear_queue()
+        io.emit(a.queue_event())
+        return yes(id, kind, cleared(taken))
     }
     if kind == "set_auto_compaction" { a.auto_compact = pi.tool.flag_at(v, "enabled", true); return yes(id, kind, "") }
-    if kind == "bash" {
-        let command = pi.tool.text_at(v, "command")
-        let o = pi.tools.bash(command, a.host.cwd, 0, 0, io.stop)
-        a.record_bash(command, o, pi.tool.flag_at(v, "excludeFromContext", false))
-        let r = std.json.Value.parse(o.structured) ?? std.json.Value.Null
-        return yes(id, kind, "{\"output\":${pi.tool.quoted(o.text)},\"exitCode\":${pi.tool.raw_at(r, "exit_code")},\"cancelled\":false,\"truncated\":false}")
-    }
-    if kind == "get_session_stats" {
-        let u = std.bytes.Bytes.new()
-        a.usage.put(mut u)
-        return yes(id, kind, "{\"sessionFile\":${pi.tool.quoted(a.session.path)},\"sessionId\":\"${a.session.id}\",\"totalMessages\":${a.messages.len()},\"usage\":${u.to_str() ?? "{}"}}")
-    }
+    if kind == "set_auto_retry" { a.retry.enabled = pi.tool.flag_at(v, "enabled", true); return yes(id, kind, "") }
+    if kind == "abort" || kind == "abort_retry" || kind == "abort_bash" { return yes(id, kind, "") }
+    if kind == "get_session_stats" { return yes(id, kind, stats(a)) }
     if kind == "new_session" || kind == "clone" {
+        if kind == "clone" && a.session.leaf.is_empty() { return no(id, kind, "Cannot clone session: no current entry selected") }
+        let parent = pi.tool.text_at(v, "parentSession")
         let _ = pi.commands.scripted(mut a, if kind == "clone" { "/fork" } else { "/new" }, io)
+        if kind == "new_session" && !parent.is_empty() { a.session.set_parent(parent) }
         return yes(id, kind, "{\"cancelled\":false}")
+    }
+    if kind == "fork" {
+        let target = pi.tool.text_at(v, "entryId")
+        let found = a.session.at(target) ?? return no(id, kind, "Invalid entry ID for forking")
+        let entry = a.session.entries[found].clone()
+        let said = std.json.Value.parse(entry.raw) ?? std.json.Value.Null
+        let text = match pi.message.Message.read(said.get_view("message") ?? std.json.Value.Null) {
+            .Some(.User { text, .. }) => text.clone(),
+            _ => return no(id, kind, "Invalid entry ID for forking"),
+        }
+        let dir = if a.session.path.is_empty() { "" } else { a.sessions.clone() }
+        a.session = if entry.parent.is_empty() { pi.session.Session.new(dir, a.host.cwd, "", a.session.path) } else { a.session.branched(entry.parent, dir) ?? return no(id, kind, "Invalid entry ID for forking") }
+        a.replay()
+        return yes(id, kind, "{\"text\":${pi.tool.quoted(text)},\"cancelled\":false}")
     }
     if kind == "switch_session" {
         let .Some(s) = pi.session.Session.open(pi.tool.text_at(v, "sessionPath")) else { return no(id, kind, "Not a session file") }
@@ -79,24 +193,32 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
         a.replay()
         return yes(id, kind, "{\"cancelled\":false}")
     }
+    if kind == "get_fork_messages" { return yes(id, kind, "{\"messages\":${fork_points(a)}}") }
     if kind == "get_entries" {
+        let from: u64 = 0
+        if v.get_view("since") is .Some(_) {
+            let since = pi.tool.text_at(v, "since")
+            from = (a.session.at(since) ?? return no(id, kind, "Entry not found: $since")) + 1
+        }
         let out: Vec<str> = []
-        for e in a.session.entries { out.push(e.raw.clone()) }
-        return yes(id, kind, "{\"entries\":[${std.text.join(out, ",")}],\"leafId\":${pi.tool.quoted(a.session.leaf)}}")
+        for i in from..a.session.entries.len() { out.push(a.session.entries[i].raw.clone()) }
+        return yes(id, kind, "{\"entries\":[${std.text.join(out, ",")}],\"leafId\":${leaf(a)}}")
     }
+    if kind == "get_tree" { return yes(id, kind, "{\"tree\":${tree(a.session, "")},\"leafId\":${leaf(a)}}") }
     if kind == "get_last_assistant_text" { return yes(id, kind, "{\"text\":${last_text(a)}}") }
-    if kind == "set_session_name" { let _ = pi.commands.scripted(mut a, "/name ${pi.tool.text_at(v, "name")}", io); return yes(id, kind, "") }
-    if kind == "get_commands" {
-        let out: Vec<str> = []
-        for (n, about) in a.host.ext.commands { out.push("{\"name\":${pi.tool.quoted(n)},\"description\":${pi.tool.quoted(about)},\"source\":\"extension\"}") }
-        for t in a.res.templates { out.push("{\"name\":${pi.tool.quoted(t.name)},\"description\":${pi.tool.quoted(t.about)},\"source\":\"prompt\"}") }
-        for s in a.res.skills { out.push("{\"name\":${pi.tool.quoted("skill:${s.name}")},\"description\":${pi.tool.quoted(s.about)},\"source\":\"skill\"}") }
-        return yes(id, kind, "{\"commands\":[${std.text.join(out, ",")}]}")
+    if kind == "set_session_name" {
+        let name = pi.tool.text_at(v, "name").trim()
+        if name.is_empty() { return no(id, kind, "Session name cannot be empty") }
+        let _ = a.session.set_name(name)
+        a.name = a.session.name()
+        return yes(id, kind, "")
     }
+    if kind == "get_commands" { return yes(id, kind, "{\"commands\":${commands(a)}}") }
     if kind == "reload" { a.reload(); return yes(id, kind, "") }
-    if kind == "abort" { return yes(id, kind, "") }
     no(id, kind, "Unknown command: $kind")
 }
+
+fn leaf(a: pi.agent.Agent) -> str { if a.session.leaf.is_empty() { "null" } else { pi.tool.quoted(a.session.leaf) } }
 
 pub fn last_text(a: pi.agent.Agent) -> str {
     let i = a.messages.len()
@@ -104,90 +226,192 @@ pub fn last_text(a: pi.agent.Agent) -> str {
     "null"
 }
 
+/// Splits `held` at each line feed into `out`, and leaves the unfinished line. A line ends at LF only:
+/// U+2028 and U+2029 are part of a JSON string.
+fn lines(mut held: std.bytes.Bytes, out: std.sync.Channel<str>) -> bool {
+    let at: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(held, at, held.len(), '\n')
+        if end >= held.len() { break }
+        if out.try_send(std.text.from_utf8_lossy(held.view_of()[at..end]).trim()) is .Err(_) { return false }
+        at = end + 1
+    }
+    if at > 0 { let rest = held.view_of()[at..].to_vec(); held.clear(); held.push_bytes(rest) }
+    true
+}
+
+/// Ends the input: the last line may come without its line feed.
+fn finish(held: std.bytes.Bytes, out: std.sync.Channel<str>) {
+    if held.len() > 0 { let _ = out.try_send(std.text.from_utf8_lossy(held).trim()) }
+    std.sync.Channel.close(out)
+}
+
 /// Reads complete lines from stdin into `out` until end of file, then closes it.
 fn feed(out: std.sync.Channel<str>) needs { pi.Crew } {
     let held = std.bytes.Bytes.new()
     loop {
         let n = std.sys.Stdio.read_in(mut held) ?? 0
-        let at: u64 = 0
-        loop {
-            let end = std.bytes.find_byte(held, at, held.len(), '\n')
-            if end >= held.len() { break }
-            if out.try_send(std.text.from_utf8_lossy(held.view_of()[at..end]).trim()) is .Err(_) { return }
-            at = end + 1
-        }
-        if at > 0 { let rest = held.view_of()[at..].to_vec(); held.clear(); held.push_bytes(rest) }
+        if !lines(mut held, out) { return }
         if n == 0 { break }
     }
-    std.sync.Channel.close(out)
+    finish(held, out)
 }
 
-/// Answers commands that arrive while a prompt runs. The agent itself is busy, so state reads give what
-/// was true when the run began, and anything that changes the session goes to `later`.
-fn attend(steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: str, past: str) needs { pi.Crew, std.tasks.Tasks } {
+/// What can be told about the agent while it is busy: what was true when the work began.
+struct Calm { state: str, messages: str, last: str }
+
+fn during(a: pi.agent.Agent, compacting: bool) -> Calm {
+    Calm { state: state(a, !compacting, compacting, 0), messages: messages(a), last: last_text(a) }
+}
+
+/// Answers commands that arrive while the agent works. Anything that changes the session goes to `later`.
+fn attend(steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, out: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: Calm, move queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>) needs { pi.Crew, std.tasks.Tasks } {
+    defer std.sync.Shared.release_mutex(move queues)
     while busy.load(std.sync.Ordering.Acquire) {
         let next = input.try_recv()
         if !(next is .Ok(_)) { std.sys.Clock.sleep(std.time.millis(5)); continue }
         let .Ok(line) = next else { continue }
         if line.is_empty() { continue }
-        let v = std.json.Value.parse(line) ?? { out(no("", "parse", "Malformed JSON")); continue }
+        let v = std.json.Value.parse(line) ?? { let _ = out.try_send(no("", "parse", "Failed to parse command")); continue }
         let kind = pi.tool.text_at(v, "type")
         let id = pi.tool.raw_at(v, "id")
-        if kind == "abort" { stop.cancel(); out(yes(id, kind, "")) }
-        else if kind == "steer" || kind == "follow_up" || kind == "prompt" { let _ = steer.try_send(pi.tool.text_at(v, "message")); out(yes(id, kind, "")) }
-        else if kind == "get_state" { out(yes(id, kind, calm)) }
-        else if kind == "get_messages" { out(yes(id, kind, past)) }
-        else { let _ = later.try_send(line.clone()) }
+        let text = pi.tool.text_at(v, "message")
+        let behavior = pi.tool.text_at(v, "streamingBehavior")
+        let reply = if kind == "abort" || kind == "abort_bash" { stop.cancel(); yes(id, kind, "") }
+            else if kind == "abort_retry" { let _ = steer.try_send(pi.agent.abort_retry()); yes(id, kind, "") }
+            else if kind == "steer" || kind == "follow_up" { queue(steer, kind == "follow_up", text); yes(id, kind, "{\"disposition\":\"queued\"}") }
+            else if kind == "prompt" && !text.starts_with("/") {
+                if behavior == "steer" || behavior == "followUp" { queue(steer, behavior == "followUp", text); yes(id, kind, "{\"disposition\":\"queued\"}") }
+                else { no(id, kind, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.") }
+            }
+            else if kind == "clear_queue" {
+                while steer.try_recv() is .Ok(_) {}
+                let taken = pi.agent.empty_queues(queues)
+                let _ = out.try_send(pi.agent.queued_event(queues))
+                yes(id, kind, cleared(taken))
+            }
+            else if kind == "get_state" { yes(id, kind, std.text.replace(calm.state, "\"pendingMessageCount\":0}", "\"pendingMessageCount\":${pi.agent.count_queued(queues)}}")) }
+            else if kind == "get_messages" { yes(id, kind, calm.messages) }
+            else if kind == "get_last_assistant_text" { yes(id, kind, "{\"text\":${calm.last}}") }
+            else { let _ = later.try_send(line.clone()); "" }
+        if !reply.is_empty() { let _ = out.try_send(reply.clone()) }
     }
 }
 
-fn out(line: str) needs { pi.Crew } { let _ = try std.sys.Stdio.write_out("$line\n") }
+fn queue(steer: std.sync.Channel<str>, follow: bool, text: str) {
+    let _ = steer.try_send(if follow { pi.agent.follow_up(text) } else { text.clone() })
+}
 
-/// Prompts run while another task keeps reading, so aborts, steering and state reads work meanwhile.
-pub fn serve(mut a: pi.agent.Agent) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+enum Work { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Bash { command: str, excluded: bool } }
+
+/// Does `work` and returns the lines that answer it.
+fn perform(mut a: pi.agent.Agent, id: str, kind: str, work: Work, io: pi.agent.Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    match work {
+        .Prompt { text, images } => {
+            if pi.commands.scripted(mut a, text, io) is .Some(o) {
+                io.emit(yes(id, kind, "{\"disposition\":\"handled\"}"))
+                io.emit("{\"type\":\"command_result\",\"text\":${pi.tool.quoted(o.text)},\"isError\":${flag(o.failed)}}")
+                return
+            }
+            if a.models.key(a.model).is_empty() && !a.model.base.starts_with("http://") {
+                io.emit(no(id, kind, "No API key found for ${a.model.provider}. Use /login to add one."))
+                return
+            }
+            io.emit(yes(id, kind, "{\"disposition\":\"started\"}"))
+            a.run(text.clone(), images.clone(), io, steer)
+        }
+        .Compact { focus } => {
+            let before = a.session.entries.len()
+            let problem = pi.compact.run(mut a, "manual", focus, io)
+            if !problem.is_empty() { io.emit(no(id, kind, problem)); return }
+            let data = "{}"
+            if a.session.entries.len() > before {
+                let v = std.json.Value.parse(a.session.entries[a.session.entries.len() - 1].raw) ?? std.json.Value.Null
+                data = "{\"summary\":${pi.tool.raw_at(v, "summary")},\"firstKeptEntryId\":${pi.tool.raw_at(v, "firstKeptEntryId")},\"tokensBefore\":${pi.tool.raw_at(v, "tokensBefore")},\"estimatedTokensAfter\":${pi.compact.size(a.messages)},\"usage\":${pi.tool.raw_at(v, "usage")}}"
+            }
+            io.emit(yes(id, kind, data))
+        }
+        .Bash { command, excluded } => {
+            let o = pi.tools.bash(command, a.host.cwd, 0, 0, io.stop)
+            a.record_bash(command, o, excluded)
+            let r = std.json.Value.parse(o.structured) ?? std.json.Value.Null
+            let code = pi.tool.count_at(r, "exit_code", 0)
+            let output = if a.messages.len() > 0 && o.text == "(no output)" { "" } else { o.text.clone() }
+            io.emit(yes(id, kind, "{\"output\":${pi.tool.quoted(output)},\"exitCode\":$code,\"cancelled\":${flag(o.text.ends_with("Command aborted"))},\"truncated\":false}"))
+        }
+    }
+}
+
+fn images_of(v: std.json.Value) -> Vec<pi.tool.Image> {
+    let images: Vec<pi.tool.Image> = []
+    if v.get_view("images") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(x) { images.push(pi.tool.Image { mime: pi.tool.text_at(x, "mimeType"), data: pi.tool.text_at(x, "data") }) } }
+    }
+    images
+}
+
+/// Takes commands from `input` until it closes, and writes answers and events to `out`. A prompt, a
+/// compaction or a command runs while another task keeps reading, so aborts, steering and state reads work.
+pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
     let idle = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move idle)
-    let io = pi.agent.Io.new(pi.agent.Out.Stdout, idle)
+    let io = pi.agent.Io.queued(out, idle)
     defer io.close()
-    let input = std.sync.Channel.new<str>(0)
-    defer std.sync.Channel.release(move input)
     let later = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move later)
+    let held: Vec<str> = []
+    loop {
+        let line = if held.len() > 0 { held.remove(0) ?? "" } else { input.recv() ?? break }
+        if line.is_empty() { continue }
+        let v = std.json.Value.parse(line) ?? { io.emit(no("", "parse", "Failed to parse command")); continue }
+        let kind = pi.tool.text_at(v, "type")
+        let id = pi.tool.raw_at(v, "id")
+        let work = if kind == "prompt" { Work.Prompt { text: pi.tool.text_at(v, "message"), images: images_of(v) } }
+            else if kind == "compact" { Work.Compact { focus: pi.tool.text_at(v, "customInstructions") } }
+            else if kind == "bash" { Work.Bash { command: pi.tool.text_at(v, "command"), excluded: pi.tool.flag_at(v, "excludeFromContext", false) } }
+            else { io.emit(answer(mut a, v, io)); continue }
+        let calm = during(a, kind == "compact")
+        let busy = std.sync.Atomic.new(true)
+        let stop = std.tasks.CancelSource.new()
+        let steer = std.sync.Channel.new<str>(0)
+        let run_io = pi.agent.Io.queued(out, stop)
+        let queues = a.queues()
+        scope {
+            let watch = fork { attend(steer, stop, input, later, out, busy, calm, queues.share()) }
+            perform(mut a, id, kind, work, run_io, steer)
+            busy.store(false, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move watch)
+        }
+        std.sync.Shared.release_mutex(move queues)
+        // What arrived too late for this run waits for the next.
+        while steer.try_recv() is .Ok(s) {
+            if s != pi.agent.abort_retry() {
+                let follow = s.starts_with(pi.agent.follow_up(""))
+                a.enqueue(follow, if follow { s[pi.agent.follow_up("").len()..].clone() } else { s.clone() })
+            }
+        }
+        run_io.close()
+        std.sync.Channel.release(move steer)
+        std.tasks.CancelSource.close(move stop)
+        while later.try_recv() is .Ok(s) { held.push(s) }
+    }
+}
+
+fn print(out: std.sync.Channel<str>) needs { pi.Crew } {
+    while (try out.recv()) is .Ok(line) { if (try std.sys.Stdio.write_out("$line\n")) is .Err(_) { return } }
+}
+
+pub fn serve(mut a: pi.agent.Agent) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let input = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move input)
+    let out = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move out)
     scope {
         let feeder = fork { feed(input) }
-        let held: Vec<str> = []
-        loop {
-            let line = if held.len() > 0 { held.remove(0) ?? "" } else { input.recv() ?? break }
-            if line.is_empty() { continue }
-            let v = std.json.Value.parse(line) ?? { io.emit(no("", "parse", "Malformed JSON")); continue }
-            let kind = pi.tool.text_at(v, "type")
-            let id = pi.tool.raw_at(v, "id")
-            if kind != "prompt" && kind != "steer" && kind != "follow_up" { io.emit(answer(mut a, v, io)); continue }
-            io.emit(yes(id, kind, ""))
-            let images: Vec<pi.tool.Image> = []
-            if v.get_view("images") is .Some(list) {
-                for i in 0..list.len() { if list.at_view(i) is .Some(x) { images.push(pi.tool.Image { mime: pi.tool.text_at(x, "mimeType"), data: pi.tool.text_at(x, "data") }) } }
-            }
-            let text = pi.tool.text_at(v, "message")
-            let calm = state(a, true)
-            let past = messages(a)
-            let busy = std.sync.Atomic.new(true)
-            let stop = std.tasks.CancelSource.new()
-            let steer = std.sync.Channel.new<str>(0)
-            let run_io = pi.agent.Io.new(pi.agent.Out.Stdout, stop)
-            scope {
-                let watch = fork { attend(steer, stop, input, later, busy, calm, past) }
-                if pi.commands.scripted(mut a, text, run_io) is .Some(o) {
-                    io.emit("{\"type\":\"command_result\",\"text\":${pi.tool.quoted(o.text)},\"isError\":${flag(o.failed)}}")
-                } else { a.run(text, images, run_io, steer) }
-                busy.store(false, std.sync.Ordering.Release)
-                std.tasks.Task.join_ok(move watch)
-            }
-            run_io.close()
-            std.sync.Channel.release(move steer)
-            std.tasks.CancelSource.close(move stop)
-            while later.try_recv() is .Ok(s) { held.push(s) }
-        }
+        let writer = fork { print(out) }
+        run(mut a, input, out)
+        std.sync.Channel.close(out)
+        std.tasks.Task.join_ok(move writer)
         std.tasks.Task.join_ok(move feeder)
     }
     0

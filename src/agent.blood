@@ -55,6 +55,27 @@ fn Io.message(io: Io, kind: str, m: pi.message.Message) needs { pi.World, std.ta
     io.emit(out.to_str() ?? "{}")
 }
 
+/// Messages that wait for the running prompt. Shared, so that whoever reads commands meanwhile can see
+/// and take them back.
+pub struct Queues { steering: Vec<str>, follow_up: Vec<str> }
+
+pub fn add_queued(q: std.sync.Shared<std.sync.Mutex<Queues>>, follow: bool, text: str) {
+    std.sync.Shared.with_mutex(q, { mut all => if follow { all.follow_up.push(text.clone()) } else { all.steering.push(text.clone()) } })
+}
+
+/// Empties both queues and gives what was in them.
+pub fn empty_queues(q: std.sync.Shared<std.sync.Mutex<Queues>>) -> Queues {
+    std.sync.Shared.with_mutex(q, { mut all => Queues { steering: std.mem.replace(mut all.steering, []), follow_up: std.mem.replace(mut all.follow_up, []) } })
+}
+
+pub fn count_queued(q: std.sync.Shared<std.sync.Mutex<Queues>>) -> u64 {
+    std.sync.Shared.with_mutex(q, { mut all => all.steering.len() + all.follow_up.len() })
+}
+
+pub fn queued_event(q: std.sync.Shared<std.sync.Mutex<Queues>>) -> str {
+    std.sync.Shared.with_mutex(q, { mut all => "{\"type\":\"queue_update\",\"steering\":${strings(all.steering)},\"followUp\":${strings(all.follow_up)}}" })
+}
+
 pub linear struct Agent {
     host: pi.host.Host,
     models: pi.model.Registry,
@@ -84,8 +105,7 @@ pub linear struct Agent {
     keep: u64,
     steering_mode: str,
     follow_up_mode: str,
-    steering: Vec<str>,
-    follow_up: Vec<str>,
+    queues: std.sync.Shared<std.sync.Mutex<Queues>>,
     /// The `images.blockImages` setting.
     block_images: bool = false,
 }
@@ -96,7 +116,7 @@ pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.m
         wanted: pi.context.Wanted {}, session: session.clone(), messages: [], ids: [], usage: pi.message.Usage {}, name: "", custom: "",
         appended: "", auto_compact: true, mcp: true, extensions: true, sessions: "", all_sessions: "",
         retry: pi.retry.Policy {}, reserve: 16384, keep: 20000, steering_mode: "one-at-a-time", follow_up_mode: "one-at-a-time",
-        steering: [], follow_up: [],
+        queues: std.sync.Shared.new_mutex(Queues { steering: [], follow_up: [] }),
     }
 }
 
@@ -105,6 +125,17 @@ pub fn follow_up(text: str) -> str { "$FOLLOW_UP$text" }
 
 /// A line that stops the wait before an automatic retry.
 pub fn abort_retry() -> str { ABORT_RETRY }
+
+/// A second handle on the queues, for a task that reads commands while the agent is busy. Release it.
+pub fn Agent.queues(a: Agent) -> std.sync.Shared<std.sync.Mutex<Queues>> { a.queues.share() }
+
+pub fn Agent.enqueue(a: Agent, follow: bool, text: str) { add_queued(a.queues, follow, text) }
+
+pub fn Agent.pending(a: Agent) -> u64 { count_queued(a.queues) }
+
+pub fn Agent.clear_queue(a: Agent) -> Queues { empty_queues(a.queues) }
+
+pub fn Agent.queue_event(a: Agent) -> str { queued_event(a.queues) }
 
 pub fn Agent.configure(mut a: Agent, set: pi.settings.Settings) {
     let r = set.retry()
@@ -117,8 +148,9 @@ pub fn Agent.configure(mut a: Agent, set: pi.settings.Settings) {
 }
 
 pub fn Agent.close(move a: Agent) needs { pi.World, std.tasks.Tasks } {
-    let Agent { host, .. } = move a
+    let Agent { host, queues, .. } = move a
     host.close()
+    std.sync.Shared.release_mutex(move queues)
 }
 
 /// Rebuilds the conversation from the session's current branch.
@@ -383,17 +415,14 @@ fn Agent.ended(mut a: Agent, from: u64, will_retry: bool, io: Io) needs { pi.Wor
 
 /// Takes what arrived in `steer` into the two queues.
 fn Agent.drain(mut a: Agent, steer: std.sync.Channel<str>, io: Io) needs { pi.World, std.tasks.Tasks } {
-    let more = false
     while steer.try_recv() is .Ok(s) {
-        if s == ABORT_RETRY { continue }
-        more = true
-        if s.starts_with(FOLLOW_UP) { a.follow_up.push(s[FOLLOW_UP.len()..].clone()) } else { a.steering.push(s.clone()) }
+        if s != ABORT_RETRY { a.receive(s, io) }
     }
-    if more { a.queue_update(io) }
 }
 
-fn Agent.queue_update(a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
-    io.emit("{\"type\":\"queue_update\",\"steering\":${strings(a.steering)},\"followUp\":${strings(a.follow_up)}}")
+fn Agent.receive(mut a: Agent, line: str, io: Io) needs { pi.World, std.tasks.Tasks } {
+    if line.starts_with(FOLLOW_UP) { a.enqueue(true, line[FOLLOW_UP.len()..].clone()) } else { a.enqueue(false, line.clone()) }
+    io.emit(a.queue_event())
 }
 
 fn strings(all: Vec<str>) -> str {
@@ -405,19 +434,16 @@ fn strings(all: Vec<str>) -> str {
 /// The next messages of one queue: the first, or all of them when its mode says so.
 fn Agent.take(mut a: Agent, steering: bool, io: Io) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
     let all = (if steering { a.steering_mode } else { a.follow_up_mode }) == "all"
-    let out: Vec<str> = []
-    loop {
-        if (if steering { a.steering.len() } else { a.follow_up.len() }) == 0 { break }
-        out.push(if steering { a.steering.remove(0) ?? break } else { a.follow_up.remove(0) ?? break })
-        if !all { break }
-    }
-    if out.len() > 0 { a.queue_update(io) }
+    let out: Vec<str> = std.sync.Shared.with_mutex(a.queues, { mut q =>
+        let got: Vec<str> = []
+        while (if steering { q.steering.len() } else { q.follow_up.len() }) > 0 {
+            got.push(if steering { q.steering.remove(0) ?? break } else { q.follow_up.remove(0) ?? break })
+            if !all { break }
+        }
+        got
+    })
+    if out.len() > 0 { io.emit(a.queue_event()) }
     out
-}
-
-/// Empties both queues and gives what was in them.
-pub fn Agent.clear_queue(mut a: Agent) -> (Vec<str>, Vec<str>) {
-    (std.mem.replace(mut a.steering, []), std.mem.replace(mut a.follow_up, []))
 }
 
 /// Waits before a retry. False when the run was stopped or the retry aborted.
@@ -426,8 +452,7 @@ fn Agent.pause(mut a: Agent, ms: u64, steer: std.sync.Channel<str>, io: Io) -> b
     loop {
         while steer.try_recv() is .Ok(s) {
             if s == ABORT_RETRY { return false }
-            if s.starts_with(FOLLOW_UP) { a.follow_up.push(s[FOLLOW_UP.len()..].clone()) } else { a.steering.push(s.clone()) }
-            a.queue_update(io)
+            a.receive(s, io)
         }
         if io.stop.is_cancelled() { return false }
         let now = std.sys.Clock.now()
