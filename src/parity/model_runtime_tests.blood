@@ -1,0 +1,260 @@
+namespace pi.parity.model_runtime
+
+fn put(path: str, text: str) needs { pi.World, std.tasks.Tasks } { let _ = try std.sys.Fs.write(path, std.bytes.of_str(text)) }
+
+fn scratch() -> str needs { pi.World, std.tasks.Tasks } {
+    let dir = "/tmp/pi-models-${pi.random_hex(8)}"
+    let _ = try std.sys.Fs.make_dir_all("$dir/project")
+    dir
+}
+
+fn drop(dir: str) needs { pi.World, std.tasks.Tasks } { let _ = pi.resolve_value("!rm -rf '$dir'") }
+
+fn entry(provider: str, model: str) -> str {
+    "{\"providers\":{\"$provider\":{\"baseUrl\":\"https://example.test/v1\",\"api\":\"openai-completions\",\"apiKey\":\"test-key\",\"models\":[{\"id\":\"$model\"}]}}}"
+}
+
+const INVALID: str = r#"{"providers":{"local":{"baseUrl":"http://127.0.0.1:9/v1","api":"openai-completions","apiKey":"test","models":[{"id":"local-model","contextWindow":"32000"}]}}}"#;
+
+struct Ran { out: str, err: str }
+
+/// The whole program over the agent directory `dir`, with `input` on standard input.
+fn run(dir: str, args: Vec<str>, input: str) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let argv: Vec<str> = ["--agent-dir", dir.clone()]
+    for a in args { argv.push(a.clone()) }
+    provide { std.sys.Stdio.Capture } {
+        std.sys.Stdio.Capture.feed_text(input)
+        let _ = try pi.start(argv)
+        Ran { out: std.sys.Stdio.Capture.stdout_text() ?? "", err: std.sys.Stdio.Capture.stderr_text() ?? "" }
+    }
+}
+
+fn count(text: str, want: str) -> u64 { text.split(want).len() - 1 }
+
+fn invalid(args: Vec<str>, input: str) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let dir = scratch()
+    put("$dir/models.json", INVALID)
+    let got = run(dir, args, input)
+    drop(dir)
+    got
+}
+
+test "is a warning in the services diagnostics, so SDK runtimes report it too" {
+    provide { pi.World } {
+        let dir = scratch()
+        put("$dir/models.json", INVALID)
+        let found = pi.model.Registry.load(dir).problems
+        assert found.len() == 1 && found[0].starts_with("models.json error:") && found[0].contains("providers.local.models.0.contextWindow")
+        drop(dir)
+    }
+}
+
+test "is written to stderr once in print mode" {
+    provide { pi.World } {
+        let got = invalid(["-p", "--model", "local/local-model", "hi"], "")
+        assert count(got.err, "Warning: models.json error:") == 1 && count(got.err, "providers.local.models.0.contextWindow") == 1
+    }
+}
+
+test "is written to stderr once in JSON mode" {
+    provide { pi.World } {
+        let got = invalid(["--mode", "json", "--model", "local/local-model", "hi"], "")
+        assert count(got.err, "Warning: models.json error:") == 1 && !got.out.contains("models.json error")
+    }
+}
+
+test "is written to stderr once in RPC mode" {
+    provide { pi.World } {
+        let got = invalid(["--mode", "rpc", "--no-session"], "{\"id\":\"1\",\"type\":\"get_state\"}\n")
+        assert count(got.err, "Warning: models.json error:") == 1 && !got.out.contains("models.json error")
+    }
+}
+
+test "is written to stderr once by --list-models" {
+    provide { pi.World } {
+        let got = invalid(["--list-models"], "")
+        assert count(got.err, "Warning: models.json error:") == 1 && count(got.err, "contextWindow") == 1
+    }
+}
+
+test "is written to stderr in RPC mode when switch_session falls back to another model" {
+    provide { pi.World } {
+        let dir = scratch()
+        put("$dir/models.json", r#"{"providers":{"fake":{"baseUrl":"http://127.0.0.1:9/v1","api":"openai-completions","apiKey":"test","models":[{"id":"fake-model"}]}}}"#)
+        put("$dir/settings.json", r#"{"defaultProvider":"fake","defaultModel":"fake-model"}"#)
+        let header = r#"{"type":"session","version":3,"id":"gone-session","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/tmp"}"#
+        let asked = r#"{"type":"message","id":"a0000001","parentId":null,"timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hello","timestamp":1}}"#
+        let said = r#"{"type":"message","id":"a0000002","parentId":"a0000001","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"assistant","content":[{"type":"text","text":"hi"}],"api":"openai-completions","provider":"gone","model":"missing-model","usage":{"input":1,"output":1,"cacheRead":0,"cacheWrite":0,"totalTokens":2,"cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"total":0}},"stopReason":"stop","timestamp":1}}"#
+        put("$dir/old.jsonl", "$header\n$asked\n$said\n")
+        let models = pi.model.Registry.load(dir)
+        let .Some(first) = models.find("fake-model", "fake") else { assert false; return }
+        let host = pi.host.Host.new("$dir/project", dir, dir)
+        let agent = pi.agent.Agent.new(move host, models, first, "off", pi.session.Session.new("", "$dir/project", "s", ""))
+        defer agent.close()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let request = std.json.Value.parse("{\"id\":\"1\",\"type\":\"switch_session\",\"sessionPath\":\"$dir/old.jsonl\"}") ?? std.json.Value.Null
+        provide { std.sys.Stdio.Capture } {
+            let reply = pi.rpc.answer(mut agent, request, io)
+            assert reply.contains("switch_session") && !reply.contains("Could not restore model")
+            assert (std.sys.Stdio.Capture.stderr_text() ?? "").contains("Warning: Could not restore model gone/missing-model. Using fake/fake-model")
+        }
+        drop(dir)
+    }
+}
+
+test "reloads models.json when opening /model" {
+    provide { pi.World } {
+        let dir = scratch()
+        put("$dir/models.json", entry("old-provider", "old-model"))
+        let models = pi.model.Registry.load(dir)
+        let .Some(first) = models.find("old-model", "old-provider") else { assert false; return }
+        let host = pi.host.Host.new("$dir/project", dir, dir)
+        let agent = pi.agent.Agent.new(move host, models, first, "off", pi.session.Session.new("", "$dir/project", "s", ""))
+        defer agent.close()
+        put("$dir/models.json", entry("new-provider", "new-model"))
+        let names: Vec<str> = []
+        for m in pi.commands.model_choices(mut agent) { names.push("${m.provider}/${m.id}") }
+        assert names.contains("new-provider/new-model") && !names.contains("old-provider/old-model")
+        drop(dir)
+    }
+}
+
+test "what an extension registered stays through a reload of the files" {
+    provide { pi.World } {
+        let dir = scratch()
+        let models = pi.model.Registry.load(dir)
+        let config = std.json.Value.parse(r#"{"baseUrl":"https://example.test/v1","api":"openai-completions","apiKey":"k","models":[{"id":"m"}]}"#) ?? std.json.Value.Null
+        pi.model.add_provider(mut models, "from-extension", config)
+        assert models.reloaded().find("m", "from-extension") is .Some(_)
+        drop(dir)
+    }
+}
+
+// ---- providers an extension registers ----
+
+fn register(mut r: pi.model.Registry, provider: str, config: str) needs { pi.World, std.tasks.Tasks } {
+    pi.model.add_provider(mut r, provider, std.json.Value.parse(config) ?? std.json.Value.Null)
+}
+
+fn listed(base: str, ids: str, api: str) -> str {
+    let models: Vec<str> = []
+    for id in ids.split(" ") { models.push("{\"id\":\"$id\",\"contextWindow\":100000,\"maxTokens\":8000}") }
+    "{\"baseUrl\":\"$base\",\"apiKey\":\"test-key\",\"api\":\"$api\",\"models\":[${std.text.join(models, ",")}]}"
+}
+
+fn of(r: pi.model.Registry, provider: str) -> Vec<pi.model.Model> {
+    let out = r.all()
+    out.retain({ m => m.provider == provider })
+    out
+}
+
+fn ids(list: Vec<pi.model.Model>) -> str {
+    let out: Vec<str> = []
+    for m in list { out.push(m.id.clone()) }
+    std.text.join(out, " ")
+}
+
+/// A registry without any file, with `first` and then `second` registered and the files read again.
+fn registered(provider: str, first: str, second: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } {
+    let r = pi.model.Registry.load("/nonexistent")
+    register(mut r, provider, first)
+    if !second.is_empty() { register(mut r, provider, second) }
+    r.reloaded()
+}
+
+test "baseUrl-only override keeps built-in provider models after refresh" {
+    provide { pi.World } {
+        let models = of(registered("anthropic", "{\"baseUrl\":\"https://proxy.test/anthropic\"}", ""), "anthropic")
+        assert models.len() > 1
+        for m in models { assert m.base == "https://proxy.test/anthropic" }
+    }
+}
+
+test "models-only override replaces built-in provider models after refresh" {
+    provide { pi.World } {
+        let models = of(registered("anthropic", listed("https://custom.test/anthropic", "custom-claude", "anthropic-messages"), ""), "anthropic")
+        assert ids(models) == "custom-claude" && models[0].base == "https://custom.test/anthropic"
+    }
+}
+
+test "models plus baseUrl override replaces built-in provider models after refresh" {
+    provide { pi.World } {
+        let models = of(registered("anthropic", listed("https://custom.test/anthropic", "custom-claude", "anthropic-messages"), "{\"baseUrl\":\"https://proxy.test/anthropic\"}"), "anthropic")
+        assert ids(models) == "custom-claude" && models[0].base == "https://proxy.test/anthropic"
+    }
+}
+
+test "models-only custom provider registration survives refresh" {
+    provide { pi.World } {
+        assert ids(of(registered("custom-provider", listed("https://custom.test/v1", "custom-a custom-b", "openai-completions"), ""), "custom-provider")) == "custom-a custom-b"
+    }
+}
+
+test "baseUrl-only override keeps custom provider models after refresh" {
+    provide { pi.World } {
+        let models = of(registered("custom-provider", listed("https://custom.test/v1", "custom-a custom-b", "openai-completions"), "{\"baseUrl\":\"https://proxy.test/custom\"}"), "custom-provider")
+        assert ids(models) == "custom-a custom-b"
+        for m in models { assert m.base == "https://proxy.test/custom" }
+    }
+}
+
+test "headers-only override keeps custom provider models after refresh" {
+    provide { pi.World } {
+        let r = registered("custom-provider", listed("https://custom.test/v1", "custom-a custom-b", "openai-completions"), "{\"headers\":{\"x-proxy\":\"enabled\"}}")
+        let models = of(r, "custom-provider")
+        assert ids(models) == "custom-a custom-b"
+        for m in models { assert m.base == "https://custom.test/v1" }
+        let auth = r.request_auth(models[0])
+        assert auth is .Ok(_)
+        if auth is .Ok(a) { assert a.headers == [("x-proxy", "enabled")] }
+    }
+}
+
+test "failed registerProvider does not remove existing provider models" {
+    provide { pi.World } {
+        let r = pi.model.Registry.load("/nonexistent")
+        register(mut r, "demo-provider", listed("https://provider.test/v1", "demo-model", "openai-completions"))
+        register(mut r, "demo-provider", "{\"models\":[{\"id\":\"other\"}],\"api\":\"\",\"oauth\":\"x\"}")
+        assert r.problems.len() == 1
+        assert ids(of(r, "demo-provider")) == "demo-model"
+    }
+}
+
+test "modelOverrides apply to dynamically registered provider models" {
+    provide { pi.World } {
+        let dir = scratch()
+        put("$dir/models.json", r#"{"providers":{"extension-provider":{"modelOverrides":{"extension-model":{"name":"Overridden Extension Model","thinkingLevelMap":{"off":null,"minimal":null,"low":null,"medium":null,"xhigh":"max"},"headers":{"x-model-override":"enabled"}}}}}}"#)
+        let r = pi.model.Registry.load(dir)
+        register(mut r, "extension-provider", r#"{"baseUrl":"https://provider.test/v1","apiKey":"test-key","api":"openai-completions","models":[{"id":"extension-model","name":"Extension Model","reasoning":true,"input":["text"],"contextWindow":128000,"maxTokens":4096}]}"#)
+        let got = r.find("extension-model", "extension-provider")
+        assert got is .Some(_)
+        if got is .Some(m) {
+            assert m.name == "Overridden Extension Model" && m.mapped("off") == .Some("") && m.mapped("xhigh") == .Some("max")
+            assert m.thinking_levels() == ["high", "xhigh"]
+            let auth = r.request_auth(m)
+            assert auth is .Ok(_)
+            if auth is .Ok(a) { assert a.headers == [("x-model-override", "enabled")] }
+        }
+        drop(dir)
+    }
+}
+
+test "registerProvider treats uppercase apiKey and headers as literals" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            for name in ["CUSTOM_NAME", "BEARER", "MODEL_TOKEN"] { std.sys.Env.Test.set(name, "env-$name") }
+            let r = pi.model.Registry.load("/nonexistent")
+            register(mut r, "literal-provider", r#"{"baseUrl":"https://provider.test/v1","apiKey":"CUSTOM_NAME","api":"openai-completions","headers":{"Authorization":"BEARER"},"models":[{"id":"demo-model","headers":{"x-model-token":"MODEL_TOKEN"}}]}"#)
+            let got = r.find("demo-model", "literal-provider")
+            assert got is .Some(_)
+            if got is .Some(m) {
+                let auth = r.request_auth(m)
+                assert auth is .Ok(_)
+                if auth is .Ok(a) { assert a.key == "CUSTOM_NAME" && a.headers == [("Authorization", "BEARER"), ("x-model-token", "MODEL_TOKEN")] }
+            }
+        }
+    }
+}
