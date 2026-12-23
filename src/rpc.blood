@@ -35,7 +35,7 @@ fn listed(all: Vec<str>) -> str {
     "[${std.text.join(out, ",")}]"
 }
 
-fn cleared(q: pi.agent.Queues) -> str { "{\"steering\":${listed(q.steering)},\"followUp\":${listed(q.follow_up)}}" }
+fn cleared(q: pi.agent.Queues) -> str { "{\"steering\":${listed(pi.agent.texts(q.steering))},\"followUp\":${listed(pi.agent.texts(q.follow_up))}}" }
 
 /// The text of each user message of the session, with its entry.
 fn fork_points(a: pi.agent.Agent) -> str {
@@ -75,6 +75,7 @@ fn stats(a: pi.agent.Agent) -> str {
             .User { .. } => users += 1,
             .Assistant { reply } => { replies += 1; calls += reply.calls().len() }
             .Result { .. } => results += 1,
+            .System { .. } => {}
         }
     }
     let u = a.usage
@@ -153,7 +154,10 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
         return yes(id, kind, "")
     }
     if kind == "steer" || kind == "follow_up" {
-        a.enqueue(kind == "follow_up", pi.tool.text_at(v, "message"))
+        let text = pi.tool.text_at(v, "message")
+        let images = images_of(v)
+        if is_command(a, text) { return no(id, kind, unqueueable(text)) }
+        if a.input(mut text, mut images, if kind == "steer" { "steer" } else { "followUp" }) { a.enqueue(kind == "follow_up", pi.agent.Queued { text, images }) }
         io.emit(a.queue_event())
         return yes(id, kind, "{\"disposition\":\"queued\"}")
     }
@@ -286,10 +290,12 @@ fn feed(out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew
 }
 
 /// What can be told about the agent while it is busy: what was true when the work began.
-struct Calm { state: str, messages: str, last: str }
+struct Calm { state: str, messages: str, last: str, commands: Vec<str> }
 
 fn during(a: pi.agent.Agent, compacting: bool) -> Calm {
-    Calm { state: state(a, !compacting, compacting, 0), messages: messages(a), last: last_text(a) }
+    let names: Vec<str> = []
+    for (name, _) in a.host.ext.commands { names.push(name.clone()) }
+    Calm { state: state(a, !compacting, compacting, 0), messages: messages(a), last: last_text(a), commands: names }
 }
 
 /// Answers commands that arrive while the agent works. Anything that changes the session goes to `later`.
@@ -310,10 +316,11 @@ fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.t
             else if kind == "abort" || kind == "abort_bash" { stop.cancel(); yes(id, kind, "") }
             else if starting { let _ = later.try_send(line.clone()); "" }
             else if kind == "abort_retry" { let _ = steer.try_send(pi.agent.abort_retry()); yes(id, kind, "") }
-            else if kind == "steer" || kind == "follow_up" { queue(steer, kind == "follow_up", text); yes(id, kind, "{\"disposition\":\"queued\"}") }
+            else if (kind == "steer" || kind == "follow_up") && calm.commands.contains(command_name(text)) { no(id, kind, unqueueable(text)) }
+            else if kind == "steer" || kind == "follow_up" { queue(steer, kind == "follow_up", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
             else if kind == "prompt" && calm.state.contains("\"isCompacting\":true") { no(id, kind, "Cannot prompt while compaction is in progress. Wait for it to finish or abort it.") }
             else if kind == "prompt" && !text.starts_with("/") {
-                if behavior == "steer" || behavior == "followUp" { queue(steer, behavior == "followUp", text); yes(id, kind, "{\"disposition\":\"queued\"}") }
+                if behavior == "steer" || behavior == "followUp" { queue(steer, behavior == "followUp", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
                 else { no(id, kind, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.") }
             }
             else if kind == "clear_queue" {
@@ -333,14 +340,26 @@ fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.t
 /// Puts a line sent to a run that did not take it into the queue it was for.
 fn keep(queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, line: str) {
     if line == pi.agent.abort_retry() { return }
-    let mark = pi.agent.follow_up("")
-    let follow = line.starts_with(mark)
-    pi.agent.add_queued(queues, follow, if follow { line[mark.len()..].clone() } else { line.clone() })
+    let (follow, item) = pi.agent.parse_line(line)
+    pi.agent.add_queued(queues, follow, item)
 }
 
-fn queue(steer: std.sync.Channel<str>, follow: bool, text: str) {
-    let _ = steer.try_send(if follow { pi.agent.follow_up(text) } else { text.clone() })
+fn queue(steer: std.sync.Channel<str>, follow: bool, text: str, images: Vec<pi.tool.Image>) {
+    let _ = steer.try_send(pi.agent.line(follow, text, images))
 }
+
+/// The command a line runs, "" when it is not one.
+fn command_name(text: str) -> str {
+    if !text.starts_with("/") { return "" }
+    text[1..text.find(" ") ?? text.len()].clone()
+}
+
+fn is_command(a: pi.agent.Agent, text: str) -> bool {
+    let name = command_name(text)
+    a.host.ext.commands.any({ c => c.0 == name })
+}
+
+fn unqueueable(text: str) -> str { "Extension command \"/${command_name(text)}\" cannot be queued. Use prompt() or execute the command when not streaming." }
 
 enum Work { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Bash { command: str, excluded: bool } }
 
@@ -412,7 +431,7 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
     let waiting = a.queues()
     let heard = a.ending.share()
     scope {
-        let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null" }, waiting.share(), heard, true) }
+        let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null", commands: [] }, waiting.share(), heard, true) }
         a.started()
         starting.store(false, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move watch)
