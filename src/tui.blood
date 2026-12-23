@@ -58,7 +58,8 @@ struct Ui {
     facts: pi.footer.Facts,
     offers: Vec<(str, str)> = [],
     levels: Vec<str> = [],
-    models: Vec<str> = [],
+    models: Vec<pi.model.Model> = [],
+    logins: Vec<SignIn> = [],
     sel: Option<pi.selector.Selector> = Option.None,
     resume: Option<pi.session_picker.Picker> = Option.None,
     armed: u64 = 0,
@@ -467,6 +468,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         if kind == "extension_notice" { u.notice(pi.tool.text_at(v, "text")) }
     if kind == "extension_ui_request" {
         let (text, escape) = u.ext.take(v)
+        u.blocked_on_extension()
         if !text.is_empty() { u.editor.set_text(text) }
         if !escape.is_empty() { u.ready.push(escape) }
         u.facts.statuses.clear()
@@ -688,7 +690,9 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         let typed = std.bytes.Bytes.new()
         typed.push_str(data)
         let k = pi.keys.next(mut typed, true) ?? return Act.None
-        return if u.ext.press(k) is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
+        let line = u.ext.press(k) ?? return Act.None
+        u.blocked_on_extension()
+        return Act.Answer { line: line.clone() }
     }
     if !u.sign_url.is_empty() && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-url" } }
     if u.device is .Some(d) && keys.matches(data, "tui.select.confirm") && u.editor.text().is_empty() {
@@ -728,6 +732,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if keys.matches(data, "app.tools.expand") {
         u.style.expanded = !u.style.expanded
         u.redraw()
+        u.status_line("Tool output: ${if u.style.expanded { "expanded" } else { "collapsed" }}")
         return Act.None
     }
     if keys.matches(data, "app.thinking.toggle") {
@@ -747,7 +752,8 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         if text.is_empty() { return Act.None }
         u.editor.remember(text)
         u.editor.set_text("")
-        if u.busy { u.later.push(text.clone()); return Act.Later { text } }
+        if u.busy && !waits(text) { u.later.push(text.clone()); return Act.Later { text } }
+        if u.busy { u.follow.push(text); return Act.None }
         return Act.Submit { text }
     }
     if keys.matches(data, "app.message.dequeue") { return Act.Command { line: "/dequeue" } }
@@ -772,6 +778,40 @@ fn matching(all: Vec<(str, str)>, want: str, mut out: Vec<pi.editor.Item>) {
     for i in hits { if out.len() < 30 { out.push(item(all[i].0, all[i].0, first_line(all[i].1))) } }
 }
 
+/// `/model <text>`: the models that match, in any order of provider and ID.
+fn model_arguments(models: Vec<pi.model.Model>, want: str, mut out: Vec<pi.editor.Item>) {
+    let texts: Vec<str> = []
+    let penalties: Vec<f64> = []
+    for m in models {
+        texts.push(pi.model_search.search_text(m.provider, m.id, m.name))
+        penalties.push(m.rank.to_f64() * 5.0)
+    }
+    for i in pi.fuzzy.filter(texts, want, penalties) {
+        if out.len() >= 30 { break }
+        out.push(item("${models[i].provider}/${models[i].id}", models[i].id, models[i].provider))
+    }
+}
+
+/// A provider as `/login` completes it: whether it signs in with an account, and whether that is a plan.
+struct SignIn { id: str, name: str, account: bool = false, plan: bool = true, key: bool = true }
+
+fn login_arguments(all: Vec<SignIn>, want: str, mut out: Vec<pi.editor.Item>) {
+    let texts: Vec<str> = []
+    let kinds: Vec<str> = []
+    for p in all {
+        let labels: Vec<str> = []
+        let words: Vec<str> = []
+        if p.account { let l = if p.plan { "subscription" } else { "account" }; labels.push(l.clone()); words.push("oauth $l") }
+        if p.key { labels.push("API key"); words.push("api_key API key") }
+        texts.push("${p.id} ${p.name} ${std.text.join(words, " ")}")
+        kinds.push(std.text.join(labels, "/"))
+    }
+    for i in pi.fuzzy.filter(texts, want) {
+        if out.len() >= 30 { break }
+        out.push(item(all[i].id, all[i].id, if all[i].name == all[i].id { kinds[i].clone() } else { "${all[i].name} · ${kinds[i]}" }))
+    }
+}
+
 /// Answers the editor's request for completions.
 fn Ui.complete(mut u: Ui) needs { pi.Crew } {
     let r = u.editor.request() ?? return
@@ -785,8 +825,9 @@ fn Ui.complete(mut u: Ui) needs { pi.Crew } {
             prefix = head[space + 1..].clone()
             let all: Vec<(str, str)> = []
             if name == "/thinking" { for l in u.levels { all.push((l.clone(), "")) } }
-            if name == "/model" { for m in u.models { all.push((m.clone(), "")) } }
-            matching(all, prefix, mut items)
+            if name == "/model" { model_arguments(u.models, prefix, mut items) }
+            else if name == "/login" { login_arguments(u.logins, prefix, mut items) }
+            else { matching(all, prefix, mut items) }
         } else {
             prefix = head.clone()
             matching(u.offers, head[1..].clone(), mut items)
@@ -901,6 +942,15 @@ fn poller() -> std.sys.Poller needs { pi.Crew } fails { std.sys.IoError } {
 // ---- running ----
 
 /// Keeps the screen alive while the agent works, until `busy` clears.
+/// Whether a line typed during a run is for the program, not for the model: it runs when the run ends.
+fn waits(text: str) -> bool {
+    if text.starts_with("!") { return true }
+    if !text.starts_with("/") { return false }
+    let name = text[1..text.find(" ") ?? text.len()].clone()
+    for line in pi.commands.LIST.split("\n") { if line.starts_with("$name=") { return true } }
+    false
+}
+
 fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
     let u = move ui
     let p = poller() ?? { while busy.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(20)) }; return u }
@@ -912,7 +962,9 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
         if u.progressed > 0 && std.sys.Clock.now() - u.progressed >= 1000000000 { u.show_progress(true) }
         u.draw()
         match u.step(mut p, FRAME_MS) {
-            .Submit { text } => { u.queued.push(text.clone()); let _ = steer.try_send(text.clone()) }
+            .Submit { text } => {
+                if waits(text) { u.follow.push(text.clone()) } else { u.queued.push(text.clone()); let _ = steer.try_send(text.clone()) }
+            }
             .Abort => { u.status = "Stopping"; stop.cancel() }
             .Answer { line } => { let _ = answers.try_send(line.clone()) }
             .Quit => { quit.store(true, std.sync.Ordering.Release); stop.cancel() }
@@ -1063,10 +1115,15 @@ fn Ui.account(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     u.models.clear()
     let providers: Vec<str> = []
     for m in a.models.available() {
-        u.models.push("${m.provider}/${m.id}")
+        u.models.push(m.clone())
         if !providers.contains(m.provider) { providers.push(m.provider.clone()) }
     }
     u.facts.providers = providers.len()
+    u.logins.clear()
+    let known: Vec<str> = []
+    for id in pi.login.FIRST.split(" ") { known.push(id.clone()) }
+    for id in pi.login.others(a.models) { known.push(id.clone()) }
+    for id in known { u.logins.push(SignIn { id: id.clone(), name: pi.providers.display_name(id), account: pi.login.methods(id).len() > 0, plan: id != "radius", key: id != "openai-codex" }) }
 }
 
 fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
@@ -1086,6 +1143,9 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     let oauth = false
     for (id, kind) in pi.login.list(a.models.dir) { if id == a.model.provider && kind == "oauth" { oauth = true } }
     f.billing = pi.footer.billing(a.model.provider, oauth)
+    let pool = pi.footer.radius_billing(a.messages, a.model.provider, a.model.id)
+    if !pool.is_empty() { f.billing = pool.clone() }
+    if u.facts.billing == "(sub)" && pool == "(payg)" { u.note("Your Radius membership credits have been used up. This model is now using pay-as-you-go credits.", "warning") }
     u.drop_notices = current_settings(a).notices().reasoning_drops
     u.facts = f
     u.levels = levels(a.model)
@@ -1101,12 +1161,27 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
 }
 
 /// Shows a stored conversation.
+/// Shows the user's own `!command` of a session again as it was shown when it ran.
+fn Ui.shell_again(mut u: Ui, session: pi.session.Session, id: str) -> bool {
+    let k = session.at(id) ?? return false
+    let entry = std.json.Value.parse(session.entries[k].raw) ?? return false
+    let message = std.json.Value.parse(pi.tool.raw_at(entry, "message")) ?? return false
+    if pi.tool.text_at(message, "role") != "bashExecution" { return false }
+    let command = pi.tool.text_at(message, "command")
+    u.editor.remember("!$command")
+    u.add(Item.Line { text: "${" ".repeat(u.style.pad)}${u.paint("bashMode", "$$")} ${pi.ansi.clean(command)}" })
+    let output = pi.tool.text_at(message, "output")
+    u.add(Item.Shell { text: if output.is_empty() { "(no output)" } else { output } })
+    true
+}
+
 fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
     let calls: Vec<pi.tool.Call> = []
-    for m in a.messages {
-        match m {
+    for at in 0..a.messages.len() {
+        match a.messages[at] {
             .System { .. } => {}
             .User { text, .. } => {
+                if at < a.ids.len() && u.shell_again(a.session, a.ids[at]) { continue }
                 if text.starts_with("The conversation history before this point was compacted") { u.add(Item.Summary { kind: "compaction", text: text.clone() }) }
                 else { u.editor.remember(text); u.add(Item.User { text: text.clone() }); u.say("") }
             }
@@ -1127,6 +1202,18 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
 // ---- choosers ----
 
 /// Lets the user work with a chooser until something needs the caller. `.None` when input ends.
+/// Tells the terminal that a dialog of an extension waits for the user, or that it no longer does.
+fn Ui.blocked_on_extension(mut u: Ui) needs { pi.Crew } {
+    let status = if u.ext.open is .Some(d) { u.report.block(pi.program.blocked("extension", "question", d.title)) } else { u.report.unblock("extension") }
+    u.tell(status)
+}
+
+/// The question about trusting a folder asks for permission: it lets the folder's own code run.
+fn Ui.blocked_on_trust(mut u: Ui, open: bool) needs { pi.Crew } {
+    let status = if open { u.report.block(pi.program.blocked("trust", "permission", "Trust project folder?")) } else { u.report.unblock("trust") }
+    u.tell(status)
+}
+
 fn Ui.ask(mut u: Ui, mut p: std.sys.Poller, move s: pi.selector.Selector) -> (pi.selector.Picked, pi.selector.Selector) needs { pi.Crew } {
     u.sel = .Some(move s)
     u.dirty = true
@@ -1321,7 +1408,10 @@ fn Ui.ask_trust(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs {
     let saved: Option<(str, bool)> = match found { .Ok(e) => e.clone(), .Err(_) => .None }
     let chooser = pi.trust.selector(a.host.cwd, saved, a.host.trusted)
     let was = a.host.trusted
-    let i = u.choose(mut p, "Trust project folder? ${a.host.cwd}", plain_rows(chooser.labels())) ?? return
+    u.blocked_on_trust(true)
+    let asked = u.choose(mut p, "Trust project folder? ${a.host.cwd}", plain_rows(chooser.labels()))
+    u.blocked_on_trust(false)
+    let i = asked ?? return
     let choice = chooser.options[i].clone()
     let wrong = pi.trust.set_many(a.host.dir, choice.updates)
     if !wrong.is_empty() { u.note(wrong, "error"); return }
@@ -1466,17 +1556,28 @@ fn Ui.resume_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, start
     u.dirty = true
 }
 
-fn Ui.model_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, filter: str) needs { pi.World, std.tasks.Tasks } {
-    let own: Vec<pi.model.Model> = []
+/// The `/model` list, searched for `filter`.
+fn model_selector(models: Vec<pi.model.Model>, provider: str, id: str, filter: str, keys: pi.keybindings.Bindings) -> pi.selector.Selector {
     let rows: Vec<pi.selector.Row> = []
-    for m in pi.commands.model_choices(mut a) {
-        own.push(m.clone())
-        rows.push(pi.selector.Row { label: "${m.provider}/${m.id}", detail: pi.model_search.distinct_name(m.id, m.name), search: pi.model_search.selector_text(m.provider, m.id, m.name), current: m.provider == a.model.provider && m.id == a.model.id })
+    for m in models {
+        rows.push(pi.selector.Row {
+            label: "${m.provider}/${m.id}", detail: pi.model_search.distinct_name(m.id, m.name), search: pi.model_search.selector_text(m.provider, m.id, m.name),
+            current: m.provider == provider && m.id == id,
+            // Half a word-boundary match for each rank step: a better match still wins.
+            penalty: m.rank.to_f64() * 5.0,
+        })
     }
     let s = pi.selector.Selector.new("Model", move rows)
-    s.savable = true
+    s.save_key = std.text.join(keys.keys("app.models.save"), "/")
+    s.save_action = "app.models.save"
     s.filter = filter.clone()
     if !filter.is_empty() { s.at = 0 }
+    s
+}
+
+fn Ui.model_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, filter: str) needs { pi.World, std.tasks.Tasks } {
+    let own = pi.commands.model_choices(mut a)
+    let s = model_selector(own, a.model.provider, a.model.id, filter, u.keys)
     let (what, _) = u.ask(mut p, move s)
     let at: u64 = 0
     let keep = false
@@ -1505,7 +1606,7 @@ fn Ui.thinking_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
     let rows: Vec<pi.selector.Row> = []
     for l in all { rows.push(pi.selector.Row { label: l.clone(), current: l == a.thinking }) }
     let s = pi.selector.Selector.new("Thinking level", move rows)
-    s.savable = true
+    s.save_key = std.text.join(u.keys.keys("app.thinking.save"), "/")
     let (what, _) = u.ask(mut p, move s)
     let at: u64 = 0
     match what {
@@ -1820,7 +1921,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         if line.starts_with("!") {
             let quiet = line.starts_with("!!")
             let command = line[if quiet { 2 } else { 1 }..].trim()
-            u.add(Item.Line { text: "${u.paint("bashMode", "$$")} ${pi.ansi.clean(command)}" })
+            u.add(Item.Line { text: "${" ".repeat(u.style.pad)}${u.paint("bashMode", "$$")} ${pi.ansi.clean(command)}" })
             job = Job.Shell { command, keep: !quiet }
             status = "Running"
         } else if line == "/compact" || line.starts_with("/compact ") { job = Job.Compact { focus: line[8..].trim() }; status = "Compacting" }

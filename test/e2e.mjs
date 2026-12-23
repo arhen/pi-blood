@@ -444,7 +444,7 @@ export default function (pi) {
 		let s = await tui(at, "hi @no", "\\t", "\\r", "@0.4", "also this", "\\r", "@2.8");
 		assert.match(s, / hi @notes\.txt/);
 		assert.match(s, /Hello there\n/);
-		assert.match(s, /✓ bash \$ sleep 2\.5; echo ran.*\n {2}ran/);
+		assert.match(s, /✓ bash \$ sleep 2\.5; echo ran.*\n ran/);
 		assert.match(s, / also this\n[\s\S]*steered/);
 		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium/);
 		assert.equal(said(seen[0].body.messages[0]), "hi @notes.txt");
@@ -484,6 +484,19 @@ export default function (pi) {
 		s = await run("start\r", "@0.6", "afterwards\x1b\r", "now\r", "@0.4", "\x1b[1;3A", "@0.4", "?");
 		assert.match(s, /\nnow\n\nafterwards\n/);
 		assert.doesNotMatch(s.split("---")[0], /later: |next: /);
+	},
+	async "terminal: ctrl+z stops pi, and continuing it brings the screen back"() {
+		const at = setup({});
+		plays({ text: "still here" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "half typed", "\\x1a", "@1", "?", " draft\\r", "@1"], { env: { ...process.env, PI: pi, JOB: "1" } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /--- stopped in a cooked terminal/);
+		assert.match(s, /half typed/);
+		assert.equal(said(seen[0].body.messages[0]), "half typed draft");
+		assert.match(s, /still here/);
 	},
 	async "terminal: extension dialogs, status, widgets and shortcuts"() {
 		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
