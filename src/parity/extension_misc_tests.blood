@@ -1,0 +1,93 @@
+namespace pi.parity.extension_misc
+
+fn exported(vars: str, export: str, name: str) -> (str, str, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    std.sys.Fs.make_dir_all("${tmp.path()}/themes")?
+    // The built-in dark theme under another name, with other `vars` and `export`.
+    let dark = std.json.Value.parse(pi.theme.file_text("dark")) ?? std.json.Value.Null
+    let all: Vec<str> = []
+    if dark.get_view("vars") is .Some(.Object { keys, values }) { for i in 0..values.len() { all.push("${pi.tool.quoted(keys[i])}:${values[i].encode()}") } }
+    all.push(vars.clone())
+    let colors = pi.tool.raw_at(dark, "colors")
+    std.sys.Fs.write_atomic("${tmp.path()}/themes/$name.json", "{\"name\":\"$name\",\"vars\":{${std.text.join(all, ",")}},\"colors\":$colors,\"export\":$export}")?
+    pi.theme.export_colors(tmp.path(), name)
+}
+
+test "resolves export variable references using the same syntax as colors" {
+    provide { pi.World } {
+        let got = exported(r##""pageBgVar":"#112233","pageBgAlias":"pageBgVar","infoBgVar":"#445566","cardBgVar":"#223344""##, r#"{"pageBg":"pageBgAlias","cardBg":"cardBgVar","infoBg":"infoBgVar"}"#, "custom-export-vars")?
+        assert got == ("#112233", "#223344", "#445566")
+    }
+}
+
+test "converts OKHSL export colors to hex because CSS does not support them" {
+    provide { pi.World } {
+        let got = exported(r#""card":"okhsl(250 20% 20%)""#, r#"{"pageBg":"okhsl(250 20% 15%)","cardBg":"card","infoBg":"oklch(30% 0.05 80)"}"#, "custom-export-okhsl")?
+        assert got == ("#1c232b", "#262f39", "oklch(30% 0.05 80)")
+    }
+}
+
+test "resolves recursive vars and converts 256-color export values to hex" {
+    provide { pi.World } {
+        let got = exported(r##""deepPageBg":"#abcdef","pageBgAlias":"deepPageBg","cardBgAnsi":24"##, r#"{"pageBg":"pageBgAlias","cardBg":"cardBgAnsi","infoBg":""}"#, "custom-export-recursive")?
+        assert got == ("#abcdef", "#005f87", "")
+    }
+}
+
+test "exports with the active fallback theme when the configured theme is missing" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        std.sys.Fs.write_atomic("${tmp.path()}/settings.json", r#"{"theme":"missing-theme"}"#)?
+        std.sys.Fs.write_atomic("${tmp.path()}/s.jsonl", "{\"type\":\"session\",\"version\":3,\"id\":\"one\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/\"}\n{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"hello\",\"timestamp\":1}}\n")?
+        let session = pi.session.Session.open("${tmp.path()}/s.jsonl") ?? pi.session.Session.new("", "/", "", "")
+        let model = pi.model.Model { provider: "anthropic", id: "claude-test", name: "claude-test", api: "anthropic-messages", base: "http://127.0.0.1:1", flags: "r" }
+        let agent = pi.agent.Agent.new(move pi.host.Host.new(tmp.path(), tmp.path(), tmp.path()), pi.model.Registry.load(tmp.path()), model, "off", session)
+        defer agent.close()
+        let out = "${tmp.path()}/export.html"
+        let written = pi.share.export_agent(agent, out)
+        assert written == .Ok(out.clone())
+        assert (std.sys.Fs.read_text(out) ?? "").contains("hello")
+        assert (std.sys.Fs.read_text("${tmp.path()}/settings.json") ?? "").contains("missing-theme")
+    }
+}
+
+test "names the key that submits the editor" {
+    let screen = pi.ext_ui.Screen {}
+    let _ = screen.take(std.json.Value.parse(r#"{"type":"extension_ui_request","id":"ui-1","method":"editor","title":"Title","prefill":"text"}"#) ?? std.json.Value.Null)
+    let keys = pi.keybindings.Bindings.parse(r#"{"tui.input.submit":"ctrl+s"}"#)
+    let d = screen.open ?? pi.ext_ui.Dialog { id: "", kind: "", title: "" }
+    assert pi.ansi.clean(std.text.join(d.lines(120, "ctrl+s").0, "\n")).contains("ctrl+s submit")
+    // ctrl+s in the Kitty keyboard protocol.
+    assert (screen.input("\x1b[115;5u", keys) ?? "").contains("\"value\":\"text\"")
+}
+
+test "post-bind register and unregister take effect immediately" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let registry = pi.model.Registry.load(tmp.path())
+        let config = std.json.Value.parse(r#"{"baseUrl":"https://provider.test/v1","apiKey":"provider-test-key","api":"openai-completions","models":[{"id":"instant-model","name":"Instant Model","reasoning":false,"input":["text"],"cost":{"input":1,"output":2,"cacheRead":0.1,"cacheWrite":1.25,"tiers":[{"inputTokensAbove":272000,"input":2,"output":3,"cacheRead":0.2,"cacheWrite":2.5}]},"contextWindow":128000,"maxTokens":4096}]}"#) ?? std.json.Value.Null
+        pi.model.add_provider(mut registry, "instant-provider", config)
+        let found = registry.all()
+        found.retain({ m => m.provider == "instant-provider" && m.id == "instant-model" })
+        assert found.len() == 1
+        let compat = std.json.Value.parse(found[0].compat) ?? std.json.Value.Null
+        assert pi.tool.raw_at(compat, "tiers") == r#"[{"inputTokensAbove":272000,"input":2,"output":3,"cacheRead":0.2,"cacheWrite":2.5}]"#
+    }
+}
+
+test "emits one agent_settled event after automatic retry finishes" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            pi.on("agent_end", () => pi.notify("agent_end"));
+            pi.on("agent_settled", (_event, ctx) => pi.notify("agent_settled:" + ctx.isIdle()));
+        }"#
+        let r = pi.parity.ext_kit.play([ext], [pi.parity.ai_mock.failure(400, "overloaded_error"), pi.parity.ext_kit.reply("recovered")], ["test"], "print", [], "{\"retry\":{\"enabled\":true,\"maxRetries\":3,\"baseDelayMs\":1}}")?
+        let ends = pi.parity.ext_kit.of(r, "agent_end")
+        assert ends.len() == 2 && ends[0].contains("\"willRetry\":true") && ends[1].contains("\"willRetry\":false")
+        assert pi.parity.ext_kit.of(r, "agent_settled") == ["{\"type\":\"agent_settled\",\"aborted\":false}"]
+        assert pi.parity.ext_kit.notices(r).split("\n") == ["agent_end", "agent_end", "agent_settled:true"]
+    }
+}
