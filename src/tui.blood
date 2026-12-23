@@ -37,6 +37,9 @@ struct Ui {
     wide: bool = false,
     armed: u64 = 0,
     caps: pi.term_image.Caps = pi.term_image.Caps {},
+    program: pi.protocols.Reporter = pi.protocols.Reporter {},
+    escape_ms: i64 = 10,
+    title: str = "",
     cwd: str = "",
     dirty: bool = true,
 }
@@ -422,6 +425,9 @@ fn Ui.press(mut u: Ui, k: pi.keys.Key) -> Act needs { pi.Crew } {
     Act.None
 }
 
+/// Writes what the terminal should learn outside the drawn region.
+fn tell(sequence: str) needs { pi.Crew } { if !sequence.is_empty() { let _ = try std.sys.Stdio.write_out(sequence) } }
+
 fn Ui.suspend(mut u: Ui) needs { pi.Crew } {
     pi.screen.suspend()
     // The live region is gone with the screen the shell wrote over.
@@ -433,6 +439,7 @@ fn Ui.suspend(mut u: Ui) needs { pi.Crew } {
 fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
     let idle = false
     loop {
+        while u.program.take(mut u.keys) is .Some(write) { tell(write) }
         while pi.keys.next(mut u.keys, idle) is .Some(k) {
             let act = u.press(k)
             if act is .Suspend { u.suspend(); continue }
@@ -441,7 +448,7 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
         }
         if idle || (u.dirty && u.keys.len() == 0) { return Act.None }
         let found: Vec<std.sys.PollEvent> = []
-        let wait = if u.keys.len() > 0 { 20 } else { ms }
+        let wait = if u.keys.len() > 0 { u.escape_ms } else { ms }
         let n = std.sys.Poll.wait(mut p, mut found, .Some(wait.to_u64() * 1000000)) ?? 0
         if n == 0 { idle = true; continue }
         if (std.sys.Stdio.read_in(mut u.keys) ?? 0) == 0 { return Act.Quit }
@@ -510,6 +517,7 @@ fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Cha
 fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str, bool) needs { pi.World, std.tasks.Tasks } {
     let u = move ui
     u.busy = true
+    tell(u.program.set(pi.protocols.Status { state: "working", app: "pi-blood" }))
     u.status = status.clone()
     u.began = std.sys.Clock.now()
     let events = std.sync.Channel.new<str>(0)
@@ -531,6 +539,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     io.close()
     let done = back.pop() ?? blank()
     done.busy = false
+    tell(done.program.set(pi.protocols.Status { state: "idle", app: "pi-blood" }))
     done.dirty = true
     done.tools.clear()
     // Prompts typed too late to join the run go back to the editor.
@@ -548,12 +557,14 @@ fn blank() -> Ui { Ui { keys: std.bytes.Bytes.new() } }
 
 fn short(n: u64) -> str { if n >= 1000000 { "${n / 1000000}.${n / 100000 % 10}M" } else if n >= 1000 { "${n / 1000}k" } else { "$n" } }
 
-fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) {
+fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
     let used = pi.compact.size(a.messages)
     let part = if a.model.context > 0 { used * 100 / a.model.context } else { 0 }
     let cents = a.usage.cost() / 10000000
     let home = if a.host.cwd.starts_with(a.host.home) { "~${a.host.cwd[a.host.home.len()..]}" } else { a.host.cwd.clone() }
     u.footer = "$home${if a.name.is_empty() { "" } else { " · ${a.name}" }} · ${a.model.id}${if a.model.has("r") { " (${a.thinking})" } else { "" }} · $part% of ${short(a.model.context)} · $$${cents / 100}.${"${100 + cents % 100}"[1..3]}"
+    let here = "pi-blood - ${if a.name.is_empty() { "" } else { "${a.name} - " }}${pi.context.leaf(a.host.cwd)}"
+    if here != u.title { u.title = here.clone(); tell(pi.protocols.title(here)) }
     u.offers.clear()
     for line in pi.commands.LIST.split("\n") { let at = line.find("=") ?? continue; u.offers.push((line[0..at].clone(), line[at + 1..].clone())) }
     for (n, about) in a.host.ext.commands { u.offers.push((n.clone(), about.clone())) }
@@ -754,6 +765,10 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     let u = blank()
     u.cwd = a.host.cwd.clone()
     u.caps = pi.term_image.current()
+    let ssh = !(std.sys.Env.var("SSH_CONNECTION") ?? "").is_empty() || !(std.sys.Env.var("SSH_TTY") ?? "").is_empty()
+    u.escape_ms = pi.protocols.escape_timeout(std.sys.Env.var("PI_TUI_ESC_TIMEOUT") ?? "", ssh).to_i64()
+    tell(u.program.start(std.sys.Env.var("PI_PROGRAM_STATUS") ?? ""))
+    tell(u.program.set(pi.protocols.Status { state: "idle", app: "pi-blood" }))
     u.clipboard = .Some(pi.clipboard.Machine.current())
     u.draw()
     u.say("${pi.ansi.BOLD}pi-blood${pi.ansi.RESET} ${pi.ansi.DIM}${pi.VERSION} · /help shows commands and keys${pi.ansi.RESET}")
@@ -820,7 +835,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.footer = if a.session.saved { "Resume with: pi --session ${a.session.id}" } else { "" }
     u.dirty = true
     u.draw()
-    std.sys.Stdio.write_out("\r\n\r\n${pi.screen.OFF}")?
+    std.sys.Stdio.write_out("${u.program.stop()}\r\n\r\n${pi.screen.OFF}")?
     std.sys.Tty.restore(tty, mode)?
     pi.screen.release()
     0
