@@ -1,0 +1,99 @@
+namespace pi.parity.auth_cancel
+
+/// A token endpoint where the user presses stop while it is still working on the refresh.
+fn stopping(listener: std.os.Fd, stop: std.tasks.CancelSource) -> str needs { pi.Crew, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + 8000000000
+    while std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let seen = pi.parity.ai_mock.read_request(fd)
+        stop.cancel()
+        std.sys.Clock.sleep(std.time.millis(100))
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n${pi.parity.login.tokens("new", "new-refresh")}")
+        return seen.head.clone()
+    }
+    ""
+}
+
+const OLD: str = "{\"type\":\"oauth\",\"access\":\"old\",\"refresh\":\"old-refresh\",\"expires\":0}";
+
+fn saved(dir: str, id: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    pi.parity.login.credential(dir, id, "access") == "new" && pi.parity.login.credential(dir, id, "refresh") == "new-refresh"
+}
+
+test "persists an OAuth refresh that started before the request was cancelled" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "anthropic", OLD) == ""
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+            defer io.close()
+            scope {
+                let server = fork { stopping(listener, stop) }
+                let m = pi.model.Model { provider: "anthropic", id: "claude-test", name: "Claude", api: "anthropic-messages", base: base.clone() }
+                let (reply, _) = pi.login.stream(pi.model.Registry.load(dir), m, pi.aag.hello("off"), io)
+                let head = std.tasks.Task.join_ok(move server)
+                assert head.starts_with("POST /v1/oauth/token ")
+                assert reply.stop == pi.message.Stop.Aborted
+                assert saved(dir, "anthropic")
+            }
+        }
+    }
+}
+
+test "persists an OAuth refresh that started before the model refresh was cancelled" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "radius", OLD) == ""
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            scope {
+                let server = fork { stopping(listener, stop) }
+                // The model list request after it finds nobody; the renewed sign-in must be on disk by then.
+                let _ = pi.radius.refresh(dir)
+                let head = std.tasks.Task.join_ok(move server)
+                assert head.starts_with("POST /v1/oauth/token ")
+                assert stop.is_cancelled() && saved(dir, "radius")
+            }
+        }
+    }
+}
+
+test "restores cached models before waiting for network auth" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        // A gateway that takes the connection and never answers.
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "radius", OLD) == ""
+            std.sys.Fs.write("$dir/radius-models.json", std.bytes.of_str("{\"source\":\"$base\",\"checkedAt\":1,\"baseUrl\":\"$base/v1\",\"models\":[{\"id\":\"cached\",\"name\":\"Cached\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{},\"contextWindow\":1000,\"maxTokens\":100}]}"))?
+            let started = std.sys.Clock.now()
+            let r = pi.model.Registry.load(dir)
+            assert r.find("radius/cached", "radius").is_some()
+            assert std.sys.Clock.now() - started < 3000000000
+            let knocked = try std.sys.Net.accept_nonblocking(listener)
+            let asked = knocked is .Ok(_)
+            if move knocked is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+            assert !asked
+        }
+    }
+}
