@@ -164,7 +164,7 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 			const r = await run(at, ["-p", ...M, "go"], { env: { WORD: "tok" } });
 			const text = lastResult()[0];
 			assert.match(text, /^Script completed/, text + r.err);
-			assert.deepEqual(JSON.parse(text.split("Output:\n")[1]), { sums: [3, 7, 11], env: "tok!", failed: true, note: "note body", quick: true, api: true });
+			assert.deepEqual(JSON.parse(text.split("Output:\n")[1]), { sums: [3, 7, 11], env: "tok!", failed: true, note: { server: "my-calc", uri: "note://1", contents: [{ uri: "note://1", text: "note body" }] }, quick: true, api: true });
 			assert.ok(seen[0].body.system[0].text.includes("- mcp__my_calc: Adds numbers"));
 			assert.ok(!seen[0].body.tools.some((t) => t.name.startsWith("mcp__")));
 		} finally { http.kill(); }

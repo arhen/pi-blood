@@ -1,0 +1,307 @@
+namespace pi.parity.agent_session_mcp
+
+// `coding-agent/test/suite/agent-session-mcp.test.ts`, through the host that runs the session's tools.
+
+const INIT: str = r#"{"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}},"serverInfo":{"name":"docs","version":"1.0.0"}}}"#;
+const SEARCH: str = r#"{"name":"search","description":"Search the docs","inputSchema":{"type":"object","properties":{"query":{"type":"string"}}}}"#;
+const FAIL: str = r#"{"name":"fail","description":"Always fails","inputSchema":{"type":"object","properties":{}}}"#;
+const SHOT: str = r#"{"name":"shot","description":"Take a screenshot","inputSchema":{"type":"object","properties":{}}}"#;
+
+struct Setup { exposure: str = "codemode", more: str = "", top: str = "", on: str = "", tools: str = "", resources: bool = false, instructions: str = "" }
+
+fn tools() -> str { "$SEARCH,$FAIL,$SHOT" }
+
+fn start(o: Setup, only: Vec<str>, without: Vec<str>) -> (pi.host.Host, str) needs { pi.World, std.tasks.Tasks } {
+    let d = pi.parity.mcp_fake.dir()
+    let listed = if o.tools.is_empty() { tools() } else { o.tools.clone() }
+    let caps = if o.resources { "{\"tools\":{},\"resources\":{}}" } else { "{\"tools\":{}}" }
+    let told = if o.instructions.is_empty() { "" } else { ",\"instructions\":${pi.tool.quoted(o.instructions)}" }
+    let init = "{\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":$caps,\"serverInfo\":{\"name\":\"docs\",\"version\":\"1.0.0\"}$told}}"
+    let steps = "\"initialize\":[$init],\"tools/list\":[{\"result\":{\"tools\":[$listed]}}]${if o.on.is_empty() { "" } else { ",${o.on}" }}"
+    let script = "{\"log\":${pi.tool.quoted("$d/log")},\"on\":{$steps}}"
+    let server = "{\"command\":\"node\",\"args\":[${pi.tool.quoted("${pi.here()}/test/fake-mcp.mjs")},${pi.tool.quoted(script)}],\"exposure\":\"${o.exposure}\"${o.more}}"
+    let _ = try std.sys.Fs.write("$d/mcp.json", std.bytes.of_str("{${o.top}\"mcpServers\":{\"docs\":$server}}"))
+    let h = pi.host.Host.new(d, d, d)
+    h.only = only.clone()
+    h.without = without.clone()
+    h.reload(true, false)
+    (h, d)
+}
+
+fn all() -> Vec<str> { [] }
+
+/// Names of the tools the model is told about, or all that exist.
+fn names(h: pi.host.Host, declared: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in h.defs { if !declared || d.reach == pi.tool.Reach.Direct { out.push(d.name.clone()) } }
+    out
+}
+
+/// The MCP server tools among them.
+fn remote(h: pi.host.Host, declared: bool) -> str {
+    let out: Vec<str> = []
+    for n in names(h, declared) { if n.starts_with("mcp__") { out.push(n.clone()) } }
+    std.text.join(out, " ")
+}
+
+fn call(mut h: pi.host.Host, name: str, args: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let calls: Vec<pi.tool.Call> = [pi.tool.Call { id: "1", name: name.clone(), args: args.clone() }]
+    h.batch(calls, false, 0)[0].clone()
+}
+
+fn script(mut h: pi.host.Host, code: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    call(mut h, "codemode", "{\"code\":${pi.tool.quoted(code)}}")
+}
+
+/// What a script returned.
+fn returned(o: pi.tool.Outcome) -> str {
+    let at = o.text.find("Output:\n") ?? return o.text.clone()
+    o.text[at + "Output:\n".len()..].trim().clone()
+}
+
+/// What the server was asked to run, as `name:arguments`.
+fn ran(d: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for line in pi.parity.mcp_fake.received(d) {
+        let method = pi.parity.mcp_fake.at(line, "method")
+        if method == "\"resources/read\"" { out.push("read:${pi.parity.mcp_fake.at(line, "params uri")}") }
+        if method != "\"tools/call\"" { continue }
+        let name = pi.parity.mcp_fake.at(line, "params name")
+        out.push("${name[1..name.len() - 1]}:${pi.parity.mcp_fake.at(line, "params arguments")}")
+    }
+    std.text.join(out, " ")
+}
+
+test "keeps MCP tools when --tools names no MCP tool" {
+    provide { pi.World } {
+        for exposure in ["codemode", "deferred"] {
+            let (h, _) = start(Setup { exposure: exposure.clone(), resources: true }, ["read", "codemode"], all())
+            defer h.close()
+            h.connect_all()
+            assert std.text.join(names(h, true), " ") == "read codemode"
+            let found = names(h, false)
+            for n in ["mcp__docs__search", "mcp__docs__fail", "list_mcp_resources", "read_mcp_resource"] { assert found.contains(n) }
+            assert !found.contains("bash")
+        }
+        // A direct MCP tool stays registered but is declared only when --tools names it.
+        let (h, _) = start(Setup { more: ",\"toolExposure\":{\"fail\":\"direct\"}" }, ["codemode"], all())
+        defer h.close()
+        h.connect_all()
+        assert names(h, false).contains("mcp__docs__fail") && std.text.join(names(h, true), " ") == "codemode"
+    }
+}
+
+test "removes MCP tools with --no-tools" {
+    provide { pi.World } {
+        // What `--no-tools` sets.
+        let (h, _) = start(Setup { exposure: "direct" }, ["-", "mcp__-"], all())
+        defer h.close()
+        h.connect_all()
+        assert names(h, false).len() == 0
+    }
+}
+
+test "lets tool_search declare unnamed MCP tools when --tools names it" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "deferred" }, ["tool_search"], all())
+        defer h.close()
+        let _ = call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#)
+        assert std.text.join(names(h, true), " ") == "tool_search mcp__docs__search"
+    }
+}
+
+test "filters MCP tools by the mcp__ entries of --tools" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { resources: true, more: ",\"toolExposure\":{\"shot\":\"direct\"}" }, ["codemode", "mcp__docs__s*"], all())
+        defer h.close()
+        h.connect_all()
+        assert std.text.join(names(h, true), " ") == "codemode mcp__docs__shot"
+        let found = names(h, false)
+        assert found.contains("mcp__docs__search") && found.contains("mcp__docs__shot")
+        assert !found.contains("mcp__docs__fail") && !found.contains("list_mcp_resources")
+    }
+}
+
+test "removes MCP tools matching --exclude-tools patterns" {
+    provide { pi.World } {
+        let (h, _) = start(Setup {}, ["codemode"], ["mcp__docs__f*"])
+        defer h.close()
+        h.connect_all()
+        let found = names(h, false)
+        assert found.contains("mcp__docs__search") && !found.contains("mcp__docs__fail")
+    }
+}
+
+test "routes tools whose names differ only in - and _" {
+    provide { pi.World } {
+        let dashed = r#"{"name":"read-file","description":"dashed","inputSchema":{"type":"object","properties":{}}}"#
+        let under = r#"{"name":"read_file","description":"underscored","inputSchema":{"type":"object","properties":{}}}"#
+        for listed in ["$dashed,$under,${tools()}", "$under,$dashed,${tools()}"] {
+            let (h, d) = start(Setup { tools: listed.clone(), on: "\"tools/call\":[{\"result\":{\"content\":[]}}]" }, all(), all())
+            defer h.close()
+            h.connect_all()
+            let r = script(mut h, "for (const query of ['dashed', 'underscored']) await tools[(await searchTools(query))[0].name]({});")
+            assert !r.failed
+            assert ran(d) == "read-file:{} read_file:{}"
+        }
+    }
+}
+
+test "rejects direct model calls to codemode-only MCP tools, saying to call them from a script" {
+    provide { pi.World } {
+        let (h, d) = start(Setup {}, all(), all())
+        defer h.close()
+        h.connect_all()
+        let r = call(mut h, "mcp__docs__search", r#"{"query":"x"}"#)
+        assert r.failed && r.text == "Tool mcp__docs__search is not available as a direct tool call: call it from a codemode script, as `await tools.mcp__docs__search(args)`"
+        assert ran(d) == ""
+    }
+}
+
+test "reaches a direct MCP tool whose parameter names providers reject from codemode, and says so" {
+    provide { pi.World } {
+        let vector = r#"{"name":"vector","description":"Vector search.","inputSchema":{"type":"object","properties":{"$vectorSearch":{}}}}"#
+        let (h, d) = start(Setup { exposure: "direct", tools: "${tools()},$vector", on: "\"tools/call\":[{\"result\":{\"content\":[]}}]" }, all(), all())
+        defer h.close()
+        h.connect_all()
+        let _ = call(mut h, "tool_search", r#"{"query":"vector"}"#)
+        assert !names(h, true).contains("mcp__docs__vector") && names(h, true).contains("codemode")
+        let r = script(mut h, "return await tools.mcp__docs__vector({});")
+        assert !r.failed && ran(d) == "vector:{}"
+        assert h.notes.contains("docs: vector only reachable from codemode (parameter names providers reject)")
+    }
+}
+
+fn withdraws(exposure: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let without = "$SEARCH,$SHOT"
+    let changed = r#"{"jsonrpc":"2.0","method":"notifications/tools/list_changed"}"#
+    let d = pi.parity.mcp_fake.dir()
+    let on = "\"tools/list\":[{\"result\":{\"tools\":[${tools()}]}},{\"result\":{\"tools\":[$without]}},{\"result\":{\"tools\":[${tools()}]}}],\"tools/call\":[{\"before\":[$changed],\"result\":{\"content\":[]}}]"
+    let script = "{\"log\":${pi.tool.quoted("$d/log")},\"on\":{$on}}"
+    let _ = try std.sys.Fs.write("$d/mcp.json", std.bytes.of_str("{\"mcpServers\":{\"docs\":{\"command\":\"node\",\"args\":[${pi.tool.quoted("${pi.here()}/test/fake-mcp.mjs")},${pi.tool.quoted(script)}],\"exposure\":\"$exposure\"}}}"))
+    let h = pi.host.Host.new(d, d, d)
+    defer h.close()
+    h.reload(true, false)
+    h.connect_all()
+    let direct = exposure == "direct"
+    assert names(h, direct).contains("mcp__docs__fail")
+    for present in [false, true] {
+        let calls: Vec<pi.tool.Call> = [pi.tool.Call { id: "1", name: "mcp__docs__search", args: "{}" }]
+        let _ = h.batch(calls, !direct, 0)
+        h.connect_all()
+        assert names(h, direct).contains("mcp__docs__fail") == present
+        assert names(h, direct).contains("mcp__docs__search")
+    }
+}
+
+test "withdraws and restores direct MCP tools the server changes" {
+    provide { pi.World } { withdraws("direct") }
+}
+
+test "withdraws and restores codemode MCP tools the server changes" {
+    provide { pi.World } { withdraws("codemode") }
+}
+
+const LISTING: str = r#""resources/list":[{"result":{"resources":[{"uri":"docs://intro","name":"intro","mimeType":"text/markdown","_meta":{"x":1}},{"uri":"ui://docs/viewer","name":"viewer","mimeType":"text/html;profile=mcp-app"}]}}],"resources/templates/list":[{"result":{"resourceTemplates":[{"uriTemplate":"docs://pages/{slug}","name":"page","icons":[{"src":"data:image/png;base64,AAAA"}]}]}}]"#;
+
+fn reading(uri: str) -> str { "\"resources/read\":[{\"result\":{\"contents\":[{\"uri\":\"$uri\",\"mimeType\":\"text/markdown\",\"text\":\"# $uri\"}]}}]" }
+
+test "lists and reads resources with Codex's resource tools" {
+    provide { pi.World } {
+        let (h, d) = start(Setup { exposure: "direct", resources: true, on: "$LISTING,${reading("docs://pages/setup")}" }, all(), all())
+        defer h.close()
+        h.connect(true)
+        for n in ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"] { assert names(h, true).contains(n) }
+        assert call(mut h, "list_mcp_resources", "{}").text == r#"{"resources":[{"server":"docs","uri":"docs://intro","name":"intro","mimeType":"text/markdown"}]}"#
+        assert call(mut h, "list_mcp_resource_templates", r#"{"server":"docs"}"#).text == r#"{"server":"docs","resourceTemplates":[{"server":"docs","uriTemplate":"docs://pages/{slug}","name":"page"}]}"#
+        assert call(mut h, "read_mcp_resource", r#"{"server":"docs","uri":"docs://pages/setup"}"#).text == "# docs://pages/setup"
+        let nope = call(mut h, "read_mcp_resource", r#"{"server":"nope","uri":"docs://x"}"#)
+        assert nope.failed && nope.text == "MCP server \"nope\" has no resources. Servers with resources: docs"
+        assert ran(d) == "read:\"docs://pages/setup\""
+    }
+}
+
+test "makes the resource tools callable from codemode for codemode servers" {
+    provide { pi.World } {
+        let (h, d) = start(Setup { resources: true, on: "$LISTING,${reading("docs://intro")}" }, all(), all())
+        defer h.close()
+        let r = script(mut h, "const listed = await tools.list_mcp_resources({ server: 'docs' });\nconst read = await tools.read_mcp_resource({ server: 'docs', uri: listed.resources[0].uri });\nreturn { uris: listed.resources.map((r) => r.uri), text: read.contents[0].text };")
+        assert returned(r) == r##"{"uris":["docs://intro"],"text":"# docs://intro"}"##
+        assert std.text.join(names(h, true), " ").contains("codemode") && !names(h, true).contains("read_mcp_resource")
+        assert ran(d) == "read:\"docs://intro\""
+    }
+}
+
+test "applies per-tool exposure overrides" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "hidden", more: ",\"toolExposure\":{\"search\":\"direct\",\"s*\":\"codemode\"}" }, all(), all())
+        defer h.close()
+        h.connect_all()
+        // `search` is declared, `shot` is only callable from codemode, `fail` keeps the server's `hidden`.
+        assert remote(h, true) == "mcp__docs__search"
+        assert remote(h, false) == "mcp__docs__search mcp__docs__shot"
+        for d in h.defs { if d.name == "codemode" { assert !d.about.contains("mcp__docs__shot") && !d.about.contains("mcp__docs__fail") } }
+    }
+}
+
+test "lists servers by the first line of their instructions without a configured description" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "deferred", instructions: "Docs search.\nLong guidance." }, all(), all())
+        defer h.close()
+        h.connect_all()
+        let section = h.mcp_section()
+        assert section.contains("- mcp__docs (tool_search): Docs search.") && !section.contains("Long guidance")
+        assert !h.section().contains("mcp__docs")
+    }
+}
+
+const UNREACHABLE: str = "MCP tools are only reachable from the codemode or tool_search tool, but neither is active";
+
+test "does not activate codemode when autoEnableCodemode is false" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { top: "\"autoEnableCodemode\":false," }, all(), all())
+        defer h.close()
+        h.connect_all()
+        assert !names(h, false).contains("codemode") && names(h, false).contains("mcp__docs__search")
+        assert h.notes.len() == 1 && h.notes[0] == "$UNREACHABLE (autoEnableCodemode is false); they cannot be called."
+    }
+}
+
+test "reaches deferred MCP tools through codemode when tool_search is not available" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "deferred" }, all(), ["tool_search"])
+        defer h.close()
+        h.connect_all()
+        assert names(h, true).contains("codemode") && !names(h, true).contains("tool_search")
+        assert names(h, false).contains("mcp__docs__search") && h.notes.len() == 0
+    }
+}
+
+test "warns when deferred MCP tools have neither tool_search nor codemode" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "deferred" }, all(), ["tool_search", "codemode"])
+        defer h.close()
+        h.connect_all()
+        assert h.notes.len() == 1 && h.notes[0] == "$UNREACHABLE; they cannot be called."
+    }
+}
+
+test "waits for servers before tool_search searches" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "deferred" }, all(), all())
+        defer h.close()
+        assert remote(h, false) == ""
+        assert call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#).text.contains("mcp__docs__search")
+        assert names(h, true).contains("mcp__docs__search")
+    }
+}
+
+test "holds the first prompt for servers with direct tools" {
+    provide { pi.World } {
+        let (h, _) = start(Setup { exposure: "direct" }, all(), all())
+        defer h.close()
+        // What a turn does before its first request.
+        h.connect(true)
+        assert names(h, true).contains("mcp__docs__search")
+    }
+}
