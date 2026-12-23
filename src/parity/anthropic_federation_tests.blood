@@ -1,0 +1,222 @@
+namespace pi.parity.anthropic_federation
+
+const NAMES: str = "ANTHROPIC_FEDERATION_RULE_ID ANTHROPIC_ORGANIZATION_ID ANTHROPIC_SERVICE_ACCOUNT_ID ANTHROPIC_WORKSPACE_ID ANTHROPIC_IDENTITY_TOKEN_FILE ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN ANTHROPIC_OAUTH_TOKEN ANTHROPIC_BASE_URL";
+
+/// An environment with only upstream's four federation variables, the token file in `dir`, and a config of its own.
+fn federate(dir: str, without: str) needs { std.sys.Env.TestControl, std.sys.Fs } {
+    let names = NAMES.split(" ")
+    for i in 0..names.len() { std.sys.Env.Test.unset(names[i]) }
+    std.sys.Env.Test.set("PI_BLOOD_DIR", dir)
+    let _ = try std.sys.Fs.write_atomic("$dir/identity.jwt", "header.payload.signature")
+    let set: Vec<(str, str)> = [("ANTHROPIC_FEDERATION_RULE_ID", "fdrl_test"), ("ANTHROPIC_ORGANIZATION_ID", "org-test"), ("ANTHROPIC_SERVICE_ACCOUNT_ID", "svac_test"), ("ANTHROPIC_IDENTITY_TOKEN_FILE", "$dir/identity.jwt")]
+    for (name, value) in set { if name != without { std.sys.Env.Test.set(name, value) } }
+}
+
+fn model() -> pi.model.Model {
+    pi.model.Model { provider: "anthropic", id: "claude-test", name: "Claude Test", api: "anthropic-messages", base: "https://api.anthropic.com", context: 100000, max_output: 4096 }
+}
+
+struct Run { replies: Vec<pi.message.Reply>, seen: Vec<pi.parity.ai_mock.Seen> }
+
+const EXCHANGED: str = r#"{"access_token":"federated-token","expires_in":3600}"#;
+
+fn done() -> (u16, str) {
+    (200u16, pi.parity.ai_mock.sse([
+        r#"{"type":"message_start","message":{"id":"msg_test","usage":{"input_tokens":1,"output_tokens":0}}}"#,
+        r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#,
+        r#"{"type":"message_stop"}"#,
+    ]))
+}
+
+/// Streams `times` requests with `key` to a server that answers with `turns`.
+fn run(m: pi.model.Model, q: pi.provider.Ask, key: str, times: u64, turns: Vec<(u16, str)>) -> Run needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Env.Test.set("ANTHROPIC_BASE_URL", base)
+    let there = m.clone()
+    if there.provider != "anthropic" { there.base = base.clone() }
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let replies: Vec<pi.message.Reply> = []
+    let seen = scope {
+        let server = fork { pi.parity.login.serve(listener, turns) }
+        for _ in 0..times { let (reply, _) = pi.provider.stream(there, q, key, io); replies.push(reply.clone()) }
+        std.tasks.Task.join_ok(move server)
+    }
+    Run { replies, seen }
+}
+
+fn hi() -> pi.provider.Ask { pi.parity.openai_support.hi() }
+
+fn status(dir: str) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    let s = pi.model.Registry.offline(dir).status("anthropic")
+    (s.configured, pi.model.Registry.offline(dir).key(model()))
+}
+
+fn line(seen: pi.parity.ai_mock.Seen) -> str { seen.head.split("\r\n")[0].clone() }
+
+fn header(seen: pi.parity.ai_mock.Seen, name: str) -> str {
+    for l in seen.head.split("\r\n") {
+        if std.text.lower(l).starts_with("$name:") { return l[name.len() + 1..].trim().clone() }
+    }
+    ""
+}
+
+test "resolves the federation variables as provider env with no request auth" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "")
+            let (configured, key) = status(tmp.path())
+            assert configured && key == pi.federation.MARKER
+        }
+    }
+}
+
+test "passes ANTHROPIC_WORKSPACE_ID through when set" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "")
+            std.sys.Env.Test.set("ANTHROPIC_WORKSPACE_ID", "wrkspc_test")
+            let r = run(model(), hi(), pi.federation.MARKER, 1, [(200u16, EXCHANGED), done()])?
+            assert r.seen.len() == 2 && pi.parity.openai_support.at(r.seen[0].body, "workspace_id") == "\"wrkspc_test\""
+        }
+    }
+}
+
+test "is not configured when a federation variable is missing" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "ANTHROPIC_IDENTITY_TOKEN_FILE")
+            let (configured, key) = status(tmp.path())
+            assert !configured && key == ""
+        }
+    }
+}
+
+test "treats ANTHROPIC_SERVICE_ACCOUNT_ID as optional, like the SDK" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "ANTHROPIC_SERVICE_ACCOUNT_ID")
+            let (configured, key) = status(tmp.path())
+            assert configured
+            let r = run(model(), hi(), key, 1, [(200u16, EXCHANGED), done()])?
+            assert r.replies[0].stop == pi.message.Stop.Stop
+            assert r.seen[0].body == r#"{"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","assertion":"header.payload.signature","federation_rule_id":"fdrl_test","organization_id":"org-test"}"#
+        }
+    }
+}
+
+test "keeps API key and auth token precedence over federation" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "")
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "api-key")
+            let (_, key) = status(tmp.path())
+            assert key == "api-key"
+            std.sys.Env.Test.unset("ANTHROPIC_API_KEY")
+            std.sys.Env.Test.set("ANTHROPIC_AUTH_TOKEN", "auth-token")
+            let (_, bearer) = status(tmp.path())
+            assert bearer == "Bearer auth-token"
+        }
+    }
+}
+
+test "hands the SDK a federation config instead of a key" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "")
+            let r = run(model(), hi(), pi.federation.MARKER, 1, [(200u16, EXCHANGED), done()])?
+            assert line(r.seen[0]).starts_with("POST /v1/oauth/token ")
+            assert r.seen[0].body == r#"{"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","assertion":"header.payload.signature","federation_rule_id":"fdrl_test","organization_id":"org-test","service_account_id":"svac_test"}"#
+            assert header(r.seen[1], "authorization") == "Bearer federated-token" && header(r.seen[1], "x-api-key") == ""
+        }
+    }
+}
+
+test "threads authContext federation variables through Models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "")
+            let key = pi.model.Registry.offline(tmp.path()).key(model())
+            let r = run(model(), hi(), key, 1, [(200u16, EXCHANGED), done()])?
+            assert r.replies[0].stop == pi.message.Stop.Stop && pi.parity.openai_support.at(r.seen[0].body, "federation_rule_id") == "\"fdrl_test\""
+        }
+    }
+}
+
+test "lets an explicit API key win over federation env" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "")
+            let r = run(model(), hi(), "explicit-key", 1, [done()])?
+            assert r.seen.len() == 1 && header(r.seen[0], "x-api-key") == "explicit-key"
+        }
+    }
+}
+
+test "does not federate other anthropic-messages providers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "")
+            let kimi = model()
+            kimi.provider = "kimi-coding"
+            kimi.base = "https://api.kimi.com/coding"
+            assert pi.model.Registry.offline(tmp.path()).key(kimi) == ""
+            let stop = std.tasks.CancelSource.new()
+            let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+            let (reply, _) = pi.provider.stream(kimi, hi(), "", io)
+            io.close()
+            std.tasks.CancelSource.close(move stop)
+            assert reply.stop == pi.message.Stop.Error && reply.error == "No API key for provider: kimi-coding"
+        }
+    }
+}
+
+test "exchanges the identity token once across requests" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "ANTHROPIC_SERVICE_ACCOUNT_ID")
+            let r = run(model(), hi(), pi.federation.MARKER, 3, [(200u16, EXCHANGED), done(), done(), done()])?
+            assert r.replies.all({ x => x.stop == pi.message.Stop.Stop })
+            assert r.seen.len() == 4 && line(r.seen[0]).starts_with("POST /v1/oauth/token ")
+            for i in 1u64..4 { assert line(r.seen[i]).starts_with("POST /v1/messages") && header(r.seen[i], "authorization") == "Bearer federated-token" }
+        }
+    }
+}
+
+test "does not run the SDK credential chain for header-owned auth" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            federate(tmp.path(), "")
+            let q = hi()
+            q.headers = [("authorization", "Bearer auth-token")]
+            let r = run(model(), q, pi.federation.MARKER, 1, [done()])?
+            assert r.replies[0].stop == pi.message.Stop.Stop
+            assert r.seen.len() == 1 && line(r.seen[0]).starts_with("POST /v1/messages") && header(r.seen[0], "authorization") == "Bearer auth-token"
+        }
+    }
+}

@@ -73,14 +73,14 @@ pub struct Setup {
 pub struct Ask { id: u64, global: bool = false, name: str, args: str = "" }
 
 /// `value` is the result as JSON text ("" for `undefined`), or the error message when not `ok`.
-pub struct Answer { id: u64, ok: bool = true, value: str = "" }
+pub struct Answer { id: u64, ok: bool = true, value: str = "", ms: u64 = 0 }
 
 pub struct Item { kind: str, text: str, mime: str = "" }
 
 /// `kind` is "", "script", "timeout", "aborted" or "sandbox".
 pub struct Failure { kind: str = "", name: str = "", message: str = "", stack: str = "" }
 
-pub struct Called { id: u64, name: str, status: str }
+pub struct Called { id: u64, name: str, status: str, args: str = "", error: str = "", cost: u64 = 0, ms: u64 = 0 }
 
 /// What one script did. `value` is JSON text, "" when it returned nothing. `writes` lists its `store()` calls
 /// as `[[key, json] | [key]]`.
@@ -162,6 +162,9 @@ fn str_of(v: std.json.Value, i: u64) -> str {
     x.as_str() ?? ""
 }
 
+/// The arguments as a result row shows them.
+fn preview(args: str) -> str { if pi.schema.code_points(args) > 200 { "${pi.discovery.take(args, 197)}..." } else { args.clone() } }
+
 /// Takes what the script sent since the last look; returns the calls among it.
 fn Script.collect(mut s: Script) -> Vec<Ask> needs { pi.World, std.tasks.Tasks } {
     let asks: Vec<Ask> = []
@@ -173,7 +176,7 @@ fn Script.collect(mut s: Script) -> Vec<Ask> needs { pi.World, std.tasks.Tasks }
             let id: u64 = 0
             if v.at_view(1) is .Some(x) { id = x.as_u64() ?? 0 }
             let ask = Ask { id, global: kind == "global", name: str_of(v, 2), args: str_of(v, 3) }
-            if !ask.global { s.report.calls.push(Called { id, name: ask.name.clone(), status: "cancelled" }) }
+            if !ask.global { s.report.calls.push(Called { id, name: ask.name.clone(), status: "cancelled", args: preview(ask.args) }) }
             asks.push(ask)
         } else if kind == "output" {
             let what = str_of(v, 1)
@@ -219,6 +222,9 @@ pub fn Script.next(mut s: Script) -> Vec<Ask> needs { pi.World, std.tasks.Tasks 
 
 pub fn Script.answer(mut s: Script, answers: Vec<Answer>) needs { pi.World, std.tasks.Tasks } {
     if s.finished { return }
+    for a in answers {
+        for i in 0..s.report.calls.len() { if s.report.calls[i].id == a.id { s.report.calls[i].ms = a.ms } }
+    }
     let parts: Vec<str> = []
     for a in answers {
         for i in 0..s.report.calls.len() {
@@ -245,6 +251,8 @@ pub fn catalog(h: pi.host.Host) -> pi.discovery.Catalog {
     let cat = pi.discovery.Catalog {}
     for d in h.defs {
         if d.name == "codemode" || d.reach == pi.tool.Reach.Hidden { continue }
+        // A tool an extension turned off is not callable from scripts either.
+        if d.reach == pi.tool.Reach.Direct && h.ext.inactive.contains(d.name) { continue }
         let space: str = if d.server.is_empty() { d.space.clone() } else { pi.mcp.namespace_of(d.server) }
         let output: str = if d.output.is_empty() { "{\"type\":\"string\"}" } else { d.output.clone() }
         // A tool's guidelines travel with its declaration, since the system prompt only has those of declared tools.
@@ -294,10 +302,12 @@ fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_n
         if !a.global { calls.push(pi.tool.Call { id: "${a.id}", name: a.name.clone(), args: a.args.clone() }) }
     }
     if calls.len() > 0 {
-        let got = h.batch(calls, true, limit_ns)
+        let got = h.nested(calls, limit_ns)
         for i in 0..calls.len() {
             let id = std.text.parse_u64(calls[i].id) ?? 0
-            out.push(said(got[i], id, calls[i].name))
+            let answer = said(got[i], id, calls[i].name)
+            answer.ms = got[i].ms
+            out.push(answer)
         }
     }
     for a in asks {
@@ -314,7 +324,8 @@ fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_n
     out
 }
 
-/// A `models.*` call. Calls run one at a time: a request cannot run in a fork.
+/// A `models.*` call. Calls run one at a time: an HTTPS request reaches the system's TLS root loader, which is not
+/// shareable, so it cannot run in a fork.
 fn pi.host.Host.model_call(mut h: pi.host.Host, a: Ask) -> Answer needs { pi.World, std.tasks.Tasks } {
     let stop = h.stop.share()
     defer std.tasks.CancelSource.close(move stop)
@@ -336,8 +347,8 @@ fn watch(vm: Option<pi.js.Vm>, stop: std.tasks.CancelSource, done: std.sync.Wait
     }
 }
 
-fn execute(mut h: pi.host.Host, src: Source) -> Report needs { pi.World, std.tasks.Tasks } {
-    let setup = Setup { store: h.store_json() }
+fn execute(mut h: pi.host.Host, src: Source, pending: Vec<str>) -> Report needs { pi.World, std.tasks.Tasks } {
+    let setup = Setup { store: h.store_json(), pending: pending.clone() }
     let cat = catalog(h)
     for t in cat.tools {
         let declared = pi.declare.Tool { name: t.name.clone(), about: t.about.clone(), input: t.input.clone(), output: t.output.clone() }
@@ -374,7 +385,7 @@ fn execute(mut h: pi.host.Host, src: Source) -> Report needs { pi.World, std.tas
     }
     let report = std.mem.replace(mut s.report, Report {})
     for ran in h.ran {
-        report.calls.push(Called { id: 0, name: ran.name.clone(), status: ran.status.clone() })
+        report.calls.push(Called { id: 0, name: ran.name.clone(), status: ran.status.clone(), args: "${ran.provider}/${ran.model}", error: pi.discovery.take(ran.error, 500), cost: ran.usage.cost(), ms: ran.ms })
         report.images_made += ran.images
         if !ran.usage_json.is_empty() { h.spent.push((ran.provider.clone(), ran.model.clone(), ran.usage_json.clone(), ran.usage)) }
     }
@@ -470,9 +481,9 @@ fn failure_text(f: Failure, calls: Vec<Called>) -> str {
 /// Runs a script. Calls it makes together also run together.
 pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
     let src = try { parse(input)? } catch { Bad { text } => return pi.tool.bad(text) }
-    h.connect_all()
+    let pending = h.connect_for(src.code)
     let began = std.sys.Clock.now()
-    let r = execute(mut h, src)
+    let r = execute(mut h, src, pending)
     let ok = r.failure.kind.is_empty()
     if ok {
         h.keep(r.writes)
@@ -507,6 +518,7 @@ pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World,
     let tenths = (std.sys.Clock.now() - began) / 100000000
     let text = "Script ${if ok { "completed" } else { "failed" }}\nWall time ${tenths / 10}.${tenths % 10} seconds\nOutput:\n${join_texts(shown)}"
     let nested: Vec<pi.tool.Nested> = []
-    for c in r.calls { nested.push(pi.tool.Nested { name: c.name.clone(), status: c.status.clone() }) }
-    pi.tool.Outcome { text, failed: !ok, images, nested }
+    for c in r.calls { nested.push(pi.tool.Nested { name: c.name.clone(), status: c.status.clone(), args: c.args.clone(), error: c.error.clone(), cost: c.cost, ms: c.ms }) }
+    let details = pi.codemode_view.details(nested)
+    pi.tool.Outcome { text, failed: !ok, images, nested, details }
 }

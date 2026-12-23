@@ -1,0 +1,226 @@
+namespace pi.parity.auth_storage
+
+const STORED: str = "{\"anthropic\":{\"type\":\"api_key\",\"key\":\"stored\"}}";
+
+fn write(dir: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write("$dir/auth.json", std.bytes.of_str(text))? }
+
+fn read(dir: str) -> std.json.Value needs { std.sys.Fs } { std.json.Value.parse(std.sys.Fs.read_text("$dir/auth.json") ?? "") ?? std.json.Value.Null }
+
+/// The key of every stored credential, as "provider=key".
+fn keys(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for (id, _) in pi.login.list(dir) { out.push("$id=${if pi.login.stored(dir, id) is .Some(c) { pi.tool.text_at(c, "key") } else { "" }}") }
+    std.text.join(out, " ")
+}
+
+/// Holds the lock of `path` like another process would, writes `text` to the file and lets go after `ms`.
+fn another(path: str, text: str, ms: i64, held: std.sync.Atomic<bool>) needs { pi.Crew } {
+    let got: Option<std.os.Fd> = try { std.sys.Fs.open("$path.lock", std.sys.OpenHow.ReadWriteCreateNoFollow)? }
+    let fd = got ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)
+    held.store(true, std.sync.Ordering.Release)
+    std.sys.Clock.sleep(std.time.millis(ms))
+    if !text.is_empty() { let _ = try std.sys.Fs.write_atomic(path, text) }
+}
+
+fn wait_for(held: std.sync.Atomic<bool>) needs { std.sys.Clock } {
+    while !held.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+test "serializes concurrent modifications" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        write(dir, "{}")?
+        let held = std.sync.Atomic.new(false)
+        scope {
+            // The other writer reads the file before this one and writes after this one asked.
+            let other = fork { another("$dir/auth.json", "{\"anthropic\":{\"type\":\"api_key\",\"key\":\"anthropic-key\"}}", 200, held) }
+            wait_for(held)
+            assert pi.login.save_key(dir, "openai", "openai-key") == ""
+            std.tasks.Task.join_ok(move other)
+        }
+        assert keys(dir) == "anthropic=anthropic-key openai=openai-key"
+    }
+}
+
+test "retries a briefly contended file lock" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        write(dir, STORED)?
+        let held = std.sync.Atomic.new(false)
+        scope {
+            let other = fork { another("$dir/auth.json", "", 100, held) }
+            wait_for(held)
+            assert pi.login.save_key(dir, "openai", "new") == ""
+            std.tasks.Task.join_ok(move other)
+        }
+        assert keys(dir) == "anthropic=stored openai=new"
+    }
+}
+
+test "does not write after lock acquisition failure and recovers on retry" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        write(dir, STORED)?
+        // A directory where the lock file belongs cannot be locked.
+        std.sys.Fs.make_dir_all("$dir/auth.json.lock")?
+        assert pi.login.save_key(dir, "openai", "new").starts_with("could not lock ")
+        assert keys(dir) == "anthropic=stored"
+        std.sys.Fs.remove("$dir/auth.json.lock")?
+        assert pi.login.save_key(dir, "openai", "new") == ""
+        assert keys(dir) == "anthropic=stored openai=new"
+    }
+}
+
+test "pre-aborted file operations do not create the backing file or run the mutation" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        assert pi.login.save_unless(dir, "openai", "{}", stop) == "Login cancelled"
+        assert !(std.sys.Fs.exists("$dir/auth.json") ?? true)
+    }
+}
+
+test "aborts while waiting for a held file lock without running the mutation later" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        write(dir, STORED)?
+        let held = std.sync.Atomic.new(false)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        scope {
+            let other = fork { another("$dir/auth.json", "", 300, held) }
+            wait_for(held)
+            let esc = fork { std.sys.Clock.sleep(std.time.millis(50)); stop.cancel() }
+            assert pi.login.save_unless(dir, "openai", "{\"type\":\"api_key\",\"key\":\"new\"}", stop) == "Login cancelled"
+            std.tasks.Task.join_ok(move esc)
+            std.tasks.Task.join_ok(move other)
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+        assert keys(dir) == "anthropic=stored"
+    }
+}
+
+test "a symlinked auth.json path waits for the lock held on the real file" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        write(dir, STORED)?
+        std.sys.Fs.make_dir_all("$dir/alias")?
+        std.sys.Fs.symlink("$dir/auth.json", "$dir/alias/auth.json")?
+        let held = std.sync.Atomic.new(false)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        scope {
+            let other = fork { another(std.sys.Fs.resolve("$dir/auth.json") ?? "", "", 400, held) }
+            wait_for(held)
+            let esc = fork { std.sys.Clock.sleep(std.time.millis(200)); stop.cancel() }
+            assert pi.login.save_unless("$dir/alias", "openai", "{}", stop) == "Login cancelled"
+            std.tasks.Task.join_ok(move esc)
+            std.tasks.Task.join_ok(move other)
+        }
+        assert keys(dir) == "anthropic=stored"
+    }
+}
+
+test "preserves the mode of an existing auth file" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        assert pi.login.save_key(dir, "openai", "old") == ""
+        assert std.sys.Fs.stat("$dir/auth.json")?.mode & 0o777 == 0o600
+        let file = std.sys.Fs.open("$dir/auth.json", std.sys.OpenHow.ReadWrite)?
+        { defer std.sys.Fs.close_quiet(move file); std.os.fchmod(file.borrow().raw_fd(), 0o660)? }
+        assert pi.login.save_key(dir, "openai", "new") == ""
+        assert std.sys.Fs.stat("$dir/auth.json")?.mode & 0o777 == 0o660
+    }
+}
+
+test "translates a credential-store refresh failure and allows a later retry" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "radius", "{\"type\":\"oauth\",\"access\":\"expired\",\"refresh\":\"r\",\"expires\":0}") == ""
+            std.sys.Fs.remove("$dir/auth.json.lock")?
+            std.sys.Fs.make_dir_all("$dir/auth.json.lock")?
+            assert pi.login.token(dir, "radius", "") == .Err("could not lock ${std.sys.Fs.resolve("$dir/auth.json")?}")
+            std.sys.Fs.remove("$dir/auth.json.lock")?
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("fresh", "r2"))]) }
+                assert pi.login.token(dir, "radius", "") == .Ok("fresh")
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+        }
+    }
+}
+
+test "persists provider catalogs without replacing unrelated providers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        assert pi.remote_catalog.keep(dir, "one", "[{\"id\":\"m1\"}]", 100, 0, "") == ""
+        assert pi.remote_catalog.keep(dir, "two", "[{\"id\":\"m2\"}]", 200, 0, "") == ""
+        let both = std.json.Value.parse(std.sys.Fs.read_text("$dir/models-store.json")?) ?? std.json.Value.Null
+        let one = if both.get_view("one") is .Some(v) { v.encode() } else { "" }
+        assert one.contains("m1") && one.contains("100") && both.get_view("two").is_some()
+        assert pi.settings.put("$dir/models-store.json", ["one"], "") == ""
+        let left = std.sys.Fs.read_text("$dir/models-store.json")?
+        assert !left.contains("m1") && left.contains("m2")
+    }
+}
+
+test "preserves the mode of an existing models file" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/models-store.json", std.bytes.of_str("{}"))?
+        let file = std.sys.Fs.open("$dir/models-store.json", std.sys.OpenHow.ReadWrite)?
+        { defer std.sys.Fs.close_quiet(move file); std.os.fchmod(file.borrow().raw_fd(), 0o660)? }
+        assert pi.remote_catalog.keep(dir, "one", "[]", 100, 0, "") == ""
+        assert std.sys.Fs.stat("$dir/models-store.json")?.mode & 0o777 == 0o660
+    }
+}
+
+test "cancels a catalog write waiting for a held file lock without writing later" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        assert pi.remote_catalog.keep(dir, "one", "[]", 1, 0, "") == ""
+        let held = std.sync.Atomic.new(false)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        scope {
+            let other = fork { another("$dir/models-store.json", "", 300, held) }
+            wait_for(held)
+            let esc = fork { std.sys.Clock.sleep(std.time.millis(50)); stop.cancel() }
+            assert !pi.remote_catalog.keep_unless(dir, "two", "[]", 2, 0, "", stop).is_empty()
+            std.tasks.Task.join_ok(move esc)
+            std.tasks.Task.join_ok(move other)
+        }
+        let text = std.sys.Fs.read_text("$dir/models-store.json")?
+        assert text.contains("one") && !text.contains("two")
+    }
+}

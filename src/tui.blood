@@ -4,17 +4,22 @@ const FRAME_MS: i64 = 16;
 /// Two presses of a key within this are a double press, in nanoseconds.
 const TWICE: u64 = 500000000;
 
-struct Tool { id: str, name: str, args: str, shown: str = "", partial: str = "" }
+struct Tool { id: str, name: str, args: str, shown: str = "", partial: str = "", at_ms: u64 = 0 }
+
+/// A call whose arguments are still arriving.
+struct Coming { at: u64, name: str, args: pi.stream_json.Arguments }
 
 /// One finished piece of the screen, kept so that it can be drawn again.
 enum Item {
     User { text: str },
     Reply { reply: pi.message.Reply },
     Tool { name: str, args: str, shown: str, text: str, failed: bool, ms: u64 },
+    Script { args: str, details: str, text: str, failed: bool, ms: u64 },
     Shell { text: str },
     Summary { kind: str, text: str },
     Note { text: str, token: str },
     Line { text: str },
+    Resources { listing: pi.listing.Listing },
 }
 
 /// The screen: finished output scrolls away above a small live region (streaming text, status, editor,
@@ -41,6 +46,7 @@ struct Ui {
     text: str = "",
     thought: str = "",
     tools: Vec<Tool> = [],
+    coming: Vec<Coming> = [],
     status: str = "",
     began: u64 = 0,
     busy: bool = false,
@@ -52,17 +58,32 @@ struct Ui {
     levels: Vec<str> = [],
     models: Vec<str> = [],
     sel: Option<pi.selector.Selector> = Option.None,
+    resume: Option<pi.session_picker.Picker> = Option.None,
     armed: u64 = 0,
     escaped: u64 = 0,
+    caps: pi.term_image.Caps = pi.term_image.Caps {},
+    /// The terminal's answers: keyboard protocol, program status support and colors.
+    term: pi.terminal.Negotiation = pi.terminal.Negotiation {},
+    colors: pi.terminal.Colors = pi.terminal.Colors {},
+    reported: pi.theme.Terminal = pi.theme.Terminal {},
+    scheme: str = "",
+    watching: bool = false,
+    /// `PI_PROGRAM_STATUS`, and the size from `COLUMNS` and `LINES` for where none can be asked.
+    status_setting: str = "",
+    fallback: Option<(u64, u64)> = Option.None,
+    recolor: bool = false,
+    apple: bool = false,
+    progress: bool = false,
+    /// When the progress indicator was last written; 0 while it is off.
+    progressed: u64 = 0,
     ext: pi.ext_ui.Screen = pi.ext_ui.Screen {},
     /// Keys extensions bound.
     shortcuts: Vec<str> = [],
     cwd: str = "",
     report: pi.program.Reporter = pi.program.Reporter {},
-    /// Whether the terminal takes program status reports.
-    reports: bool = false,
-    background: str = "",
     dirty: bool = true,
+    /// The sign-in address shown by the running job.
+    sign_url: str = "",
 }
 
 enum Act {
@@ -78,6 +99,7 @@ enum Act {
     Cycle { by: i64 },
     Command { line: str },
     Picked { what: pi.selector.Picked },
+    Resume { event: pi.session_picker.Event },
     Answer { line: str },
     Shortcut { key: str },
 }
@@ -106,11 +128,22 @@ fn Ui.draws(u: Ui, item: Item) -> Vec<str> {
         .User { text } => pi.view.user(text, u.style),
         .Reply { reply } => pi.view.assistant(reply, u.style),
         .Tool { name, args, shown, text, failed, ms } => pi.view.tool(name, args, shown, text, failed, ms, u.style),
+        .Script { args, details, text, failed, ms } => pi.codemode_view.block(args, details, text, failed, ms, u.style),
         .Shell { text } => pi.view.shell(text, u.style),
         .Summary { kind, text } => pi.view.summary(kind, text, u.style),
         .Note { text, token } => pi.view.note(text, token, u.style),
         .Line { text } => [text.clone()],
+        .Resources { listing } => pi.listing.draw(listing, u.style),
     }
+}
+
+/// Draws the image where the terminal can, else says what it is.
+fn Ui.picture(mut u: Ui, mime: str, data: str) needs { pi.Crew } {
+    let view = pi.term_image.View { id: pi.term_image.image_id(std.sys.Clock.now()) }
+    let drawn = pi.term_image.lines(data, mime, .None, view, u.caps, u.style.width) { d =>
+        if pi.images.convert_png(d, mime) is .Some(png) { .Some(png.data.clone()) } else { .None }
+    }
+    for l in move drawn { u.add(Item.Line { text: l.clone() }) }
 }
 
 fn Ui.add(mut u: Ui, move item: Item) {
@@ -148,13 +181,63 @@ fn Ui.settle(mut u: Ui, all: bool) {
 
 fn first_line(s: str) -> str { let l = s.trim().lines(); if l.len() == 0 { "" } else if l.len() == 1 { l[0].clone() } else { "${l[0]} …" } }
 
-fn Ui.finished(mut u: Ui, t: Tool, text: str, failed: bool, ms: u64) {
+fn Ui.finished(mut u: Ui, t: Tool, text: str, failed: bool, ms: u64, details: str) {
+    // A script's result lists its calls.
+    if t.name == "codemode" && t.shown.is_empty() {
+        u.add(Item.Script { args: t.args.clone(), details: details.clone(), text: text.clone(), failed, ms })
+        return
+    }
     u.add(Item.Tool { name: t.name.clone(), args: t.args.clone(), shown: t.shown.clone(), text: text.clone(), failed, ms })
 }
 
 fn Ui.tell(mut u: Ui, sequence: Option<str>) needs { pi.Crew } {
-    if !u.reports { return }
-    if sequence is .Some(s) { let _ = try std.sys.Stdio.write_out(s) }
+    if sequence is .Some(s) { write(u.term.program.send(s)) }
+}
+
+fn Ui.enter(mut u: Ui) -> str needs { pi.Crew } {
+    "\x1b[?2004h${std.text.join(u.term.start(u.status_setting), "")}"
+}
+
+fn Ui.leave(mut u: Ui) -> str {
+    u.progressed = 0
+    let off = if u.progress { pi.terminal.PROGRESS_OFF } else { "" }
+    "$off${std.text.join(u.term.stop(), "")}\x1b[?2004l\x1b[?25h"
+}
+
+/// Reads away what still arrives, such as the release of the last key, so that the shell does not.
+fn drain(mut p: std.sys.Poller) needs { pi.Crew } {
+    let until = std.sys.Clock.now() + 1000000000
+    let rest = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until {
+        let found: Vec<std.sys.PollEvent> = []
+        if (std.sys.Poll.wait(mut p, mut found, .Some(50000000)) ?? 0) == 0 || (std.sys.Stdio.read_in(mut rest) ?? 0) == 0 { return }
+    }
+}
+
+/// Turns the progress indicator on or off, when the user wants one.
+fn Ui.show_progress(mut u: Ui, on: bool) needs { pi.Crew } {
+    if !u.progress || (!on && u.progressed == 0) { return }
+    write(if on { pi.terminal.PROGRESS_ON } else { pi.terminal.PROGRESS_OFF })
+    u.progressed = if on { std.sys.Clock.now() } else { 0 }
+}
+
+/// Writes what the terminal should learn outside the drawn region.
+fn write(sequence: str) needs { pi.Crew } { if !sequence.is_empty() { let _ = try std.sys.Stdio.write_out(sequence) } }
+
+
+fn Ui.notice(mut u: Ui, text: str) {
+    u.note(text, "warning")
+    if !text.contains("sign in") && !text.contains("Sign in") { return }
+    let at = text.find("http") ?? return
+    u.sign_url = text[at..].clone().split("\n")[0].clone()
+    u.note("${std.text.join(u.keys.keys("app.message.copy"), "/")} to copy", "muted")
+}
+
+fn Ui.copy_sign_url(mut u: Ui) needs { pi.Crew } {
+    let machine = (u.clipboard.clone()) ?? return
+    let done = pi.clipboard.copy(machine, u.sign_url)
+    if !done.osc.is_empty() { let _ = try std.sys.Stdio.write_out(done.osc) }
+    if done.error.is_empty() { u.note("Copied URL to clipboard", "muted") } else { u.note(done.error, "error") }
 }
 
 /// Shows one agent event.
@@ -163,14 +246,23 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if line.starts_with("{\"type\":\"agent_end\"") || line.starts_with("{\"type\":\"turn_end\"") { return }
     let v = std.json.Value.parse(line) ?? return
     let kind = pi.tool.text_at(v, "type")
+    // A nested call shows on the row of the call that made it.
+    if !pi.tool.text_at(v, "parentToolCallId").is_empty() { return }
     u.dirty = true
     let status = u.report.event(v)
     u.tell(status)
+    if kind == "turn_start" || kind == "compaction_start" { u.show_progress(true) }
+    if kind == "compaction_end" { u.show_progress(false) }
     if kind == "message_update" {
         let .Some(e) = v.get_view("assistantMessageEvent") else { return }
         let what = pi.tool.text_at(e, "type")
         if what == "text_delta" { u.text.push(pi.tool.text_at(e, "delta")); u.settle(false) }
         else if what == "text_end" { u.settle(true) }
+        else if what == "toolcall_start" { u.coming.push(Coming { at: pi.tool.count_at(e, "contentIndex", 0), name: pi.tool.text_at(e, "toolName"), args: pi.stream_json.Arguments {} }) }
+        else if what == "toolcall_delta" {
+            let at = pi.tool.count_at(e, "contentIndex", 0)
+            for i in 0..u.coming.len() { if u.coming[i].at == at { let _ = u.coming[i].args.append(pi.tool.text_at(e, "delta")) } }
+        }
         else if what == "thinking_delta" { u.thought.push(pi.tool.text_at(e, "delta")) }
         else if what == "thinking_end" {
             if !u.thought.trim().is_empty() {
@@ -194,6 +286,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if kind == "message_end" {
         let .Some(m) = v.get_view("message") else { return }
         if pi.tool.text_at(m, "role") != "assistant" { return }
+        u.coming.clear()
         u.settle(true)
         u.thought = ""
         let .Some(x) = pi.message.Message.read(m) else { return }
@@ -205,7 +298,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         }
         return
     }
-    if kind == "tool_execution_start" { u.tools.push(Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args"), shown: pi.tool.text_at(v, "shown") }); return }
+    if kind == "tool_execution_start" { u.tools.push(Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args"), shown: pi.tool.text_at(v, "shown"), at_ms: pi.tool.count_at(v, "startedAt", 0) }); return }
     if kind == "tool_execution_update" {
         let id = pi.tool.text_at(v, "toolCallId")
         let k = u.tools.find_index({ t => t.id == id }) ?? return
@@ -218,11 +311,17 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         let t = u.tools[k].clone()
         let _ = try u.tools.remove(k)
         let text = ""
+        let pictures: Vec<pi.tool.Image> = []
         if v.get_view("result") is .Some(r) {
-            if r.get_view("content") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(b) { text.push(if pi.tool.text_at(b, "type") == "image" { "\n[image]" } else { pi.tool.text_at(b, "text") }) } } }
+            if r.get_view("content") is .Some(c) { for i in 0..c.len() { if c.at_view(i) is .Some(b) {
+                if pi.tool.text_at(b, "type") == "image" { pictures.push(pi.tool.Image { mime: pi.tool.text_at(b, "mimeType"), data: pi.tool.text_at(b, "data") }) }
+                else { text.push(pi.tool.text_at(b, "text")) }
+            } } }
         }
         let drawn = pi.tool.text_at(v, "shown")
-        u.finished(t, if drawn.is_empty() { text } else { drawn }, pi.tool.flag_at(v, "isError", false), pi.tool.count_at(v, "durationMs", 0))
+        let details = if v.get_view("result") is .Some(r) { pi.tool.raw_at(r, "details") } else { "" }
+        u.finished(t, if drawn.is_empty() { text } else { drawn }, pi.tool.flag_at(v, "isError", false), pi.tool.count_at(v, "durationMs", 0), details)
+        for p in pictures { u.picture(p.mime, p.data) }
         return
     }
     if kind == "auto_retry_start" { u.status = "Retrying in ${pi.tool.count_at(v, "delayMs", 0) / 1000}s (${pi.tool.count_at(v, "attempt", 0)}/${pi.tool.count_at(v, "maxAttempts", 0)})"; return }
@@ -234,7 +333,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         u.note(if why.is_empty() { "Older messages were summarized." } else { "Compaction failed: $why" }, if why.is_empty() { "muted" } else { "error" })
         return
     }
-    if kind == "extension_notice" { u.note(pi.tool.text_at(v, "text"), "warning") }
+    if kind == "extension_notice" { u.notice(pi.tool.text_at(v, "text")) }
     if kind == "extension_ui_request" {
         let (text, escape) = u.ext.take(v)
         if !text.is_empty() { u.editor.set_text(text) }
@@ -289,9 +388,18 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         tail(lines, std.num.min<u64>(room, 6), mut out)
     }
     if !u.text.is_empty() { tail(pi.markdown.render(u.text, u.cols - u.style.pad * 2), room, mut out) }
+    for c in u.coming {
+        if out.len() < room + 4 { out.push(pi.ansi.fit("${u.paint("dim", "○")} ${pi.view.title(c.name, c.args.shown, "", u.style)}", u.cols - 1)) }
+    }
     for t in u.tools {
         if out.len() >= room + 4 { continue }
-        out.push(pi.ansi.fit("${u.paint("warning", "●")} ${pi.view.title(t.name, t.args, t.shown, u.style)}", u.cols - 1))
+        let line = "${u.paint("warning", "●")} ${pi.view.title(t.name, t.args, t.shown, u.style)}"
+        // A script can run long, so its row counts the time.
+        if t.name == "codemode" && t.at_ms > 0 {
+            let spent = pi.now_ms() - t.at_ms
+            line = "$line ${u.paint("dim", "Elapsed ${spent / 1000}.${spent % 1000 / 100}s")}"
+        }
+        out.push(pi.ansi.fit(line, u.cols - 1))
         // The last lines of a running command, as many as upstream's collapsed view shows.
         if t.partial.is_empty() { continue }
         let lines: Vec<str> = []
@@ -306,6 +414,16 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         out.push("${u.paint("accent", spin[at..at + 3].clone())} ${u.status} ${u.paint("dim", "${secs}s · esc stops")}")
         for q in u.queued { out.push(pi.ansi.fit(u.paint("dim", "  next: ${first_line(q)}"), u.cols - 1)) }
         for q in u.follow { out.push(pi.ansi.fit(u.paint("dim", "  later: ${first_line(q)}"), u.cols - 1)) }
+    }
+    if u.resume.is_some() {
+        let k = u.resume.take()
+        if k is .Some(shown) {
+            let (lines, row, col) = shown.render(u.style.theme, u.cols - 1, pi.now_ms())
+            let at = out.len() + row
+            for l in lines { out.push(l.clone()) }
+            u.resume = .Some(move shown)
+            return (out, at, col, false)
+        }
     }
     if u.sel is .Some(s) {
         let (lines, row, col) = s.render(u.style.theme, u.cols, u.rows)
@@ -344,6 +462,10 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
         if cols != u.cols { u.cols = cols; u.dirty = true }
         u.rows = std.num.max<u64>(w.rows.to_u64(), 8)
         u.style.width = u.cols
+    } else {
+        u.cols = if u.fallback is .Some(f) { f.0 } else { 80 }
+        u.rows = if u.fallback is .Some(f) { f.1 } else { 24 }
+        u.style.width = u.cols
     }
     if !u.dirty && !u.busy { return }
     u.dirty = false
@@ -370,23 +492,52 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
 
 // ---- input ----
 
+/// Colors the terminal did not report this time stay as they were.
+fn Ui.colored_by(mut u: Ui, got: pi.theme.Terminal) {
+    let palette = if got.palette.len() > 0 { got.palette.clone() } else { u.reported.palette.clone() }
+    let foreground = if got.foreground.is_some() { got.foreground } else { u.reported.foreground }
+    let background = if got.background.is_some() { got.background } else { u.reported.background }
+    u.reported = pi.theme.Terminal { foreground, background, palette }
+    u.recolor = true
+}
+
 /// A message the terminal sends about itself, not something typed.
 fn Ui.reply_of_terminal(mut u: Ui, data: str) -> bool needs { pi.Crew } {
-    if data.starts_with("\x1b]7501;?") {
-        u.reports = true
-        u.report.last = ""
-        let status = u.report.report()
-        u.tell(status)
+    if u.colors.input(data) is .Some(done) {
+        if done.0 > 0 { u.colored_by(done.1) }
         return true
     }
-    if data.starts_with("\x1b]11;") { u.background = data[5..].clone(); return true }
+    if pi.terminal.scheme_report(data) is .Some(scheme) {
+        u.scheme = scheme
+        let _ = u.colors.ask()
+        write(pi.terminal.color_query())
+        return true
+    }
     data.starts_with("\x1b]") || (data.starts_with("\x1b[?") && (data.ends_with("c") || data.ends_with("u")))
+}
+
+/// Applies what the negotiation made of some input.
+fn Ui.take(mut u: Ui, out: pi.terminal.Out) -> Act needs { pi.Crew } {
+    for w in out.writes { write(w) }
+    u.keys.mode.kitty = u.term.kitty
+    let result = Act.None
+    for data in out.forward {
+        let shift = u.apple && (data == "\r" || data == "\x1b\r") && pi.terminal.Modifiers.shift() != 0
+        result = u.press(pi.terminal.shift_return(data, u.apple, shift))
+    }
+    result
 }
 
 fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if u.reply_of_terminal(data) || pi.keys.is_release(data) { return Act.None }
     u.dirty = true
     let keys = u.keys.clone()
+    if u.resume.is_some() {
+        let k = u.resume.take() ?? return Act.None
+        let event = k.input(data, pi.now_ms())
+        u.resume = .Some(move k)
+        return if event is .None { Act.None } else { Act.Resume { event } }
+    }
     if u.sel.is_some() {
         let s = u.sel.take() ?? return Act.None
         let what = s.input(data, keys)
@@ -399,6 +550,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         let k = pi.keys.next(mut typed, true) ?? return Act.None
         return if u.ext.press(k) is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
     }
+    if !u.sign_url.is_empty() && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-url" } }
     for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
     let now = std.sys.Clock.now()
     let empty = u.editor.text().is_empty()
@@ -549,14 +701,17 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
     loop {
         while u.queue.len() > 0 {
             let next = u.queue.remove(0) ?? break
-            let data = match next { .Data { s } => s.clone(), .Paste { s } => "\x1b[200~$s\x1b[201~" }
-            let act = u.press(data)
+            let act = match next {
+                .Data { s } => { let out = u.term.input(s, std.sys.Clock.now() / 1000000); u.take(out) }
+                .Paste { s } => u.press("\x1b[200~$s\x1b[201~"),
+            }
             if act is .Paste { u.paste(); continue }
             if !(act is .None) { return act }
         }
         if u.dirty { return Act.None }
         let now = std.sys.Clock.now() / 1000000
         let wait = if u.input.pending(now) is .Some(left) { std.num.min<u64>(left, ms.to_u64()) } else { ms.to_u64() }
+        if u.term.due is .Some(at) { wait = std.num.min<u64>(wait, if at > now { at - now } else { 0 }) }
         let found: Vec<std.sys.PollEvent> = []
         let n = std.sys.Poll.wait(mut p, mut found, .Some(wait * 1000000)) ?? 0
         let later = std.sys.Clock.now() / 1000000
@@ -566,6 +721,9 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
             for x in move u.input.feed(text, later) { u.queue.push(x) }
         }
         for x in move u.input.tick(later) { u.queue.push(x) }
+        let late = u.term.tick(later)
+        let act = u.take(late)
+        if !(act is .None) { return act }
         if n == 0 && u.queue.len() == 0 { return Act.None }
     }
 }
@@ -597,6 +755,8 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
         let on = busy.load(std.sync.Ordering.Acquire)
         while events.try_recv() is .Ok(line) { u.event(line) }
         if !on { break }
+        // Some terminals drop the indicator unless it is repeated.
+        if u.progressed > 0 && std.sys.Clock.now() - u.progressed >= 1000000000 { u.show_progress(true) }
         u.draw()
         match u.step(mut p, FRAME_MS) {
             .Submit { text } => { u.queued.push(text.clone()); let _ = steer.try_send(text.clone()) }
@@ -606,7 +766,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
             .Command { line } => if line == "/dequeue" {
                 while steer.try_recv() is .Ok(_) {}
                 u.dequeue()
-            },
+            } else if line == "/copy-url" { u.copy_sign_url() },
             _ => (),
         }
     }
@@ -663,6 +823,7 @@ fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Cha
 fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str, bool) needs { pi.World, std.tasks.Tasks } {
     let u = move ui
     u.busy = true
+    u.progress = current_settings(a).show_terminal_progress()
     u.status = status.clone()
     u.began = std.sys.Clock.now()
     let events = std.sync.Channel.new<str>(0)
@@ -688,8 +849,10 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     io.close()
     while a.host.screen.len() > 0 { let s = a.host.screen.pop_linear() ?? break; s.close() }
     let done = back.pop() ?? blank()
+    done.show_progress(false)
     done.ext.open = .None
     done.busy = false
+    done.sign_url = ""
     done.dirty = true
     done.tools.clear()
     if starting { done.hold_early() }
@@ -755,7 +918,7 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
 }
 
 /// Shows a stored conversation.
-fn Ui.replay(mut u: Ui, a: pi.agent.Agent) {
+fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
     let calls: Vec<pi.tool.Call> = []
     for m in a.messages {
         match m {
@@ -768,9 +931,10 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) {
                 u.add(Item.Reply { reply: reply.clone() })
                 u.say("")
             }
-            .Result { call, text, failed, .. } => {
+            .Result { call, text, images, failed, details, .. } => {
                 let k = calls.find_index({ c => c.id == call }) ?? continue
-                u.finished(Tool { id: call.clone(), name: calls[k].name.clone(), args: calls[k].args.clone() }, text, failed, 0)
+                u.finished(Tool { id: call.clone(), name: calls[k].name.clone(), args: calls[k].args.clone() }, text, failed, 0, details)
+                for p in images { u.picture(p.mime, p.data) }
             }
         }
     }
@@ -840,20 +1004,30 @@ fn Ui.hidden_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> n
 fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given: str) -> str needs { pi.World, std.tasks.Tasks } {
     let id = given.clone()
     if id.is_empty() {
-        let n = u.choose(mut p, "Sign in to", plain_rows(pi.login.LABELS.split("|"))) ?? return ""
-        if n < 4 { id = pi.login.FIRST.split(" ")[n].clone() } else {
-            let names: Vec<str> = []
-            for m in a.models.all() { if !names.contains(m.provider) && !pi.login.FIRST.split(" ").contains(m.provider) { names.push(m.provider.clone()) } }
-            let k = u.choose(mut p, "Provider", plain_rows(names)) ?? return ""
+        let labels = pi.login.LABELS.split("|")
+        let first = pi.login.FIRST.split(" ")
+        let top: Vec<pi.selector.Row> = []
+        for i in 0..first.len() { top.push(pi.login.row(a.models, first[i], if pi.login.methods(first[i]).len() > 0 { "oauth" } else { "api_key" }, labels[i])) }
+        top.push(row(labels[4]))
+        let n = u.choose(mut p, "Sign in to", move top) ?? return ""
+        if n < 4 { id = first[n].clone() } else {
+            let names = pi.login.others(a.models)
+            let rows: Vec<pi.selector.Row> = []
+            for name in names { rows.push(pi.login.row(a.models, name, "api_key", pi.login.label(name))) }
+            let k = u.choose(mut p, "Provider", move rows) ?? return ""
             id = names[k].clone()
         }
     }
     let ways = pi.login.choices(id)
     let method = "api_key"
     if ways.len() > 1 {
-        let labels: Vec<str> = []
-        for (_, _, label) in ways { labels.push(label.clone()) }
-        let k = u.choose(mut p, "How to sign in to $id", plain_rows(labels)) ?? return ""
+        let rows: Vec<pi.selector.Row> = []
+        for (to, how, label) in ways {
+            let r = pi.login.row(a.models, to, if how == "api_key" { "api_key" } else { "oauth" }, label)
+            if r.detail == "not configured" { r.detail = "" }
+            rows.push(move r)
+        }
+        let k = u.choose(mut p, "How to sign in to $id", move rows) ?? return ""
         id = ways[k].0.clone()
         method = ways[k].1.clone()
     }
@@ -861,8 +1035,21 @@ fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given:
     let key = u.hidden_line(mut p, "API key for $id") ?? return ""
     if key.is_empty() { return "" }
     let problem = pi.login.save_key(a.models.dir, id, key)
-    if problem.is_empty() { pi.commands.refresh(mut a); u.account(a); u.note("Saved the key of $id", "muted") } else { u.note(problem, "error") }
-    ""
+    if !problem.is_empty() { u.note(problem, "error"); return "" }
+    pi.commands.refresh(mut a)
+    u.account(a)
+    u.note("Saved the key of $id", "muted")
+    if id == "radius" && u.offer_radius_mcp(mut p, a.models.dir) { "/reload" } else { "" }
+}
+
+/// Asks, after a Radius sign-in, to use it for the Radius MCP server too.
+fn Ui.offer_radius_mcp(mut u: Ui, mut p: std.sys.Poller, dir: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let plan = pi.auth_login.radius_mcp(dir) ?? return false
+    let k = u.choose(mut p, "Configure the Radius MCP for the best experience within Pi and to add web search?", plain_rows(["Yes", "No"])) ?? return false
+    if k != 0 { return false }
+    let (line, failed) = pi.auth_login.add_radius_mcp(plan)
+    u.note(line, if failed { "error" } else { "muted" })
+    !failed
 }
 
 /// Returns why nothing was copied, or "".
@@ -874,41 +1061,15 @@ fn copy(text: str) -> str needs { pi.World, std.tasks.Tasks } {
 
 // ---- themes and settings ----
 
-fn channel(part: str) -> Option<f64> {
-    if part.is_empty() || part.len() > 4 { return .None }
-    let n: u64 = 0
-    let most: u64 = 1
-    for i in 0..part.len() {
-        let c = part.byte(i)
-        let d = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
-        n = n * 16 + d.to_u64()
-        most *= 16
-    }
-    .Some(n.to_f64() * 255.0 / (most - 1).to_f64())
-}
-
-/// The color of a terminal's answer `rgb:RRRR/GGGG/BBBB`.
-pub fn reported_color(reply: str) -> Option<pi.color.Rgb> {
-    let at = reply.find("rgb:") ?? return .None
-    let body = reply[at + 4..].clone()
-    let end: u64 = 0
-    while end < body.len() && body.byte(end) != 0x07 && body.byte(end) != 0x1b { end += 1 }
-    let parts = body[0..end].clone().split("/")
-    if parts.len() != 3 { return .None }
-    let r = channel(parts[0]) ?? return .None
-    let g = channel(parts[1]) ?? return .None
-    let b = channel(parts[2]) ?? return .None
-    .Some(pi.color.Rgb { r, g, b })
-}
-
-fn Ui.terminal(u: Ui) -> pi.theme.Terminal { pi.theme.Terminal { background: reported_color(u.background) } }
-
 /// Applies the theme `setting` names: a theme, or `light/dark`.
-fn Ui.use_theme(mut u: Ui, dir: str, setting: str) needs { pi.World, std.tasks.Tasks } {
-    let term = u.terminal()
-    let kind = pi.theme.detect(term, "", std.sys.Env.var("COLORFGBG") ?? "")
+fn Ui.use_theme(mut u: Ui, files: Vec<str>, setting: str) needs { pi.World, std.tasks.Tasks } {
+    let term = u.reported.clone()
+    let kind = pi.theme.detect(term, u.scheme, std.sys.Env.var("COLORFGBG") ?? "")
     let name = pi.theme.resolve(setting, kind) ?? pi.theme.SYSTEM
-    match pi.theme.load(dir, name, term, "") {
+    // A pair and the system theme follow the terminal when it switches between light and dark.
+    u.watching = setting.contains("/") || name == pi.theme.SYSTEM
+    write(if u.watching { "\x1b[?2031h" } else { "\x1b[?2031l" })
+    match pi.theme.load_from(files, name, term, "") {
         .Ok(t) => u.style.theme = t.clone(),
         .Err(why) => u.note(why, "error"),
     }
@@ -923,13 +1084,13 @@ fn Ui.save(mut u: Ui, a: pi.agent.Agent, keys: Vec<str>, value: str) needs { pi.
 }
 
 fn Ui.theme_menu(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
-    let names = pi.theme.available("${a.host.dir}")
+    let names = pi.theme.available_from(a.themes)
     let now = current_settings(a).theme_setting() ?? pi.theme.SYSTEM
     let rows: Vec<pi.selector.Row> = []
     for n in names { rows.push(pi.selector.Row { label: n.clone(), current: n == now }) }
     let i = u.choose(mut p, "Theme", move rows) ?? return
     u.save(a, ["theme"], pi.tool.quoted(names[i]))
-    u.use_theme(a.host.dir, names[i])
+    u.use_theme(a.themes, names[i])
     u.redraw()
 }
 
@@ -939,11 +1100,38 @@ hideThinkingBlock=Hide thinking=false true
 steeringMode=Steering messages=one-at-a-time all
 followUpMode=Follow-up messages=one-at-a-time all
 outputPad=Output padding=1 0
+terminal.showTerminalProgress=Terminal progress=false true
 enableSkillCommands=Skill commands=true false
 images.autoResize=Resize large images=true false
 images.blockImages=Block images=false true
+sessionShareDestination=Share destination=auto gist radius
 defaultProjectTrust=Trust of new projects=ask always never
 theme=Theme=";
+
+/// The value in effect for one row of `SETTINGS`, and the one choosing it gives ("" when it opens a menu).
+fn setting_cycle(set: pi.settings.Settings, line: str) -> (str, str) {
+    let parts = line.split("=")
+    let v = set.value(parts[0].split("."))
+    let choices = parts[2].split(" ")
+    let now = if parts[0] == "theme" { set.theme_setting() ?? pi.theme.SYSTEM } else if v.as_str() is .Some(s) { "$s" } else if v.is_null() { choices[0].clone() } else { v.encode() }
+    let k = choices.find_index({ c => c == now }) ?? 0
+    (now, if choices.len() > 1 { choices[(k + 1) % choices.len()].clone() } else { "" })
+}
+
+/// Lets the user decide whether the project's own settings and resources load, and saves it.
+fn Ui.ask_trust(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    let found = pi.trust.entry(a.host.dir, a.host.cwd)
+    let saved: Option<(str, bool)> = match found { .Ok(e) => e.clone(), .Err(_) => .None }
+    let chooser = pi.trust.selector(a.host.cwd, saved, a.host.trusted)
+    let was = a.host.trusted
+    let i = u.choose(mut p, "Trust project folder? ${a.host.cwd}", plain_rows(chooser.labels())) ?? return
+    let choice = chooser.options[i].clone()
+    let wrong = pi.trust.set_many(a.host.dir, choice.updates)
+    if !wrong.is_empty() { u.note(wrong, "error"); return }
+    a.host.trusted = choice.trusted
+    if was != choice.trusted { a.reload(); u.refresh(a) }
+    u.note(if choice.trusted { "This project is trusted" } else { "This project is not trusted" }, "muted")
+}
 
 fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
     let at: u64 = 0
@@ -953,14 +1141,9 @@ fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
         let rows: Vec<pi.selector.Row> = []
         let next: Vec<str> = []
         for line in lines {
-            let parts = line.split("=")
-            let keys = parts[0].split(".")
-            let v = set.value(keys)
-            let choices = parts[2].split(" ")
-            let now = if parts[0] == "theme" { set.theme_setting() ?? pi.theme.SYSTEM } else if v.as_str() is .Some(s) { "$s" } else if v.is_null() { choices[0].clone() } else { v.encode() }
-            let k = choices.find_index({ c => c == now }) ?? 0
-            next.push(if choices.len() > 1 { choices[(k + 1) % choices.len()].clone() } else { "" })
-            rows.push(pi.selector.Row { label: parts[1].clone(), detail: now })
+            let (now, then) = setting_cycle(set, line)
+            next.push(then)
+            rows.push(pi.selector.Row { label: line.split("=")[1].clone(), detail: now })
         }
         let s = pi.selector.Selector.new("Settings", move rows)
         s.at = at
@@ -980,38 +1163,36 @@ fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
 
 // ---- sessions ----
 
-fn found_sessions(a: pi.agent.Agent, everywhere: bool) -> Vec<pi.session.Found> needs { pi.World, std.tasks.Tasks } {
-    if !everywhere || a.all_sessions == a.sessions { return pi.session.list(a.sessions, "") }
-    let out: Vec<pi.session.Found> = []
+/// The session files of one scope, the latest changed first.
+fn scope_files(a: pi.agent.Agent, everywhere: bool) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    if !everywhere || a.all_sessions == a.sessions { return pi.session.files_of(a.sessions) }
+    let out: Vec<str> = []
     let dirs = std.sys.Fs.list(a.all_sessions) ?? return out
-    for d in dirs { for f in move pi.session.list("${a.all_sessions}/${d.name}", "") { out.push(move f) } }
-    out.sort_by({ (x: pi.session.Found, y: pi.session.Found) -> Ordering => y.modified.cmp(x.modified) })
+    for d in dirs { for f in pi.session.files_of("${a.all_sessions}/${d.name}") { out.push(f.clone()) } }
     out
 }
 
-fn ago(then: u64, now: u64) -> str {
-    let s = if now > then { (now - then) / 1000 } else { 0 }
-    if s < 60 { "now" } else if s < 3600 { "${s / 60}m" } else if s < 86400 { "${s / 3600}h" } else { "${s / 86400}d" }
+/// A scope being read a part at a time, so that keys still work in a large one.
+struct Loading {
+    all: bool,
+    files: Vec<str>,
+    next: u64 = 0,
+    found: Vec<pi.session.Found> = [],
 }
 
-fn session_rows(found: Vec<pi.session.Found>, current: str, everywhere: bool) -> Vec<pi.selector.Row> needs { pi.Crew } {
-    let now = pi.now_ms()
-    let out: Vec<pi.selector.Row> = []
-    for f in found {
-        let label = if f.name.is_empty() { first_line(f.first) } else { f.name.clone() }
-        let place = if everywhere { "${f.cwd}  " } else { "" }
-        out.push(pi.selector.Row { label, detail: "$place${f.count} msg  ${ago(f.modified, now)}", search: "${f.name} ${f.id} ${f.cwd} ${f.all}", current: f.path == current })
-    }
-    out
-}
+/// Files read between two frames.
+const BATCH: u64 = 40;
 
-/// Deletes a session file, into the trash where the system has one.
-fn remove_session(path: str) -> bool needs { pi.World, std.tasks.Tasks } {
+/// Deletes a session file, into the trash where the system has one. `(into the trash, why it failed)`.
+fn remove_session(path: str) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
     let cmd = std.sys.command("trash")
     cmd.args = [path.clone()]
-    let _ = try std.sys.Process.run_status(cmd)
-    if !(std.sys.Fs.exists(path) ?? true) { return true }
-    (try std.sys.Fs.remove(path)) is .Ok(_)
+    let ran = try std.sys.Process.run_status(cmd)
+    if !(std.sys.Fs.exists(path) ?? true) { return (true, "") }
+    let _ = ran
+    let removed = try std.sys.Fs.remove(path)
+    if removed is .Err(e) { return (false, "${e}") }
+    (false, "")
 }
 
 /// Switches to a stored session, asking what to do when its directory is gone.
@@ -1041,35 +1222,51 @@ fn Ui.open_session(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, path
     if !lost.is_empty() { u.note("Warning: $lost", "warning") }
 }
 
-fn Ui.resume_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
-    let everywhere = false
-    let filter = ""
-    let note = ""
+/// The `/resume` list; `--resume` shows it at the start, without renaming.
+fn Ui.resume_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, startup: bool = false) needs { pi.World, std.tasks.Tasks } {
+    u.resume = .Some(pi.session_picker.Picker.new(a.session.path, a.host.home, u.keys, !startup))
+    let loads: Vec<Loading> = [Loading { all: false, files: scope_files(a, false) }]
     loop {
-        let found = found_sessions(a, everywhere)
-        if found.len() == 0 && !everywhere && found_sessions(a, true).len() == 0 { u.note("No saved sessions", "muted"); return }
-        let s = pi.selector.Selector.new(if everywhere { "Resume a session (all directories)" } else { "Resume a session (this directory)" }, session_rows(found, a.session.path, everywhere))
-        s.sessions = true
-        s.at = 0
-        s.filter = filter.clone()
-        s.note = note.clone()
-        note = ""
-        let (what, back) = u.ask(mut p, move s)
-        filter = back.filter.clone()
-        match what {
-            .Chosen { at } => { u.open_session(mut a, mut p, found[at].path); return }
-            .Scope => everywhere = !everywhere,
-            .Rename { at, name } => if !name.is_empty() {
-                if found[at].path == a.session.path { let _ = a.session.set_name(name); a.name = a.session.name(); u.refresh(a) }
-                else if pi.session.Session.open(found[at].path) is .Some(other) { let o = other.clone(); let _ = o.set_name(name) }
-            },
-            .Delete { at } => {
-                if found[at].path == a.session.path { note = "Cannot delete the currently active session" }
-                else if !remove_session(found[at].path) { note = "Failed to delete the session" }
+        if loads.len() > 0 {
+            let job = loads.remove(0) ?? break
+            let to = std.num.min<u64>(job.files.len(), job.next + BATCH)
+            for i in job.next..to { if pi.session.info(job.files[i]) is .Some(f) { job.found.push(f.clone()) } }
+            job.next = to
+            let found = job.found.clone()
+            found.sort_by({ (x: pi.session.Found, y: pi.session.Found) -> Ordering => y.modified.cmp(x.modified) })
+            let more = to < job.files.len()
+            let k = u.resume.take() ?? break
+            k.loaded(job.all, move found, more, to, job.files.len())
+            u.resume = .Some(move k)
+            u.dirty = true
+            if more { loads.push(move job) }
+        }
+        if u.resume is .Some(k) && !k.status.is_empty() { u.dirty = true }
+        u.draw()
+        let act = u.step(mut p, if loads.len() > 0 { 0 } else { 500 })
+        if act is .Quit { break }
+        let .Resume { event } = act else { continue }
+        match event {
+            .Chosen { path } => { u.resume = .None; u.open_session(mut a, mut p, path); break }
+            .Load { all } => loads.push(Loading { all, files: scope_files(a, all) }),
+            .Delete { path } => {
+                let (trashed, why) = remove_session(path)
+                let k = u.resume.take() ?? break
+                if k.deleted(path, trashed, why, pi.now_ms()) is .Load { all } { loads = [Loading { all, files: scope_files(a, all) }] }
+                u.resume = .Some(move k)
             }
-            _ => return,
+            .Rename { path, name } => {
+                if path == a.session.path { let _ = a.session.set_name(name); a.name = a.session.name(); u.refresh(a) }
+                else if pi.session.Session.open(path) is .Some(other) { let o = other.clone(); let _ = o.set_name(name) }
+                let k = u.resume.take() ?? break
+                if k.renamed() is .Load { all } { loads = [Loading { all, files: scope_files(a, all) }] }
+                u.resume = .Some(move k)
+            }
+            _ => break,
         }
     }
+    u.resume = .None
+    u.dirty = true
 }
 
 fn Ui.model_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, filter: str) needs { pi.World, std.tasks.Tasks } {
@@ -1179,6 +1376,7 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     if line == "/model" { u.model_menu(mut a, mut p, ""); return true }
     if line.starts_with("/model ") && pi.commands.find_model(a, line[7..].trim()) is .None { u.model_menu(mut a, mut p, line[7..].trim()); return true }
     if line == "/settings" { u.settings_menu(mut a, mut p); return true }
+    if line == "/trust" { u.ask_trust(mut a, mut p); return true }
     if line == "/theme" { u.theme_menu(a, mut p); return true }
     if line == "/resume" { u.resume_menu(mut a, mut p); return true }
     if line.starts_with("/hide-thinking ") { u.save(a, ["hideThinkingBlock"], line[15..].clone()); return true }
@@ -1212,7 +1410,16 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
         let .Chosen { at } = what else { return true }
         let (i, text, _) = found[at].clone()
         let parent = a.session.entries[i].parent.clone()
-        if line == "/tree" { if !a.go_to(parent) { u.note("Cancelled by an extension", "muted"); return true } }
+        if line == "/tree" {
+            let summary = !pi.settings.Settings.load(a.host.dir).value(["branchSummary", "skipPrompt"]).as_bool().unwrap_or(false)
+                && u.choose(mut p, "Summarize the branch you leave?", [row("No summary"), row("Summarize")]) == .Some(1)
+            let stop = std.tasks.CancelSource.new()
+            let quiet = pi.agent.Io.new(pi.agent.Out.None, stop)
+            let moved = pi.branch.navigate(mut a, a.session.entries[i].id.clone(), summary, "", false, "", quiet)
+            quiet.close()
+            std.tasks.CancelSource.close(move stop)
+            if moved.cancelled || !moved.error.is_empty() { u.note(if moved.error.is_empty() { "Cancelled" } else { moved.error.clone() }, "muted"); return true }
+        }
         else {
             if !a.allowed("session_before_fork", ",\"entryId\":${pi.tool.quoted(a.session.entries[i].id)},\"position\":\"before\"") { u.note("Cancelled by an extension", "muted"); return true }
             let dir = if a.session.path.is_empty() { "" } else { a.sessions.clone() }
@@ -1229,89 +1436,110 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
 
 const KEYS_HELP: str = "enter send · shift+enter, ctrl+j or \\ enter new line · esc stop, twice to go back · ctrl+c clear, twice to quit
 shift+tab thinking level · ctrl+p next model · ctrl+l models · ctrl+o expand · ctrl+t thinking · ctrl+g editor · ctrl+v paste image · ctrl+z suspend
-alt+enter send after the reply · alt+up take it back · @path attaches a file · !command runs a shell command · !!command keeps it out";
+alt+enter send after the reply · alt+up take it back · @path names a file · !command runs a shell command · !!command keeps it out";
 
 // ---- the program ----
 
-fn attached(text: str, cwd: str, home: str, shrink: bool, limits: pi.images.Limits, mut images: Vec<pi.tool.Image>) -> str needs { pi.World, std.tasks.Tasks } {
-    let extra = ""
-    for w in text.split(" ") {
-        for word in w.split("\n") {
-            if !word.starts_with("@") || word.len() < 2 { continue }
-            let path = pi.tools.resolve(word[1..].clone(), cwd, home)
-            let o = pi.tools.read(path, 0, .None, "", shrink, limits)
-            if o.failed { continue }
-            for i in o.images { images.push(i.clone()) }
-            extra.push("\n\n<file name=\"$path\">\n${o.text}\n</file>")
-        }
-    }
-    "$text$extra"
-}
-
-/// Bracketed paste, keys like shift+enter told apart, and the questions about the terminal.
-const ENTER_SCREEN: str = "\x1b[?2004h\x1b[>1u";
-const LEAVE_SCREEN: str = "\x1b[?25h\x1b[<u\x1b[?2004l";
 
 fn resume_of(a: pi.agent.Agent) -> pi.app.Resume {
     let custom = if a.all_sessions == "${a.host.dir}/sessions" { "" } else { a.all_sessions.clone() }
     pi.app.Resume { file: a.session.path.clone(), id: a.session.id.clone(), session_dir: a.sessions.clone(), custom_dir: custom, cwd: a.host.cwd.clone(), dir: a.host.dir.clone(), default_dir: "${a.host.home}/.pi-blood" }
 }
 
+/// The terminal hands the token to this process only.
+pub fn take_resume_token() -> str needs { pi.World } {
+    let token = std.sys.Env.var("OSC7577_TOKEN") ?? ""
+    let _ = pi.terminal.Environment.forget_resume_token()
+    token
+}
+
 fn seconds() -> u64 needs { pi.Crew } { pi.now_ms() / 1000 }
 
 /// Names the window and tells the terminal how to come back to this session.
 fn Ui.announce(mut u: Ui, a: pi.agent.Agent, mut back: pi.program.Resume, flags: Vec<str>) needs { pi.World, std.tasks.Tasks } {
-    let name = if a.name.is_empty() { "" } else { "${pi.ansi.clean(a.name)} - " }
-    let _ = try std.sys.Stdio.write_out("\x1b]0;π - $name${pi.context.leaf(a.host.cwd)}\x07")
+    let name = if a.name.is_empty() { "" } else { "${a.name} - " }
+    write(pi.protocols.title("π - $name${pi.context.leaf(a.host.cwd)}"))
     if back.token.is_empty() { return }
     let command = pi.app.program_resume(resume_of(a), flags, a.host.cwd)
     if back.report(command, seconds()) is .Some(s) { let _ = try std.sys.Stdio.write_out(s) }
 }
 
+/// Puts the new listing where the startup one is.
+fn Ui.relist(mut u: Ui, a: pi.agent.Agent, move listing: pi.listing.Listing) {
+    let k = u.log.find_index({ i => i is .Resources { .. } }) ?? return
+    u.log[k] = Item.Resources { listing }
+    u.redraw()
+}
+
+/// Whether the startup listing already shows this note.
+fn listed(a: pi.agent.Agent, note: str) -> bool {
+    a.res.diagnostics.find_index({ d => note == "Warning: ${d.path}: ${d.message}" }).is_some()
+}
+
 /// The interactive terminal: one prompt at a time, with the agent on this task.
-pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool, verbose: bool) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move tty)
+    pi.screen.guard()
     let mode = std.sys.Tty.raw_mode(tty)?
-    std.sys.Stdio.write_out("$ENTER_SCREEN\x1b]7501;?\x1b\\\x1b]11;?\x07\x1b[c")?
     let p = poller()?
     let u = blank()
     u.cwd = a.host.cwd.clone()
+    u.caps = pi.term_image.current()
+    let ssh = !(std.sys.Env.var("SSH_CONNECTION") ?? "").is_empty() || !(std.sys.Env.var("SSH_TTY") ?? "").is_empty()
+    u.input.escape_ms = pi.protocols.escape_timeout(std.sys.Env.var("PI_TUI_ESC_TIMEOUT") ?? "", ssh)
+    u.apple = (std.sys.Env.var("TERM_PROGRAM") ?? "") == "Apple_Terminal"
+    u.status_setting = std.sys.Env.var("PI_PROGRAM_STATUS") ?? ""
+    u.fallback = .Some(pi.terminal.fallback_size(std.sys.Env.var("COLUMNS") ?? "", std.sys.Env.var("LINES") ?? ""))
+    write(u.enter())
+    let _ = u.colors.ask()
+    write(pi.terminal.color_query())
     u.clipboard = .Some(pi.clipboard.Machine.current())
     let file = "${a.host.dir}/keybindings.json"
     let bound = std.sys.Fs.read_text(file) ?? "{}"
     u.keys = pi.keybindings.Bindings.parse(bound)
     if u.clipboard.clone() is .Some(m) { u.keys.windows = pi.keybindings.windows_defaults(m.os, m.wsl()) }
     let broken = pi.keybindings.load_error(file, bound)
-    u.reports = (std.sys.Env.var("PI_PROGRAM_STATUS") ?? "") == "1"
     u.account(a)
     u.refresh(a)
-    // The terminal's answers arrive before the first key.
-    let _ = u.step(mut p, 100)
+    // The colors arrive before the first frame where the terminal answers in time.
+    let until = std.sys.Clock.now() + 100000000
+    while u.colors.pending.len() > 0 && std.sys.Clock.now() < until {
+        u.dirty = false
+        if u.step(mut p, 20) is .Submit { text } { u.follow.push(text.clone()) }
+    }
+    u.recolor = false
+    u.dirty = true
     let set = current_settings(a)
-    u.use_theme(a.host.dir, set.theme_setting() ?? pi.theme.SYSTEM)
+    u.use_theme(a.themes, set.theme_setting() ?? pi.theme.SYSTEM)
     u.style.pad = set.output_pad()
     u.style.hide_thinking = set.hide_thinking()
+    u.style.links = u.caps.hyperlinks
     u.draw()
-    u.add(Item.Line { text: "${pi.ansi.BOLD}${u.paint("accent", "pi-blood")}\x1b[22m ${u.paint("muted", "${pi.VERSION} · /help shows commands and keys")}" })
-    for f in a.res.files { u.note("Read ${f.0}", "muted") }
-    if a.host.ext.files.len() > 0 { u.note("${a.host.ext.files.len()} extensions loaded", "muted") }
-    for n in a.host.notes.clone() { u.note(n, "warning") }
+    let listing = pi.listing.of(a, set.quiet_startup(), verbose)
+    if listing.header() { u.add(Item.Line { text: "${pi.ansi.BOLD}${u.paint("accent", "pi-blood")}\x1b[22m ${u.paint("muted", "${pi.VERSION} · /help shows commands and keys")}" }) }
+    u.add(Item.Resources { listing })
+    for n in a.host.notes.clone() { if !listed(a, n) { u.note(n, "warning") } }
     if pi.crash.take(a.host.dir) is .Some(c) { u.note(pi.crash.notice(c), "warning") }
-    if !a.host.trusted && (std.sys.Fs.exists("${a.host.cwd}/.pi-blood") ?? false) && a.host.notes.find_index({ n => n.contains("/trust") }) is .None { u.note("This project has its own pi-blood resources. They stay off until you run /trust.", "warning") }
+    if a.host.ask_trust { u.ask_trust(mut a, mut p) }
     a.host.notes.clear()
     if !broken.is_empty() { u.note(broken, "warning") }
     for w in pi.ext.bound(a.host.ext.shortcuts, a.host.ext.keys).1 { u.note(w, "warning") }
     u.say("")
     let (greeted, _, _) = during(mut a, move u, Job.Start, "Starting")
     u = move greeted
-    let back = pi.program.Resume { token: std.sys.Env.var("OSC7577_TOKEN") ?? "", pid: std.sys.Process.pid().to_u64() }
+    let back = pi.program.Resume { token: take_resume_token(), pid: std.sys.Process.pid().to_u64() }
     let flags = pi.app.resume_flags(std.os.args())
-    if resume { u.resume_menu(mut a, mut p) } else if a.messages.len() > 0 { u.replay(a) }
+    if resume { u.resume_menu(mut a, mut p, true) } else if a.messages.len() > 0 { u.replay(a) }
     let waiting = prompts.clone()
     let first = images.clone()
     loop {
         if a.host.ext.quit { break }
+        if u.recolor {
+            u.recolor = false
+            u.use_theme(a.themes, current_settings(a).theme_setting() ?? pi.theme.SYSTEM)
+            u.redraw()
+        }
         u.refresh(a)
         u.announce(a, mut back, flags)
         let line = ""
@@ -1347,22 +1575,24 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
                 }
                 .Command { line: command } => if command == "/dequeue" { u.dequeue(); continue } else { line = command.clone() },
                 .Suspend => {
-                    std.sys.Stdio.write_out("\r\n$LEAVE_SCREEN")?
+                    std.sys.Stdio.write_out("\r\n${u.leave()}")?
                     std.sys.Tty.restore(tty, mode)?
-                    let _ = try std.sys.Process.kill(std.sys.Process.pid().to_u64(), std.os.SIGTSTP)
+                    pi.screen.stop_group()
                     mode = std.sys.Tty.raw_mode(tty)?
-                    std.sys.Stdio.write_out(ENTER_SCREEN)?
+                    std.sys.Stdio.write_out(u.enter())?
+                    if u.watching { write("\x1b[?2031h") }
                     if !back.token.is_empty() { if back.again(pi.app.program_resume(resume_of(a), flags, a.host.cwd), seconds()) is .Some(s) { std.sys.Stdio.write_out(s)? } }
                     u.row = 0
                     u.redraw()
                     continue
                 }
                 .External => {
-                    std.sys.Stdio.write_out("\r\n$LEAVE_SCREEN")?
+                    std.sys.Stdio.write_out("\r\n${u.leave()}")?
                     std.sys.Tty.restore(tty, mode)?
                     let edited = pi.app.external_edit(current_settings(a).external_editor(false), u.editor.expanded_text(), std.sys.temp_dir())
                     mode = std.sys.Tty.raw_mode(tty)?
-                    std.sys.Stdio.write_out(ENTER_SCREEN)?
+                    std.sys.Stdio.write_out(u.enter())?
+                    if u.watching { write("\x1b[?2031h") }
                     u.row = 0
                     u.redraw()
                     match edited { .Ok(text) => u.editor.set_text(text), .Err(why) => u.note(why, "warning") }
@@ -1395,13 +1625,19 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         else if !line.starts_with("/") {
             let mine = first.clone()
             first.clear()
-            let text = attached(line, a.host.cwd, a.host.home, a.host.shrink, a.host.limits, mut mine)
-            job = Job.Prompt { text, images: mine }
+            job = Job.Prompt { text: line.clone(), images: mine }
         }
         let (after, answer, left) = during(mut a, move u, job, status)
         u = move after
         if !answer.is_empty() { if job is .Shell { .. } { u.add(Item.Shell { text: answer.clone() }) } else { u.note(answer, "muted") } }
         if job is .Command { .. } { u.account(a) }
+        if line.starts_with("/login radius ") && answer.starts_with("Signed in") && u.offer_radius_mcp(mut p, a.models.dir) {
+            let (reloaded, said, _) = during(mut a, move u, Job.Command { line: "/reload" }, "Reloading")
+            u = move reloaded
+            u.note(said, "muted")
+            u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose))
+        }
+        if line == "/reload" { u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose)) }
         if job is .Prompt { .. } && a.messages.len() > 0 {
             if a.messages[a.messages.len() - 1] is .Assistant { reply } { if pi.bug.suggests(reply.stop, reply.error) { u.note(pi.bug.HINT, "muted") } }
         }
@@ -1416,11 +1652,13 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.editor.set_text("")
     u.dirty = true
     u.draw()
-    let out = "\r\n\r\n$LEAVE_SCREEN"
+    let out = "\r\n\r\n${u.leave()}"
+    if u.watching { out.push("\x1b[?2031l") }
     if !back.token.is_empty() { if back.clear(seconds()) is .Some(s) { out.push(s) } }
-    if u.reports { out.push(pi.program.status_report(pi.program.Status { state: "clear" })) }
     if pi.app.resume_command(resume_of(a), true) is .Some(command) { out.push("To resume this session: $command\r\n") }
     std.sys.Stdio.write_out(out)?
+    drain(mut p)
     std.sys.Tty.restore(tty, mode)?
+    pi.screen.release()
     0
 }

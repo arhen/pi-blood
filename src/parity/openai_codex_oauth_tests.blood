@@ -20,6 +20,13 @@ fn approved() -> pi.parity.ai_mock.Turn { answer(200, r#"{"authorization_code":"
 
 const PENDING: str = r#"{"error":{"message":"Device authorization is pending. Please try again.","type":"invalid_request_error","param":null,"code":"deviceauth_authorization_pending"}}"#;
 
+fn answer_one(listener: std.os.Fd, turn: pi.parity.ai_mock.Turn) needs { pi.Crew, std.sys.Net } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = pi.parity.ai_mock.read_request(fd)
+    let _ = try std.sys.Net.send(fd, "HTTP/1.1 ${turn.status} X\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: ${turn.body.len()}\r\n\r\n${turn.body}")
+}
+
 struct Run { problem: str, stored: str, seen: Vec<pi.parity.ai_mock.Seen>, told: str, base: str }
 
 fn signed_in(dir: str, method: str, stop: std.tasks.CancelSource) -> str needs { pi.World, std.tasks.Tasks } {
@@ -102,6 +109,36 @@ test "logs in with the OpenAI Codex device code flow" {
             assert form(run, 3, "code_verifier") == "device-code-verifier"
             let expires = std.num.parse_u64(at(run.stored, "expires")) ?? 0
             assert expires >= began + 5000 + 3600000 && expires <= pi.now_ms() + 3600000
+        }
+    }
+}
+
+test "times out the OpenAI Codex device code flow after 15 minutes" {
+    provide { pi.World } {
+        let dir = std.r#test.TempDir.new()?
+        defer { let _ = try dir.close() }
+        provide { std.sys.Env.Test, std.sys.Clock.Test } {
+            let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Env.Test.set("PI_CODEX_AUTH_URL", "http://127.0.0.1:${std.sys.Net.local_port(listener)?}")
+            std.sys.Env.Test.set("BROWSER", "/usr/bin/true")
+            let stop = std.tasks.CancelSource.new()
+            let problem = ""
+            let polls = scope {
+                // It answers without ever reading the clock, which only the sign-in may move.
+                let server = fork {
+                    answer_one(listener, user_code("ABCD-1234", "60"))
+                    let polls: u64 = 0
+                    for _ in 0..15 { answer_one(listener, answer(403, PENDING)); polls += 1 }
+                    polls
+                }
+                problem = signed_in(dir.path(), "device_code", stop)
+                std.tasks.Task.join_ok(move server)
+            }
+            std.tasks.CancelSource.close(move stop)
+            assert polls == 15
+            assert problem == "Sign-in to OpenAI (ChatGPT Plus/Pro) failed: Device flow timed out"
+            assert std.sys.Clock.now() >= 900000000000
         }
     }
 }

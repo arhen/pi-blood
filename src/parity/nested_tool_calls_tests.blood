@@ -1,0 +1,177 @@
+namespace pi.parity.nested_tool_calls
+
+// upstream packages/coding-agent/test/nested-tool-calls.test.ts. A tool makes calls of its own through `tools` in an
+// extension or in a codemode script; upstream's test tools are an extension here.
+
+const TOOLS: str = r#"export default (pi) => {
+  const tool = (name, execute) => pi.registerTool({ name, description: name, parameters: { type: "object", properties: { a: { type: "number" } } }, execute });
+  const billed = (input, cost) => ({ content: [{ type: "text", text: "ran" }], usage: { input, output: 0, totalTokens: input, cost: { input: cost, total: cost } } });
+  tool("caller", async (args, ctx) => {
+    await pi.tools.bash({ command: "echo ok" });
+    try { await pi.tools.missing({}); } catch {}
+    return "done";
+  });
+  tool("leaf", () => billed(10, 0.01));
+  tool("plain", () => "plain");
+  tool("middle", async (args, ctx) => { await pi.tools.leaf({}); return billed(5, 0.005); });
+  tool("deep", async (args, ctx) => { await pi.tools.middle({}); return "done"; });
+  tool("sum", async (args, ctx) => { await pi.tools.middle({}); await pi.tools.leaf({}); await pi.tools.plain({}); return "done"; });
+  tool("free", async (args, ctx) => { await pi.tools.plain({}); return "done"; });
+};
+"#;
+
+fn start() -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let d = pi.parity.mcp_fake.dir()
+    let _ = try std.sys.Fs.make_dir_all("$d/extensions")
+    let _ = try std.sys.Fs.write("$d/extensions/tools.js", std.bytes.of_str(TOOLS))
+    let h = pi.host.Host.new(d, d, d)
+    h.reload(false, true)
+    h
+}
+
+fn call(mut h: pi.host.Host, name: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let calls: Vec<pi.tool.Call> = [pi.tool.Call { id: "call", name: name.clone(), args: "{}" }]
+    h.batch(calls, false, 0)[0].clone()
+}
+
+fn record(o: pi.tool.Outcome) -> std.json.Value { std.json.Value.parse(o.calls) ?? std.json.Value.Null }
+
+/// One field of every recorded call.
+fn field(o: pi.tool.Outcome, key: str) -> str {
+    let v = record(o)
+    let out: Vec<str> = []
+    for c in pi.schema.elements(v, "calls") { out.push(pi.tool.text_at(c, key)) }
+    std.text.join(out, ",")
+}
+
+test "nested calls get ids below the caller, emit events with the parent id, and are recorded" {
+    provide { pi.World } {
+        let h = start()
+        defer h.close()
+        let events = std.sync.Channel.new<str>(100)
+        defer std.sync.Channel.release(move events)
+        let stop = std.tasks.CancelSource.new()
+        h.watch(pi.agent.Io.queued(events, stop))
+        let o = call(mut h, "caller")
+        std.tasks.CancelSource.close(move stop)
+        let seen: Vec<str> = []
+        let ended = ""
+        while events.try_recv() is .Ok(line) {
+            let v = std.json.Value.parse(line) ?? continue
+            let kind = pi.tool.text_at(v, "type")
+            if !kind.starts_with("tool_execution") { continue }
+            let row = "$kind ${pi.tool.text_at(v, "toolCallId")} ${pi.tool.text_at(v, "parentToolCallId")}"
+            // A running command reports as often as it prints.
+            if seen.len() == 0 || seen[seen.len() - 1] != row { seen.push(row) }
+            if kind == "tool_execution_end" { ended = line.clone() }
+        }
+        assert std.text.join(seen, "\n") == "tool_execution_start call/1 call\ntool_execution_update call/1 call\ntool_execution_end call/1 call\ntool_execution_start call/2 call\ntool_execution_end call/2 call"
+        assert ended.contains("\"isError\":true") && ended.contains("Tool missing not found")
+        assert o.calls.starts_with("{\"calls\":[{\"id\":\"call/1\",\"name\":\"bash\",\"arguments\":{\"command\":\"echo ok\"},\"status\":\"ok\",\"durationMs\":")
+        assert o.calls.contains("{\"id\":\"call/2\",\"name\":\"missing\",\"arguments\":{},\"status\":\"error\",\"durationMs\":")
+        assert o.calls.ends_with(",\"error\":\"Tool missing not found\"}],\"complete\":true}")
+        // The record is taken once.
+        assert call(mut h, "plain").calls == ""
+    }
+}
+
+test "nested calls of nested tools are recorded on the model-issued call" {
+    provide { pi.World } {
+        let h = start()
+        defer h.close()
+        let o = call(mut h, "deep")
+        assert field(o, "id") == "call/1,call/1/1"
+    }
+}
+
+test "the usage of nested results is summed at every depth" {
+    provide { pi.World } {
+        let h = start()
+        defer h.close()
+        let o = call(mut h, "sum")
+        assert o.usage.input == 25
+        assert o.usage.cost() == 25000000
+        let free = call(mut h, "free")
+        assert free.calls.ends_with("\"complete\":true}") && free.usage.total() == 0 && free.usage.cost() == 0
+    }
+}
+
+test "concurrent nested calls to sequential tools run one at a time" {
+    provide { pi.World } {
+        let h = start()
+        defer h.close()
+        h.offer(pi.builtin.codemode())
+        h.codemode = true
+        let _ = try std.sys.Fs.write("${h.cwd}/n.txt", std.bytes.of_str("a b c\n"))
+        let began = std.sys.Clock.now()
+        // Edits of one file made together all land; commands made together run together.
+        let code = "await Promise.all(['a','b','c'].map((t) => tools.edit({ path: 'n.txt', edits: [{ oldText: t, newText: t + t }] })));\nawait Promise.all([1,2,3].map(() => tools.bash({ command: 'sleep 0.5' })));"
+        let calls: Vec<pi.tool.Call> = [pi.tool.Call { id: "1", name: "codemode", args: "{\"code\":${pi.tool.quoted(code)}}" }]
+        let o = h.batch(calls, false, 0)[0].clone()
+        assert !o.failed
+        assert (std.sys.Fs.read_text("${h.cwd}/n.txt") ?? "") == "aa bb cc\n"
+        assert std.sys.Clock.now() - began < 1400000000
+    }
+}
+
+test "the record omits oversized arguments and drops calls beyond the limit" {
+    let r = pi.nested.Record {}
+    assert r.json() == ""
+    let small = r.start("a", "t", "{\"x\":1}")
+    r.finish(small, false, "", 3)
+    assert r.json() == "{\"calls\":[{\"id\":\"a\",\"name\":\"t\",\"arguments\":{\"x\":1},\"status\":\"ok\",\"durationMs\":3}],\"complete\":true}"
+    let big = r.start("b", "t", "{\"text\":\"${"x".repeat(pi.nested.MAX_ARGUMENT_BYTES)}\"}")
+    r.finish(big, true, "e".repeat(1000), 0)
+    let v = std.json.Value.parse(r.json()) ?? std.json.Value.Null
+    assert r.json().ends_with("\"complete\":false}")
+    let second = pi.schema.elements(v, "calls")[1].clone()
+    assert pi.tool.text_at(second, "status") == "error" && !pi.schema.has(second, "arguments")
+    assert pi.tool.count_at(second, "argumentsBytes", 0) > pi.nested.MAX_ARGUMENT_BYTES
+    assert pi.tool.text_at(second, "error").len() == pi.nested.MAX_ERROR_CHARS
+    for i in 0..pi.nested.MAX_CALLS { r.finish(r.start("c$i", "t", "{}"), false, "", 0) }
+    assert r.calls.len() == pi.nested.MAX_CALLS
+}
+
+test "the record caps the total argument size and marks unfinished calls incomplete" {
+    let r = pi.nested.Record {}
+    let chunk = "{\"text\":\"${"x".repeat(7000)}\"}"
+    let started: u64 = 0
+    for i in 0..6 { if r.start("c$i", "t", chunk) is .Some(_) { started += 1 } }
+    // 32 KiB fits four 7000-byte argument objects.
+    let kept: u64 = 0
+    for c in r.calls { if !c.args.is_empty() { kept += 1 } }
+    assert kept == 4
+    assert r.calls.all({ c => c.status == "unfinished" })
+    assert r.json().ends_with("\"complete\":false}")
+    assert started == 6
+}
+
+const BILLED: str = r#"export default (pi) => {
+  pi.registerTool({ name: "billed", description: "Run a model", parameters: { type: "object", properties: {} },
+    execute: () => ({ content: [{ type: "text", text: "ran" }], usage: { input: 100, output: 0, totalTokens: 100, cost: { input: 0.25, total: 0.25 } } }) });
+  pi.registerTool({ name: "echo", description: "Echo", parameters: { type: "object", properties: { text: { type: "string" } } }, execute: (args) => args.text });
+};
+"#;
+
+test "codemode session adds the usage of nested results to the codemode result" {
+    provide { pi.World } {
+        let code = "{\"code\":${pi.tool.quoted("await tools.billed({}); await tools.billed({}); await tools.echo({ text: 'x' });")}}"
+        let turns: Vec<pi.parity.ai_mock.Turn> = [pi.parity.ext_kit.calls([("codemode", code)]), pi.parity.ext_kit.reply("done")]
+        let r = pi.parity.ext_kit.play([BILLED], turns, ["go"], "print", [], "{\"codemode\":{\"enabled\":true}}")?
+        let usage = ""
+        let lines = std.bytes.Bytes.new()
+        for e in r.entries {
+            lines.push_str("$e\n")
+            let v = std.json.Value.parse(e) ?? continue
+            let .Some(m) = v.get_view("message") else { continue }
+            if pi.parity.ext_kit.role(m) == "toolResult" { usage = pi.tool.raw_at(m, "usage") }
+        }
+        let got = pi.message.Usage.read(std.json.Value.parse(usage) ?? std.json.Value.Null)
+        assert got.input == 200 && got.total() == 200 && got.cost() == 500000000
+        // The usage is persisted with the result, so session totals count it.
+        let file = "${pi.parity.mcp_fake.dir()}/s.jsonl"
+        std.sys.Fs.write_atomic(file, std.text.from_utf8_lossy(lines))?
+        let s = pi.session.Session.open(file) ?? return
+        assert pi.footer.totals(s).cost >= 500000000
+    }
+}
