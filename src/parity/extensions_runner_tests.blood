@@ -1,0 +1,511 @@
+namespace pi.parity.extensions_runner
+
+fn prompt_adder(word: str) -> str { "export default p => p.on(\"before_agent_start\", async (_event, ctx) => ({ systemPrompt: ctx.getSystemPrompt() + \"\\n$word\" }));" }
+
+fn result_adder(word: str) -> str { "export default p => p.on(\"tool_result\", async (event) => ({ content: [...event.content, { type: \"text\", text: \"$word\" }] }));" }
+
+fn shared_flag(about: str, initial: str) -> str { "export default p => { p.registerFlag(\"shared-flag\", { description: \"$about\", type: \"boolean\", default: $initial }); p.registerCommand(\"$about\", { handler: async () => String(p.getFlag(\"shared-flag\")) }); };" }
+
+/// A host with `sources` loaded, asked `what` afterwards.
+fn loaded(sources: Vec<str>, what: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+    defer h.close()
+    pi.parity.extensions_input_event.load(mut h, tmp.path(), sources)
+    let out: Vec<str> = []
+    if what == "tools" { for d in h.defs { out.push("${d.name}=${d.about}") } }
+    else if what == "commands" { for (name, about) in h.ext.commands { out.push("$name=$about") } }
+    else if what == "flags" { for (name, kind, about) in h.ext.flags { out.push("$name:$kind=$about") } }
+    else if what == "notes" { for n in h.notes { out.push(n.replace(tmp.path(), "<dir>")) } }
+    else if what == "notices" { for n in h.ext.notices { out.push(n.replace(tmp.path(), "<dir>")) } }
+    std.text.join(out, "\n")
+}
+
+/// What the handlers answer to each of `events` (name, JSON), then what they printed.
+fn emitted(sources: Vec<str>, events: Vec<(str, str)>) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+    defer h.close()
+    pi.parity.extensions_input_event.load(mut h, tmp.path(), sources)
+    let out: Vec<str> = []
+    for (name, event) in events { out.push(h.emit(name, event).encode()) }
+    out.push(pi.parity.extensions_input_event.said(h).replace(tmp.path(), "<dir>"))
+    out
+}
+
+/// Each command's answer when `sources` are loaded into a host with these flags and this trust.
+fn answered(sources: Vec<str>, commands: Vec<str>, flags: Vec<(str, str)> = [], trusted: bool = false) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+    defer h.close()
+    h.flags = flags.clone()
+    h.trusted = trusted
+    pi.parity.extensions_input_event.load(mut h, tmp.path(), sources)
+    let out: Vec<str> = []
+    for name in commands { out.push(if h.command(name, "") is .Some(o) { o.text.clone() } else { "no command" }) }
+    out
+}
+
+fn command(name: str, body: str) -> str { "export default p => p.registerCommand(\"$name\", { handler: async (args, ctx) => { $body } });" }
+
+test "reflects the getScopedModels context action on ctx.scopedModels" {
+    provide { pi.World } {
+        let show = command("show", "p.notify(JSON.stringify(ctx.scopedModels.map((s) => s.model.id)))").replace("p =>", "p =>")
+        assert pi.parity.ext_kit.notices(pi.parity.ext_kit.play([show.clone()], [], ["/show"])?) == "[]"
+        assert pi.parity.ext_kit.notices(pi.parity.ext_kit.play([show], [], ["/show"], "print", ["claude-sonnet-5"])?) == r#"["claude-sonnet-5"]"#
+    }
+}
+
+test "continues past undecided handlers and returns the first yes/no decision" {
+    provide { pi.World } {
+        let got = emitted([
+            r#"export default p => p.on("project_trust", () => ({ trusted: "undecided", remember: true }));"#,
+            r#"export default p => p.on("project_trust", () => ({ trusted: "no", remember: true }));"#,
+        ], [("project_trust", r#"{"type":"project_trust","cwd":"/x"}"#)])?
+        assert got[0] == r#"{"trusted":"no","remember":true}"#
+        assert got[1].is_empty()
+    }
+}
+
+/// The shortcuts of `sources` that work when `changed` rebinds actions, then the warnings.
+fn shortcuts(sources: Vec<str>, changed: Vec<(str, str)> = []) -> (Vec<str>, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+    defer h.close()
+    pi.parity.extensions_input_event.load(mut h, tmp.path(), sources)
+    let keys: Vec<(str, str)> = []
+    for (action, bound) in pi.ext.keys() {
+        let now = bound.clone()
+        for (a, b) in changed { if a == action { now = b.clone() } }
+        keys.push((action.clone(), now))
+    }
+    let (kept, warnings) = pi.ext.bound(h.ext.shortcuts, keys)
+    let names: Vec<str> = []
+    for (key, _) in kept { names.push(key.clone()) }
+    (names, std.text.join(warnings, "\n"))
+}
+
+fn shortcut(key: str) -> str { "export default p => p.registerShortcut(\"$key\", { description: \"x\", handler: async () => {} });" }
+
+test "warns when extension shortcut conflicts with built-in" {
+    provide { pi.World } {
+        let (keys, warned) = shortcuts([shortcut("ctrl+c")])?
+        assert warned.contains("conflicts with built-in")
+        assert !keys.contains("ctrl+c")
+    }
+}
+
+test "allows a shortcut when the reserved set no longer contains the default key" {
+    provide { pi.World } {
+        let (keys, warned) = shortcuts([shortcut("ctrl+p")], [("app.model.cycleForward", "ctrl+n")])?
+        assert keys.contains("ctrl+p")
+        assert !warned.contains("conflicts with built-in")
+    }
+}
+
+test "warns but allows when extension uses non-reserved built-in shortcut" {
+    provide { pi.World } {
+        let (keys, warned) = shortcuts([shortcut("ctrl+v")])?
+        assert warned.contains("built-in shortcut for app.clipboard.pasteImage")
+        assert keys.contains("ctrl+v")
+    }
+}
+
+test "blocks shortcuts for reserved actions even when rebound" {
+    provide { pi.World } {
+        let (keys, warned) = shortcuts([shortcut("ctrl+x")], [("app.interrupt", "ctrl+x")])?
+        assert warned.contains("conflicts with built-in")
+        assert !keys.contains("ctrl+x")
+    }
+}
+
+test "blocks shortcuts when reserved key is also bound to non-reserved actions" {
+    provide { pi.World } {
+        let (keys, warned) = shortcuts([shortcut("ctrl+p")])?
+        assert warned.contains("conflicts with built-in")
+        assert !keys.contains("ctrl+p")
+    }
+}
+
+test "blocks shortcuts when reserved action has multiple keys" {
+    provide { pi.World } {
+        let (keys, warned) = shortcuts([shortcut("ctrl+y")], [("app.clear", "ctrl+x ctrl+y")])?
+        assert warned.contains("conflicts with built-in")
+        assert !keys.contains("ctrl+y")
+    }
+}
+
+test "warns but allows when non-reserved action has multiple keys" {
+    provide { pi.World } {
+        let (keys, warned) = shortcuts([shortcut("ctrl+y")], [("app.clipboard.pasteImage", "ctrl+x ctrl+y")])?
+        assert warned.contains("built-in shortcut for app.clipboard.pasteImage")
+        assert keys.contains("ctrl+y")
+    }
+}
+
+test "warns when two extensions register same shortcut" {
+    provide { pi.World } {
+        let (keys, warned) = shortcuts([shortcut("ctrl+shift+x"), shortcut("ctrl+shift+x")])?
+        assert warned.contains("shortcut conflict")
+        assert keys.contains("ctrl+shift+x")
+    }
+}
+
+fn tool(name: str, about: str) -> str { "export default p => p.registerTool({ name: \"$name\", description: \"$about\", parameters: { type: \"object\", properties: {} }, execute: async () => \"ok\" });" }
+
+test "collects tools from multiple extensions" {
+    provide { pi.World } { assert loaded([tool("tool_a", "A"), tool("tool_b", "B")], "tools")? == "tool_a=A\ntool_b=B" }
+}
+
+test "rejects extension tools without a parameter schema" {
+    provide { pi.World } {
+        let bad = r#"export default p => p.registerTool({ name: "noop", label: "No-op", description: "Do nothing", execute: async () => "ok" });"#
+        assert loaded([bad.clone()], "tools")?.is_empty()
+        assert loaded([bad], "notes")?.contains("Tool \"noop\" registered by extension \"<dir>/extensions/e0.js\" must define an object parameter schema.")
+    }
+}
+
+test "keeps first tool when two extensions register the same name" {
+    provide { pi.World } { assert loaded([tool("shared", "first"), tool("shared", "second")], "tools")? == "shared=first" }
+}
+
+fn registers(name: str, about: str) -> str { "export default p => p.registerCommand(\"$name\", { description: \"$about\", handler: async () => \"$about\" });" }
+
+test "collects commands from multiple extensions" {
+    provide { pi.World } { assert loaded([registers("cmd-a", "Test command"), registers("cmd-b", "Test command")], "commands")? == "cmd-a=Test command\ncmd-b=Test command" }
+}
+
+test "gets command by invocation name" {
+    provide { pi.World } {
+        assert loaded([registers("my-cmd", "My command")], "commands")? == "my-cmd=My command"
+        assert answered([registers("my-cmd", "My command")], ["my-cmd", "not-exists"])? == ["My command", "no command"]
+    }
+}
+
+test "suffixes duplicate extension commands in insertion order" {
+    provide { pi.World } {
+        let both: Vec<str> = [registers("shared-cmd", "First command"), registers("shared-cmd", "Second command")]
+        assert loaded(both.clone(), "commands")? == "shared-cmd:1=First command\nshared-cmd:2=Second command"
+        assert loaded(both.clone(), "notes")?.is_empty()
+        assert answered(both, ["shared-cmd:1", "shared-cmd:2"])? == ["First command", "Second command"]
+    }
+}
+
+test "exposes the current abort signal on ExtensionContext" {
+    provide { pi.World } {
+        let probe = command("probe", "const signal = ctx.signal; const before = signal.aborted; ctx.abort(); return String(before) + \" \" + String(signal.aborted)")
+        assert answered([probe], ["probe"])? == ["false true"]
+    }
+}
+
+test "exposes print mode and hasUI false by default" {
+    provide { pi.World } { assert answered([command("probe", "return ctx.mode + \" \" + ctx.hasUI")], ["probe"])? == ["print false"] }
+}
+
+test "exposes project trust state on ExtensionContext" {
+    provide { pi.World } {
+        let probe = command("probe", "return String(ctx.isProjectTrusted())")
+        assert answered([probe.clone()], ["probe"])? == ["false"]
+        assert answered([probe], ["probe"], [], true)? == ["true"]
+    }
+}
+
+/// What `ctx` shows to a command of an agent in `mode` with a screen to ask.
+fn shown_in(mode: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+    let stop = std.tasks.CancelSource.new()
+    h.screen.push_linear(move pi.agent.Io.new(pi.agent.Out.None, stop))
+    std.tasks.CancelSource.close(move stop)
+    let agent = pi.agent.Agent.new(move h, pi.model.Registry.load(tmp.path()), pi.model.Model { provider: "p", id: "m", name: "m", api: "anthropic-messages", base: "" }, "off", pi.session.Session.new("", tmp.path(), "", ""))
+    defer agent.close()
+    agent.ui_mode = mode.clone()
+    pi.parity.extensions_input_event.load(mut agent.host, tmp.path(), [command("probe", "return ctx.mode + \" \" + ctx.hasUI")])
+    agent.sync()
+    let got = agent.host.command("probe", "") ?? return "no command"
+    got.text.clone()
+}
+
+test "exposes rpc mode with hasUI true when an RPC UI context is provided" {
+    provide { pi.World } { assert shown_in("rpc")? == "rpc true" }
+}
+
+test "exposes tui mode with hasUI true when a TUI UI context is provided" {
+    provide { pi.World } { assert shown_in("tui")? == "tui true" }
+}
+
+test "calls error listeners when handler throws" {
+    provide { pi.World } {
+        let got = emitted([r#"export default p => p.on("context", async () => { throw new Error("Handler error!"); });"#], [("context", r#"{"type":"context","messages":[]}"#)])?
+        assert got[1].starts_with("<dir>/extensions/e0.js: context handler failed: Error: Handler error!")
+        assert got[1].split("handler failed").len() == 2
+    }
+}
+
+const BASH: str = r#"{"type":"user_bash","command":"pwd","excludeFromContext":false,"cwd":"/x"}"#;
+
+test "fails closed when a user_bash handler throws" {
+    provide { pi.World } {
+        let got = emitted([r#"export default p => p.on("user_bash", async () => { throw new Error("Routing failed"); });"#], [("user_bash", BASH)])?
+        assert got[0] == r#"{"error":"Routing failed"}"#
+        assert got[1].contains("user_bash handler failed: Error: Routing failed")
+    }
+}
+
+test "fails closed when a user_bash handler returns %s" {
+    provide { pi.World } {
+        for result in [
+            "{}",
+            "{ operations: null }",
+            "{ operations: {} }",
+            "{ result: null }",
+            r#"{ result: { output: "handled" } }"#,
+            r#"{ operations: { exec: async () => ({ exitCode: 0 }) }, result: { output: "handled", exitCode: 0, cancelled: false, truncated: false } }"#,
+        ] {
+            let got = emitted(["export default p => p.on(\"user_bash\", async () => ($result));"], [("user_bash", BASH)])?
+            assert got[0].starts_with(r#"{"error":"Invalid user_bash handler result"#)
+            assert got[1].contains("user_bash handler failed") && got[1].contains("Invalid user_bash handler result")
+        }
+    }
+}
+
+test "accepts valid user_bash operations and result overrides" {
+    provide { pi.World } {
+        let source = r#"export default p => p.on("user_bash", async (event) => {
+            if (event.command === "operations") return { operations: { exec: async (command, cwd, { onData }) => { onData("ran " + command); return { exitCode: 0 }; } } };
+            return { result: { output: "handled", exitCode: 0, cancelled: false, truncated: false } };
+        });"#
+        let got = emitted([source], [("user_bash", BASH.replace("pwd", "operations")), ("user_bash", BASH.replace("pwd", "result"))])?
+        assert got[0] == r#"{"result":{"output":"ran operations","exitCode":0,"cancelled":false,"truncated":false}}"#
+        assert got[1] == r#"{"result":{"output":"handled","exitCode":0,"cancelled":false,"truncated":false}}"#
+    }
+}
+
+const SEND: str = r#"export default p => p.registerCommand("send", { handler: async () => {
+    p.sendMessage({ customType: "my-type", content: "raw text", display: true });
+    p.sendMessage({ customType: "not-exists", content: "plain text", display: true });
+} });"#;
+
+test "gets message renderer by type" {
+    provide { pi.World } {
+        let renderer = r#"export default p => p.registerMessageRenderer("my-type", (message) => "drawn: " + message.content);"#
+        assert pi.parity.ext_kit.notices(pi.parity.ext_kit.play([renderer, SEND], [], ["/send"])?) == "drawn: raw text\nplain text"
+    }
+}
+
+test "gets entry renderer by type" {
+    provide { pi.World } {
+        let ext = r#"export default p => {
+            p.registerEntryRenderer("my-entry", (entry) => "entry " + entry.data);
+            p.registerCommand("add", { handler: async () => { p.appendEntry("my-entry", 1); p.appendEntry("not-exists", 2); } });
+        };"#
+        assert pi.parity.ext_kit.notices(pi.parity.ext_kit.play([ext], [], ["/add"])?) == "entry 1"
+    }
+}
+
+test "collects flags from extensions" {
+    provide { pi.World } { assert loaded([r#"export default p => p.registerFlag("my-flag", { description: "My flag", handler: async () => {} });"#], "flags")? == "my-flag:boolean=My flag" }
+}
+
+test "keeps first flag when two extensions register the same name" {
+    provide { pi.World } {
+        let both: Vec<str> = [shared_flag("first", "true"), shared_flag("second", "false")]
+        assert loaded(both.clone(), "flags")? == "shared-flag:boolean=first"
+        assert answered(both, ["first", "second"])? == ["true", "true"]
+    }
+}
+
+test "rejects default values that do not match the flag type" {
+    provide { pi.World } {
+        let bad: Vec<str> = [r#"export default p => p.registerFlag("safe-mode", { type: "boolean", default: "false" });"#]
+        assert loaded(bad.clone(), "notes")?.contains("Invalid default for flag \"safe-mode\": expected boolean, got string")
+        assert loaded(bad, "flags")?.is_empty()
+    }
+}
+
+test "can set flag values" {
+    provide { pi.World } {
+        let ext = r#"export default p => { p.registerFlag("test-flag", { description: "Test flag" }); p.registerCommand("read", { handler: async () => String(p.getFlag("test-flag")) }); };"#
+        assert answered([ext], ["read"], [("test-flag", "")])? == ["true"]
+    }
+}
+
+test "keeps ctx.getSystemPrompt() in sync with chained system prompt updates" {
+    provide { pi.World } {
+        let got = emitted([prompt_adder("first"), prompt_adder("second")], [("before_agent_start", r#"{"type":"before_agent_start","prompt":"hello","systemPrompt":"base"}"#)])?
+        assert got[0] == r#"{"systemPrompt":"base\nfirst\nsecond","messages":[]}"#
+        assert got[1].is_empty()
+    }
+}
+
+test "resolves tool renderers in extension load order, each able to defer to the next" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        defer h.close()
+        pi.parity.extensions_input_event.load(mut h, tmp.path(), [
+            r#"export default p => p.registerToolRenderer((name, next) => name === "a" ? { renderCall: () => "first" } : next());"#,
+            r#"export default p => p.registerToolRenderer((name, next) => next() ?? { renderCall: () => "second" });"#,
+            r#"export default p => p.registerTool({ name: "c", description: "C", parameters: { type: "object" }, execute: () => "", renderCall: () => "own" });"#,
+        ])
+        assert h.draw("call", "a", "{}") == "first"
+        assert h.draw("call", "b", "{}") == "second"
+        assert h.draw("call", "c", "{}") == "own"
+    }
+}
+
+test "chains content modifications across handlers" {
+    provide { pi.World } {
+        let got = emitted([result_adder("ext1"), result_adder("ext2")], [("tool_result", r#"{"type":"tool_result","toolName":"my_tool","toolCallId":"call-1","input":{},"content":[{"type":"text","text":"base"}],"details":{"initial":true},"isError":false}"#)])?
+        assert got[0] == r#"{"content":[{"type":"text","text":"base"},{"type":"text","text":"ext1"},{"type":"text","text":"ext2"}]}"#
+    }
+}
+
+test "preserves previous modifications when later handlers return partial patches" {
+    provide { pi.World } {
+        let got = emitted([
+            r#"export default p => p.on("tool_result", async () => ({ content: [{ type: "text", text: "first" }], details: { source: "ext1" } }));"#,
+            r#"export default p => p.on("tool_result", async () => ({ isError: true }));"#,
+        ], [("tool_result", r#"{"type":"tool_result","toolName":"my_tool","toolCallId":"call-2","input":{},"content":[{"type":"text","text":"base"}],"details":{"initial":true},"isError":false}"#)])?
+        assert got[0] == r#"{"content":[{"type":"text","text":"first"}],"details":{"source":"ext1"},"isError":true}"#
+    }
+}
+
+test "bindCore ignores invalid queued registrations and reports extension error" {
+    provide { pi.World } {
+        let ext = r#"export default p => { p.registerProvider("broken-provider", { streamSimple: () => { throw new Error("should not run"); } }); p.registerCommand("alive", { handler: async () => "yes" }); };"#
+        assert loaded([ext.clone()], "notices")? == "Provider broken-provider: \"api\" is required when registering streamSimple."
+        assert answered([ext], ["alive"])? == ["yes"]
+    }
+}
+
+const PROVIDER: str = r#"{ baseUrl: "https://provider.test/v1", apiKey: "provider-test-key", api: "openai-completions", models: [{ id: "instant-model", name: "Instant Model", contextWindow: 128000, maxTokens: 4096 }] }"#;
+
+fn has_model(r: pi.parity.ext_kit.Run, provider: str) -> bool { r.models.any({ m => m.provider == provider }) }
+
+test "pre-bind unregister removes all queued registrations for a provider" {
+    provide { pi.World } {
+        let both = "export default p => { p.registerProvider(\"queued-provider\", $PROVIDER); p.registerProvider(\"queued-provider\", $PROVIDER); };"
+        let gone = "export default p => { p.registerProvider(\"queued-provider\", $PROVIDER); p.registerProvider(\"queued-provider\", $PROVIDER); p.unregisterProvider(\"queued-provider\"); };"
+        assert has_model(pi.parity.ext_kit.play([both], [], [])?, "queued-provider")
+        assert !has_model(pi.parity.ext_kit.play([gone], [], [])?, "queued-provider")
+    }
+}
+
+test "passes fork options through to the bound handler" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        defer h.close()
+        pi.parity.extensions_input_event.load(mut h, tmp.path(), [command("go", "await ctx.fork(\"entry-1\"); await ctx.fork(\"entry-2\", { position: \"at\" })")])
+        let _ = h.command("go", "")
+        assert h.ext.actions.len() == 2
+        assert h.ext.actions[0].0 == "fork" && h.ext.actions[0].1 == r#"{"entryId":"entry-1"}"#
+        assert h.ext.actions[1].1 == r#"{"entryId":"entry-2","position":"at"}"#
+    }
+}
+
+const END: str = r#"{"type":"agent_end","messages":[]}"#;
+
+/// What the handlers of `source` printed after each `agent_end`.
+fn ends(move source: str, times: u64) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+    defer h.close()
+    pi.parity.extensions_input_event.load(mut h, tmp.path(), [source])
+    let out: Vec<str> = []
+    for _ in 0..times {
+        let _ = h.emit("agent_end", END)
+        out.push(std.text.join(h.ext.notices, ""))
+    }
+    out.push(if h.ext.hears("agent_end") { "heard" } else { "silent" })
+    out
+}
+
+test "allows self-removal without skipping neighboring handlers" {
+    provide { pi.World } {
+        let ext = r#"export default p => { const stop = p.on("agent_end", () => { console.log("A"); stop(); }); p.on("agent_end", () => console.log("B")); };"#
+        assert ends(ext, 2)? == ["AB", "ABB", "heard"]
+    }
+}
+
+test "removes duplicate registrations independently and cleans up the last handler" {
+    provide { pi.World } {
+        let ext = r#"export default p => {
+            const shared = () => console.log("s");
+            const first = p.on("agent_end", shared), b = p.on("agent_end", () => console.log("B")), second = p.on("agent_end", shared);
+            second(); second();
+            p.registerCommand("first", { handler: async () => first() });
+            p.registerCommand("b", { handler: async () => b() });
+        };"#
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        defer h.close()
+        pi.parity.extensions_input_event.load(mut h, tmp.path(), [ext])
+        let _ = h.emit("agent_end", END)
+        assert std.text.join(h.ext.notices, "") == "sB"
+        let _ = h.command("first", "")
+        let _ = h.emit("agent_end", END)
+        assert std.text.join(h.ext.notices, "") == "sBB"
+        let _ = h.command("b", "")
+        assert !h.ext.hears("agent_end")
+    }
+}
+
+test "keeps removed pending handlers in the current dispatch" {
+    provide { pi.World } {
+        let ext = r#"export default p => {
+            p.on("agent_end", () => { console.log("A"); stop(); });
+            const stop = p.on("agent_end", () => console.log("B"));
+            p.on("agent_end", () => console.log("C"));
+        };"#
+        assert ends(ext, 2)? == ["ABC", "ABCAC", "heard"]
+    }
+}
+
+test "defers registrations made during dispatch until the next dispatch" {
+    provide { pi.World } {
+        let ext = r#"export default p => { p.on("agent_end", () => { console.log("A"); p.on("agent_end", () => console.log("C")); }); p.on("agent_end", () => console.log("B")); };"#
+        assert ends(ext, 2)? == ["AB", "ABABC", "heard"]
+    }
+}
+
+test "returns true when handlers exist for event type" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        defer h.close()
+        pi.parity.extensions_input_event.load(mut h, tmp.path(), [r#"export default p => p.on("tool_call", async () => undefined);"#])
+        assert h.ext.hears("tool_call")
+        assert !h.ext.hears("agent_end")
+    }
+}
+
+test "lets a handler mutate headers in place and preserves existing headers" {
+    provide { pi.World } {
+        let got = emitted([r#"export default p => p.on("before_provider_headers", (event) => { event.headers["X-Turn-Index"] = "3"; });"#], [("before_provider_headers", r#"{"type":"before_provider_headers","headers":{"User-Agent":"kimchi/1.0"}}"#)])?
+        assert got[0] == r#"{"headers":{"User-Agent":"kimchi/1.0","X-Turn-Index":"3"}}"#
+    }
+}
+
+test "isolates a throwing handler and still applies the others" {
+    provide { pi.World } {
+        let got = emitted([
+            r#"export default p => p.on("before_provider_headers", () => { throw new Error("header handler boom"); });"#,
+            r#"export default p => p.on("before_provider_headers", (event) => { event.headers["X-Good"] = "yes"; });"#,
+        ], [("before_provider_headers", r#"{"type":"before_provider_headers","headers":{"User-Agent":"x"}}"#)])?
+        assert got[0] == r#"{"headers":{"User-Agent":"x","X-Good":"yes"}}"#
+        assert got[1].contains("before_provider_headers handler failed: Error: header handler boom")
+        assert got[1].split("handler failed").len() == 2
+    }
+}

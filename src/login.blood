@@ -314,16 +314,18 @@ fn exchange(p: Provider, code: str, redirect: str, verifier: str, state: str) ->
     granted(p, pairs, "")
 }
 
+/// Why the provider redirected without a code.
+fn denied(name: str, address: str) -> str {
+    let more = pi.oauth.query(address, "error_description")
+    "$name authorization failed: ${pi.ansi.clean(if more.is_empty() { pi.oauth.query(address, "error") } else { more })}"
+}
+
 fn pasted_code(p: Provider, line: str, state: str) -> Result<str, str> {
     // Radius sends the whole redirect address back, and only that is accepted.
     if p.id == "radius" {
         if !line.contains("://") { return .Err("Expected the full address from the browser's address bar") }
         if pi.oauth.query(line, "state") != state { return .Err("State mismatch") }
-        let error = pi.oauth.query(line, "error")
-        if !error.is_empty() {
-            let more = pi.oauth.query(line, "error_description")
-            return .Err("${p.name} authorization failed: ${pi.ansi.clean(if more.is_empty() { error } else { more })}")
-        }
+        if !pi.oauth.query(line, "error").is_empty() { return .Err(denied(p.name, line)) }
     }
     let (code, said) = parse_input(line)
     if !said.is_empty() && said != state { return .Err("OAuth state mismatch") }
@@ -339,19 +341,25 @@ fn pkce() -> Result<Pkce, str> needs { pi.World, std.tasks.Tasks } {
     .Ok(Pkce { verifier, challenge })
 }
 
-/// Waits for the browser to come back, or for a pasted address.
-fn caught(listener: std.os.Fd, p: Provider, state: str, stop: std.tasks.CancelSource, pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+/// Waits for the browser to come back, or for a pasted address, and exchanges the code for the credential.
+fn caught(listener: std.os.Fd, p: Provider, redirect: str, verifier: str, state: str, stop: std.tasks.CancelSource, pasted: || -> Option<str>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
     let deadline = std.sys.Clock.now() + WAIT_S * 1000000000
     while std.sys.Clock.now() < deadline {
-        let got = try pi.oauth.callback(listener, p.path, state, 1, stop)
-        if got is .Ok(target) {
+        let got = try pi.oauth.arrived(listener, p.path, state, 1, stop)
+        if move got is .Ok(came) {
+            let pi.oauth.Arrival { target, fd } = move came
             let code = pi.oauth.query(target, "code")
-            if !code.is_empty() { return .Ok(code) }
-            return .Err(pi.ansi.clean("${pi.oauth.query(target, "error")} ${pi.oauth.query(target, "error_description")}".trim()))
+            let out = if code.is_empty() {
+                Result<str, str>.Err(denied(p.name, target))
+            } else { exchange(p, code, redirect, verifier, state) }
+            pi.oauth.answer_page(move fd, p.name, target, match out { .Ok(_) => "", .Err(why) => why.clone() })
+            return out
         }
         if stop.is_cancelled() { return .Err("Login cancelled") }
         let .Some(line) = pasted() else { return .Err("Login cancelled") }
-        if !line.is_empty() { return pasted_code(p, line, state) }
+        if !line.is_empty() {
+            return match pasted_code(p, line, state) { .Ok(code) => exchange(p, code, redirect, verifier, state), .Err(why) => .Err(why.clone()) }
+        }
     }
     .Err("nobody signed in within ${WAIT_S / 60} minutes")
 }
@@ -372,8 +380,7 @@ fn browser(p: Provider, stop: std.tasks.CancelSource, tell: str -> (), pasted: |
     if !web(url) { return .Err("the sign-in address is not a web address") }
     tell("Sign in to ${p.name}: $url")
     pi.oauth.browse(url)
-    let code = match caught(listener, p, state, stop, pasted) { .Ok(c) => c.clone(), .Err(why) => return .Err(why.clone()) }
-    exchange(p, code, redirect, secret.verifier, state)
+    caught(listener, p, redirect, secret.verifier, state, stop, pasted)
 }
 
 /// The sign-in for a machine without a browser: the provider shows a code to paste.
