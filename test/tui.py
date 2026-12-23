@@ -36,7 +36,10 @@ def screen():
             n = int(arg) if arg.isdigit() else 1
             if op == "A": y = max(0, y - n)
             elif op == "C": x += n
-            elif op == "J": g = g[:y+1]; g[y] = g[y][:x]
+            elif op == "J":
+                if arg in ("2", "3"): g, y, x = [[]], 0, 0
+                else: g = g[:y+1]; g[y] = g[y][:x]
+            elif op == "H": y, x = 0, 0
             continue
         if c == "\r": x = 0
         elif c == "\n":

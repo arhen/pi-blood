@@ -393,11 +393,11 @@ export default function (pi) {
 		assert.match(s, /Hello there\n/);
 		assert.match(s, /✓ bash \$ sleep 0\.8; echo ran\n {2}ran/);
 		assert.match(s, / also this\n[\s\S]*steered/);
-		assert.match(s, /~\/work · claude-opus-5-5 \(medium\)/);
+		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium/);
 		assert.ok(said(seen[0].body.messages[0]).includes("NOTE BODY"));
 		assert.equal(said(seen[1].body.messages.at(-1)), "also this");
 		s = await tui(at, "/wa", "@0.1");
-		assert.match(s, /› \/wave {2}Waves/);
+		assert.match(s, /→ wave +Waves/);
 		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.2", "/resume\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.4");
 		assert.match(s, /waved/);
 		assert.match(s, /out2/);
