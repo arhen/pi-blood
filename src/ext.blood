@@ -5,91 +5,6 @@ const QUEUE: u64 = 67108864;
 /// Longest stretch an extension may compute without waiting on the host.
 const SLICE_MS: u64 = 10000;
 
-/// The API extensions see. `EXTENSIONS.md` (see [[pi.docs]]) documents it; keep them in step.
-const RUNTIME: str = r#"(function (send, info) {
-	"use strict";
-	const post = (...message) => send(JSON.stringify(message));
-	const tools = new Map(), commands = new Map(), handlers = new Map(), pending = new Map();
-	let next = 1;
-	const host = (op, payload) => new Promise((resolve, reject) => {
-		const id = next++;
-		pending.set(id, { resolve, reject });
-		post("host", id, op, JSON.stringify(payload ?? {}));
-	});
-	const describe = (error) => error instanceof Error ? error.name + ": " + error.message + "\n" + (error.stack ?? "") : String(error);
-	const need = (ok, text) => { if (!ok) throw new TypeError(text); };
-	const ctx = Object.freeze({ ...info });
-	const api = (file) => Object.freeze({
-		...info,
-		registerTool(tool) {
-			need(typeof tool?.name === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(tool.name), "registerTool needs a name of letters, digits, _ and -");
-			need(typeof tool.description === "string", "registerTool needs a description");
-			need(typeof tool.execute === "function", "registerTool needs an execute function");
-			tools.set(tool.name, tool);
-			post("tool", tool.name, tool.description, JSON.stringify(tool.parameters ?? { type: "object" }), tool.outputSchema ? JSON.stringify(tool.outputSchema) : "", tool.exposure ?? "direct", tool.namespace?.name ?? "", tool.namespace?.description ?? "");
-		},
-		registerCommand(name, command) {
-			need(/^[A-Za-z0-9_:-]+$/.test(name), "registerCommand needs a name of letters, digits, _, : and -");
-			need(typeof command?.handler === "function", "registerCommand needs a handler function");
-			commands.set(name, command);
-			post("command", name, command.description ?? "");
-		},
-		on(event, handler) {
-			need(typeof handler === "function", "on needs a handler function");
-			if (!handlers.has(event)) handlers.set(event, []);
-			handlers.get(event).push({ file, handler });
-			post("hears", event);
-		},
-		tools: new Proxy({}, { get: (_, name) => (args) => host("tool", { name: String(name), args: args ?? {} }) }),
-		exec: (command, options) => host("exec", { command, ...options }),
-		fetch: (url, options) => host("fetch", { url, ...options, body: options?.body === undefined || typeof options.body === "string" ? options?.body : JSON.stringify(options.body) }),
-		env: (name) => host("env", { name }),
-		notify: (text) => post("notify", String(text)),
-		sendUserMessage: (text) => post("say", String(text)),
-		appendEntry: (type, data) => post("entry", String(type), JSON.stringify(data ?? null)),
-	});
-	const console = {};
-	for (const level of ["log", "info", "warn", "error", "debug"]) console[level] = (...args) => post("notify", args.map((arg) => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" "));
-	Object.defineProperty(globalThis, "console", { value: Object.freeze(console) });
-
-	const run = {
-		async tool(name, args) { return tools.get(name).execute(args, ctx); },
-		async command(name, args) { return commands.get(name).handler(args, ctx); },
-		async event(name, event) {
-			const answer = {};
-			for (const { file, handler } of handlers.get(name) ?? []) {
-				let got;
-				try { got = await handler(event, ctx); }
-				catch (error) { post("notify", file + ": " + name + " handler failed: " + describe(error)); continue; }
-				if (got === undefined || got === null || typeof got !== "object") continue;
-				Object.assign(answer, got);
-				Object.assign(event, got);
-				if (got.block) break;
-			}
-			return answer;
-		},
-	};
-	delete globalThis.__send;
-	Object.defineProperty(globalThis, "__load", { value: async (id, file, body) => {
-		try {
-			const made = await body(api(file));
-			if (typeof made === "function") await made(api(file));
-			post("result", id, true, "");
-		} catch (error) { post("result", id, false, describe(error)); }
-	} });
-	Object.defineProperty(globalThis, "__recv", { value: async (text) => {
-		const [kind, id, a, b] = JSON.parse(text);
-		if (kind === "settle") {
-			const waiting = pending.get(id);
-			pending.delete(id);
-			if (a) waiting.resolve(b); else waiting.reject(new Error(b));
-			return;
-		}
-		try { post("result", id, true, JSON.stringify(await run[kind](a, b)) ?? ""); }
-		catch (error) { post("result", id, false, describe(error)); }
-	} });
-})"#;
-
 @derive(Copy)
 struct Handle { vm: pi.js.Vm }
 
@@ -98,18 +13,38 @@ pub struct Extensions {
     files: Vec<str>,
     hears: Vec<str>,
     commands: Vec<(str, str)>,
+    /// Keys, what they do, and the file that registered them, in load order.
+    shortcuts: Vec<(str, str, str)>,
+    /// Command line flags extensions declare: name, type, description.
+    flags: Vec<(str, str, str)>,
+    /// Tools an extension switched off.
+    inactive: Vec<str>,
+    /// Some file draws tool calls itself.
+    draws: bool,
+    /// What handlers asked the agent to do: an operation and its JSON.
+    actions: Vec<(str, str)>,
+    /// What `ctx` shows, as a JSON object, and whether extensions already have it.
+    state: str,
+    stale: bool,
+    /// Whether any file reads the session, which is costly to hand over.
+    reads_session: bool,
+    /// Why the next `session_start` happens.
+    reason: str,
+    /// An extension called `ctx.shutdown()`.
+    quit: bool,
     /// Prompts extensions want sent once the agent is idle.
     say: Vec<str>,
     notices: Vec<str>,
-    /// Custom session entries: type and JSON data.
-    entries: Vec<(str, str)>,
     next: u64,
     /// Nested calls in progress. Extensions do not hear about work they start themselves.
     depth: u64,
 }
 
 pub fn Extensions.none() -> Extensions {
-    Extensions { vm: .None, files: [], hears: [], commands: [], say: [], notices: [], entries: [], next: 1, depth: 0 }
+    Extensions {
+        vm: .None, files: [], hears: [], commands: [], shortcuts: [], flags: [], inactive: [], draws: false, actions: [],
+        state: "", stale: false, reads_session: false, reason: "startup", quit: false, say: [], notices: [], next: 1, depth: 0,
+    }
 }
 
 pub fn Extensions.free(x: Extensions) needs { pi.World, std.tasks.Tasks } {
@@ -163,8 +98,10 @@ fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World
         return match std.sys.Env.var(pi.tool.text_at(v, "name")) { .Some(s) => (true, pi.tool.quoted(s)), .None => (true, "null") }
     }
     if op == "fetch" { return fetch(v) }
+    if op == "ui" { return (true, h.dialog(raw, pi.tool.count_at(v, "timeout", 0))) }
     if op == "exec" {
-        let o = pi.tools.bash(pi.tool.text_at(v, "command"), h.cwd, pi.tool.count_at(v, "timeout", 0), 0, h.stop)
+        let cwd = pi.tool.text_at(v, "cwd")
+        let o = pi.tools.bash(pi.tool.text_at(v, "command"), if cwd.is_empty() { h.cwd.clone() } else { cwd }, pi.tool.count_at(v, "timeout", 0), 0, h.stop)
         return (true, "{\"ok\":${if o.failed { "false" } else { "true" }},\"output\":${pi.tool.quoted(o.text)}}")
     }
     let call = pi.tool.Call { id: "ext", name: pi.tool.text_at(v, "name"), args: pi.tool.raw_at(v, "args") }
@@ -192,11 +129,19 @@ fn drive(mut h: pi.host.Host, vm: pi.js.Vm, id: u64) -> Done needs { pi.World, s
                     reach: pi.tool.Reach.parse(at(v, 5)) ?? pi.tool.Reach.Direct, runner: pi.tool.Runner.Extension,
                     space: at(v, 6), space_about: at(v, 7),
                 })
-            } else if kind == "command" { h.ext.commands.push((at(v, 1), at(v, 2))) }
-            else if kind == "hears" { h.ext.hears.push(at(v, 1)) }
+            } else if kind == "commands" { h.ext.commands = pairs(at(v, 1)) }
+            else if kind == "hears" { if !h.ext.hears.contains(at(v, 1)) { h.ext.hears.push(at(v, 1)) } }
+            else if kind == "deaf" { let gone = at(v, 1); h.ext.hears.retain({ e => e != gone }) }
+            else if kind == "shortcut" { h.ext.shortcuts.push((at(v, 1), at(v, 2), at(v, 3))) }
+            else if kind == "flag" { if !h.ext.flags.any({ f => f.0 == at(v, 1) }) { h.ext.flags.push((at(v, 1), at(v, 2), at(v, 3))) } }
+            else if kind == "renders" { h.ext.draws = true }
+            else if kind == "active" { h.ext.inactive = strings(at(v, 1)) }
+            else if kind == "action" {
+                // What only changes the screen cannot wait for the turn to end.
+                if at(v, 1) == "ui" { { let shown = at(v, 2); h.show(shown) } } else { h.ext.actions.push((at(v, 1), at(v, 2))) }
+            }
             else if kind == "notify" { h.ext.notices.push(at(v, 1)) }
             else if kind == "say" { h.ext.say.push(at(v, 1)) }
-            else if kind == "entry" { h.ext.entries.push((at(v, 1), at(v, 2))) }
             else if kind == "result" && n == id {
                 let ok = false
                 if v.at_view(2) is .Some(x) { ok = x.as_bool() ?? false }
@@ -207,11 +152,66 @@ fn drive(mut h: pi.host.Host, vm: pi.js.Vm, id: u64) -> Done needs { pi.World, s
         if !any { return Done { ok: false, text: "The extension is waiting on a promise that can never settle." } }
         for (n, op, raw) in asked {
             let (ok, text) = serve(mut h, op, raw)
+            if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"aborted\":true}]") }
             vm.deadline(SLICE_MS)
             let value = if ok { text } else { pi.tool.quoted(text) }
             if (try vm.recv("[\"settle\",$n,${if ok { "true" } else { "false" }},$value]")) is .Err(e) { return Done { ok: false, text: e.text.clone() } }
         }
     }
+}
+
+fn strings(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(raw) ?? return out
+    for i in 0..v.len() { out.push(at(v, i)) }
+    out
+}
+
+fn pairs(raw: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let v = std.json.Value.parse(raw) ?? return out
+    for i in 0..v.len() { if v.at_view(i) is .Some(p) { out.push((at(p.clone(), 0), at(p.clone(), 1))) } }
+    out
+}
+
+fn ui_request(id: u64, raw: str) -> str { "{\"type\":\"extension_ui_request\",\"id\":\"ui-$id\",${raw[1..]}" }
+
+fn pi.host.Host.show(mut h: pi.host.Host, raw: str) needs { pi.World, std.tasks.Tasks } {
+    if h.screen.len() == 0 { return }
+    let id = h.ext.next
+    h.ext.next += 1
+    h.screen[0].emit(ui_request(id, raw))
+}
+
+/// Asks whoever is at the screen and waits. "null" when there is nobody, or the run was stopped.
+fn pi.host.Host.dialog(mut h: pi.host.Host, raw: str, timeout_ms: u64) -> str needs { pi.World, std.tasks.Tasks } {
+    if h.screen.len() == 0 { return "null" }
+    let id = h.ext.next
+    h.ext.next += 1
+    // An answer to an earlier, abandoned question is not one to this.
+    while h.answers.try_recv() is .Ok(_) {}
+    h.screen[0].emit(ui_request(id, raw))
+    let began = std.sys.Clock.now()
+    loop {
+        if h.answers.recv_timeout(20000000) is .Ok(line) {
+            let v = std.json.Value.parse(line) ?? continue
+            if pi.tool.text_at(v, "id") == "ui-$id" { return line.clone() }
+        }
+        if h.screen[0].stop.is_cancelled() { return "null" }
+        if timeout_ms > 0 && std.sys.Clock.now() - began > timeout_ms * 1000000 { return "null" }
+    }
+}
+
+/// Brings `ctx` up to date before extensions run.
+fn update(mut h: pi.host.Host, vm: pi.js.Vm) needs { pi.World, std.tasks.Tasks } {
+    let tools: Vec<str> = []
+    for d in h.defs { tools.push("{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"active\":${if h.ext.inactive.contains(d.name) { "false" } else { "true" }}}") }
+    let servers: Vec<str> = []
+    for i in 0..h.servers.len_linear() { servers.push("{\"name\":${pi.tool.quoted(h.servers[i].config.name)}}") }
+    let mine = "\"hasUI\":${if h.screen.len() > 0 { "true" } else { "false" }},\"tools\":[${std.text.join(tools, ",")}],\"mcpServers\":[${std.text.join(servers, ",")}],\"trusted\":${if h.trusted { "true" } else { "false" }}"
+    let rest = if h.ext.stale && h.ext.state.len() > 2 { ",${h.ext.state[1..h.ext.state.len() - 1]}" } else { "" }
+    h.ext.stale = false
+    let _ = try vm.recv("[\"state\",0,\"\",{$mine$rest}]")
 }
 
 fn call(mut h: pi.host.Host, kind: str, name: str, payload: str) -> Done needs { pi.World, std.tasks.Tasks } {
@@ -221,6 +221,7 @@ fn call(mut h: pi.host.Host, kind: str, name: str, payload: str) -> Done needs {
     h.ext.next += 1
     h.ext.depth += 1
     vm.deadline(SLICE_MS)
+    update(mut h, vm)
     let sent = try vm.recv("[\"$kind\",$id,${pi.tool.quoted(name)},$payload]")
     let d = match sent {
         .Ok(()) => drive(mut h, vm, id),
@@ -229,6 +230,53 @@ fn call(mut h: pi.host.Host, kind: str, name: str, payload: str) -> Done needs {
     h.ext.depth -= 1
     if h.ext.notices.len() > 200 { h.ext.notices.clear() }
     d
+}
+
+/// Lets `tool_result` handlers rewrite what a call gave.
+pub fn pi.host.Host.tool_result(mut h: pi.host.Host, c: pi.tool.Call, move o: pi.tool.Outcome) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let content: Vec<str> = ["{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}"]
+    for i in o.images { content.push("{\"type\":\"image\",\"data\":\"${i.data}\",\"mimeType\":\"${i.mime}\"}") }
+    let structured = if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }
+    let answer = h.emit("tool_result", "{\"type\":\"tool_result\",\"toolCallId\":${pi.tool.quoted(c.id)},\"toolName\":${pi.tool.quoted(c.name)},\"input\":${pi.json_repair.tool_arguments(c.args).0},\"content\":[${std.text.join(content, ",")}],\"isError\":${if o.failed { "true" } else { "false" }}$structured}")
+    let out = move o
+    if answer.get_view("content") is .Some(list) {
+        let texts: Vec<str> = []
+        let images: Vec<pi.tool.Image> = []
+        for i in 0..list.len() {
+            let .Some(x) = list.at_view(i) else { break }
+            if pi.tool.text_at(x.clone(), "type") == "image" { images.push(pi.tool.Image { mime: pi.tool.text_at(x.clone(), "mimeType"), data: pi.tool.text_at(x.clone(), "data") }) }
+            else { texts.push(pi.tool.text_at(x.clone(), "text")) }
+        }
+        out.text = std.text.join(texts, "\n")
+        out.images = move images
+        out.structured = ""
+    }
+    let replaced = pi.tool.raw_at(answer, "structuredContent")
+    if !replaced.is_empty() { out.structured = replaced }
+    out.failed = pi.tool.flag_at(answer, "isError", out.failed)
+    out
+}
+
+/// Connects an MCP server an extension registered, or drops it when `config` is empty.
+pub fn pi.host.Host.adopt(mut h: pi.host.Host, name: str, config: str) needs { pi.World, std.tasks.Tasks } {
+    let kept: Vec<pi.mcp.Server> = Vec.new_linear<pi.mcp.Server>()
+    while h.servers.len_linear() > 0 {
+        let s = h.servers.pop_linear() ?? break
+        if s.config.name == name { s.close() } else { kept.push_linear(move s) }
+    }
+    while kept.len_linear() > 0 { let s = kept.pop_linear() ?? break; h.servers.push_linear(move s) }
+    kept.drain_with { move s => s.close() }
+    let prefix = "mcp__${name}__"
+    h.defs.retain({ d => !d.name.starts_with(prefix) })
+    if config.is_empty() { return }
+    let cfg = pi.mcp.Loaded { servers: [], problems: [] }
+    pi.mcp.load("{\"mcpServers\":{${pi.tool.quoted(name)}:$config}}", "an extension", false, mut cfg)
+    for p in cfg.problems { h.notes.push(p.clone()) }
+    for c in move cfg.servers {
+        if c.reach == pi.tool.Reach.Codemode && cfg.auto_codemode && !h.has("codemode") { h.offer(pi.builtin.codemode()); h.codemode = true }
+        if c.reach == pi.tool.Reach.Deferred && !h.has("tool_search") { h.offer(pi.builtin.tool_search()) }
+        h.servers.push_linear(move pi.mcp.Server.new(move c, h.cwd, h.dir))
+    }
 }
 
 /// Loads every `.js` file in `dirs`, in name order. A file that fails is reported and skipped.
@@ -256,15 +304,21 @@ pub fn pi.host.Host.load_extension_files(mut h: pi.host.Host, paths: Vec<str>) n
     }
     if files.len() == 0 { return }
     let vm = pi.js.Vm.new(MEMORY, QUEUE) ?? { h.notes.push("Not enough memory for extensions"); return }
-    let info = "{\"cwd\":${pi.tool.quoted(h.cwd)},\"home\":${pi.tool.quoted(h.home)},\"dir\":${pi.tool.quoted(h.dir)},\"version\":\"${pi.VERSION}\"}"
+    let given: Vec<str> = []
+    for (name, value) in h.flags { given.push("${pi.tool.quoted(name)}:${if value.is_empty() { "true" } else { pi.tool.quoted(value) }}") }
+    let keys: Vec<str> = []
+    for (action, bound) in pi.ext.keys() { keys.push("\"$action\":\"$bound\"") }
+    let info = "{\"flags\":{${std.text.join(given, ",")}},\"keys\":{${std.text.join(keys, ",")}},\"cwd\":${pi.tool.quoted(h.cwd)},\"home\":${pi.tool.quoted(h.home)},\"dir\":${pi.tool.quoted(h.dir)},\"version\":\"${pi.VERSION}\"}"
     if (try vm.eval("$RUNTIME(__send, $info)", "pi-extensions.js")) is .Err(e) { h.notes.push(e.text.clone()); vm.free(); return }
     h.ext.vm = .Some(Handle { vm })
     h.ext.depth += 1
     for f in files {
         let source = std.sys.Fs.read_text(f) ?? { h.notes.push("$f: could not be read"); continue }
+        if source.contains("sessionManager") { h.ext.reads_session = true }
         let id = h.ext.next
         h.ext.next += 1
         vm.deadline(SLICE_MS)
+        update(mut h, vm)
         let ran = try vm.eval("__load($id, ${pi.tool.quoted(f)}, async (pi) => {${body_of(source)}\n})", f)
         let d = match ran {
             .Ok(()) => drive(mut h, vm, id),
@@ -281,6 +335,15 @@ pub fn pi.host.Host.emit(mut h: pi.host.Host, name: str, event: str) -> std.json
     let d = call(mut h, "event", name, event)
     if !d.ok { h.ext.notices.push("$name: ${d.text}") }
     std.json.Value.parse(d.text) ?? std.json.Value.Null
+}
+
+/// The lines an extension draws for a tool call ("call", its arguments) or its result ("result").
+pub fn pi.host.Host.draw(mut h: pi.host.Host, kind: str, name: str, value: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if !h.ext.draws || h.ext.depth > 0 { return "" }
+    let d = call(mut h, "draw", kind, "{\"name\":${pi.tool.quoted(name)},\"value\":$value}")
+    if !d.ok { h.ext.notices.push("$name: ${d.text}"); return "" }
+    let v = std.json.Value.parse(d.text) ?? return ""
+    v.as_str() ?? ""
 }
 
 /// Runs an extension's tool. It may return text, `{ text, isError, images, structuredContent }`, upstream's
@@ -307,4 +370,12 @@ pub fn pi.host.Host.command(mut h: pi.host.Host, name: str, args: str) -> Option
     if !d.ok { return .Some(pi.tool.bad(d.text)) }
     let v = std.json.Value.parse(d.text) ?? std.json.Value.Null
     .Some(pi.tool.ok(if v.is_null() { "" } else { v.as_str() ?? d.text }))
+}
+
+/// Runs the handler of the shortcut on `key`, such as "ctrl+g". False when no extension has it.
+pub fn pi.host.Host.shortcut(mut h: pi.host.Host, key: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    if !pi.ext.bound(h.ext.shortcuts, pi.ext.keys()).0.any({ s => s.0 == key }) { return false }
+    let d = call(mut h, "shortcut", key, "null")
+    if !d.ok { h.ext.notices.push("$key: ${d.text}") }
+    true
 }

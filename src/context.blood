@@ -1,57 +1,15 @@
 namespace pi.context
 
-pub struct Skill { name: str, about: str, path: str, hidden: bool }
-
-/// A prompt template: `/name args` becomes its text.
-pub struct Template { name: str, about: str, text: str }
-
-pub struct Resources { files: Vec<(str, str)> = [], skills: Vec<Skill> = [], templates: Vec<Template> = [], append: str = "", replace: str = "" }
-
-struct Front { name: str = "", about: str = "", hidden: bool = false }
-
-fn field(d: yaml.Doc, key: str) -> str {
-    let .Some(root) = d.root_id() else { return "" }
-    let .Some(at) = d.get(root, key) else { return "" }
-    std.text.from_utf8_lossy(d.as_bytes(at))
-}
-
-/// Splits `---` frontmatter from a Markdown file. Broken frontmatter counts as none.
-fn front(text: str) -> (Front, str) {
-    if !text.starts_with("---\n") { return (Front {}, text.clone()) }
-    let end = text.find_from("\n---", 4) ?? return (Front {}, text.clone())
-    let rest = text.find_from("\n", end + 1) ?? text.len()
-    let body = if rest < text.len() { text[rest + 1..].clone() } else { "" }
-    let d = yaml.parse(text[4..end + 1]) ?? return (Front {}, body)
-    (Front { name: field(d, "name"), about: field(d, "description"), hidden: field(d, "disable-model-invocation") == "true" }, body)
+pub struct Resources {
+    files: Vec<(str, str)> = [],
+    skills: Vec<pi.skills.Skill> = [],
+    templates: Vec<pi.prompts.Template> = [],
+    append: str = "",
+    replace: str = "",
+    diagnostics: Vec<pi.skills.Diagnostic> = [],
 }
 
 fn read(path: str) -> str needs { pi.World, std.tasks.Tasks } { std.sys.Fs.read_text(path) ?? "" }
-
-fn is_dir(path: str) -> bool needs { pi.World, std.tasks.Tasks } {
-    let st = std.sys.Fs.stat(path) ?? return false
-    st.kind is .Dir
-}
-
-fn find_skills(dir: str, depth: u64, mut out: Vec<Skill>) needs { pi.World, std.tasks.Tasks } {
-    let entries = std.sys.Fs.list(dir) ?? return
-    let text = read("$dir/SKILL.md")
-    if !text.is_empty() { add_skill(text, "$dir/SKILL.md", dir, mut out); return }
-    if depth == 0 { return }
-    let names: Vec<str> = []
-    for e in entries { if !e.name.starts_with(".") && e.name != "node_modules" { names.push(e.name.clone()) } }
-    names.sort()
-    for n in names { if !n.contains(".") || is_dir("$dir/$n") { find_skills("$dir/$n", depth - 1, mut out) } }
-}
-
-fn add_skill(text: str, path: str, dir: str, mut out: Vec<Skill>) {
-    let (v, _) = front(text)
-    let about = v.about.clone()
-    if about.trim().is_empty() { return }
-    let name = v.name.clone()
-    if name.is_empty() { name = leaf(dir) }
-    if out.find_index({ s => s.name == name }).is_some() { return }
-    out.push(Skill { name, about: about.trim(), path: path.clone(), hidden: v.hidden })
-}
 
 pub fn leaf(path: str) -> str {
     let parts = path.split("/")
@@ -83,8 +41,15 @@ fn add_file(mut r: Resources, dir: str) needs { pi.World, std.tasks.Tasks } {
 
 pub struct Wanted { files: bool = true, skills: bool = true, templates: bool = true, extra_skills: Vec<str> = [], extra_templates: Vec<str> = [], flags: pi.pkg.Flags = pi.pkg.Flags {}, offline: bool = false }
 
-/// Reads project instructions, skills and prompt templates. Skills and templates of the project itself
-/// load only when it is trusted, since they can steer the model into running things.
+/// Entries of the `skills` and `prompts` settings that name a place; patterns are the package loader's.
+fn places(set: pi.settings.Settings, key: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in set.paths(key, home) { if p.starts_with("/") { out.push(p.clone()) } }
+    out
+}
+
+/// Reads project instructions, skills and prompt templates. Those of the project itself load only when
+/// it is trusted, since they can steer the model into running things.
 pub fn load(cwd: str, home: str, dir: str, trusted: bool, want: Wanted) -> Resources needs { pi.World, std.tasks.Tasks } {
     let r = Resources {}
     let ups = ancestors(cwd)
@@ -92,22 +57,29 @@ pub fn load(cwd: str, home: str, dir: str, trusted: bool, want: Wanted) -> Resou
         add_file(mut r, dir)
         for d in ups { add_file(mut r, d) }
     }
-    for p in want.extra_skills {
-        if is_dir(p) { find_skills(p, 5, mut r.skills) } else { add_skill(read(p), p, std.path.parent(p) ?? "/", mut r.skills) }
-    }
+    let set = pi.settings.Settings.open(dir, cwd, trusted)
+    let skills = pi.skills.Loaded {}
+    for p in want.extra_skills { pi.skills.add_path(pi.tools.resolve(p, cwd, home), "path", mut skills) }
     if want.skills {
         if trusted {
-            find_skills("$cwd/.pi-blood/skills", 5, mut r.skills)
-            for d in ups { if d != home { find_skills(std.path.join(d, ".agents/skills"), 5, mut r.skills) } }
+            pi.skills.add_dir("$cwd/.pi-blood/skills", "project", mut skills)
+            for d in ups { if d != home { pi.skills.add_dir(std.path.join(d, ".agents/skills"), "project", mut skills) } }
         }
-        find_skills("$dir/skills", 5, mut r.skills)
-        find_skills("$home/.agents/skills", 5, mut r.skills)
+        for p in places(set, "skills", home) { pi.skills.add_path(p, "path", mut skills) }
+        pi.skills.add_dir("$dir/skills", "user", mut skills)
+        pi.skills.add_dir("$home/.agents/skills", "user", mut skills)
     }
-    for p in want.extra_templates { add_templates(p, mut r.templates) }
+    let prompts = pi.prompts.Loaded {}
+    for p in want.extra_templates { pi.prompts.add(pi.tools.resolve(p, cwd, home), mut prompts) }
     if want.templates {
-        if trusted { add_templates("$cwd/.pi-blood/prompts", mut r.templates) }
-        add_templates("$dir/prompts", mut r.templates)
+        if trusted { pi.prompts.add("$cwd/.pi-blood/prompts", mut prompts) }
+        for p in places(set, "prompts", home) { pi.prompts.add(p, mut prompts) }
+        pi.prompts.add("$dir/prompts", mut prompts)
     }
+    r.skills = skills.skills.clone()
+    r.templates = prompts.templates.clone()
+    for d in skills.diagnostics { r.diagnostics.push(d.clone()) }
+    for d in prompts.diagnostics { r.diagnostics.push(d.clone()) }
     r.append = read("$dir/APPEND_SYSTEM.md")
     r.replace = read("$dir/SYSTEM.md")
     if trusted {
@@ -119,75 +91,21 @@ pub fn load(cwd: str, home: str, dir: str, trusted: bool, want: Wanted) -> Resou
     r
 }
 
-fn add_templates(at: str, mut out: Vec<Template>) needs { pi.World, std.tasks.Tasks } {
-    let paths: Vec<str> = []
-    if at.ends_with(".md") { paths.push(at.clone()) } else {
-        let found = std.sys.Fs.list(at) ?? return
-        for e in found { if e.name.ends_with(".md") { paths.push("$at/${e.name}") } }
-    }
-    paths.sort()
-    for p in paths {
-        let (v, text) = front(read(p))
-        let file = leaf(p)
-        let name = file[0..file.len() - 3].clone()
-        if out.find_index({ t => t.name == name }).is_some() { continue }
-        let about = v.about.clone()
-        if about.is_empty() { let first = text.trim().lines(); if first.len() > 0 { about = first[0].clone() } }
-        out.push(Template { name, about, text })
-    }
-}
-
-/// Splits template arguments like a shell: spaces separate, quotes group.
-pub fn split_args(s: str) -> Vec<str> {
-    let out: Vec<str> = []
-    let cur = ""
-    let quote: std.text.Char = 0
-    let quoted = false
-    let some = false
-    for c in s.chars() {
-        if quoted { if c == quote { quoted = false } else { std.text.push_char(mut cur, c) }; continue }
-        if c == 34 || c == 39 { quote = c; quoted = true; some = true; continue }
-        if c == 32 || c == 9 || c == 10 {
-            if some || !cur.is_empty() { out.push(cur.clone()); cur = ""; some = false }
-            continue
-        }
-        std.text.push_char(mut cur, c)
-    }
-    if some || !cur.is_empty() { out.push(cur) }
-    out
-}
-
-/// Fills `$$1`, `$$@` and `$$ARGUMENTS`.
-pub fn fill(t: Template, args: str) -> str {
-    let list = split_args(args)
-    let out = std.text.replace(t.text, "$$ARGUMENTS", args)
-    out = std.text.replace(out, "$$@", args)
-    let i: u64 = 9
-    while i > 0 { out = std.text.replace(out, "$$$i", if i <= list.len() { list[i - 1] } else { "" }); i -= 1 }
-    out
-}
-
 /// Turns `/skill:name args` and `/template args` into the prompt they stand for.
 pub fn Resources.expand(r: Resources, text: str) -> str needs { pi.World, std.tasks.Tasks } {
-    if !text.starts_with("/") { return text.clone() }
+    if !text.starts_with("/skill:") { return pi.prompts.expand(text, r.templates) }
     let end = text.find(" ") ?? text.len()
-    let name = text[1..end].clone()
+    let want = text[7..end].clone()
     let args = if end < text.len() { text[end + 1..].trim() } else { "" }
-    if name.starts_with("skill:") {
-        let want = name[6..].clone()
-        for s in r.skills {
-            if s.name != want { continue }
-            let (_, body) = front(read(s.path))
-            let dir = std.path.parent(s.path) ?? "/"
-            return "<skill name=\"${s.name}\" location=\"${s.path}\">\nReferences are relative to $dir.\n\n${body.trim()}\n</skill>${if args.is_empty() { "" } else { "\n\n$args" }}"
-        }
-        return text.clone()
+    for s in r.skills {
+        if s.name != want { continue }
+        let parsed = pi.frontmatter.parse(read(s.path))
+        let body = match parsed { .Ok(f) => f.body.trim(), .Err(_) => return text.clone() }
+        let dir = std.path.parent(s.path) ?? "/"
+        return "<skill name=\"${s.name}\" location=\"${s.path}\">\nReferences are relative to $dir.\n\n$body\n</skill>${if args.is_empty() { "" } else { "\n\n$args" }}"
     }
-    for t in r.templates { if t.name == name { return fill(t, args) } }
     text.clone()
 }
-
-fn xml(s: str) -> str { std.text.replace(std.text.replace(std.text.replace(s, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
 
 const SNIPPETS: str = "read=Read file contents
 bash=Execute bash commands (ls, grep, find, etc.)
@@ -214,43 +132,106 @@ fn for_tool(table: str, name: str) -> Vec<str> {
     out
 }
 
+/// What a system prompt is made of.
+pub struct Prompt {
+    custom: str = "",
+    /// The active tools; `hidden` ones of them are reached only through another tool.
+    selected: Vec<str> = ["read", "bash", "edit", "write"],
+    hidden: Vec<str> = [],
+    /// One line per tool for the tool list, and the rules each tool brings.
+    snippets: Vec<(str, str)> = [],
+    guidelines: Vec<(str, str)> = [],
+    rules: Vec<str> = [],
+    docs: str = "",
+    append: str = "",
+    files: Vec<(str, str)> = [],
+    skills: Vec<pi.skills.Skill> = [],
+    /// Further sections, as name and content.
+    sections: Vec<(str, str)> = [],
+    /// Name, id and provider.
+    model: Option<(str, str, str)> = .None,
+    cwd: str,
+}
+
+fn add_rule(mut rules: Vec<str>, rule: str) {
+    let r = rule.trim()
+    if !r.is_empty() && !rules.contains(r) { rules.push(r) }
+}
+
+fn rules_of(p: Prompt, declared: Vec<str>) -> str {
+    let rules: Vec<str> = []
+    let bash = declared.contains("bash")
+    let shell = declared.contains("powershell")
+    if (bash || shell) && !declared.contains("grep") && !declared.contains("find") && !declared.contains("ls") {
+        if bash && shell { add_rule(mut rules, "Use bash or PowerShell for file operations like listing, searching, and finding files") }
+        else if shell { add_rule(mut rules, "Use PowerShell for file operations like listing, searching, and finding files") }
+        else { add_rule(mut rules, "Use bash for file operations like ls, rg, find") }
+    }
+    for name in declared { for (tool, rule) in p.guidelines { if tool == name { add_rule(mut rules, rule) } } }
+    for r in p.rules { add_rule(mut rules, r) }
+    add_rule(mut rules, "Be concise in your responses")
+    add_rule(mut rules, "Show file paths clearly when working with files")
+    let out: Vec<str> = []
+    for r in rules { out.push("- $r") }
+    std.text.join(out, "\n")
+}
+
+fn section(mut out: str, name: str, content: str) {
+    if !content.is_empty() { out.push("\n\n<$name>\n$content\n</$name>") }
+}
+
+pub fn render(p: Prompt) -> str {
+    let declared: Vec<str> = []
+    for t in p.selected { if !p.hidden.contains(t) { declared.push(t.clone()) } }
+    let out = p.custom.clone()
+    if p.custom.is_empty() {
+        out = "You are a coding assistant running inside pi-blood, a coding agent harness. Help users inspect files, run commands, and modify code."
+        let list: Vec<str> = []
+        for name in declared { for (tool, line) in p.snippets { if tool == name { list.push("- $name: $line") } } }
+        let tools = if list.len() == 0 { "(none)" } else { std.text.join(list, "\n") }
+        section(mut out, "tools", "$tools\n\nAdditional tools may be available.")
+        section(mut out, "rules", rules_of(p, declared))
+        section(mut out, "docs", p.docs)
+    }
+    section(mut out, "addendum", p.append)
+    if p.files.len() > 0 {
+        let text = "Project-specific instructions and guidelines:"
+        for (path, content) in p.files { text.push("\n\n<project_instructions path=\"$path\">\n$content\n</project_instructions>") }
+        section(mut out, "project_context", text)
+    }
+    let reader = if declared.contains("read") { "read" } else if declared.contains("bash") { "bash" } else { "" }
+    if p.selected.contains("read") || p.selected.contains("bash") { section(mut out, "skills", pi.skills.format(p.skills, reader).trim()) }
+    for (name, content) in p.sections { section(mut out, name, content) }
+    if p.model is .Some(m) {
+        let details = if m.0 == m.1 { "provider: ${m.2}" } else { "id: ${m.1}, provider: ${m.2}" }
+        section(mut out, "model", "You are powered by the model ${m.0} ($details).")
+    }
+    section(mut out, "cwd", p.cwd)
+    out
+}
+
 /// The system prompt: who the agent is, its tools, where pi documents itself, and what the project says.
 pub fn system(r: Resources, h: pi.host.Host, custom: str, appended: str, m: pi.model.Model) -> str {
-    let out = ""
-    let lead = if custom.is_empty() { r.replace.clone() } else { custom.clone() }
-    if !lead.is_empty() { out.push(lead) } else {
-        out.push("You are a coding assistant running inside pi-blood, a coding agent harness. Help users inspect files, run commands, and modify code.\n\n<tools>\n")
-        let rules = ""
-        for d in h.declared() {
-            if d.reach != pi.tool.Reach.Direct { continue }
-            for s in for_tool(SNIPPETS, d.name) { out.push("- ${d.name}: $s\n") }
-            for s in for_tool(RULES, d.name) { rules.push("- $s\n") }
-        }
-        out.push("\nAdditional tools may be available.\n</tools>\n\n<rules>\n")
-        if h.has("bash") { out.push("- Use bash for file operations like ls, rg, find\n") }
-        out.push("$rules- Be concise in your responses\n- Show file paths clearly when working with files\n</rules>\n\n<docs>\n")
-        out.push("You run inside pi-blood ${pi.VERSION}, and can extend it. When the user wants pi-blood itself to do something new (a tool, a slash command, a hook, a check before commands run), write an extension: a plain JavaScript file in ${h.dir}/extensions/ (every project) or ${h.cwd}/.pi-blood/extensions/ (this project, once trusted). Read ${h.dir}/docs/EXTENSIONS.md in full first; it is the whole API. The file takes effect after /reload, so tell the user to run it. ${h.dir}/docs/README.md covers settings, MCP servers, models, skills and sessions; read it when asked about pi-blood itself.\n</docs>")
+    let p = Prompt { cwd: h.cwd.clone() }
+    p.custom = if custom.is_empty() { r.replace.clone() } else { custom.clone() }
+    let shown: Vec<str> = []
+    for d in h.declared() { if d.reach == pi.tool.Reach.Direct { shown.push(d.name.clone()) } }
+    let selected: Vec<str> = []
+    for d in h.defs { if d.reach == pi.tool.Reach.Direct { selected.push(d.name.clone()) } }
+    for name in shown { if !selected.contains(name) { selected.push(name.clone()) } }
+    for name in selected {
+        if !shown.contains(name) { p.hidden.push(name.clone()) }
+        for s in for_tool(SNIPPETS, name) { p.snippets.push((name.clone(), s.clone())) }
+        for g in for_tool(RULES, name) { p.guidelines.push((name.clone(), g.clone())) }
     }
-    for a in [r.append.clone(), appended.clone()] { if !a.trim().is_empty() { out.push("\n\n<addendum>\n$a\n</addendum>") } }
-    if r.files.len() > 0 {
-        out.push("\n\n<project_context>\nProject-specific instructions and guidelines:")
-        for (path, text) in r.files { out.push("\n\n<project_instructions path=\"$path\">\n$text\n</project_instructions>") }
-        out.push("\n</project_context>")
-    }
-    let shown = false
-    for s in r.skills {
-        if s.hidden { continue }
-        if !shown {
-            out.push("\n\n<skills>\nThe following skills provide specialized instructions for specific tasks.\nUse the read tool to load a skill's file when the task matches its description.\nResolve relative paths against the skill's directory (parent of SKILL.md). Use absolute paths in tool calls.\n\n<available_skills>")
-            shown = true
-        }
-        out.push("\n  <skill>\n    <name>${xml(s.name)}</name>\n    <description>${xml(s.about)}</description>\n    <location>${xml(s.path)}</location>\n  </skill>")
-    }
-    if shown { out.push("\n</available_skills>\n</skills>") }
-    let scripts = h.section()
-    if !scripts.is_empty() { out.push("\n\n<codemode>\n$scripts\n</codemode>") }
-    let servers = h.mcp_section()
-    if !servers.is_empty() { out.push("\n\n<mcp_servers>\n$servers\n</mcp_servers>") }
-    out.push("\n\n<model>\nYou are powered by the model ${m.name} (id: ${m.id}, provider: ${m.provider}).\n</model>\n\n<cwd>\n${h.cwd}\n</cwd>")
-    out
+    p.selected = selected
+    p.docs = "You run inside pi-blood ${pi.VERSION}, and can extend it. When the user wants pi-blood itself to do something new (a tool, a slash command, a hook, a check before commands run), write an extension: a plain JavaScript file in ${h.dir}/extensions/ (every project) or ${h.cwd}/.pi-blood/extensions/ (this project, once trusted). Read ${h.dir}/docs/EXTENSIONS.md in full first; it is the whole API. The file takes effect after /reload, so tell the user to run it. ${h.dir}/docs/README.md covers settings, MCP servers, models, skills and sessions; read it when asked about pi-blood itself."
+    let extra: Vec<str> = []
+    for a in [r.append.clone(), appended.clone()] { if !a.trim().is_empty() { extra.push(a.clone()) } }
+    p.append = std.text.join(extra, "\n\n")
+    p.files = r.files.clone()
+    p.skills = r.skills.clone()
+    p.sections = [("codemode", h.section()), ("mcp_servers", h.mcp_section())]
+    p.model = .Some((m.name.clone(), m.id.clone(), m.provider.clone()))
+    render(p)
 }

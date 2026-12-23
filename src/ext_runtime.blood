@@ -1,0 +1,402 @@
+namespace pi.ext
+
+/// The API extensions see. `EXTENSIONS.md` (see [[pi.docs]]) documents it; keep them in step.
+const RUNTIME: str = r#"(function (send, info) {
+	"use strict";
+	const post = (...message) => send(JSON.stringify(message));
+	const tools = new Map(), handlers = new Map(), pending = new Map(), flags = new Map(), bus = new Map();
+	const messageRenderers = new Map(), entryRenderers = new Map(), toolRenderers = [];
+	let commands = [], shortcuts = [];
+	let next = 1;
+	// Registrations of a file that fails to load never reach the host.
+	let held = null;
+	const tell = (...message) => held ? held.push(message) : post(...message);
+	const host = (op, payload) => new Promise((resolve, reject) => {
+		const id = next++;
+		pending.set(id, { resolve, reject });
+		post("host", id, op, JSON.stringify(payload ?? {}));
+	});
+	const action = (op, payload) => tell("action", op, JSON.stringify(payload ?? {}));
+	const describe = (error) => error instanceof Error ? error.name + ": " + error.message + "\n" + (error.stack ?? "") : String(error);
+	const need = (ok, text) => { if (!ok) throw new TypeError(text); };
+	const textOf = (content) => typeof content === "string" ? content : (content ?? []).filter((c) => c?.type === "text").map((c) => c.text).join("\n");
+	const state = { model: undefined, models: [], thinking: "off", sessionId: "", sessionFile: undefined, sessionName: undefined, systemPrompt: "", mode: "print", hasUI: false, trusted: false, scopedModels: [], idle: true, pending: false, aborted: false, contextUsage: undefined, entries: [], leaf: null, tools: [], mcpServers: [] };
+	const keys = info.keys ?? {};
+	const keyText = (name) => (keys[name] ?? "").split(" ").filter(Boolean).join("/");
+	const keyHint = (name, description) => keyText(name) + " " + description;
+
+	const ask = async (method, request, options) => {
+		if (!state.hasUI || options?.signal?.aborted) return undefined;
+		const answer = await host("ui", { method, ...request, timeout: options?.timeout });
+		return answer?.cancelled ? undefined : answer;
+	};
+	const show = (method, request) => { if (state.hasUI) action("ui", { method, ...request }); };
+	const ui = Object.freeze({
+		notify: (message, type) => post("notify", String(message)),
+		select: async (title, options, opts) => (await ask("select", { title, options: options.map(String) }, opts))?.value,
+		confirm: async (title, message, opts) => (await ask("confirm", { title, message: message ?? "" }, opts))?.confirmed === true,
+		input: async (title, placeholder, opts) => (await ask("input", { title, placeholder }, opts))?.value,
+		editor: async (title, prefill) => (await ask("editor", { title, prefill }))?.value,
+		setStatus: (key, text) => show("setStatus", { statusKey: key, statusText: text }),
+		setWidget: (key, lines) => show("setWidget", { widgetKey: key, widgetLines: lines }),
+		setTitle: (title) => show("setTitle", { title }),
+		setEditorText: (text) => show("set_editor_text", { text }),
+	});
+	const sessionManager = Object.freeze({
+		getSessionId: () => state.sessionId,
+		getSessionFile: () => state.sessionFile,
+		getSessionName: () => state.sessionName,
+		getEntries: () => state.entries.slice(),
+		getBranch: () => {
+			const byId = new Map(state.entries.map((e) => [e.id, e]));
+			const branch = [];
+			for (let e = byId.get(state.leaf); e; e = byId.get(e.parentId)) branch.unshift(e);
+			return branch;
+		},
+		getLeafId: () => state.leaf,
+		getCwd: () => info.cwd,
+	});
+	const modelRegistry = Object.freeze({
+		find: (provider, id) => state.models.find((m) => m.provider === provider && m.id === id),
+		getAvailable: () => state.models.slice(),
+		getAll: () => state.models.slice(),
+	});
+	const context = () => {
+		const ctx = {
+			cwd: info.cwd, home: info.home, dir: info.dir, version: info.version, ui, sessionManager, modelRegistry,
+			isIdle: () => state.idle,
+			isProjectTrusted: () => state.trusted,
+			hasPendingMessages: () => state.pending,
+			abort: () => { state.aborted = true; action("abort"); },
+			shutdown: () => action("shutdown"),
+			compact: (options) => action("compact", { customInstructions: options?.customInstructions }),
+			getSystemPrompt: () => state.systemPrompt,
+			getContextUsage: () => state.contextUsage,
+		};
+		for (const [name, read] of Object.entries({
+			model: () => state.model, scopedModels: () => state.scopedModels, thinkingLevel: () => state.thinking, mode: () => state.mode,
+			hasUI: () => state.hasUI, signal: () => ({ get aborted() { return state.aborted; } }),
+		})) Object.defineProperty(ctx, name, { get: read, enumerable: true });
+		return ctx;
+	};
+	const commandContext = () => Object.assign(context(), {
+		waitForIdle: async () => {},
+		reload: async () => action("reload"),
+		newSession: async () => { action("new"); return { cancelled: false }; },
+		fork: async (entryId, options) => { action("fork", { entryId, ...options }); return { cancelled: false }; },
+		switchSession: async (path) => { action("switch", { path }); return { cancelled: false }; },
+	});
+
+	const invocations = () => {
+		const count = new Map(), seen = new Map(), taken = new Set();
+		for (const c of commands) count.set(c.name, (count.get(c.name) ?? 0) + 1);
+		return commands.map((c) => {
+			let n = (seen.get(c.name) ?? 0) + 1;
+			seen.set(c.name, n);
+			let name = count.get(c.name) > 1 ? c.name + ":" + n : c.name;
+			while (taken.has(name)) name = c.name + ":" + ++n;
+			taken.add(name);
+			return { ...c, invocation: name };
+		});
+	};
+	const sendCommands = () => tell("commands", JSON.stringify(invocations().map((c) => [c.invocation, c.command.description ?? ""])));
+
+	const api = (file) => Object.freeze({
+		cwd: info.cwd, home: info.home, dir: info.dir, version: info.version,
+		registerTool(tool) {
+			need(typeof tool?.name === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(tool.name), "registerTool needs a name of letters, digits, _ and -");
+			need(typeof tool.description === "string", "registerTool needs a description");
+			need(typeof tool.execute === "function", "registerTool needs an execute function");
+			need(typeof tool.parameters === "object" && tool.parameters !== null && !Array.isArray(tool.parameters), "Tool \"" + tool.name + "\" registered by extension \"" + file + "\" must define an object parameter schema.");
+			// The first extension to name a tool keeps it.
+			if ((tools.get(tool.name)?.file ?? file) !== file) return;
+			tools.set(tool.name, { tool, file });
+			if (tool.renderCall || tool.renderResult) tell("renders");
+			const entry = { name: tool.name, description: tool.description, active: true };
+			state.tools = [...state.tools.filter((t) => t.name !== tool.name), entry];
+			tell("tool", tool.name, tool.description, JSON.stringify(tool.parameters), tool.outputSchema ? JSON.stringify(tool.outputSchema) : "", tool.exposure ?? "direct", tool.namespace?.name ?? "", tool.namespace?.description ?? "");
+		},
+		registerCommand(name, command) {
+			need(/^[A-Za-z0-9_:-]+$/.test(name), "registerCommand needs a name of letters, digits, _, : and -");
+			need(typeof command?.handler === "function", "registerCommand needs a handler function");
+			commands = commands.filter((c) => c.file !== file || c.name !== name);
+			commands.push({ name, command, file });
+			sendCommands();
+		},
+		getCommands: () => invocations().map((c) => ({ name: c.invocation, description: c.command.description, source: "extension" })),
+		registerFlag(name, flag) {
+			need(flag.default === undefined || typeof flag.default === flag.type, "Invalid default for flag \"" + name + "\": expected " + flag.type + ", got " + typeof flag.default);
+			const known = flags.get(name);
+			if (!known) flags.set(name, { ...flag, files: new Set([file]) }); else known.files.add(file);
+			tell("flag", name, flag.type ?? "boolean", flag.description ?? "");
+		},
+		getFlag(name) {
+			const flag = flags.get(name);
+			if (!flag?.files.has(file)) return undefined;
+			const given = info.flags[name];
+			if (given === undefined) return flag.default;
+			return flag.type === "string" ? (given === true ? flag.default : given) : given !== "false";
+		},
+		registerShortcut(key, shortcut) {
+			need(typeof shortcut?.handler === "function", "registerShortcut needs a handler function");
+			shortcuts.push({ key: String(key).toLowerCase(), shortcut, file });
+			tell("shortcut", String(key).toLowerCase(), shortcut.description ?? "", file);
+		},
+		registerMessageRenderer(type, renderer) { if (!messageRenderers.has(type)) messageRenderers.set(type, renderer); },
+		registerEntryRenderer(type, renderer) { if (!entryRenderers.has(type)) entryRenderers.set(type, renderer); tell("entry_renderer", type); },
+		registerToolRenderer(resolver) {
+			need(typeof resolver === "function", "registerToolRenderer needs a function");
+			toolRenderers.push({ file, resolver });
+			tell("renders");
+		},
+		on(event, handler) {
+			need(typeof handler === "function", "on needs a handler function");
+			const entry = { file, handler };
+			handlers.set(event, [...(handlers.get(event) ?? []), entry]);
+			tell("hears", event);
+			return () => {
+				const rest = (handlers.get(event) ?? []).filter((e) => e !== entry);
+				if (rest.length) handlers.set(event, rest);
+				else if (handlers.delete(event)) tell("deaf", event);
+			};
+		},
+		events: Object.freeze({
+			on(name, handler) {
+				const entry = { file, handler };
+				bus.set(name, [...(bus.get(name) ?? []), entry]);
+				return () => bus.set(name, (bus.get(name) ?? []).filter((e) => e !== entry));
+			},
+			emit(name, data) {
+				for (const { file, handler } of bus.get(name) ?? []) {
+					const failed = (error) => post("notify", file + ": " + name + " handler failed: " + describe(error));
+					try { handler(data)?.catch?.(failed); } catch (error) { failed(error); }
+				}
+			},
+		}),
+		tools: new Proxy({}, { get: (_, name) => (args) => host("tool", { name: String(name), args: args ?? {} }) }),
+		exec: async (command, args, options) => {
+			if (!Array.isArray(args)) return host("exec", { command, ...args });
+			const quoted = [command, ...args].map((a) => "'" + String(a).replaceAll("'", "'\\''") + "'").join(" ");
+			const got = await host("exec", { command: quoted, cwd: options?.cwd, timeout: options?.timeout && options.timeout / 1000 });
+			return { ...got, stdout: got.output, stderr: "", killed: false };
+		},
+		fetch: (url, options) => host("fetch", { url, ...options, body: options?.body === undefined || typeof options.body === "string" ? options?.body : JSON.stringify(options.body) }),
+		env: (name) => host("env", { name }),
+		notify: (text) => post("notify", String(text)),
+		sendUserMessage: (content, options) => post("say", textOf(content)),
+		sendMessage: (message, options) => {
+			const content = textOf(message.content);
+			const lines = messageRenderers.get(message.customType)?.(message, { expanded: false, keyText, keyHint });
+			action("message", { customType: message.customType, content, display: message.display === true, details: message.details, shown: lines === undefined ? undefined : [lines].flat().join("\n"), triggerTurn: options?.triggerTurn === true });
+		},
+		appendEntry: (type, data) => {
+			const lines = entryRenderers.get(type)?.({ customType: type, data }, { expanded: false, keyText, keyHint });
+			action("entry", { customType: String(type), data: data ?? null, shown: lines === undefined ? undefined : [lines].flat().join("\n") });
+		},
+		setSessionName: (name) => { state.sessionName = String(name).replace(/[\r\n]+/g, " ").trim(); action("name", { name: state.sessionName }); },
+		getSessionName: () => state.sessionName,
+		setLabel: (entryId, label) => action("label", { entryId, label }),
+		getActiveTools: () => state.tools.filter((t) => t.active).map((t) => t.name),
+		getAllTools: () => state.tools.map((t) => ({ name: t.name, description: t.description })),
+		setActiveTools: (names) => {
+			const wanted = new Set(names);
+			state.tools = state.tools.map((t) => ({ ...t, active: wanted.has(t.name) }));
+			tell("active", JSON.stringify(state.tools.filter((t) => !t.active).map((t) => t.name)));
+		},
+		setModel: async (model) => {
+			const found = modelRegistry.find(model?.provider, model?.id);
+			if (!found) return false;
+			state.model = found;
+			action("model", { provider: found.provider, id: found.id });
+			return true;
+		},
+		getThinkingLevel: () => state.thinking,
+		setThinkingLevel: (level) => { state.thinking = level; action("thinking", { level }); },
+		registerProvider: (name, config) => {
+			need(typeof config === "object" && config !== null, "registerProvider needs a provider config");
+			const refused = config.streamSimple && !config.api ? "\"api\" is required when registering streamSimple." : config.streamSimple || config.oauth ? "streamSimple and oauth are not supported; use api, baseUrl and apiKey" : "";
+			if (refused) return void tell("notify", "Provider " + name + ": " + refused);
+			action("provider", { name, config });
+		},
+		unregisterProvider: (name) => action("provider", { name }),
+		registerMcpServer: (name, config) => action("mcp", { name, config }),
+		unregisterMcpServer: (name) => action("mcp", { name }),
+		getMcpServers: () => state.mcpServers.slice(),
+	});
+	const console = {};
+	for (const level of ["log", "info", "warn", "error", "debug"]) console[level] = (...args) => post("notify", args.map((arg) => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" "));
+	Object.defineProperty(globalThis, "console", { value: Object.freeze(console) });
+
+	const snapshot = (name) => handlers.get(name) ?? [];
+	const report = (file, name, error) => post("notify", file + ": " + name + " handler failed: " + describe(error));
+	// Runs every handler; `each` sees what one returned and stops the rest by answering false.
+	const dispatch = async (name, event, ctx, each) => {
+		for (const { file, handler } of snapshot(name)) {
+			let got;
+			try { got = await handler(event, ctx); }
+			catch (error) { report(file, name, error); continue; }
+			if (got !== undefined && got !== null && each(got) === false) break;
+		}
+	};
+	const reducers = {
+		async input(event, ctx) {
+			let { text, images } = event, result;
+			await dispatch("input", event, ctx, (got) => {
+				if (got.action === "handled") { result = got; return false; }
+				if (got.action === "transform" || (got.action === undefined && got.text !== undefined)) {
+					event.text = got.text;
+					event.images = got.images ?? event.images;
+				}
+			});
+			if (result) return result;
+			return event.text !== text || event.images !== images ? { action: "transform", text: event.text, images: event.images } : { action: "continue" };
+		},
+		// A handler that fails must not let the call through.
+		async tool_call(event, ctx) {
+			const before = JSON.stringify(event.input);
+			for (const { file, handler } of snapshot("tool_call")) {
+				let got;
+				try { got = await handler(event, ctx); }
+				catch (error) { report(file, "tool_call", error); return { block: true, reason: "Extension failed, blocking execution: " + (error?.message ?? error) }; }
+				if (got?.block) return got;
+				if (got?.input !== undefined) event.input = got.input;
+			}
+			return JSON.stringify(event.input) === before ? {} : { input: event.input };
+		},
+		async tool_result(event, ctx) {
+			const changed = {};
+			const take = (key, value) => { event[key] = value; changed[key] = value; };
+			Object.defineProperty(event, "text", { get: () => textOf(event.content), enumerable: true });
+			await dispatch("tool_result", event, ctx, (got) => {
+				const content = got.content ?? (typeof got.text === "string" ? [{ type: "text", text: got.text }] : undefined);
+				if (content !== undefined) {
+					take("content", content);
+					// Structured content that is not replaced along with the content may no longer match it.
+					if (got.structuredContent === undefined) { delete event.structuredContent; delete changed.structuredContent; }
+				}
+				for (const key of ["details", "structuredContent", "isError", "usage"]) if (got[key] !== undefined) take(key, got[key]);
+			});
+			return changed;
+		},
+		async user_bash(event, ctx) {
+			for (const { file, handler } of snapshot("user_bash")) {
+				try {
+					const got = await handler(event, ctx);
+					if (got === undefined) continue;
+					const operations = got?.operations, result = got?.result;
+					const ran = typeof operations?.exec === "function";
+					const given = typeof result?.output === "string" && typeof result.cancelled === "boolean" && typeof result.truncated === "boolean";
+					if ((operations !== undefined) === (result !== undefined) || (operations !== undefined ? !ran : !given)) throw new Error("Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object");
+					if (result) return { result };
+					let output = "";
+					const done = await operations.exec(event.command, event.cwd, { onData: (chunk) => { output += String(chunk); } });
+					return { result: { output, exitCode: done?.exitCode, cancelled: false, truncated: false } };
+				} catch (error) { report(file, "user_bash", error); return { error: error?.message ?? String(error) }; }
+			}
+			return {};
+		},
+		async before_agent_start(event, ctx) {
+			const messages = [];
+			let changed;
+			state.systemPrompt = event.systemPrompt;
+			Object.defineProperty(event, "systemPrompt", { get: () => state.systemPrompt, enumerable: true });
+			await dispatch("before_agent_start", event, ctx, (got) => {
+				if (got.message) messages.push(got.message);
+				if (got.systemPrompt !== undefined) state.systemPrompt = changed = got.systemPrompt;
+			});
+			return { systemPrompt: changed, messages };
+		},
+		async context(event, ctx) {
+			const before = JSON.stringify(event.messages);
+			await dispatch("context", event, ctx, (got) => { if (got.messages) event.messages = got.messages; });
+			return JSON.stringify(event.messages) === before ? {} : { messages: event.messages };
+		},
+		async message_end(event, ctx) {
+			let changed;
+			await dispatch("message_end", event, ctx, (got) => {
+				if (!got.message) return;
+				if (got.message.role !== event.message.role) return void post("notify", "message_end handlers must return a message with the same role");
+				event.message = changed = got.message;
+			});
+			return { message: changed };
+		},
+		async before_provider_request(event, ctx) {
+			const before = JSON.stringify(event.payload);
+			await dispatch("before_provider_request", event, ctx, (got) => { event.payload = got; });
+			return JSON.stringify(event.payload) === before ? {} : { payload: event.payload };
+		},
+		async before_provider_headers(event, ctx) {
+			await dispatch("before_provider_headers", event, ctx, () => {});
+			return { headers: event.headers };
+		},
+		async resources_discover(event, ctx) {
+			const found = { skillPaths: [], promptPaths: [] };
+			await dispatch("resources_discover", event, ctx, (got) => { for (const key in found) found[key].push(...got[key] ?? []); });
+			return found;
+		},
+		async project_trust(event, ctx) {
+			let answer = {};
+			await dispatch("project_trust", event, ctx, (got) => { if (got.trusted === "yes" || got.trusted === "no") { answer = got; return false; } });
+			return answer;
+		},
+		async other(name, event, ctx) {
+			const answer = {};
+			await dispatch(name, event, ctx, (got) => {
+				if (typeof got !== "object") return;
+				Object.assign(answer, got);
+				return !got.cancel;
+			});
+			return answer;
+		},
+	};
+
+	const renderers = (name, i = 0) => i < toolRenderers.length
+		? toolRenderers[i].resolver(name, () => renderers(name, i + 1))
+		: tools.get(name)?.tool;
+
+	const run = {
+		async draw(kind, { name, value }) {
+			const render = renderers(name)?.[kind === "call" ? "renderCall" : "renderResult"];
+			const lines = await render?.(value, { expanded: false, keyText, keyHint, toolName: name });
+			return lines === undefined || lines === null ? "" : [lines].flat().join("\n");
+		},
+		async tool(name, args) { return tools.get(name).tool.execute(args, context()); },
+		async command(name, args) { return invocations().find((c) => c.invocation === name).command.handler(args, commandContext()); },
+		async shortcut(key) { await shortcuts.findLast((s) => s.key === key)?.shortcut.handler(context()); },
+		async event(name, event) {
+			return reducers[name] ? reducers[name](event, context()) : reducers.other(name, event, context());
+		},
+	};
+	delete globalThis.__send;
+	Object.defineProperty(globalThis, "__load", { value: async (id, file, body) => {
+		const before = { commands, shortcuts, state: state.tools };
+		held = [];
+		try {
+			const made = await body(api(file));
+			if (typeof made === "function") await made(api(file));
+			for (const message of held) post(...message);
+			held = null;
+			post("result", id, true, "");
+		} catch (error) {
+			held = null;
+			({ commands, shortcuts } = before);
+			state.tools = before.state;
+			for (const [name, t] of tools) if (t.file === file) tools.delete(name);
+			for (const [name, list] of handlers) handlers.set(name, list.filter((e) => e.file !== file));
+			post("result", id, false, describe(error));
+		}
+	} });
+	Object.defineProperty(globalThis, "__recv", { value: async (text) => {
+		const [kind, id, a, b] = JSON.parse(text);
+		if (kind === "settle") {
+			const waiting = pending.get(id);
+			pending.delete(id);
+			if (a) waiting.resolve(b); else waiting.reject(new Error(b));
+			return;
+		}
+		if (kind === "state") return void Object.assign(state, b);
+		state.aborted = false;
+		try { post("result", id, true, JSON.stringify(await run[kind](a, b)) ?? ""); }
+		catch (error) { post("result", id, false, describe(error)); }
+	} });
+})"#;

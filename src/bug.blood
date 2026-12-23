@@ -1,0 +1,203 @@
+namespace pi.bug
+
+const REDACTED: str = "<redacted>"
+
+/// Whether a member with this name may hold a credential: one of its words, split at `-`, `_` and
+/// lower-to-upper case changes, names one. `maxTokens` does not.
+pub fn sensitive(key: str) -> bool {
+    let spaced = ""
+    let lower_before = false
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if lower_before && b >= 'A' && b <= 'Z' { spaced.push("_") }
+        lower_before = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        spaced.push(key[i..i + 1])
+    }
+    let words = "_${std.text.replace(std.text.lower(spaced), "-", "_")}_"
+    for w in ["api_key", "apikey", "secret", "token", "password", "passwd", "credential", "authorization", "cookie"] {
+        if words.contains("_${w}_") { return true }
+    }
+    false
+}
+
+fn scheme_end(v: str) -> u64 {
+    let i: u64 = 0
+    while i < v.len() {
+        let b = v.byte(i)
+        let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+        if !letter && !(i > 0 && ((b >= '0' && b <= '9') || b == '+' || b == '.' || b == '-')) { break }
+        i += 1
+    }
+    if i > 0 && i < v.len() && v.byte(i) == ':' { i + 1 } else { 0 }
+}
+
+/// An address without its user and password, and with secret-looking query values replaced.
+pub fn redact_url(value: str) -> str {
+    let after = scheme_end(value)
+    if after == 0 { return value.clone() }
+    let rest = value[after..value.len()].clone()
+    // `git:https://…`
+    let nested = scheme_end(rest)
+    if nested > 0 && rest[nested..rest.len()].starts_with("//") { return "${value[0..after]}${redact_url(rest)}" }
+    if !rest.starts_with("//") { return value.clone() }
+    let start = after + 2
+    let end = start
+    while end < value.len() && value.byte(end) != '/' && value.byte(end) != '?' && value.byte(end) != '#' { end += 1 }
+    let authority = value[start..end].clone()
+    let parts = authority.split("@")
+    let host = parts[parts.len() - 1].clone()
+    let tail = value[end..value.len()].clone()
+    let mark = tail.find("?") ?? tail.len()
+    let path = tail[0..mark].clone()
+    let query = tail[mark..tail.len()].clone()
+    let changed = parts.len() > 1
+    if !query.is_empty() {
+        let fragment_at = query.find("#") ?? query.len()
+        let pairs: Vec<str> = []
+        for pair in query[1..fragment_at].clone().split("&") {
+            let eq = pair.find("=") ?? pair.len()
+            let name = pair[0..eq].clone()
+            if sensitive(name) { pairs.push("$name=%3Credacted%3E"); changed = true } else { pairs.push(pair.clone()) }
+        }
+        query = "?${std.text.join(pairs, "&")}${query[fragment_at..query.len()]}"
+    }
+    if changed { "${value[0..start]}$host$path$query" } else { value.clone() }
+}
+
+fn redact(v: std.json.Value) -> str {
+    if v is .Object { keys, values } {
+        let out: Vec<str> = []
+        for i in 0..values.len() {
+            let text = if !values[i].is_null() && sensitive(keys[i]) { pi.tool.quoted(REDACTED) } else { redact(values[i]) }
+            out.push("${pi.tool.quoted(keys[i])}:$text")
+        }
+        return "{${std.text.join(out, ",")}}"
+    }
+    if v.is_array() {
+        let out: Vec<str> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { let copy = std.json.Value.parse(x.encode()) ?? std.json.Value.Null; out.push(redact(copy)) } }
+        return "[${std.text.join(out, ",")}]"
+    }
+    if v.as_str() is .Some(s) { return pi.tool.quoted(redact_url(s)) }
+    v.encode()
+}
+
+/// A copy of JSON text without the values that may be credentials.
+pub fn redact_json(json: str) -> str { redact(std.json.Value.parse(json) ?? std.json.Value.Null) }
+
+/// Whether a failed reply looks like a fault of ours rather than the provider's passing trouble or the
+/// user stopping it.
+pub fn suggests(stop: pi.message.Stop, error: str) -> bool {
+    if stop != pi.message.Stop.Error || pi.retry.retryable(error) { return false }
+    let e = std.text.lower(error)
+    !(e.contains("aborted") || e.contains("cancel"))
+}
+
+pub const HINT: str = "If this looks like a pi-blood bug, /bug collects a report."
+
+/// What the user sees before the report leaves the machine.
+pub fn preview(description: str, session: bool) -> str {
+    "Description: ${if description.is_empty() { "(none)" } else { description.clone() }}\nSession transcript: ${if session { "included" } else { "not included" }}\nAlso: version, system, model, settings without secrets, and recent errors."
+}
+
+pub struct File { name: str, kind: str, data: str }
+
+fn diagnostics(a: pi.agent.Agent) -> str needs { pi.Crew } {
+    let failed: Vec<str> = []
+    let replies: u64 = 0
+    for e in a.session.entries {
+        if e.kind != "message" { continue }
+        let v = std.json.Value.parse(e.raw) ?? continue
+        let m = v.get_view("message") ?? continue
+        if pi.tool.text_at(m, "role") != "assistant" { continue }
+        replies += 1
+        let stop = pi.tool.text_at(m, "stopReason")
+        let error = pi.tool.text_at(m, "errorMessage")
+        if stop != "error" && stop != "aborted" && error.is_empty() && m.get_view("diagnostics") is .None { continue }
+        failed.push("{\"entryId\":\"${e.id}\",\"timestamp\":${pi.tool.quoted(pi.tool.text_at(v, "timestamp"))},\"provider\":${pi.tool.quoted(pi.tool.text_at(m, "provider"))},\"model\":${pi.tool.quoted(pi.tool.text_at(m, "model"))},\"stopReason\":\"$stop\",\"errorMessage\":${pi.tool.quoted(error)}}")
+    }
+    "{\"schemaVersion\":1,\"sessionId\":\"${a.session.id}\",\"entryCount\":${a.session.entries.len()},\"assistantMessageCount\":$replies,\"assistant\":[${std.text.join(failed, ",")}],\"crashes\":[${std.text.join(pi.crash.read(a.host.dir), ",")}]}\n"
+}
+
+/// The files of a report. The transcript goes only when `session` is set.
+pub fn files(a: pi.agent.Agent, id: str, description: str, session: bool) -> Vec<File> needs { pi.World, std.tasks.Tasks } {
+    let settings = redact_json(std.sys.Fs.read_text("${a.host.dir}/settings.json") ?? "{}")
+    let report = "{\"schemaVersion\":1,\"id\":\"$id\",\"createdAt\":\"${pi.stamp()}\",\"hint\":${if description.is_empty() { "null" } else { pi.tool.quoted(description) }},\"environment\":{\"name\":\"pi-blood\",\"version\":\"${pi.VERSION}\",\"term\":${pi.tool.quoted(std.sys.Env.var("TERM") ?? "")}},\"session\":{\"id\":\"${a.session.id}\",\"included\":$session,\"messageCount\":${a.messages.len()}},\"model\":{\"provider\":${pi.tool.quoted(a.model.provider)},\"id\":${pi.tool.quoted(a.model.id)},\"api\":${pi.tool.quoted(a.model.api)},\"baseUrl\":${pi.tool.quoted(redact_url(a.model.base))}},\"thinkingLevel\":\"${a.thinking}\",\"extensions\":${a.host.ext.files.len()},\"settings\":{\"global\":$settings}}\n"
+    let out: Vec<File> = [
+        File { name: "report.json", kind: "application/json", data: report },
+        File { name: "diagnostics.json", kind: "application/json", data: diagnostics(a) },
+    ]
+    if session { out.push(File { name: "session.jsonl", kind: "application/x-ndjson", data: pi.share.jsonl(a.session, "") }) }
+    out
+}
+
+/// A zip archive of the files, deflated.
+pub fn zip(files: Vec<File>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let directory = std.bytes.Bytes.new()
+    for f in files {
+        let raw = std.bytes.of_str(f.data)
+        let packed = std.compress.deflate.deflate(raw.view_of())
+        let sum = std.hash.crc32(raw.view_of())
+        let at = out.len().to_u32()
+        out.push_u32_le(0x04034b50)
+        for n in [20u16, 0, 8, 0, 0x21] { out.push_u16_le(n) }
+        for n in [sum, packed.len().to_u32(), raw.len().to_u32()] { out.push_u32_le(n) }
+        out.push_u16_le(f.name.len().to_u16())
+        out.push_u16_le(0)
+        out.push_str(f.name)
+        out.push_bytes(packed.view_of())
+        directory.push_u32_le(0x02014b50)
+        for n in [20u16, 20, 0, 8, 0, 0x21] { directory.push_u16_le(n) }
+        for n in [sum, packed.len().to_u32(), raw.len().to_u32()] { directory.push_u32_le(n) }
+        directory.push_u16_le(f.name.len().to_u16())
+        for n in [0u16, 0, 0, 0] { directory.push_u16_le(n) }
+        directory.push_u32_le(0)
+        directory.push_u32_le(at)
+        directory.push_str(f.name)
+    }
+    let start = out.len().to_u32()
+    out.push_bytes(directory.view_of())
+    out.push_u32_le(0x06054b50)
+    for n in [0u16, 0, files.len().to_u16(), files.len().to_u16()] { out.push_u16_le(n) }
+    out.push_u32_le(directory.len().to_u32())
+    out.push_u32_le(start)
+    out.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Sends the report to Radius, signed in or not. Returns its id there.
+pub fn upload(a: pi.agent.Agent, files: Vec<File>) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let edge = "pi-blood-${pi.random_hex(16)}"
+    let body = ""
+    for f in files { body.push("--$edge\r\nContent-Disposition: form-data; name=\"${f.name}\"; filename=\"${f.name}\"\r\nContent-Type: ${f.kind}\r\n\r\n${f.data}\r\n") }
+    body.push("--$edge--\r\n")
+    let token = match pi.login.token(a.models.dir, "radius", "") { .Ok(t) => t.clone(), .Err(_) => "" }
+    let req = try {
+        let r = http.ClientRequest.post("${pi.login.radius_gateway()}/v1/bug-reports")
+            .with_text_body(body)
+            .with_header("content-type", "multipart/form-data; boundary=$edge")?
+        if token.is_empty() { r } else { r.with_header("authorization", "Bearer $token")? }
+    } catch { e => return .Err("Bug report upload failed: the request could not be built") }
+    let url = "${pi.login.radius_gateway()}/v1/bug-reports"
+    let timed = req.with_timeout(http.ClientTimeout { headers_ms: 60000, total_ms: 0, idle_ms: 60000 })
+    let stream = try { http.HttpStream.open(timed, pi.mcp.policy(url))? } catch { e => return .Err("Bug report upload failed: ${e.describe()}") }
+    defer http.HttpStream.close(move stream)
+    let answer = try { stream.read_all_text()? } catch { e => return .Err("Bug report upload failed: ${e.describe()}") }
+    let v = std.json.Value.parse(answer) ?? std.json.Value.Null
+    let id = if v.get_view("bug_report") is .Some(r) { pi.tool.text_at(r, "id") } else { "" }
+    if stream.status() < 300 && !id.is_empty() { return .Ok(id) }
+    let why = pi.tool.text_at(v, "description")
+    if why.is_empty() { why = pi.tool.text_at(v, "error") }
+    .Err("Bug report upload failed: ${if why.is_empty() { "${stream.status()}" } else { why }}")
+}
+
+/// Writes the report as a zip file in the working directory. The crash log is cleared once it is out.
+pub fn save(a: pi.agent.Agent, description: str, session: bool) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let id = (std.Uuid.v7() ?? std.Uuid.nil()).text()
+    let path = "${a.host.cwd}/pi-blood-bug-report-$id.zip"
+    let data = zip(files(a, id, description, session))
+    try { pi.write_private(path, data)? } catch { e => return .Err(pi.tools.why(e)) }
+    pi.crash.clear(a.host.dir)
+    .Ok(path)
+}
