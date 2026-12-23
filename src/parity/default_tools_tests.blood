@@ -1,0 +1,175 @@
+namespace pi.parity.default_tools
+
+// `coding-agent/test/default-tools-setting.test.ts`: the transcript records loadout changes as
+// `tool-loadout` entries.
+
+const TOOLS: str = r#"export default function (pi) {
+    const tool = (name, more) => pi.registerTool({ name, description: name, parameters: { type: "object", properties: {} }, execute: () => "ok", ...more });
+    tool("inactive_tool", { defaultActive: false });
+    tool("active_tool");
+}"#;
+
+fn host(argv: Vec<str>, default_tools: str, source: str) -> (pi.host.Host, str) needs { pi.World, std.tasks.Tasks } {
+    let d = pi.parity.mcp_fake.dir()
+    let _ = try std.sys.Fs.make_dir_all("$d/extensions")
+    let _ = try std.sys.Fs.write("$d/extensions/tools.js", std.bytes.of_str(source))
+    let _ = try std.sys.Fs.write("$d/settings.json", std.bytes.of_str(default_tools))
+    // pi-blood declares codemode by default; upstream's lists are without it.
+    let _ = try std.sys.Fs.write("$d/mcp.json", std.bytes.of_str(r#"{"autoEnableCodemode":false}"#))
+    let h = pi.host.Host.new(d, d, d)
+    h.default_tools = pi.settings.Settings.load(d).default_tools()
+    pi.choose_tools(mut h, pi.args.parse(argv))
+    h.reload(true, true)
+    (h, d)
+}
+
+/// The names of the tools that are on, sorted.
+fn active(h: pi.host.Host) -> str {
+    let out: Vec<str> = []
+    for d in h.declared() { if d.reach == pi.tool.Reach.Direct { out.push(d.name.clone()) } }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+fn every(h: pi.host.Host) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in h.defs { out.push(d.name.clone()) }
+    out
+}
+
+fn list(names: str) -> str {
+    let out: Vec<str> = []
+    for n in names.split(" ") { if !n.is_empty() { out.push(pi.tool.quoted(n)) } }
+    std.text.join(out, ",")
+}
+
+fn record(mut s: pi.session.Session, added: str, removed: str = "") needs { pi.World, std.tasks.Tasks } {
+    let _ = s.add_custom("tool-loadout", "{\"added\":[${list(added)}],\"removed\":[${list(removed)}]}")
+}
+
+fn new_session(cwd: str) -> pi.session.Session needs { pi.World, std.tasks.Tasks } { pi.session.Session.new("", cwd, "", "") }
+
+/// Recorded `read`, `grep` and `inactive_tool`, and turned `active_tool` off.
+fn changed(cwd: str) -> pi.session.Session needs { pi.World, std.tasks.Tasks } {
+    let s = new_session(cwd)
+    record(mut s, "read grep active_tool")
+    record(mut s, "inactive_tool", "active_tool")
+    s
+}
+
+/// What a resume of `s` with these flags has on.
+fn resumed(argv: Vec<str>, s: pi.session.Session) -> str needs { pi.World, std.tasks.Tasks } {
+    let (h, _) = host(argv, "{}", TOOLS)
+    defer h.close()
+    h.restore_loadout(s.context().loadout)
+    active(h)
+}
+
+test "keeps extension and SDK custom tools enabled" {
+    provide { pi.World } {
+        let source = r#"export default function (pi) {
+            const tool = (name) => pi.registerTool({ name, description: name, parameters: { type: "object", properties: {} }, execute: () => "ok" });
+            tool("sdk_tool");
+            tool("static_tool");
+            pi.on("session_start", () => tool("dynamic_tool"));
+        }"#
+        let (h, _) = host([], r#"{"defaultTools":["grep"]}"#, source)
+        defer h.close()
+        let _ = h.emit("session_start", r#"{"type":"session_start","reason":"startup"}"#)
+        assert active(h) == "dynamic_tool grep sdk_tool static_tool"
+        for name in ["read", "dynamic_tool", "sdk_tool", "static_tool"] { assert every(h).contains(name) }
+    }
+}
+
+test "activates only tools newly added to defaultTools" {
+    provide { pi.World } {
+        let (h, d) = host([], "{}", TOOLS)
+        defer h.close()
+        h.switch_tool("active_tool", false)
+        assert active(h) == "bash edit read write"
+        h.switch_tool("bash", false)
+        let _ = try std.sys.Fs.write("$d/settings.json", std.bytes.of_str(r#"{"defaultTools":["+inactive_tool","+grep"]}"#))
+        h.default_tools = pi.settings.Settings.load(d).default_tools()
+        h.reload(true, true)
+        assert active(h) == "edit grep inactive_tool read write"
+        let _ = try std.sys.Fs.write("$d/settings.json", std.bytes.of_str(r#"{"defaultTools":["-read"]}"#))
+        h.default_tools = pi.settings.Settings.load(d).default_tools()
+        h.reload(true, true)
+        assert active(h) == "edit grep inactive_tool read write"
+    }
+}
+
+test "restores the loadout the transcript records" {
+    provide { pi.World } { assert resumed([], changed("/tmp")) == "grep inactive_tool read" }
+}
+
+test "activates extension tools the transcript never added or removed" {
+    provide { pi.World } {
+        let s = new_session("/tmp")
+        record(mut s, "read grep")
+        assert resumed([], s) == "active_tool grep read"
+    }
+}
+
+test "keeps tools removed before a compaction inactive" {
+    provide { pi.World } {
+        let s = changed("/tmp")
+        let kept = s.add_message(pi.message.Message.User { text: "hi", images: [], at_ms: 1 })
+        let _ = s.add_compaction("summary", kept, 1000, "")
+        assert resumed([], s) == "grep inactive_tool read"
+    }
+}
+
+test "restores the target branch's loadout on tree navigation" {
+    provide { pi.World } {
+        let s = new_session("/tmp")
+        record(mut s, "read grep")
+        record(mut s, "", "grep")
+        let target = s.add_message(pi.message.Message.User { text: "first", images: [], at_ms: 1 })
+        record(mut s, "grep", "active_tool")
+        let (h, _) = host([], "{}", TOOLS)
+        defer h.close()
+        h.restore_loadout(s.context().loadout)
+        assert active(h) == "grep read"
+        h.restore_loadout(s.context_at(target).loadout)
+        assert active(h) == "active_tool read"
+    }
+}
+
+test "keeps registered tools outside the tools allowlist inactive on tree navigation" {
+    provide { pi.World } {
+        let s = new_session("/tmp")
+        record(mut s, "read")
+        let target = s.add_message(pi.message.Message.User { text: "first", images: [], at_ms: 1 })
+        let source = r#"export default function (pi) { pi.registerTool({ name: "mcp__server__lookup", description: "MCP tool", parameters: { type: "object", properties: {} }, execute: () => "ok" }); }"#
+        let (h, _) = host(["--tools", "read"], "{}", source)
+        defer h.close()
+        h.restore_loadout(s.context().loadout)
+        assert active(h) == "read"
+        h.restore_loadout(s.context_at(target).loadout)
+        assert active(h) == "read"
+    }
+}
+
+test "does not restore excluded tools" {
+    provide { pi.World } { assert resumed(["--exclude-tools", "inactive_tool"], changed("/tmp")) == "grep read" }
+}
+
+test "uses explicit tool options instead of the recorded loadout" {
+    provide { pi.World } {
+        assert resumed(["--tools", "read,write"], changed("/tmp")) == "read write"
+        assert resumed(["--no-builtin-tools"], changed("/tmp")) == "active_tool"
+    }
+}
+
+test "applies +name and -name tool options to the recorded loadout" {
+    provide { pi.World } { assert resumed(["--tools", "-grep,+write"], changed("/tmp")) == "inactive_tool read write" }
+}
+
+test "uses the default tools when the transcript records no loadout" {
+    provide { pi.World } {
+        let s = new_session("/tmp")
+        let _ = s.add_message(pi.message.Message.User { text: "hi", images: [], at_ms: 1 })
+        assert resumed([], s) == "active_tool bash edit read write"
+    }
+}
