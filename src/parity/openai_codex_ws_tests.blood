@@ -503,6 +503,57 @@ test "sends only the new input of a function call turn in websocket-cached mode"
     }
 }
 
+test "sends only response input deltas in websocket-cached mode" {
+    provide { pi.World } {
+        let item = r#"{"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"sample_tool","input":""}"#
+        let closed = r#"{"type":"custom_tool_call","id":"ctc_1","call_id":"call_1","name":"sample_tool","input":"abc"}"#
+        let events: Vec<str> = [
+            r#"{"type":"response.created","response":{"id":"resp_1"}}"#,
+            "{\"type\":\"response.output_item.added\",\"item\":$item}",
+            r#"{"type":"response.custom_tool_call_input.delta","item_id":"ctc_1","delta":"abc"}"#,
+            r#"{"type":"response.custom_tool_call_input.done","item_id":"ctc_1","input":"abc"}"#,
+            "{\"type\":\"response.output_item.done\",\"item\":$closed}",
+            completed("resp_1"),
+        ]
+        let replies: Vec<Step> = [Step { events }, ok("resp_2")]
+        let listener = listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let base = base_of(listener)
+        let m = model(base)
+        m.compat = r#"{"supportsOpenAIGrammarTools":true}"#
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let token = stop.token()
+        let log = scope {
+            let server = fork { serve(listener, replies, 0, token) }
+            let p = pi.codex_ws.Pool.new()
+            let q = hello("session-1")
+            q.tools = [pi.tool.Def { name: "sample_tool", about: "Sample tool", schema: r#"{"type":"object","properties":{"payload":{"type":"string"}},"required":["payload"]}"#, grammar: .Some("start: /[a-z]+/") }]
+            let first = ask(mut p, m, q, "acc")
+            let next = q.clone()
+            next.messages.push(pi.message.Message.Assistant { reply: first })
+            next.messages.push(pi.message.Message.Result { call: "call_1|ctc_1", tool: "sample_tool", text: "real result", images: [], failed: false, at_ms: 2 })
+            next.messages.push(pi.parity.openai_support.user("Now finish"))
+            assert ask(mut p, m, next, "acc").error == ""
+            let s = p.stats
+            assert s.requests == 2 && s.created == 1 && s.reused == 1 && s.cached == 2
+            assert s.full == 1 && s.delta == 1 && s.last_delta == 2 && s.last_previous == "resp_1"
+            p.close()
+            settle(stop)
+            std.tasks.Task.join_ok(move server)
+        }
+        let first = log.sent[0].1
+        let second = log.sent[1].1
+        assert at(first, "store") == "false" && at(first, "previous_response_id") == ""
+        assert size(first, "input") == 2 && at(first, "input.0.role") == "developer" && at(first, "input.0.content") == "You are a helpful assistant."
+        assert at(first, "input.1.content.0.text") == "Say hello"
+        assert at(second, "store") == "false" && at(second, "previous_response_id") == "resp_1"
+        assert size(second, "input") == 2
+        assert at(second, "input.0.type") == "custom_tool_call_output" && at(second, "input.0.call_id") == "call_1" && at(second, "input.0.output") == "real result"
+        assert at(second, "input.1.content.0.text") == "Now finish"
+    }
+}
+
 test "recovers a missing cached websocket continuation via %s" {
     provide { pi.World } {
         let limits = r#"{"type":"codex.rate_limits","plan_type":"plus","rate_limits":{"allowed":true,"limit_reached":false}}"#
