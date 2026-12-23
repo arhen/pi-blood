@@ -1,0 +1,601 @@
+namespace pi.parity.model_registry
+
+fn load(json: str, auth: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } {
+    let tmp = std.r#test.TempDir.new() ?? return pi.model.Registry.load("/nonexistent")
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    if !json.is_empty() { let _ = try std.sys.Fs.write("$dir/models.json", std.bytes.of_str(json)) }
+    if !auth.is_empty() { let _ = try std.sys.Fs.write("$dir/auth.json", std.bytes.of_str(auth)) }
+    pi.model.Registry.load(dir)
+}
+
+fn providers(body: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } { load("{\"providers\":{$body}}", "") }
+
+/// One provider as upstream's `providerConfig` helper writes it.
+fn config(name: str, base: str, ids: str, api: str) -> str {
+    let models: Vec<str> = []
+    for id in ids.split(" ") { models.push("{\"id\":\"$id\",\"contextWindow\":100000,\"maxTokens\":8000}") }
+    "\"$name\":{\"baseUrl\":\"$base\",\"apiKey\":\"test-key\",\"api\":\"$api\",\"models\":[${std.text.join(models, ",")}]}"
+}
+
+fn of(r: pi.model.Registry, provider: str) -> Vec<pi.model.Model> {
+    let out = r.all()
+    out.retain({ m => m.provider == provider })
+    out
+}
+
+fn get(r: pi.model.Registry, provider: str, id: str) -> pi.model.Model {
+    for m in r.all() { if m.provider == provider && m.id == id { return m.clone() } }
+    pi.model.Model { provider: "", id: "", name: "", api: "", base: "" }
+}
+
+fn error(r: pi.model.Registry) -> str { std.text.join(r.problems, "\n") }
+
+fn set(m: pi.model.Model, key: str) -> str { pi.tool.raw_at(pi.compat.of(m).set, key) }
+
+fn header(list: Vec<(str, str)>, name: str) -> str {
+    for (k, v) in list { if std.text.lower(k) == std.text.lower(name) { return v.clone() } }
+    ""
+}
+
+fn request_header(r: pi.model.Registry, m: pi.model.Model, name: str) -> str needs { pi.World, std.tasks.Tasks } {
+    header(pi.model.headers_of(m, r.key(m)), name)
+}
+
+fn ids(list: Vec<pi.model.Model>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in list { out.push(m.id.clone()) }
+    out
+}
+
+const PROXY: str = "https://my-proxy.example.com/v1";
+const SONNET: str = "anthropic/claude-sonnet-4.5";
+const OPUS: str = "anthropic/claude-opus-4.1";
+
+test "overriding baseUrl keeps all built-in models" {
+    provide { pi.World } {
+        let models = of(providers("\"anthropic\":{\"baseUrl\":\"$PROXY\"}"), "anthropic")
+        assert models.len() > 1
+        assert ids(models).find_index({ id => id.contains("claude") }).is_some()
+    }
+}
+
+test "overriding baseUrl changes URL on all built-in models" {
+    provide { pi.World } {
+        for m in of(providers("\"anthropic\":{\"baseUrl\":\"$PROXY\"}"), "anthropic") { assert m.base == PROXY }
+    }
+}
+
+test "overriding headers resolves at request time" {
+    provide { pi.World } {
+        for body in ["\"anthropic\":{\"baseUrl\":\"$PROXY\",\"headers\":{\"X-Custom-Header\":\"custom-value\"}}", "\"anthropic\":{\"headers\":{\"X-Custom-Header\":\"custom-value\"}}"] {
+            let r = providers(body)
+            assert error(r) == ""
+            let models = of(r, "anthropic")
+            assert models.len() > 0
+            for m in models { assert request_header(r, m, "X-Custom-Header") == "custom-value" }
+        }
+    }
+}
+
+test "unconfigured compatibility auth includes static model headers" {
+    provide { pi.World } {
+        let r = providers("")
+        let m = r.all()[0].clone()
+        m.provider = "missing-provider"
+        m.headers = [("X-Static-Model", "static-value")]
+        let got = r.request_auth(m)
+        assert got is .Ok(_)
+        if got is .Ok(auth) { assert auth.key == "" && auth.headers == [("X-Static-Model", "static-value")] }
+    }
+}
+
+test "baseUrl-only override does not affect other providers" {
+    provide { pi.World } {
+        let models = of(providers("\"anthropic\":{\"baseUrl\":\"$PROXY\"}"), "google")
+        assert models.len() > 0 && models[0].base != PROXY
+    }
+}
+
+test "can mix baseUrl override and models merge" {
+    provide { pi.World } {
+        let r = providers("\"anthropic\":{\"baseUrl\":\"https://anthropic-proxy.example.com/v1\"},${config("google", "https://google-proxy.example.com/v1", "gemini-custom", "google-generative-ai")}")
+        let anthropic = of(r, "anthropic")
+        assert anthropic.len() > 1 && anthropic[0].base == "https://anthropic-proxy.example.com/v1"
+        let google = of(r, "google")
+        assert google.len() > 1 && ids(google).contains("gemini-custom")
+    }
+}
+
+test "a reload picks up baseUrl, custom model and override changes, and drops removed ones" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let write = "$dir/models.json"
+        std.sys.Fs.write(write, std.bytes.of_str("{\"providers\":{${config("anthropic", "https://first-proxy.example.com/v1", "claude-custom", "anthropic-messages")},\"openrouter\":{\"modelOverrides\":{\"$SONNET\":{\"name\":\"First Name\"}}}}}"))?
+        let first = pi.model.Registry.load(dir)
+        assert of(first, "anthropic")[0].base == "https://first-proxy.example.com/v1"
+        assert ids(of(first, "anthropic")).contains("claude-custom")
+        assert get(first, "openrouter", SONNET).name == "First Name"
+        std.sys.Fs.write(write, std.bytes.of_str("{\"providers\":{${config("anthropic", "https://second-proxy.example.com/v1", "claude-custom-2", "anthropic-messages")},\"openrouter\":{\"modelOverrides\":{\"$SONNET\":{\"name\":\"Second Name\"}}}}}"))?
+        let second = pi.model.Registry.load(dir)
+        let models = of(second, "anthropic")
+        assert models[0].base == "https://second-proxy.example.com/v1"
+        assert !ids(models).contains("claude-custom") && ids(models).contains("claude-custom-2")
+        assert ids(models).find_index({ id => id != "claude-custom-2" && id.contains("claude") }).is_some()
+        assert get(second, "openrouter", SONNET).name == "Second Name"
+        std.sys.Fs.write(write, std.bytes.of_str("{\"providers\":{}}"))?
+        let third = pi.model.Registry.load(dir)
+        assert !ids(of(third, "anthropic")).contains("claude-custom-2")
+        assert ids(of(third, "anthropic")).find_index({ id => id.contains("claude") }).is_some()
+        let restored = get(third, "openrouter", SONNET).name
+        assert restored != "First Name" && restored != "Second Name" && !restored.is_empty()
+    }
+}
+
+test "built-in provider custom models inherit api and baseUrl without explicit fields" {
+    provide { pi.World } {
+        let r = providers("\"openrouter\":{\"models\":[{\"id\":\"fake-provider/fake-model\",\"name\":\"Fake model\",\"reasoning\":true,\"input\":[\"text\"]}]}")
+        assert error(r) == ""
+        let m = get(r, "openrouter", "fake-provider/fake-model")
+        assert m.api == "openai-completions" && m.base == "https://openrouter.ai/api/v1"
+    }
+}
+
+test "non-built-in provider custom models still require baseUrl" {
+    provide { pi.World } {
+        let r = providers("\"my-custom-provider\":{\"apiKey\":\"test-key\",\"models\":[{\"id\":\"my-model\",\"api\":\"openai-completions\"}]}")
+        assert error(r).contains("baseUrl")
+    }
+}
+
+test "reports every provider composition error" {
+    provide { pi.World } {
+        let got = error(providers("\"broken-one\":{\"api\":\"openai-completions\",\"models\":[{\"id\":\"one\"}]},\"broken-two\":{\"api\":\"openai-completions\",\"models\":[{\"id\":\"two\"}]}"))
+        assert got.contains("Provider \"broken-one\"") && got.contains("Provider \"broken-two\"")
+    }
+}
+
+test "custom provider with same name as built-in merges with built-in models" {
+    provide { pi.World } {
+        let r = providers(config("anthropic", PROXY, "claude-custom", "anthropic-messages"))
+        let models = ids(of(r, "anthropic"))
+        assert models.len() > 1 && models.contains("claude-custom") && models.find_index({ id => id != "claude-custom" && id.contains("claude") }).is_some()
+        assert of(r, "google").len() > 0 && of(r, "openai").len() > 0
+        for m in of(r, "anthropic") { assert m.base == PROXY }
+    }
+}
+
+test "custom model with same id replaces built-in model by id" {
+    provide { pi.World } {
+        let got = of(providers(config("openrouter", PROXY, SONNET, "openai-completions")), "openrouter")
+        got.retain({ m => m.id == "anthropic/claude-sonnet-4.5" })
+        assert got.len() == 1 && got[0].base == PROXY
+    }
+}
+
+fn demo(provider_compat: str, model: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } {
+    providers("\"demo\":{\"baseUrl\":\"https://example.com/v1\",\"apiKey\":\"DEMO_KEY\",\"api\":\"openai-completions\",\"compat\":{$provider_compat},\"models\":[$model]}")
+}
+
+test "provider-level compat applies to custom models" {
+    provide { pi.World } {
+        let m = get(demo("\"supportsUsageInStreaming\":false,\"maxTokensField\":\"max_tokens\"", "{\"id\":\"demo-model\"}"), "demo", "demo-model")
+        assert set(m, "supportsUsageInStreaming") == "false" && set(m, "maxTokensField") == "\"max_tokens\""
+    }
+}
+
+test "model-level compat overrides provider-level compat for custom models" {
+    provide { pi.World } {
+        let m = get(demo("\"supportsUsageInStreaming\":false,\"maxTokensField\":\"max_tokens\"", "{\"id\":\"demo-model\",\"compat\":{\"supportsUsageInStreaming\":true,\"maxTokensField\":\"max_completion_tokens\"}}"), "demo", "demo-model")
+        assert set(m, "supportsUsageInStreaming") == "true" && set(m, "maxTokensField") == "\"max_completion_tokens\""
+        assert !m.has("m")
+    }
+}
+
+test "provider-level compat applies to built-in models" {
+    provide { pi.World } {
+        let models = of(providers("\"openrouter\":{\"compat\":{\"supportsUsageInStreaming\":false,\"supportsStrictMode\":false}}"), "openrouter")
+        assert models.len() > 0
+        for m in models { assert set(m, "supportsUsageInStreaming") == "false" && set(m, "supportsStrictMode") == "false" }
+    }
+}
+
+test "model schema accepts thinkingLevelMap and compat schema accepts supportsStrictMode and cacheControlFormat" {
+    provide { pi.World } {
+        let r = demo("", "{\"id\":\"demo-model\",\"reasoning\":true,\"thinkingLevelMap\":{\"minimal\":null,\"high\":\"max\"},\"compat\":{\"supportsStrictMode\":false,\"cacheControlFormat\":\"anthropic\"}}")
+        let m = get(r, "demo", "demo-model")
+        assert error(r) == ""
+        assert m.mapped("minimal") == .Some("") && m.mapped("high") == .Some("max") && m.mapped("low") == .None
+        assert set(m, "supportsStrictMode") == "false" && set(m, "cacheControlFormat") == "\"anthropic\""
+    }
+}
+
+test "compat schema accepts chat template thinking configuration" {
+    provide { pi.World } {
+        let kwargs = "{\"preserve_thinking\":true,\"thinking\":{\"$$var\":\"thinking.enabled\"}}"
+        let args = "{\"enable_thinking\":{\"$$var\":\"thinking.enabled\"}}"
+        let r = demo("", "{\"id\":\"kwargs-model\",\"reasoning\":true,\"compat\":{\"thinkingFormat\":\"chat-template\",\"chatTemplateKwargs\":$kwargs}},{\"id\":\"args-model\",\"reasoning\":true,\"compat\":{\"thinkingFormat\":\"baseten\",\"chatTemplateArgs\":$args}}")
+        assert error(r) == ""
+        let a = get(r, "demo", "kwargs-model")
+        let b = get(r, "demo", "args-model")
+        assert set(a, "thinkingFormat") == "\"chat-template\"" && set(a, "chatTemplateKwargs") == kwargs
+        assert set(b, "thinkingFormat") == "\"baseten\"" && set(b, "chatTemplateArgs") == args
+    }
+}
+
+test "compat schema accepts Anthropic eager tool input streaming and long cache retention flags" {
+    provide { pi.World } {
+        for flag in ["supportsEagerToolInputStreaming", "supportsLongCacheRetention"] {
+            let r = providers("\"demo\":{\"baseUrl\":\"https://example.com\",\"apiKey\":\"DEMO_KEY\",\"api\":\"anthropic-messages\",\"compat\":{\"$flag\":false},\"models\":[{\"id\":\"demo-model\",\"reasoning\":true}]}")
+            assert error(r) == "" && set(get(r, "demo", "demo-model"), flag) == "false"
+        }
+    }
+}
+
+test "custom models inherit and override prompt cache key mode independently of long retention" {
+    provide { pi.World } {
+        let r = providers("\"demo\":{\"baseUrl\":\"https://proxy.example.com/v1\",\"api\":\"openai-completions\",\"compat\":{\"promptCacheKeyMode\":\"enabled\",\"supportsLongCacheRetention\":false},\"models\":[{\"id\":\"inherited\"},{\"id\":\"disabled\",\"compat\":{\"promptCacheKeyMode\":\"disabled\"}}]}")
+        assert error(r) == ""
+        for (id, mode) in [("inherited", "\"enabled\""), ("disabled", "\"disabled\"")] {
+            let m = get(r, "demo", id)
+            assert set(m, "promptCacheKeyMode") == mode && set(m, "supportsLongCacheRetention") == "false"
+        }
+    }
+}
+
+test "model-level baseUrl overrides provider-level baseUrl for custom models" {
+    provide { pi.World } {
+        let r = providers("\"opencode-go\":{\"baseUrl\":\"https://opencode.ai/zen/go/v1\",\"apiKey\":\"TEST_KEY\",\"models\":[{\"id\":\"minimax-m2.5\",\"api\":\"anthropic-messages\",\"baseUrl\":\"https://opencode.ai/zen/go\"},{\"id\":\"glm-5\",\"api\":\"openai-completions\"}]}")
+        assert get(r, "opencode-go", "minimax-m2.5").base == "https://opencode.ai/zen/go"
+        assert get(r, "opencode-go", "glm-5").base == "https://opencode.ai/zen/go/v1"
+    }
+}
+
+test "modelOverrides still apply when provider also defines models" {
+    provide { pi.World } {
+        let r = providers("\"openrouter\":{\"baseUrl\":\"$PROXY\",\"apiKey\":\"OPENROUTER_API_KEY\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"custom/openrouter-model\",\"name\":\"Custom OpenRouter Model\"}],\"modelOverrides\":{\"$SONNET\":{\"name\":\"Overridden Built-in Sonnet\"}}}")
+        assert ids(of(r, "openrouter")).contains("custom/openrouter-model")
+        assert get(r, "openrouter", SONNET).name == "Overridden Built-in Sonnet"
+    }
+}
+
+fn overrides(provider: str, body: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } { providers("\"$provider\":{\"modelOverrides\":{$body}}") }
+
+test "model override applies to a single built-in model" {
+    provide { pi.World } {
+        let r = overrides("openrouter", "\"$SONNET\":{\"name\":\"Custom Sonnet Name\"}")
+        assert get(r, "openrouter", SONNET).name == "Custom Sonnet Name"
+        assert get(r, "openrouter", OPUS).name != "Custom Sonnet Name"
+    }
+}
+
+test "Anthropic model override replaces allowed fallback metadata" {
+    provide { pi.World } {
+        let one = "{\"provider\":\"anthropic\",\"model\":\"claude-opus-5\",\"cost\":{\"input\":5,\"output\":25,\"cacheRead\":0.5,\"cacheWrite\":6.25}}"
+        let two = "{\"provider\":\"anthropic\",\"model\":\"claude-opus-4-8\",\"cost\":{\"input\":4,\"output\":20,\"cacheRead\":0.4,\"cacheWrite\":5}}"
+        let r = overrides("anthropic", "\"claude-fable-5\":{\"compat\":{\"allowedFallbackModels\":[$one,$two]}}")
+        assert error(r) == ""
+        assert set(get(r, "anthropic", "claude-fable-5"), "allowedFallbackModels") == "[$one,$two]"
+    }
+}
+
+test "empty allowed fallback model override disables server-side fallback" {
+    provide { pi.World } {
+        let r = overrides("anthropic", "\"claude-fable-5\":{\"compat\":{\"allowedFallbackModels\":[]}}")
+        assert error(r) == "" && set(get(r, "anthropic", "claude-fable-5"), "allowedFallbackModels") == "[]"
+    }
+}
+
+fn same_json(got: str, want: str) -> bool {
+    let a = std.json.Value.parse(got) ?? return false
+    let b = std.json.Value.parse(want) ?? return false
+    pi.schema.same(a, b)
+}
+
+test "custom models and model overrides carry sampling params" {
+    provide { pi.World } {
+        let r = providers("\"openrouter\":{\"baseUrl\":\"$PROXY\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"custom/sampling-model\",\"samplingParams\":{\"temperature\":1,\"top_p\":0.95,\"top_k\":0},\"samplingParamsByThinkingLevel\":{\"low\":{\"temperature\":0.6,\"top_p\":0.95},\"high\":{\"temperature\":0.8}}}],\"modelOverrides\":{\"custom/sampling-model\":{\"samplingParamsByThinkingLevel\":{\"low\":{\"temperature\":0.5,\"top_k\":20},\"max\":{\"temperature\":1}}},\"$SONNET\":{\"samplingParams\":{\"top_p\":0.9},\"samplingParamsByThinkingLevel\":{\"high\":{\"temperature\":0.8}}}}}")
+        let custom = get(r, "openrouter", "custom/sampling-model")
+        assert same_json(custom.sampling, "{\"temperature\":1,\"top_p\":0.95,\"top_k\":0}")
+        assert same_json(custom.sampling_levels, "{\"low\":{\"temperature\":0.5,\"top_p\":0.95,\"top_k\":20},\"high\":{\"temperature\":0.8},\"max\":{\"temperature\":1}}")
+        let sonnet = get(r, "openrouter", SONNET)
+        assert same_json(sonnet.sampling, "{\"top_p\":0.9}") && same_json(sonnet.sampling_levels, "{\"high\":{\"temperature\":0.8}}")
+        let opus = get(r, "openrouter", OPUS)
+        assert opus.sampling == "" && opus.sampling_levels == ""
+    }
+}
+
+test "custom model and model override carry prompt cache lifetimes" {
+    provide { pi.World } {
+        let r = providers("\"openrouter\":{\"baseUrl\":\"$PROXY\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"custom/cached-model\",\"promptCache\":{\"short\":120}}],\"modelOverrides\":{\"$SONNET\":{\"promptCache\":{\"short\":300}}}},\"anthropic\":{\"modelOverrides\":{\"claude-sonnet-4-6\":{\"promptCache\":{\"long\":1800}}}}")
+        assert error(r) == ""
+        assert same_json(get(r, "openrouter", "custom/cached-model").prompt_cache, "{\"short\":120}")
+        assert same_json(get(r, "openrouter", SONNET).prompt_cache, "{\"short\":300}")
+        assert get(r, "openrouter", OPUS).prompt_cache == ""
+        assert same_json(get(r, "anthropic", "claude-sonnet-4-6").prompt_cache, "{\"short\":300,\"long\":1800}")
+    }
+}
+
+test "model override deep-merges image resize limits" {
+    provide { pi.World } {
+        let r = providers("\"test\":{\"baseUrl\":\"https://example.com\",\"apiKey\":\"test-key\",\"api\":\"openai-completions\",\"models\":[{\"id\":\"vision-model\",\"input\":[\"text\",\"image\"],\"inputLimits\":{\"maxRequestBytes\":33554432,\"images\":{\"maxPerRequest\":100,\"resize\":{\"maxWidth\":2000,\"maxHeight\":2000,\"maxBytes\":4718592,\"jpegQuality\":80}}}}],\"modelOverrides\":{\"vision-model\":{\"inputLimits\":{\"images\":{\"resize\":{\"maxWidth\":1568,\"maxBytes\":524288,\"jpegQuality\":75}}}}}}")
+        assert error(r) == ""
+        assert same_json(get(r, "test", "vision-model").limits, "{\"maxRequestBytes\":33554432,\"images\":{\"maxPerRequest\":100,\"resize\":{\"maxHeight\":2000,\"maxWidth\":1568,\"maxBytes\":524288,\"jpegQuality\":75}}}")
+    }
+}
+
+test "model override with compat.openRouterRouting, deep merged and per model" {
+    provide { pi.World } {
+        let r = overrides("openrouter", "\"$SONNET\":{\"compat\":{\"openRouterRouting\":{\"only\":[\"amazon-bedrock\"]}}},\"$OPUS\":{\"compat\":{\"openRouterRouting\":{\"only\":[\"anthropic\"]}}}")
+        assert set(get(r, "openrouter", SONNET), "openRouterRouting") == "{\"only\":[\"amazon-bedrock\"]}"
+        assert set(get(r, "openrouter", OPUS), "openRouterRouting") == "{\"only\":[\"anthropic\"]}"
+        let ordered = overrides("openrouter", "\"$SONNET\":{\"compat\":{\"openRouterRouting\":{\"order\":[\"anthropic\",\"together\"]}}}")
+        assert set(get(ordered, "openrouter", SONNET), "openRouterRouting") == "{\"order\":[\"anthropic\",\"together\"]}"
+    }
+}
+
+test "supportsFinishReason can be configured at provider and model levels" {
+    provide { pi.World } {
+        let r = providers("\"openrouter\":{\"compat\":{\"supportsFinishReason\":true},\"modelOverrides\":{\"$SONNET\":{\"compat\":{\"supportsFinishReason\":false}}}}")
+        assert set(get(r, "openrouter", SONNET), "supportsFinishReason") == "false"
+        assert set(get(r, "openrouter", OPUS), "supportsFinishReason") == "true"
+    }
+}
+
+test "built-in models inherit prompt cache key support unless overridden" {
+    provide { pi.World } {
+        let r = providers("\"openai\":{\"baseUrl\":\"https://proxy.example.com/v1\",\"compat\":{\"promptCacheKeyMode\":\"enabled\"},\"modelOverrides\":{\"gpt-4o-mini\":{\"compat\":{\"promptCacheKeyMode\":\"disabled\"}}}}")
+        assert error(r) == ""
+        assert set(get(r, "openai", "gpt-4o"), "promptCacheKeyMode") == "\"enabled\""
+        assert set(get(r, "openai", "gpt-4o-mini"), "promptCacheKeyMode") == "\"disabled\""
+    }
+}
+
+test "model override combined with baseUrl override" {
+    provide { pi.World } {
+        let r = providers("\"openrouter\":{\"baseUrl\":\"$PROXY\",\"modelOverrides\":{\"$SONNET\":{\"name\":\"Proxied Sonnet\"}}}")
+        let sonnet = get(r, "openrouter", SONNET)
+        let opus = get(r, "openrouter", OPUS)
+        assert sonnet.base == PROXY && sonnet.name == "Proxied Sonnet"
+        assert opus.base == PROXY && opus.name != "Proxied Sonnet"
+    }
+}
+
+test "model override for non-existent model ID is ignored" {
+    provide { pi.World } {
+        let r = overrides("openrouter", "\"nonexistent/model-id\":{\"name\":\"This should not appear\"}")
+        assert get(r, "openrouter", "nonexistent/model-id").id == "" && error(r) == ""
+    }
+}
+
+test "model override can change cost fields partially" {
+    provide { pi.World } {
+        let m = get(overrides("openrouter", "\"$SONNET\":{\"cost\":{\"input\":99,\"imageOutput\":60}}"), "openrouter", SONNET)
+        assert m.input == 99000 && m.image_price == 60000 && m.output > 0
+    }
+}
+
+test "model override can add headers at request time" {
+    provide { pi.World } {
+        let r = overrides("openrouter", "\"$SONNET\":{\"headers\":{\"X-Custom-Model-Header\":\"value\"}}")
+        assert request_header(r, get(r, "openrouter", SONNET), "X-Custom-Model-Header") == "value"
+    }
+}
+
+fn keyed(api_key: str, more: str) -> str {
+    "{\"baseUrl\":\"https://example.com/v1\",\"apiKey\":${pi.tool.quoted(api_key)},\"api\":\"anthropic-messages\",$more\"models\":[{\"id\":\"test-model\"}]}"
+}
+
+fn custom(api_key: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } { providers("\"custom-provider\":${keyed(api_key, "")}") }
+
+fn key_of(r: pi.model.Registry) -> str needs { pi.World, std.tasks.Tasks } { r.key(get(r, "custom-provider", "test-model")) }
+
+test "apiKey with ! prefix executes command and uses stdout" { provide { pi.World } { assert key_of(custom("!echo test-api-key-from-command")) == "test-api-key-from-command" } }
+test "apiKey with ! prefix trims whitespace from command output" { provide { pi.World } { assert key_of(custom("!echo '  spaced-key  '")) == "spaced-key" } }
+test "apiKey with ! prefix handles multiline output (uses trimmed result)" { provide { pi.World } { assert key_of(custom("!printf 'line1\\nline2'")) == "line1\nline2" } }
+test "apiKey with ! prefix returns undefined on command failure" { provide { pi.World } { assert key_of(custom("!exit 1")) == "" } }
+test "apiKey with ! prefix returns undefined on nonexistent command" { provide { pi.World } { assert key_of(custom("!nonexistent-command-12345")) == "" } }
+test "apiKey with ! prefix returns undefined on empty output" { provide { pi.World } { assert key_of(custom("!printf ''")) == "" } }
+test "apiKey command can use shell features like pipes" { provide { pi.World } { assert key_of(custom("!echo 'hello world' | tr ' ' '-'")) == "hello-world" } }
+
+test "apiKey with $$ prefix resolves to env value, braced and interpolated" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TEST_API_KEY_12345", "env-api-key-value")
+            std.sys.Env.Test.set("TEST_BRACED_API_KEY_12345", "braced-env-api-key-value")
+            std.sys.Env.Test.set("TEST_INTERPOLATED_PART_A_12345", "left")
+            std.sys.Env.Test.set("TEST_INTERPOLATED_PART_B_12345", "right")
+            assert key_of(custom("$$TEST_API_KEY_12345")) == "env-api-key-value"
+            assert key_of(custom("$${TEST_BRACED_API_KEY_12345}")) == "braced-env-api-key-value"
+            assert key_of(custom("$${TEST_INTERPOLATED_PART_A_12345}_$${TEST_INTERPOLATED_PART_B_12345}")) == "left_right"
+        }
+    }
+}
+
+test "apiKey with $$$$ prefix escapes a leading dollar" { provide { pi.World } { assert key_of(custom("$$$$TEST_API_KEY_12345")) == "$$TEST_API_KEY_12345" } }
+
+test "apiKey with $$! escapes a literal bang and still interpolates later env refs" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TEST_API_KEY_12345", "env-api-key-value")
+            assert key_of(custom("$$!literal-$$TEST_API_KEY_12345")) == "!literal-env-api-key-value"
+        }
+    }
+}
+
+test "plain apiKey is used directly even when it matches an env var" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TEST_API_KEY_12345", "env-api-key-value")
+            assert key_of(custom("TEST_API_KEY_12345")) == "TEST_API_KEY_12345"
+            assert key_of(custom("literal_api_key_value")) == "literal_api_key_value"
+        }
+    }
+}
+
+fn counted(dir: str, then: str) -> str { "!sh -c 'count=$$(cat \"$dir/counter\"); echo $$((count + 1)) > \"$dir/counter\"; $then'" }
+
+fn count(dir: str) -> str needs { pi.World, std.tasks.Tasks } { (std.sys.Fs.read_text("$dir/counter") ?? "").trim() }
+
+test "command is executed on every provider lookup, and across registry instances" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/counter", std.bytes.of_str("0"))?
+        let r = custom(counted(dir, "echo \"key-value\""))
+        for _ in 0..3 { let _ = key_of(r) }
+        assert count(dir) == "3"
+        let _ = key_of(custom(counted(dir, "echo \"key-value\"")))
+        assert count(dir) == "4"
+    }
+}
+
+test "failed commands are retried" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/counter", std.bytes.of_str("0"))?
+        let r = custom(counted(dir, "exit 1"))
+        assert key_of(r) == "" && key_of(r) == ""
+        assert count(dir) == "2"
+    }
+}
+
+test "different commands resolve independently" {
+    provide { pi.World } {
+        let r = providers("\"provider-a\":${keyed("!echo key-a", "")},\"provider-b\":${keyed("!echo key-b", "")}")
+        assert r.key(get(r, "provider-a", "test-model")) == "key-a"
+        assert r.key(get(r, "provider-b", "test-model")) == "key-b"
+    }
+}
+
+fn status(r: pi.model.Registry) -> (bool, str, str) needs { pi.World, std.tasks.Tasks } {
+    let s = r.status("custom-provider")
+    (s.configured, s.source.clone(), s.label.clone())
+}
+
+test "provider auth status reports apiKey environment variables from models.json" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TEST_API_KEY_STATUS_TEST_98765", "status-test-key")
+            assert status(custom("$$TEST_API_KEY_STATUS_TEST_98765")) == (true, "environment", "TEST_API_KEY_STATUS_TEST_98765")
+            std.sys.Env.Test.set("TEST_API_KEY_STATUS_PART_A_98765", "left")
+            std.sys.Env.Test.set("TEST_API_KEY_STATUS_PART_B_98765", "right")
+            assert status(custom("$${TEST_API_KEY_STATUS_PART_A_98765}_$${TEST_API_KEY_STATUS_PART_B_98765}")) == (true, "environment", "TEST_API_KEY_STATUS_PART_A_98765, TEST_API_KEY_STATUS_PART_B_98765")
+        }
+    }
+}
+
+test "provider auth status reports non-env apiKey values from models.json as a config key" {
+    provide { pi.World } { assert status(custom("literal_api_key_value")) == (true, "models_json_key", "") }
+}
+
+test "missing explicit env apiKey keeps provider unavailable" {
+    provide { pi.World } {
+        let r = custom("$$TEST_API_KEY_MISSING_TEST_98765")
+        assert status(r) == (false, "", "")
+        assert !r.available().find_index({ m => m.provider == "custom-provider" }).is_some()
+    }
+}
+
+test "provider auth status and availability do not execute command apiKey values" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/counter", std.bytes.of_str("0"))?
+        let r = custom(counted(dir, "echo key-value"))
+        assert status(r) == (true, "models_json_command", "")
+        assert r.available().find_index({ m => m.provider == "custom-provider" }).is_some()
+        assert count(dir) == "0"
+    }
+}
+
+test "environment variables are not cached (changes are picked up)" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("TEST_API_KEY_CACHE_TEST_98765", "first-value")
+            let r = custom("$$TEST_API_KEY_CACHE_TEST_98765")
+            assert key_of(r) == "first-value"
+            std.sys.Env.Test.set("TEST_API_KEY_CACHE_TEST_98765", "second-value")
+            assert key_of(r) == "second-value"
+        }
+    }
+}
+
+test "getApiKeyAndHeaders resolves authHeader on every request" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/token", std.bytes.of_str("token-1"))?
+        let r = providers("\"custom-provider\":${keyed("!sh -c 'cat \"$dir/token\"'", "\"authHeader\":true,")}")
+        let m = get(r, "custom-provider", "test-model")
+        for token in ["token-1", "token-2"] {
+            std.sys.Fs.write("$dir/token", std.bytes.of_str(token))?
+            let got = r.request_auth(m)
+            assert got is .Ok(_)
+            if got is .Ok(auth) { assert auth.key == token && auth.headers == [("authorization", "Bearer $token")] }
+        }
+    }
+}
+
+test "getApiKeyAndHeaders resolves configured auth exactly once" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/counter", std.bytes.of_str("0"))?
+        let r = providers("\"custom-provider\":${keyed(counted(dir, "echo \"token-$$((count + 1))\""), "\"authHeader\":true,")}")
+        let got = r.request_auth(get(r, "custom-provider", "test-model"))
+        assert got is .Ok(_)
+        if got is .Ok(auth) { assert auth.key == "token-1" && auth.headers == [("authorization", "Bearer token-1")] }
+        assert count(dir) == "1"
+    }
+}
+
+test "stored credentials bypass lower-priority configured auth commands" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        std.sys.Fs.write("$dir/counter", std.bytes.of_str("0"))?
+        let r = load("{\"providers\":{\"custom-provider\":${keyed(counted(dir, "echo fallback-key"), "")}}}", "{\"custom-provider\":{\"type\":\"api_key\",\"key\":\"stored-key\"}}")
+        assert key_of(r) == "stored-key" && count(dir) == "0"
+    }
+}
+
+fn refused(r: pi.model.Registry) -> str needs { pi.World, std.tasks.Tasks } {
+    match r.request_auth(get(r, "custom-provider", "test-model")) {
+        .Ok(_) => ""
+        .Err(why) => why.clone()
+    }
+}
+
+test "getApiKeyAndHeaders preserves the legacy missing-key authHeader error" {
+    provide { pi.World } {
+        let r = providers("\"custom-provider\":{\"baseUrl\":\"https://example.test/v1\",\"api\":\"openai-completions\",\"authHeader\":true,\"models\":[{\"id\":\"test-model\"}]}")
+        assert refused(r) == "No API key found for \"custom-provider\""
+    }
+}
+
+test "getApiKeyAndHeaders returns an error for failed authHeader resolution" {
+    provide { pi.World } {
+        let r = providers("\"custom-provider\":${keyed("!exit 1", "\"authHeader\":true,")}")
+        assert refused(r).contains("Failed to resolve API key for provider \"custom-provider\"")
+    }
+}
+
+test "models.json takes comments and trailing commas, and a file with a wrong type configures nothing" {
+    provide { pi.World } {
+        let r = load("{\n  // mine\n  \"providers\": {\"local\": {\"baseUrl\": \"http://127.0.0.1:9/v1\", \"api\": \"openai-completions\", \"apiKey\": \"test\", \"models\": [{\"id\": \"local-model\"},],},},\n}", "")
+        assert error(r) == "" && get(r, "local", "local-model").base == "http://127.0.0.1:9/v1"
+        let bad = providers("\"local\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"openai-completions\",\"apiKey\":\"test\",\"models\":[{\"id\":\"local-model\",\"contextWindow\":\"32000\"}]}")
+        assert error(bad).starts_with("models.json error:") && error(bad).contains("providers.local.models.0.contextWindow")
+        assert get(bad, "local", "local-model").id == "" && bad.problems.len() == 1
+    }
+}

@@ -12,7 +12,7 @@ pi mcp add <name> [-l] [--env K=V] [--header 'K: V'] (--url <url> | -- <command>
   --provider <name>             only look for --model there
   --api-key <key>               use this key instead of a stored one
   --thinking <level>            off, minimal, low, medium, high, xhigh or max
-  --models <patterns>           models Ctrl+P cycles through
+  --models <patterns>           models to cycle through: names or globs, comma-separated
   --list-models [search]        list models and exit
   -c, --continue                continue the latest session of this directory
   -r, --resume                  choose a session to resume
@@ -157,7 +157,7 @@ pub fn configure(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
     a.host.shrink = set.auto_resize_images()
     a.host.shell = set.shell_path(a.host.home) ?? "/bin/bash"
     a.host.shell_prefix = set.shell_command_prefix() ?? ""
-    a.host.limits = pi.images.Limits.read(a.model.resize)
+    a.host.limits = pi.images.Limits.read(a.model.resize())
     let r = set.retry()
     a.retry = pi.retry.Policy { enabled: r.enabled, max_retries: r.max_retries, base_ms: r.base_delay_ms, max_ms: r.max_agent_delay_ms }
 }
@@ -200,6 +200,8 @@ pub fn start(args: Vec<str>) -> u8 needs { World, std.tasks.Tasks } fails { std.
             .Err(why) => refuse(why),
         }
     }
+    let warned = models.problems.clone()
+    for p in warned { std.sys.Stdio.eprintln("Warning: $p") }
     if a.list_models is .Some(search) { show_models(models, search)?; return 0 }
 
     let decided = pi.trust.decide(dir, cwd, home, a.trust, pi.settings.Settings.load(dir).default_trust())
@@ -215,42 +217,36 @@ pub fn start(args: Vec<str>) -> u8 needs { World, std.tasks.Tasks } fails { std.
     let session = match opened { .Ok(s) => s, .Err(text) => return refuse(text) }
     let past = session.context()
 
-    let pattern = a.model.clone()
-    let level = a.thinking.clone()
-    if pattern.contains(":") {
-        let parts = pattern.split(":")
-        let last = parts[parts.len() - 1].clone()
-        if pi.model.known_level(last) {
-            pattern = pattern[0..pattern.len() - last.len() - 1].clone()
-            if level.is_empty() { level = last }
-        }
-    }
-    let provider = a.provider.clone()
-    if pattern.is_empty() {
-        if !past.model.is_empty() { pattern = past.model.clone(); provider = past.provider.clone() }
-        else if !set.model.is_empty() { pattern = set.model.clone(); provider = set.provider.clone() }
-        else {
-            let enabled = set.enabled_models()
-            if enabled.len() > 0 && models.find(enabled[0], provider).is_some() { pattern = enabled[0].clone() }
-        }
-    }
-    let picked = if pattern.is_empty() { models.first() } else { models.find(pattern, provider) }
+    let all = models.all()
+    let ready = models.usable(all)
+    let cli = pi.resolve.cli(a.provider, a.model, a.thinking, !a.api_key.is_empty(), all, ready)
+    if !cli.error.is_empty() { return refuse(cli.error) }
+    if !cli.warning.is_empty() { std.sys.Stdio.eprintln("Warning: ${cli.warning}") }
+    let available = all.clone()
+    available.retain({ m => ready.contains(m.provider) })
+    let patterns = a.models ?? set.enabled_models()
+    let scope = pi.resolve.scope(patterns, available)
+    for w in scope.warnings { std.sys.Stdio.eprintln("Warning: ${w.message}") }
+    let first_choice = pi.resolve.initial(pi.resolve.Start {
+        scoped: scope.models.clone(), continuing: !past.model.is_empty(), session_provider: past.provider.clone(), session_id: past.model.clone(),
+        saved_provider: set.provider.clone(), saved_id: set.model.clone(), thinking: set.thinking.clone(), per_model: set.model_levels(),
+    }, all, available)
+    if cli.model is .None && !first_choice.message.is_empty() { std.sys.Stdio.eprintln("Warning: ${first_choice.message}") }
+    let picked = if cli.model is .Some(m) { Option<pi.model.Model>.Some(m.clone()) } else if first_choice.defaulted { models.first() } else { first_choice.model.clone() }
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
     let mode = if a.mode.is_empty() { "text" } else { a.mode.clone() }
     let ui = tty && !a.print && mode == "text"
     let model = match picked {
         .Some(m) => m,
-        .None => {
-            if !pattern.is_empty() { return refuse("no model matches $pattern") }
-            return refuse("no API key found. Set ANTHROPIC_API_KEY (or another provider's), or run: pi auth login <provider>")
-        }
+        .None => return refuse("no API key found. Set ANTHROPIC_API_KEY (or another provider's), or run: pi auth login <provider>"),
     }
     if models.key(model).is_empty() && !model.base.starts_with("http://") {
         let damaged = pi.login.broken(dir)
         if !damaged.is_empty() { return refuse(damaged) }
         return refuse("no API key for ${model.provider}. Set ${pi.model.key_name(model.provider)}, or run: pi auth login ${model.provider}")
     }
-    if level.is_empty() { level = if past.thought { past.thinking.clone() } else { set.thinking_for(model.provider, model.id) } }
+    let level = if !a.thinking.is_empty() { a.thinking.clone() } else if !cli.level.is_empty() { cli.level.clone() } else if past.thought { past.thinking.clone() } else { "" }
+    if level.is_empty() { level = if cli.model is .None { first_choice.level.clone() } else { set.thinking_for(model.provider, model.id) } }
     if level.is_empty() { level = "medium" }
 
     let host = pi.host.Host.new(cwd, home, dir)
@@ -295,9 +291,10 @@ pub fn start(args: Vec<str>) -> u8 needs { World, std.tasks.Tasks } fails { std.
     if ui {
         let code = pi.tui.run(mut agent, prompts, images, a.resume)?
         pi.radius.keep_fresh(dir)
+        pi.remote_catalog.keep_fresh(dir)
         return code
     }
-    for n in agent.host.notes { std.sys.Stdio.eprintln("pi: $n") }
+    for n in agent.host.notes { if !warned.contains(n) { std.sys.Stdio.eprintln("pi: $n") } }
     if prompts.len() == 0 || (prompts[0].trim().is_empty() && images.len() == 0) { return refuse("no prompt given") }
 
     let stop = std.tasks.CancelSource.new()
