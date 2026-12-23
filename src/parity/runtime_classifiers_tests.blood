@@ -1,0 +1,216 @@
+/// Upstream's `model-runtime-classifiers.test.ts` and `model-runtime-images.test.ts`: media models of `models.json`.
+namespace pi.parity.runtime_classifiers
+
+const CONTEXT: str = r#"{"state":{"text":"Looks good"},"questions":{"approved":{"type":"bool","instructions":"Does this express approval?","criteria":{"true":"Approval","false":"No approval"}}}}"#;
+const PICTURE: str = r#"{"state":{"text":"Looks good"},"images":[{"type":"image","data":"cG5n","mimeType":"image/png"}],"questions":{"approved":{"type":"bool","instructions":"Does this express approval?","criteria":{"true":"Approval","false":"No approval"}}}}"#;
+const ANSWER: str = r#"{"answers":{"approved":{"type":"noul","noul":0.8}}}"#;
+const URL_PART: str = r#"{"type":"image_url","image_url":{"url":"data:image/png;base64,cG5n"}}"#;
+
+/// A registry over `providers`, the `providers` member of `models.json`.
+fn registry(dir: str, providers: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.write("$dir/models.json", std.bytes.of_str("{\"providers\":$providers}"))?
+    pi.model.Registry.offline(dir)
+}
+
+fn find(r: pi.model.Registry, kind: str, provider: str, id: str) -> pi.model.Model needs { pi.World, std.tasks.Tasks } {
+    for m in pi.classify.listed(r, kind, provider) { if m.id == id { return m.clone() } }
+    pi.model.Model { provider: "", id: "missing", name: "missing", api: "", base: "" }
+}
+
+fn classify(r: pi.model.Registry, m: pi.model.Model, context: str) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let options = pi.classify.authorized(r, m, pi.classify.Options { max_retries: 0 })
+    pi.parity.media_mock.run(m, context, options, [pi.parity.media_mock.Turn { body: ANSWER }], false)?
+}
+
+fn approved(r: pi.parity.media_mock.Run) -> bool { r.out.stop == pi.message.Stop.Stop && r.out.answers.contains(r#""approved":{"type":"bool","probability":0.8}"#) }
+
+test "lists Jev separately and classifies with runtime-resolved auth" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let r = registry(tmp.path(), "{}")?
+            let jev = find(r, "classifier", "typesafe", "jev-latest")
+            assert jev.id == "jev-latest" && !r.all().any({ m => m.provider == "typesafe" && m.id == "jev-latest" })
+            assert pi.classify.available(r, "classifier", "typesafe").len() == 0
+            std.sys.Env.Test.set("TYPESAFE_API_KEY", "sk-typesafe")
+            assert pi.classify.available(r, "classifier", "typesafe").any({ m => m.id == "jev-latest" })
+            let run = classify(r, jev, CONTEXT)?
+            assert approved(run) && pi.parity.media_mock.head(run).contains("authorization: bearer sk-typesafe")
+        }
+    }
+}
+
+test "applies provider compat from models.json to classifier models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"typesafe":{"baseUrl":"https://proxy.example.com/v1","apiKey":"secret","compat":{"imageInput":"state-image-urls","sendImageOptInHeader":false}}}"#)?
+        let jev = find(r, "classifier", "typesafe", "jev-latest")
+        assert jev.base == "https://proxy.example.com/v1"
+        let run = classify(r, jev, PICTURE)?
+        assert approved(run) && run.seen[0].head.starts_with("POST /v1/systemone ")
+        assert run.seen[0].body.contains("\"state\":[$URL_PART,{\"text\":\"Looks good\"}]")
+        assert !pi.parity.media_mock.head(run).contains("typesafe-danger-zone-images")
+    }
+}
+
+test "declares a classifier on a custom provider next to a chat model with the same id" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"home":{"baseUrl":"http://grace:4000/v1","api":"openai-completions","apiKey":"home-key","models":[{"id":"gemma4"},{"type":"classifier","id":"gemma4","api":"typesafe-system-one","contextWindow":32768}]}}"#)?
+        assert r.problems.len() == 0
+        assert r.all().any({ m => m.provider == "home" && m.id == "gemma4" && m.api == "openai-completions" })
+        let gemma = find(r, "classifier", "home", "gemma4")
+        assert gemma.api == "typesafe-system-one" && gemma.context == 32768 && gemma.base == "http://grace:4000/v1"
+        let run = classify(r, gemma, CONTEXT)?
+        assert approved(run) && run.seen[0].head.starts_with("POST /v1/systemone ") && pi.parity.media_mock.head(run).contains("authorization: bearer home-key")
+    }
+}
+
+fn problem(providers: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    std.text.join(registry(tmp.path(), providers)?.problems.clone(), "\n")
+}
+
+test "rejects an entry without type on a classifier API" {
+    provide { pi.World } {
+        assert problem(r#"{"home":{"baseUrl":"http://grace:4000/v1","apiKey":"home-key","models":[{"id":"my-jev","api":"typesafe-system-one"}]}}"#)?.contains("\"typesafe-system-one\" is a classifier API. Set \"type\": \"classifier\".")
+    }
+}
+
+test "requires api on a new classifier entry and keeps it on a replacing one" {
+    provide { pi.World } {
+        assert problem(r#"{"typesafe":{"models":[{"type":"classifier","id":"jev-next","contextWindow":1000}]}}"#)?.contains("no \"api\" specified. Set it on the classifier model.")
+        assert problem(r#"{"typesafe":{"models":[{"type":"classifier","id":"jev-latest","contextWindow":1000}]}}"#)? == ""
+    }
+}
+
+test "rejects a built-in API of another model type" {
+    provide { pi.World } {
+        assert problem(r#"{"home":{"baseUrl":"http://grace:4000/v1","apiKey":"home-key","models":[{"type":"classifier","id":"chatty","api":"openai-completions","contextWindow":1000}]}}"#)?.contains("\"openai-completions\" is a chat API. Remove \"type\" or set it to \"chat\".")
+    }
+}
+
+test "rejects an image model on a classifier API" {
+    provide { pi.World } {
+        assert problem(r#"{"home":{"baseUrl":"http://grace:4000/v1","apiKey":"k","models":[{"type":"image","id":"paint","api":"typesafe-system-one"}]}}"#)?.contains("\"typesafe-system-one\" is a classifier API. Set \"type\": \"classifier\".")
+    }
+}
+
+test "replaces a built-in classifier with an entry of the same type and id" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let built = find(registry(tmp.path(), "{}")?, "classifier", "typesafe", "jev-latest")
+        let r = registry(tmp.path(), r#"{"typesafe":{"models":[{"type":"classifier","id":"jev-latest","name":"Jev (local)","contextWindow":1000}]}}"#)?
+        assert pi.classify.listed(r, "classifier", "typesafe").count({ m => m.id == "jev-latest" }) == 1
+        let now = find(r, "classifier", "typesafe", "jev-latest")
+        assert now.name == "Jev (local)" && now.api == built.api && now.base == built.base && now.context == 1000
+    }
+}
+
+test "applies classifierModelOverrides, including headers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"typesafe":{"apiKey":"secret","classifierModelOverrides":{"jev-latest":{"name":"Jev (renamed)","contextWindow":2000,"inputLimits":{"images":{"maxPerRequest":2}},"headers":{"X-Classifier":"yes"}}}}}"#)?
+        let jev = find(r, "classifier", "typesafe", "jev-latest")
+        assert jev.name == "Jev (renamed)" && jev.context == 2000 && jev.limits.contains("\"maxPerRequest\":2")
+        assert pi.parity.media_mock.head(classify(r, jev, PICTURE)?).contains("x-classifier: yes")
+    }
+}
+
+test "applies modelOverrides to chat models only" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"typesafe":{"apiKey":"secret","modelOverrides":{"jev-latest":{"name":"Chat name","headers":{"X-Chat":"yes"}}}}}"#)?
+        let jev = find(r, "classifier", "typesafe", "jev-latest")
+        assert jev.name != "Chat name"
+        assert !pi.parity.media_mock.head(classify(r, jev, PICTURE)?).contains("x-chat")
+    }
+}
+
+test "leaves built-in classifier compat alone for provider compat without System One fields" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let before = find(registry(tmp.path(), "{}")?, "classifier", "openai", "gpt-6-luna")
+        let after = find(registry(tmp.path(), r#"{"openai":{"compat":{"supportsStore":false}}}"#)?, "classifier", "openai", "gpt-6-luna")
+        assert before.id == "gpt-6-luna" && after.compat == before.compat
+    }
+}
+
+test "gives classifier models only the System One fields of the provider compat" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"home":{"baseUrl":"http://grace:4000/v1","apiKey":"home-key","compat":{"supportsStore":false,"imageInput":"state-image-urls"},"models":[{"type":"classifier","id":"jev","api":"typesafe-system-one","contextWindow":1000}]}}"#)?
+        assert find(r, "classifier", "home", "jev").compat == r#"{"imageInput":"state-image-urls"}"#
+    }
+}
+
+test "reports an unknown classifier API instead of sending it to the base provider" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"typesafe":{"apiKey":"secret","models":[{"type":"classifier","id":"typo","api":"openai-decision","baseUrl":"http://127.0.0.1:9","contextWindow":1000}]}}"#)?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let out = pi.classify.classify_configured(r, find(r, "classifier", "typesafe", "typo"), std.json.Value.parse(CONTEXT)?, pi.classify.Options {}, io)
+        assert out.error.contains("has no classifier implementation for \"openai-decision\"")
+    }
+}
+
+test "rejects image models at every chat entry point before provider dispatch" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"home":{"baseUrl":"http://127.0.0.1:9","apiKey":"k","models":[{"type":"image","id":"paint","api":"pi-image"}]}}"#)?
+        let paint = find(r, "image", "home", "paint")
+        assert !r.all().any({ m => m.id == "paint" })
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let (got, _) = pi.provider.stream(paint, pi.provider.Ask { system: "", tools: [], messages: [], max_tokens: 10 }, "k", io)
+        assert got.error == "home/paint is not a chat model"
+    }
+}
+
+test "declares an image model on a custom provider" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"home":{"baseUrl":"http://grace:4000/v1","apiKey":"home-key","models":[{"type":"image","id":"paint","api":"pi-image"}]}}"#)?
+        assert r.problems.len() == 0
+        let paint = find(r, "image", "home", "paint")
+        assert paint.api == "pi-image" && paint.base == "http://grace:4000/v1" && pi.classify.available(r, "image", "home").len() == 1
+    }
+}
+
+test "overrides a chat model and an image model with the same id separately" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"home":{"baseUrl":"http://grace:4000/v1","api":"openai-completions","apiKey":"k","models":[{"id":"both"},{"type":"image","id":"both","api":"pi-image"}],"modelOverrides":{"both":{"name":"Chat"}},"imageModelOverrides":{"both":{"name":"Image"}}}}"#)?
+        assert r.all().any({ m => m.provider == "home" && m.name == "Chat" })
+        assert find(r, "image", "home", "both").name == "Image"
+    }
+}
+
+test "does not add image generation or classification to composed chat-only providers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let r = registry(tmp.path(), r#"{"anthropic":{"baseUrl":"http://proxy.example/v1"},"home":{"baseUrl":"http://grace:4000/v1","api":"openai-completions","models":[{"id":"m"}]}}"#)?
+        for provider in ["anthropic", "home"] {
+            assert pi.classify.listed(r, "image", provider).len() == 0 && pi.classify.listed(r, "classifier", provider).len() == 0
+        }
+    }
+}
