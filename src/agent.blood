@@ -113,13 +113,15 @@ pub linear struct Agent {
     ui_mode: str = "print",
     /// The `images.blockImages` setting.
     block_images: bool = false,
+    /// Kept Codex connections.
+    sockets: pi.codex_ws.Pool,
 }
 
 pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.model.Model, thinking: str, session: pi.session.Session) -> Agent {
     Agent {
         host: move host, models: models.clone(), model: model.clone(), thinking: thinking.clone(), res: pi.context.Resources {},
         wanted: pi.context.Wanted {}, session: session.clone(), messages: [], ids: [], usage: pi.message.Usage {}, name: "", custom: "",
-        appended: "", auto_compact: true, mcp: true, extensions: true, sessions: "", all_sessions: "",
+        appended: "", sockets: pi.codex_ws.Pool.new(), auto_compact: true, mcp: true, extensions: true, sessions: "", all_sessions: "",
         retry: pi.retry.Policy {}, steering_mode: "one-at-a-time", follow_up_mode: "one-at-a-time",
         queues: std.sync.Shared.new_mutex(Queues { steering: [], follow_up: [] }),
     }
@@ -152,7 +154,8 @@ pub fn Agent.configure(mut a: Agent, set: pi.settings.Settings) {
 }
 
 pub fn Agent.close(move a: Agent) needs { pi.World, std.tasks.Tasks } {
-    let Agent { host, queues, .. } = move a
+    let Agent { host, sockets, queues, .. } = move a
+    sockets.close()
     host.close()
     std.sync.Shared.release_mutex(move queues)
 }
@@ -237,16 +240,21 @@ fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.W
     let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone(), at_ms: pi.now_ms() }
     let tools = a.host.declared()
     let sent = a.context_messages()
-    let (retries, longest) = pi.settings.Settings.load(a.host.dir).provider_retry()
+    let set = pi.settings.Settings.load(a.host.dir)
+    let (retries, longest) = set.provider_retry()
+    // 0 disables a limit.
+    let connect_ms = match set.websocket_connect_ms() { .Ok(.Some(ms)) => if ms == 0 { 3600000 } else { ms }, _ => 15000 }
+    let idle_ms = match set.http_idle_ms() { .Ok(ms) => ms, .Err(_) => 300000 }
     let q = pi.provider.Ask {
         system: system.clone(), tools: tools.clone(), messages: if a.block_images { pi.images.block(sent) } else { sent.clone() },
         max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context(system, tools, a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
         max_retries: retries, max_retry_delay_ms: longest,
         loose_strict: !a.loose_session.is_empty() && a.loose_session == a.session.id,
+        transport: set.transport(), connect_ms, idle_ms,
     }
     a.provider_hooks(mut q)
     a.message_event(io, "message_start", pi.message.Message.Assistant { reply: blank })
-    let (got, _) = pi.login.stream(a.models, a.model, q, io)
+    let (got, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, io)
     if got.diagnostics.any({ d => d.contains("anthropic_strict_tools_fallback") }) { a.loose_session = a.session.id.clone() }
     got
 }
