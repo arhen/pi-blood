@@ -1,0 +1,185 @@
+namespace pi.parity.openai_provider_retry
+
+fn failed(status: u16, headers: Vec<(str, str)>) -> pi.provider_retry.Failure {
+    pi.provider_retry.Failure { status, message: "Provider error: $status", headers: headers.clone() }
+}
+
+struct Ran { error: str, calls: u64, waits: Vec<u64> }
+
+/// Runs a request that fails with `first` for `times` attempts and then succeeds; `go` answers each wait.
+fn run(p: pi.provider_retry.Policy, first: pi.provider_retry.Failure, times: u64, go: bool) -> Ran {
+    let calls: u64 = 0
+    let waits: Vec<u64> = []
+    let error = pi.provider_retry.run(p, { n => calls += 1; if n < times { Option.Some(first.clone()) } else { Option.None } }, { ms => waits.push(ms); go })
+    Ran { error, calls, waits }
+}
+
+fn policy(max: u64) -> pi.provider_retry.Policy { pi.provider_retry.Policy { max_retries: max } }
+
+test "retries retryable provider errors" {
+    let r = run(policy(1), failed(429, [("retry-after-ms", "1000")]), 1, true)
+    assert r.error == "" && r.calls == 2
+    assert r.waits.len() == 1 && r.waits[0] == 1000
+}
+
+test "does not retry errors the provider marks as non-retryable" {
+    let r = run(policy(2), failed(429, [("x-should-retry", "false")]), 9, true)
+    assert r.error == "Provider error: 429" && r.calls == 1
+}
+
+test "does not retry statuses listed in noRetryStatuses" {
+    let p = policy(2)
+    p.no_retry = [504]
+    let r = run(p, failed(504, [("retry-after-ms", "0")]), 9, true)
+    assert r.error == "Provider error: 504" && r.calls == 1
+}
+
+test "rejects a provider-requested retry delay above the limit" {
+    let p = policy(1)
+    p.max_delay_ms = 1000
+    let r = run(p, failed(429, [("retry-after", "277403")]), 9, true)
+    assert r.error.contains("Server requested 277403s retry delay (max: 1s)")
+    assert r.calls == 1 && r.waits.len() == 0
+}
+
+test "allows disabling the provider-requested retry delay cap" {
+    let p = policy(1)
+    p.max_delay_ms = 0
+    let r = run(p, failed(429, [("retry-after", "2")]), 1, true)
+    assert r.error == "" && r.calls == 2
+    assert r.waits.len() == 1 && r.waits[0] == 2000
+}
+
+test "aborts a provider-requested retry delay" {
+    let p = policy(2)
+    p.max_delay_ms = 0
+    let r = run(p, failed(429, [("retry-after", "277403")]), 9, false)
+    assert r.error == "Request was aborted" && r.calls == 1
+    assert r.waits.len() == 1 && r.waits[0] == 277403000
+}
+
+/// A local server that answers each request with the next whole response; counts the requests it got.
+fn serve(listener: std.os.Fd, responses: Vec<str>) -> u64 needs { pi.Crew, std.sys.Net } {
+    let served: u64 = 0
+    let deadline = std.sys.Clock.now() + 30000000000
+    while served < responses.len() && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let _ = pi.parity.ai_mock.read_request(fd)
+        let _ = try std.sys.Net.send(fd, responses[served])
+        served += 1
+    }
+    served
+}
+
+fn refused(status: u16, header: str) -> str {
+    "HTTP/1.1 $status X\r\ncontent-type: application/json\r\n$header\r\nconnection: close\r\n\r\n{\"error\":{\"message\":\"rate limited\"}}"
+}
+
+fn answered() -> str {
+    let done = r#"{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}"#
+    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: $done\n\n"
+}
+
+/// One reply with `retries` allowed, how many requests it took and how long.
+fn reply(responses: Vec<str>, retries: u64, max_ms: u64) -> (pi.message.Reply, u64, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let m = pi.model.Model { provider: "opencode-go", id: "test-model", name: "Test Model", api: "openai-completions", base: "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}", context: 128000, max_output: 4096 }
+    let q = pi.parity.openai_support.hi()
+    q.max_retries = retries
+    q.max_retry_delay_ms = max_ms
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let began = pi.now_ms()
+    let out = scope {
+        let server = fork { serve(listener, responses) }
+        let (r, _) = pi.provider.stream(m, q, "test", io)
+        let took = pi.now_ms() - began
+        (r, std.tasks.Task.join_ok(move server), took)
+    }
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    out
+}
+
+fn codex_reply(responses: Vec<str>, max_ms: u64) -> (pi.message.Reply, u64, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let m = pi.model.Model { provider: "openai-codex", id: "gpt-5.1-codex", name: "GPT-5.1 Codex", api: "openai-codex-responses", base: "http://127.0.0.1:${std.sys.Net.local_port(listener) ?? 0}", flags: "r", context: 400000, max_output: 128000 }
+    let q = pi.parity.openai_support.hi()
+    q.max_retries = 3
+    q.max_retry_delay_ms = max_ms
+    let key = "aaa.${std.enc.base64_str(r#"{"https://api.openai.com/auth":{"chatgpt_account_id":"acc_test"}}"#, std.enc.Base64.Standard)}.bbb"
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let began = pi.now_ms()
+    let out = scope {
+        let server = fork { serve(listener, responses) }
+        let (r, _) = pi.provider.stream(m, q, key, io)
+        let took = pi.now_ms() - began
+        (r, std.tasks.Task.join_ok(move server), took)
+    }
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    out
+}
+
+fn codex_done() -> str {
+    let item = r#"{"type":"response.output_item.done","item":{"type":"message","content":[{"type":"output_text","text":"Hello"}]}}"#
+    let added = r#"{"type":"response.output_item.added","item":{"type":"message"}}"#
+    let done = r#"{"type":"response.completed","response":{"status":"completed"}}"#
+    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: $added\n\ndata: $item\n\ndata: $done\n\n"
+}
+
+test "fails immediately when a %i retry delay exceeds the limit" {
+    provide { pi.World } {
+        for status in [429u64, 503] {
+            let (r, requests, _) = codex_reply([refused(status.to_u16(), "retry-after: 2")], 1000)?
+            assert r.stop == pi.message.Stop.Error
+            assert r.error == "Server requested 2s retry delay (max: 1s)"
+            assert requests == 1
+        }
+    }
+}
+
+test "uses exponential backoff across repeated SSE retries without retry headers" {
+    let p = pi.provider_retry.Policy { max_retries: 3, base_ms: 1000 }
+    let r = run(p, failed(429, []), 3, true)
+    assert r.waits.len() == 3 && r.waits[0] == 1000 && r.waits[1] == 2000 && r.waits[2] == 4000
+    provide { pi.World } {
+        let again = refused(429, "x-note: none")
+        let (reply, requests, took) = codex_reply([again.clone(), again.clone(), again.clone(), codex_done()], 60000)?
+        assert reply.text() == "Hello"
+        assert requests == 4 && took >= 7000
+    }
+}
+
+test "disables SDK retries by default" {
+    provide { pi.World } {
+        let (r, requests, _) = reply([refused(429, "retry-after-ms: 0")], 0, 60000)?
+        assert r.stop == pi.message.Stop.Error && requests == 1
+    }
+}
+
+test "honors provider retries while keeping SDK retries disabled" {
+    provide { pi.World } {
+        let (r, requests, took) = reply([refused(429, "retry-after-ms: 100"), refused(500, "retry-after-ms: 100"), answered()], 2, 100)?
+        assert r.error == "" && r.text() == "ok"
+        assert requests == 3 && took >= 200
+    }
+}
+
+test "fails immediately when a provider-requested retry delay exceeds the limit" {
+    provide { pi.World } {
+        let (r, requests, _) = reply([refused(429, "retry-after: 277403")], 2, 1000)?
+        assert r.stop == pi.message.Stop.Error
+        assert r.error.contains("Server requested 277403s retry delay (max: 1s)")
+        assert r.error.contains("rate limited")
+        assert requests == 1
+    }
+}

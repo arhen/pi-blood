@@ -1,0 +1,78 @@
+namespace pi.parity.openai_error_body
+
+fn model(api: str, provider: str) -> pi.model.Model {
+    pi.model.Model { provider: provider.clone(), id: "test-model", name: "Test Model", api: api.clone(), base: "https://openrouter.ai/api/v1" }
+}
+
+fn completions(body: str) -> str { pi.error_body.refused(model("openai-completions", "openrouter"), 403, body) }
+
+test "reads the parsed body off an openai APIError when the message is opaque" {
+    assert pi.error_body.reason(r#"{"error":{"error":"blocked by gateway WAF"}}"#) == r#"{"error":"blocked by gateway WAF"}"#
+    assert completions(r#"{"error":{"error":"blocked by gateway WAF"}}"#) == "403: {\"error\":\"blocked by gateway WAF\"}"
+}
+
+test "still surfaces a plain parsed JSON body object" {
+    assert pi.error_body.reason(r#"{"error":{"message":"schema validation failed","field":"tools[0]"}}"#) == r#"{"message":"schema validation failed","field":"tools[0]"}"#
+}
+
+test "treats an empty parsed body object as no body" {
+    assert pi.error_body.reason(r#"{"error":{}}"#) == ""
+    assert completions(r#"{"error":{}}"#) == "403 status code (no body)"
+}
+
+test "truncates the body at the cap" {
+    let long = std.text.repeat("x", pi.error_body.MAX_CHARS + 50)
+    let body = pi.error_body.reason(long)
+    assert body.contains("... [truncated 50 chars]")
+    assert body.len() < long.len()
+}
+
+test "sets messageCarriesBody when the message already contains the extracted body" {
+    assert pi.error_body.format("", 500, "500: upstream exploded", "upstream exploded") == "500: upstream exploded"
+}
+
+fn blocked(prefix: str) -> str { pi.error_body.format(prefix, 403, "403 status code (no body)", r#"{"error":"blocked by gateway WAF"}"#) }
+
+test "surfaces status and body without a prefix" {
+    let said = blocked("")
+    assert said.contains("403") && said.contains("blocked by gateway WAF") && said != "403 status code (no body)"
+}
+
+test "applies a provider prefix with status and body" { assert blocked("OpenAI API error") == "OpenAI API error (403): {\"error\":\"blocked by gateway WAF\"}" }
+
+test "preserves the message (with prefix + status) when it already carries the body" {
+    let body = r#"{"error":{"message":"Permission denied"}}"#
+    assert pi.error_body.format("OpenAI API error", 403, body, body) == "OpenAI API error (403): $body"
+}
+
+test "openai-completions (body-blind text) surfaces status + body" {
+    let said = completions(r#"{"error":{"error":"blocked by gateway WAF"}}"#)
+    assert said.contains("403") && said.contains("blocked by gateway WAF")
+}
+
+test "openai-completions does not double-print the OpenRouter metadata.raw extra" {
+    let said = completions(r#"{"error":{"message":"Provider returned error","code":403,"metadata":{"raw":"upstream WAF blocked policy XYZ"}}}"#)
+    assert said.split("upstream WAF blocked policy XYZ").len() == 2
+}
+
+test "openai-responses (status-only) keeps the prefix and surfaces the body" {
+    let said = pi.error_body.refused(model("openai-responses", "openai"), 403, r#"{"error":{"error":"blocked by gateway WAF"}}"#)
+    assert said.contains("OpenAI API error (403)") && said.contains("blocked by gateway WAF")
+}
+
+test "surfaces the reason from a real openai SDK connection failure" {
+    provide { pi.World } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        let port = std.sys.Net.local_port(listener) ?? 0
+        std.sys.Net.close_quiet(move listener)
+        let m = model("openai-completions", "local")
+        m.base = "http://127.0.0.1:$port/v1"
+        let stop = std.tasks.CancelSource.new()
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        let (r, _) = pi.provider.stream(m, pi.parity.openai_support.hi(), "test", io)
+        io.close()
+        std.tasks.CancelSource.close(move stop)
+        let said = std.text.lower(r.error)
+        assert said.contains("connection error") && said.contains("refused")
+    }
+}
