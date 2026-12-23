@@ -1,0 +1,165 @@
+/// Runs the real agent loop against a model server on a local port that answers turn by turn.
+namespace pi.parity.loop_kit
+
+pub struct Play {
+    turns: Vec<pi.parity.ai_mock.Turn> = [],
+    prompts: Vec<str> = ["test"],
+    settings: str = "{\"retry\":{\"baseDelayMs\":1}}",
+    api: str = "anthropic-messages",
+    context: u64 = 200000,
+    max_output: u64 = 100,
+    /// Lines that arrive while request `n` is being answered, the first request being 0.
+    send: Vec<(u64, str)> = [],
+    /// When an event holds this text, `do` is sent, or the run is stopped when `do` is "stop".
+    when: str = "",
+    do: str = "",
+    /// A session file to resume.
+    session: str = "",
+    /// Compact by hand after the prompts.
+    compact: bool = false,
+}
+
+pub struct Ran {
+    events: Vec<str>,
+    requests: Vec<str>,
+    messages: Vec<pi.message.Message>,
+    entries: Vec<str>,
+    /// Why the compaction by hand did not happen.
+    problem: str,
+}
+
+pub fn say(s: pi.parity.ai_mock.Say) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.say("anthropic-messages", s) }
+
+pub fn text(t: str) -> pi.parity.ai_mock.Turn { say(pi.parity.ai_mock.Say { text: t.clone() }) }
+
+/// A reply that fails with `message`, inside a stream that began well.
+pub fn broken(message: str) -> pi.parity.ai_mock.Turn {
+    pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse(["{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":${pi.tool.quoted(message)}}}"]) }
+}
+
+fn served(listener: std.os.Fd, turns: Vec<pi.parity.ai_mock.Turn>, send: Vec<(u64, str)>, steer: std.sync.Channel<str>, done: std.sync.Atomic<bool>) -> Vec<str> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 20000000000
+    while !done.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let n = seen.len()
+        seen.push(pi.parity.ai_mock.read_request(fd).body.clone())
+        for (at, line) in send { if at == n { let _ = steer.try_send(line.clone()) } }
+        let turn = if n < turns.len() { turns[n].clone() } else { pi.parity.ai_mock.failure(400, "no reply was prepared") }
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 ${turn.status} X\r\ncontent-type: ${if turn.status == 200 { "text/event-stream" } else { "application/json" }}\r\nconnection: close\r\n\r\n${turn.body}")
+        if turn.hold {
+            let b = std.bytes.Bytes.new()
+            let until = std.sys.Clock.now() + 3000000000
+            while std.sys.Clock.now() < until {
+                if (try std.sys.Net.recv_upto(fd, mut b, 16)) is .Ok(0) { break }
+                std.sys.Clock.sleep(std.time.millis(1))
+            }
+        }
+    }
+    seen
+}
+
+fn watch(events: std.sync.Channel<str>, when: str, act: str, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource) -> Vec<str> needs { pi.Crew } {
+    let all: Vec<str> = []
+    let done = false
+    while (try events.recv()) is .Ok(line) {
+        if !done && !when.is_empty() && line.contains(when) {
+            done = true
+            if act == "stop" { stop.cancel() } else { let _ = steer.try_send(act.clone()) }
+        }
+        all.push(line.clone())
+    }
+    all
+}
+
+pub fn play(p: Play) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener)?
+    let dir = "/tmp/pi-loop-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    let m = pi.parity.ai_mock.model("mock", "mock-model", p.api)
+    m.base = "http://127.0.0.1:$port"
+    m.context = p.context
+    m.max_output = p.max_output
+    let models = pi.model.Registry.load(dir)
+    models.override_key = "test-key"
+    let session = pi.session.Session.parse(p.session) ?? pi.session.Session.new("", dir, "", "")
+    let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), models, m, "off", session)
+    defer agent.close()
+    agent.host.reload(false, false)
+    agent.replay()
+    agent.configure(pi.settings.Settings.memory(p.settings))
+    let stop = std.tasks.CancelSource.new()
+    let events = std.sync.Channel.new<str>(0)
+    let steer = std.sync.Channel.new<str>(0)
+    let done = std.sync.Atomic.new(false)
+    let io = pi.agent.Io.queued(events, stop)
+    let problem = ""
+    let (seen, all) = scope {
+        let server = fork { served(listener, p.turns, p.send, steer, done) }
+        let watcher = fork { watch(events, p.when, p.do, steer, stop) }
+        for prompt in p.prompts { agent.run(prompt.clone(), [], io, steer) }
+        if p.compact { problem = pi.compact.run(mut agent, "manual", "", io) }
+        done.store(true, std.sync.Ordering.Release)
+        io.close()
+        std.sync.Channel.close(events)
+        (std.tasks.Task.join_ok(move server), std.tasks.Task.join_ok(move watcher))
+    }
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move steer)
+    std.tasks.CancelSource.close(move stop)
+    let entries: Vec<str> = []
+    for e in agent.session.entries { entries.push(e.raw.clone()) }
+    Ran { events: all, requests: seen, messages: agent.messages.clone(), entries, problem }
+}
+
+pub fn kind(line: str) -> str { pi.tool.text_at(std.json.Value.parse(line) ?? std.json.Value.Null, "type") }
+
+pub fn of(r: Ran, type_: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in r.events {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == type_ { out.push(v.clone()) }
+    }
+    out
+}
+
+/// One member of every event of `type_`, as JSON text.
+pub fn field(r: Ran, type_: str, name: str) -> str {
+    let out: Vec<str> = []
+    for v in of(r, type_) { out.push(pi.tool.raw_at(v, name)) }
+    std.text.join(out, " ")
+}
+
+/// The events in order, without the deltas: `message_start:user`, `turn_end`, ...
+pub fn order(r: Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in r.events {
+        let v = std.json.Value.parse(line) ?? continue
+        let t = pi.tool.text_at(v, "type")
+        if t == "message_update" { if out.len() > 0 && out[out.len() - 1] == t { continue } }
+        let role = pi.tool.text_at(v.get_view("message") ?? std.json.Value.Null, "role")
+        let tool = pi.tool.text_at(v, "toolName")
+        out.push(if t.starts_with("message_s") || t.starts_with("message_e") { "$t:$role" } else if !tool.is_empty() { "$t:$tool" } else { t.clone() })
+    }
+    out
+}
+
+/// What the model was told, one `role:text` per message of the transcript.
+pub fn said(r: Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in r.messages {
+        out.push(match m {
+            .User { text, .. } => "user:$text",
+            .Assistant { reply } => "assistant:${reply.text()}",
+            .Result { text, .. } => "toolResult:$text",
+        })
+    }
+    out
+}

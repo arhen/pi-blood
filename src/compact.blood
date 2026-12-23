@@ -1,9 +1,5 @@
 namespace pi.compact
 
-/// Tokens kept free for the next reply and tool results.
-const RESERVE: u64 = 16384;
-/// Recent tokens that survive a compaction word for word.
-const KEEP: u64 = 20000;
 const MAX_RESULT: u64 = 2000;
 
 const SYSTEM: str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
@@ -98,22 +94,11 @@ pub fn weigh(m: pi.message.Message) -> u64 {
 }
 
 /// Tokens the next request will carry: what the provider last counted, plus an estimate of what came after.
-pub fn size(messages: Vec<pi.message.Message>) -> u64 {
-    let after: u64 = 0
-    let i = messages.len()
-    while i > 0 {
-        i -= 1
-        if messages[i] is .Assistant { reply } {
-            let failed = reply.stop == pi.message.Stop.Error || reply.stop == pi.message.Stop.Aborted
-            if !failed && reply.usage.total() > 0 { return reply.usage.total() + after }
-        }
-        after += weigh(messages[i])
-    }
-    after
-}
+pub fn size(messages: Vec<pi.message.Message>) -> u64 { pi.estimate.context("", [], messages).tokens }
 
-pub fn due(messages: Vec<pi.message.Message>, context: u64) -> bool {
-    context > RESERVE * 2 && size(messages) > context - RESERVE
+/// Whether the context leaves less than `reserve` tokens free. A `context` of 0 means unknown.
+pub fn due(messages: Vec<pi.message.Message>, context: u64, reserve: u64) -> bool {
+    context > 0 && size(messages) + reserve > context
 }
 
 /// The first message to keep. A tool result never starts the kept part, since its call would be gone.
@@ -125,7 +110,7 @@ fn cut(messages: Vec<pi.message.Message>, keep: u64) -> u64 {
         i -= 1
         n += weigh(messages[i])
         if !(messages[i] is .Result { .. }) { best = i }
-        if n >= keep { break }
+        if n >= keep && best < messages.len() { break }
     }
     // Always leave something to summarize.
     if best == 0 { let k: u64 = 1; while k < messages.len() && messages[k] is .Result { .. } { k += 1 }; return k }
@@ -171,10 +156,17 @@ fn files(messages: Vec<pi.message.Message>, until: u64) -> str {
 
 /// Replaces older messages with a summary the model writes. Returns "" or why it did not happen.
 pub fn run(mut a: pi.agent.Agent, reason: str, focus: str, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
-    if a.messages.len() < 2 { return "Nothing to compact yet." }
+    compact(mut a, reason, focus, false, io)
+}
+
+/// The compaction after which the request that did not fit is made again.
+pub fn retry(mut a: pi.agent.Agent, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } { compact(mut a, "overflow", "", true, io) }
+
+fn compact(mut a: pi.agent.Agent, reason: str, focus: str, again: bool, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
+    if a.messages.len() < (if reason == "manual" { 2 } else { 1 }) { return "Nothing to compact yet." }
     io.emit("{\"type\":\"compaction_start\",\"reason\":\"$reason\"}")
     let before = size(a.messages)
-    let at = cut(a.messages, KEEP)
+    let at = cut(a.messages, a.keep)
     let previous = ""
     let story = ""
     for i in 0..at {
@@ -191,11 +183,20 @@ pub fn run(mut a: pi.agent.Agent, reason: str, focus: str, io: pi.agent.Io) -> s
     let ask = "<conversation>\n$story</conversation>\n\n${if previous.is_empty() { FIRST } else { "<previous-summary>\n$previous\n</previous-summary>\n\n$UPDATE" }}${if focus.is_empty() { "" } else { "\n\nAdditional focus: $focus" }}"
     let quiet = pi.agent.Io.new(pi.agent.Out.None, io.stop)
     let q = pi.provider.Ask { system: SYSTEM, tools: [], messages: [pi.message.Message.User { text: ask, images: [], at_ms: 0 }], max_tokens: std.num.min<u64>(13107, a.model.max_output) }
-    let (reply, _) = pi.login.stream(a.models, a.model, q, quiet)
+    let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone() }
+    let reply = pi.retry.run(a.retry, a.model.context, blank, { step, mut reply =>
+        match step {
+            .Call => { let (got, _) = pi.login.stream(a.models, a.model, q, quiet); reply = move got }
+            .Scheduled { attempt, max, delay_ms } => io.emit("{\"type\":\"summarization_retry_scheduled\",\"attempt\":$attempt,\"maxAttempts\":$max,\"delayMs\":$delay_ms,\"errorMessage\":${pi.tool.quoted(reply.error)}}"),
+            .Started => io.emit("{\"type\":\"summarization_retry_attempt_start\",\"source\":\"compaction\",\"reason\":\"$reason\"}"),
+            .Finished { .. } => io.emit("{\"type\":\"summarization_retry_finished\"}"),
+        }
+    }, { wait => io.stop.token().wait_timeout(wait * 1000000) || io.stop.is_cancelled() })
     quiet.close()
     let text = reply.text()
     let problem = if reply.stop == pi.message.Stop.Length { "generation hit the token cap and the summary is incomplete" }
-        else if reply.stop == pi.message.Stop.Error || reply.stop == pi.message.Stop.Aborted { reply.error.clone() }
+        else if reply.stop == pi.message.Stop.Aborted { "Compaction cancelled" }
+        else if reply.stop == pi.message.Stop.Error { reply.error.clone() }
         else if text.trim().is_empty() { "the summary was empty" } else { "" }
     if !problem.is_empty() {
         let aborted = if reply.stop == pi.message.Stop.Aborted { "true" } else { "false" }
@@ -210,6 +211,6 @@ pub fn run(mut a: pi.agent.Agent, reason: str, focus: str, io: pi.agent.Io) -> s
     let id = a.session.add_compaction(summary, first, before, usage)
     let members = "\"summary\":${pi.tool.quoted(summary)},\"firstKeptEntryId\":\"${if first.is_empty() { id } else { first }}\",\"tokensBefore\":$before,\"usage\":$usage"
     a.replay()
-    io.emit("{\"type\":\"compaction_end\",\"reason\":\"$reason\",\"aborted\":false,\"willRetry\":false,\"result\":{$members}}")
+    io.emit("{\"type\":\"compaction_end\",\"reason\":\"$reason\",\"aborted\":false,\"willRetry\":$again,\"result\":{$members}}")
     ""
 }

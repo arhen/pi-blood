@@ -1,0 +1,266 @@
+/// `coding-agent/test/suite/agent-session-compaction.test.ts` and the compaction regressions, through the
+/// agent loop. The summary comes from the model server where upstream's extension supplies it.
+namespace pi.parity.compaction_loop
+
+const SMALL: str = "{\"compaction\":{\"keepRecentTokens\":1,\"reserveTokens\":0},\"retry\":{\"baseDelayMs\":0}}";
+
+const OVERFLOWED: str = "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model.";
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn say(s: pi.parity.ai_mock.Say) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(s) }
+
+fn cut_off(t: str, input: u64, output: u64) -> pi.parity.ai_mock.Turn { say(pi.parity.ai_mock.Say { text: t.clone(), stop: "max_tokens", input, output }) }
+
+fn run(p: pi.parity.loop_kit.Play) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(p)?
+}
+
+fn starts(r: pi.parity.loop_kit.Ran) -> str { pi.parity.loop_kit.field(r, "compaction_start", "reason") }
+
+fn ends(r: pi.parity.loop_kit.Ran, name: str) -> str { pi.parity.loop_kit.field(r, "compaction_end", name) }
+
+fn summaries(r: pi.parity.loop_kit.Ran) -> u64 {
+    let n: u64 = 0
+    for body in r.requests { if body.contains("context summarization assistant") { n += 1 } }
+    n
+}
+
+fn usage(n: u64) -> str { "{\"input\":$n,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":$n,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":0}}" }
+
+/// An assistant entry of the mock model.
+fn answered(id: str, parent: str, text_: str, stop: str, tokens: u64, at: u64) -> str {
+    pi.parity.session_kit.line("message", id, parent, "\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$text_\"}],\"api\":\"anthropic-messages\",\"provider\":\"mock\",\"model\":\"mock-model\",\"usage\":${usage(tokens)},\"stopReason\":\"$stop\",\"timestamp\":$at}")
+}
+
+fn asked(id: str, parent: str, text_: str, at: u64) -> str {
+    pi.parity.session_kit.line("message", id, parent, "\"message\":{\"role\":\"user\",\"content\":\"$text_\",\"timestamp\":$at}")
+}
+
+fn file(lines: Vec<str>) -> str { pi.parity.session_kit.file(lines) }
+
+/// A conversation with something to summarize.
+fn seeded() -> str { file([asked("u1", "", "message to compact", 1), answered("a1", "u1", "assistant response to compact", "stop", 100, 2)]) }
+
+test "compacts successful overflow responses without retrying" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [text("completed answer"), text("successful overflow compacted")], prompts: ["hello"], settings: SMALL, context: 1 })?
+        assert ends(r, "reason") == "\"overflow\""
+        assert ends(r, "aborted") == "false"
+        assert ends(r, "willRetry") == "false"
+        assert r.requests.len() == 2 && summaries(r) == 1
+    }
+}
+
+test "compacts and resumes after a length stop below the desired output limit" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [cut_off("partial response", 10, 5), text("overflow compacted"), text("completed response")], prompts: [std.text.repeat("x", 5000)], settings: SMALL, context: 1000 })?
+        assert r.requests.len() == 3 && summaries(r) == 1
+        assert ends(r, "reason") == "\"overflow\""
+        assert ends(r, "aborted") == "false"
+        assert ends(r, "willRetry") == "true"
+        assert pi.parity.loop_kit.said(r)[r.messages.len() - 1] == "assistant:completed response"
+        assert !r.requests[2].contains("partial response")
+    }
+}
+
+test "does not compact when a length stop reaches the desired output limit" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [cut_off(std.text.repeat("x", 400), 10, 100)], prompts: ["hello"], context: 1000000 })?
+        assert r.requests.len() == 1
+        assert pi.parity.loop_kit.of(r, "compaction_start").len() == 0
+    }
+}
+
+test "stops after one compact-and-retry when a second response is also truncated" {
+    provide { pi.World } {
+        let turns: Vec<pi.parity.ai_mock.Turn> = [cut_off(std.text.repeat("x", 64), 10, 5), text("overflow compacted"), cut_off(std.text.repeat("y", 64), 10, 5), text("by hand")]
+        let r = run(pi.parity.loop_kit.Play { turns, prompts: [std.text.repeat("x", 5000)], settings: SMALL, context: 1000000, compact: true })?
+        // A later compaction still works.
+        assert r.problem == ""
+        assert r.requests.len() == 4 && summaries(r) == 2
+        assert starts(r) == "\"overflow\" \"manual\""
+        assert ends(r, "errorMessage").contains("\"Truncated response recovery failed after one compact-and-retry attempt.\"")
+    }
+}
+
+test "keeps overflow wording when a repeated length stop fills the context window" {
+    provide { pi.World } {
+        let full = cut_off("", 100, 0)
+        let r = run(pi.parity.loop_kit.Play { turns: [full.clone(), text("summary"), full.clone()], prompts: [std.text.repeat("x", 500)], settings: SMALL, context: 100 })?
+        assert starts(r) == "\"overflow\""
+        assert ends(r, "errorMessage").ends_with("\"$OVERFLOWED\"")
+    }
+}
+
+test "does not retry overflow recovery more than once" {
+    provide { pi.World } {
+        let long = pi.parity.ai_mock.failure(400, "prompt is too long")
+        let r = run(pi.parity.loop_kit.Play { turns: [long.clone(), text("summary"), long.clone()], settings: SMALL })?
+        assert r.requests.len() == 3
+        assert starts(r) == "\"overflow\""
+        assert ends(r, "errorMessage").ends_with("\"$OVERFLOWED\"")
+    }
+}
+
+test "ignores stale pre-compaction assistant usage on pre-prompt checks" {
+    provide { pi.World } {
+        let past = file([
+            asked("u1", "", "before compaction", 1), answered("a1", "u1", "kept", "stop", 610000, 2),
+            pi.parity.session_kit.line("compaction", "c1", "a1", "\"summary\":\"summary\",\"firstKeptEntryId\":\"u1\",\"tokensBefore\":610000"),
+            asked("u2", "c1", "after compaction", 1900000000000),
+        ])
+        let r = run(pi.parity.loop_kit.Play { turns: [text("ok")], session: past })?
+        assert r.requests.len() == 1
+        assert pi.parity.loop_kit.of(r, "compaction_start").len() == 0
+    }
+}
+
+fn spoke(stop: pi.message.Stop, tokens: u64, at: u64) -> pi.message.Message {
+    pi.message.Message.Assistant { reply: pi.message.Reply { api: "anthropic-messages", provider: "mock", model: "mock-model", stop, usage: pi.message.Usage { input: tokens }, at_ms: at } }
+}
+
+fn asking(t: str, at: u64) -> pi.message.Message { pi.message.Message.User { text: t.clone(), images: [], at_ms: at } }
+
+test "triggers threshold compaction for error messages using the last successful usage" {
+    assert pi.compact.due([asking("hello", 1), spoke(pi.message.Stop.Stop, 190000, 2), asking("retry", 3), spoke(pi.message.Stop.Error, 0, 4)], 200000, 16384)
+}
+
+test "does not trigger threshold compaction for error messages when no prior usage exists" {
+    assert !pi.compact.due([asking("hello", 1), spoke(pi.message.Stop.Error, 0, 2)], 200000, 16384)
+}
+
+test "does not trigger threshold compaction when only kept pre-compaction usage exists" {
+    provide { pi.World } {
+        let past = file([
+            asked("u1", "", "before compaction", 1), answered("a1", "u1", "kept", "stop", 190000, 2),
+            pi.parity.session_kit.line("compaction", "c1", "a1", "\"summary\":\"summary\",\"firstKeptEntryId\":\"u1\",\"tokensBefore\":190000"),
+        ])
+        let r = run(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.broken("broken")], prompts: ["new prompt"], session: past })?
+        assert r.requests.len() == 1
+        assert pi.parity.loop_kit.of(r, "compaction_start").len() == 0
+    }
+}
+
+test "does not trigger threshold compaction below the threshold or when disabled" {
+    provide { pi.World } {
+        let below = run(pi.parity.loop_kit.Play { turns: [say(pi.parity.ai_mock.Say { text: "a", input: 1000 })], settings: "{\"compaction\":{\"enabled\":true,\"reserveTokens\":1000}}" })?
+        assert pi.parity.loop_kit.of(below, "compaction_start").len() == 0
+        let off = run(pi.parity.loop_kit.Play { turns: [say(pi.parity.ai_mock.Say { text: "a", input: 1000000 })], settings: "{\"compaction\":{\"enabled\":false}}" })?
+        assert off.requests.len() == 1
+        assert pi.parity.loop_kit.of(off, "compaction_start").len() == 0
+    }
+}
+
+test "uses the message estimate when no assistant has reported usage" {
+    provide { pi.World } {
+        let zero = say(pi.parity.ai_mock.Say { text: "response", input: 0, output: 0 })
+        let r = run(pi.parity.loop_kit.Play { turns: [zero, text("summary")], prompts: [std.text.repeat("x", 400)], settings: "{\"compaction\":{\"reserveTokens\":10,\"keepRecentTokens\":1}}", context: 100 })?
+        assert starts(r).contains("\"threshold\"")
+    }
+}
+
+test "does not compact when the zero-usage message estimate is below the threshold" {
+    provide { pi.World } {
+        let zero = say(pi.parity.ai_mock.Say { text: "response", input: 0, output: 0 })
+        let r = run(pi.parity.loop_kit.Play { turns: [zero], prompts: ["short"], settings: "{\"compaction\":{\"reserveTokens\":10}}", context: 100 })?
+        assert pi.parity.loop_kit.of(r, "compaction_start").len() == 0
+    }
+}
+
+test "includes steering queued during compaction in the resumed assistant request" {
+    provide { pi.World } {
+        let call = say(pi.parity.ai_mock.Say { calls: [("t1", "bash", "{\"command\":\"printf 'large-tool-result:'; head -c 6800 /dev/zero | tr '\\\\0' x\"}")] })
+        let turns: Vec<pi.parity.ai_mock.Turn> = [text("old-history:${std.text.repeat("a", 800)}"), text("recent-history:${std.text.repeat("b", 800)}"), call, text("compacted history"), text("finished after compaction"), text("finished after delayed steering")]
+        let r = run(pi.parity.loop_kit.Play { turns, prompts: ["seed old history", "seed recent history", "run the large tool"], settings: "{\"compaction\":{\"enabled\":true,\"reserveTokens\":400,\"keepRecentTokens\":1750}}", context: 2600, send: [(3, "change direction")] })?
+        assert r.requests[4].contains("change direction")
+        assert r.requests.len() == 5
+    }
+}
+
+test "compacts after an oversized tool result in the same run" {
+    provide { pi.World } {
+        let call = say(pi.parity.ai_mock.Say { calls: [("t1", "bash", "{\"command\":\"printf 'large-tool-result:'; head -c 8000 /dev/zero | tr '\\\\0' x\"}")] })
+        let turns: Vec<pi.parity.ai_mock.Turn> = [text("old-history:${std.text.repeat("a", 800)}"), text("recent-history:${std.text.repeat("b", 800)}"), call, text("compacted history"), text("finished after compaction")]
+        let r = run(pi.parity.loop_kit.Play { turns, prompts: ["seed old history", "seed recent history", "run the large tool"], settings: "{\"compaction\":{\"enabled\":true,\"reserveTokens\":400,\"keepRecentTokens\":1750}}", context: 2600 })?
+        assert starts(r) == "\"threshold\""
+        assert pi.parity.loop_kit.field(r, "agent_start", "type") == "\"agent_start\" \"agent_start\" \"agent_start\""
+        assert r.requests[4].contains("compacted history")
+        assert r.requests[4].contains("large-tool-result")
+        assert pi.parity.loop_kit.said(r)[r.messages.len() - 1] == "assistant:finished after compaction"
+    }
+}
+
+test "persists usage from pi-generated manual compaction" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [say(pi.parity.ai_mock.Say { text: "summary", input: 42, output: 7 })], prompts: [], session: seeded(), settings: SMALL, compact: true })?
+        assert r.problem == ""
+        let last = std.json.Value.parse(r.entries[r.entries.len() - 1]) ?? std.json.Value.Null
+        assert pi.tool.text_at(last, "type") == "compaction"
+        assert pi.tool.count_at(last.get_view("usage") ?? std.json.Value.Null, "input", 0) == 42
+        assert pi.tool.count_at(last.get_view("usage") ?? std.json.Value.Null, "output", 0) == 7
+    }
+}
+
+test "does not persist a length-limited summary" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [cut_off("partial summar", 10, 5)], prompts: [], session: seeded(), settings: SMALL, compact: true })?
+        assert r.problem.contains("generation hit the token cap")
+        for e in r.entries { assert !e.contains("\"type\":\"compaction\"") }
+    }
+}
+
+fn fails(message: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.broken(message) }
+
+fn compacting(turns: Vec<pi.parity.ai_mock.Turn>, retry: str) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    run(pi.parity.loop_kit.Play { turns: turns.clone(), prompts: [], session: seeded(), settings: "{\"compaction\":{\"keepRecentTokens\":1},\"retry\":$retry}", compact: true })?
+}
+
+fn scheduled(r: pi.parity.loop_kit.Ran) -> str { pi.parity.loop_kit.field(r, "summarization_retry_scheduled", "attempt") }
+
+test "retries a transient `terminated` summarization error and compacts successfully" {
+    provide { pi.World } {
+        let r = compacting([fails("terminated"), fails("terminated"), text("recovered summary")], "{\"enabled\":true,\"maxRetries\":3,\"baseDelayMs\":0}")?
+        assert r.problem == ""
+        assert r.entries[r.entries.len() - 1].contains("recovered summary")
+        assert r.requests.len() == 3
+        assert scheduled(r) == "1 2"
+        assert pi.parity.loop_kit.field(r, "summarization_retry_scheduled", "maxAttempts") == "3 3"
+        assert pi.parity.loop_kit.field(r, "summarization_retry_scheduled", "errorMessage").contains("terminated")
+        assert pi.parity.loop_kit.of(r, "summarization_retry_finished").len() == 1
+    }
+}
+
+test "does not retry a non-retryable error (insufficient_quota)" {
+    provide { pi.World } {
+        let r = compacting([fails("insufficient_quota")], "{\"enabled\":true,\"maxRetries\":3,\"baseDelayMs\":0}")?
+        assert r.problem.contains("insufficient_quota")
+        assert r.requests.len() == 1 && scheduled(r) == ""
+    }
+}
+
+test "does not retry a summarization when retry is disabled" {
+    provide { pi.World } {
+        let r = compacting([fails("terminated")], "{\"enabled\":false,\"maxRetries\":3,\"baseDelayMs\":0}")?
+        assert r.problem.contains("terminated")
+        assert r.requests.len() == 1 && scheduled(r) == ""
+    }
+}
+
+test "stops retrying after maxRetries and reports failure" {
+    provide { pi.World } {
+        let r = compacting([fails("terminated"), fails("terminated"), fails("terminated")], "{\"enabled\":true,\"maxRetries\":2,\"baseDelayMs\":0}")?
+        assert r.problem.contains("terminated")
+        assert r.requests.len() == 3
+        assert scheduled(r) == "1 2"
+        assert pi.parity.loop_kit.of(r, "summarization_retry_finished").len() == 1
+    }
+}
+
+test "aborts an in-flight retry backoff via abortCompaction" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [fails("terminated")], prompts: [], session: seeded(), settings: "{\"compaction\":{\"keepRecentTokens\":1},\"retry\":{\"maxRetries\":5,\"baseDelayMs\":30000}}", compact: true, when: "summarization_retry_scheduled", do: "stop" })?
+        assert r.problem != ""
+        assert ends(r, "aborted") == "true"
+    }
+}

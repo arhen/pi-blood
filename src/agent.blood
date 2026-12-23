@@ -1,6 +1,8 @@
 namespace pi.agent
 
-const RETRIES: u64 = 3;
+/// A queued line that starts with one of these is not a steering message.
+const FOLLOW_UP: str = "\u{1}";
+const ABORT_RETRY: str = "\u{2}";
 
 /// Where a run's events go: JSON lines on stdout, a queue another task reads, or nowhere.
 @derive(Copy, Eq)
@@ -74,6 +76,14 @@ pub linear struct Agent {
     auto_compact: bool,
     mcp: bool,
     extensions: bool,
+    retry: pi.retry.Policy,
+    /// Tokens kept free for the reply, and recent tokens a compaction keeps word for word.
+    reserve: u64,
+    keep: u64,
+    steering_mode: str,
+    follow_up_mode: str,
+    steering: Vec<str>,
+    follow_up: Vec<str>,
 }
 
 pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.model.Model, thinking: str, session: pi.session.Session) -> Agent {
@@ -81,7 +91,25 @@ pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.m
         host: move host, models: models.clone(), model: model.clone(), thinking: thinking.clone(), res: pi.context.Resources {},
         wanted: pi.context.Wanted {}, session: session.clone(), messages: [], ids: [], usage: pi.message.Usage {}, name: "", custom: "",
         appended: "", auto_compact: true, mcp: true, extensions: true, sessions: "", all_sessions: "",
+        retry: pi.retry.Policy {}, reserve: 16384, keep: 20000, steering_mode: "one-at-a-time", follow_up_mode: "one-at-a-time",
+        steering: [], follow_up: [],
     }
+}
+
+/// Marks a line sent to a running prompt as one for after it.
+pub fn follow_up(text: str) -> str { "$FOLLOW_UP$text" }
+
+/// A line that stops the wait before an automatic retry.
+pub fn abort_retry() -> str { ABORT_RETRY }
+
+pub fn Agent.configure(mut a: Agent, set: pi.settings.Settings) {
+    let r = set.retry()
+    a.retry = pi.retry.Policy { enabled: r.enabled, max_retries: r.max_retries, base_ms: r.base_delay_ms, max_ms: r.max_agent_delay_ms }
+    a.auto_compact = set.compact
+    a.reserve = set.value(["compaction", "reserveTokens"]).as_u64() ?? 16384
+    a.keep = set.value(["compaction", "keepRecentTokens"]).as_u64() ?? 20000
+    a.steering_mode = set.steering_mode()
+    a.follow_up_mode = set.follow_up_mode()
 }
 
 pub fn Agent.close(move a: Agent) needs { pi.World, std.tasks.Tasks } {
@@ -153,28 +181,15 @@ fn Agent.flush(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
 }
 
 fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
-    let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone() }
-    pi.retry.run(pi.retry.Policy {}, a.model.context, blank, { step, mut reply =>
-        match step {
-            .Call => {
-                let tools = a.host.declared()
-                let q = pi.provider.Ask {
-                    system: system.clone(), tools: tools.clone(), messages: a.messages.clone(),
-                    max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context(system, tools, a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
-                }
-                reply.at_ms = pi.now_ms()
-                io.message("message_start", pi.message.Message.Assistant { reply: reply.clone() })
-                let (got, _) = pi.login.stream(a.models, a.model, q, io)
-                reply = move got
-            }
-            .Scheduled { attempt, max, delay_ms } => {
-                io.message("message_end", pi.message.Message.Assistant { reply: reply.clone() })
-                io.emit("{\"type\":\"auto_retry_start\",\"attempt\":$attempt,\"maxAttempts\":$max,\"delayMs\":$delay_ms,\"errorMessage\":${pi.tool.quoted(reply.error)}}")
-            }
-            .Started => {}
-            .Finished { success, attempt } => io.emit("{\"type\":\"auto_retry_end\",\"success\":$success,\"attempt\":$attempt}"),
-        }
-    }, { wait => io.stop.token().wait_timeout(wait * 1000000) || io.stop.is_cancelled() })
+    let tools = a.host.declared()
+    let q = pi.provider.Ask {
+        system: system.clone(), tools: tools.clone(), messages: a.messages.clone(),
+        max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context(system, tools, a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
+    }
+    let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone(), at_ms: pi.now_ms() }
+    io.message("message_start", pi.message.Message.Assistant { reply: blank })
+    let (got, _) = pi.login.stream(a.models, a.model, q, io)
+    got
 }
 
 fn put_result(mut out: std.bytes.Bytes, o: pi.tool.Outcome) {
@@ -225,7 +240,8 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
     }
 }
 
-/// Runs one prompt until the model is done, and any prompts that arrive in `steer` meanwhile.
+/// Runs one prompt until the model is done, and any prompts that arrive in `steer` meanwhile. A failed
+/// request is sent again, and a context that no longer fits is compacted.
 pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
     std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, move io.stop.share()))
     let from = a.messages.len()
@@ -236,70 +252,211 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
         if v.get_view("text") is .Some(_) { text = pi.tool.text_at(v, "text") }
     }
     a.host.connect(true)
-    io.emit("{\"type\":\"agent_start\"}")
-    io.emit("{\"type\":\"turn_start\"}")
     let system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
     if a.host.ext.hears("before_agent_start") {
         let v = a.host.emit("before_agent_start", "{\"type\":\"before_agent_start\",\"prompt\":${pi.tool.quoted(text)},\"systemPrompt\":${pi.tool.quoted(system)}}")
         if v.get_view("systemPrompt") is .Some(_) { system = pi.tool.text_at(v, "systemPrompt") }
     }
-    if pi.compact.due(a.messages, a.model.context) && a.auto_compact { let _ = pi.compact.run(mut a, "threshold", "", io) }
-    let user = pi.message.Message.User { text, images, at_ms: pi.now_ms() }
-    io.message("message_start", user)
-    io.message("message_end", user)
-    a.push(move user)
+    if a.auto_compact && pi.compact.due(a.messages, a.model.context, a.reserve) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+    a.drain(steer, io)
+    let next: Vec<pi.message.Message> = [pi.message.Message.User { text, images, at_ms: pi.now_ms() }]
+    for s in a.take(true, io) { next.push(a.said(s)) }
+    let attempt: u64 = 0
+    let recovered = false
     let aborted = false
-    let shrunk = false
     loop {
-        let reply = a.ask(system, io)
-        a.usage.add(reply.usage)
-        let calls = reply.calls()
-        let stop = reply.stop
-        let too_long = pi.retry.overflowed(reply, a.model.context)
-        let answer = pi.message.Message.Assistant { reply: move reply }
-        io.message("message_end", answer)
-        let turn = std.bytes.Bytes.new()
-        turn.push_str("{\"type\":\"turn_end\",\"message\":")
-        answer.put(mut turn)
-        turn.push_str(",\"toolResults\":[")
-        a.push(move answer)
-        let failed = stop == pi.message.Stop.Error || stop == pi.message.Stop.Aborted
-        aborted = stop == pi.message.Stop.Aborted
-        if !failed { a.tools(calls, stop == pi.message.Stop.Length, io, mut turn) }
-        turn.push_str("]}")
-        let done = turn.to_str() ?? "{}"
-        io.emit(done)
-        let _ = a.host.emit("turn_end", done)
-        a.flush(io)
-        if io.stop.is_cancelled() { aborted = true; break }
-        // One compaction may rescue a request that was too long; a second would not.
-        if failed && !shrunk && too_long {
-            shrunk = true
-            if pi.compact.run(mut a, "overflow", "", io).is_empty() { io.emit("{\"type\":\"turn_start\"}"); continue }
-        }
-        if failed { break }
-        let more = false
-        while steer.try_recv() is .Ok(s) {
-            more = true
-            let m = pi.message.Message.User { text: a.res.expand(s), images: [], at_ms: pi.now_ms() }
-            io.message("message_start", m)
-            io.message("message_end", m)
-            a.push(move m)
-        }
-        if calls.len() == 0 && !more { break }
-        if a.auto_compact && pi.compact.due(a.messages, a.model.context) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+        let from = a.messages.len()
+        io.emit("{\"type\":\"agent_start\"}")
         io.emit("{\"type\":\"turn_start\"}")
+        for m in next { a.tell(m.clone(), io) }
+        next.clear()
+        let last = pi.message.Reply { api: "", provider: "", model: "" }
+        loop {
+            let reply = a.ask(system, io)
+            a.usage.add(reply.usage)
+            last = reply.clone()
+            let calls = reply.calls()
+            let stop = reply.stop
+            let answer = pi.message.Message.Assistant { reply: move reply }
+            io.message("message_end", answer)
+            let failed = stop == pi.message.Stop.Error || stop == pi.message.Stop.Aborted
+            if stop != pi.message.Stop.Error && stop != pi.message.Stop.Length { recovered = false }
+            if !failed && attempt > 0 {
+                io.emit("{\"type\":\"auto_retry_end\",\"success\":true,\"attempt\":$attempt}")
+                attempt = 0
+            }
+            let turn = std.bytes.Bytes.new()
+            turn.push_str("{\"type\":\"turn_end\",\"message\":")
+            answer.put(mut turn)
+            turn.push_str(",\"toolResults\":[")
+            a.push(move answer)
+            if !failed { a.tools(calls, stop == pi.message.Stop.Length, io, mut turn) }
+            turn.push_str("]}")
+            let done = turn.to_str() ?? "{}"
+            io.emit(done)
+            let _ = a.host.emit("turn_end", done)
+            a.flush(io)
+            aborted = io.stop.is_cancelled() || stop == pi.message.Stop.Aborted
+            if aborted || failed { break }
+            a.drain(steer, io)
+            let queued = a.take(true, io)
+            if calls.len() == 0 && queued.is_empty() { queued = a.take(false, io) }
+            if calls.len() == 0 && queued.is_empty() { break }
+            if a.auto_compact && pi.compact.due(a.messages, a.model.context, a.reserve) {
+                let _ = pi.compact.run(mut a, "threshold", "", io)
+                // What arrived while the summary was written joins this request.
+                a.drain(steer, io)
+                if queued.is_empty() { queued = a.take(true, io) }
+            }
+            io.emit("{\"type\":\"turn_start\"}")
+            for s in queued { let m = a.said(s); a.tell(m, io) }
+        }
+        let retry = !aborted && last.stop == pi.message.Stop.Error && a.retry.enabled && attempt < a.retry.max_retries
+            && pi.retry.retryable(last.error) && !pi.retry.overflowed(last, a.model.context)
+        a.ended(from, retry, io)
+        if aborted {
+            if attempt > 0 { retry_cancelled(attempt, io) }
+            break
+        }
+        if retry {
+            attempt += 1
+            let wait = pi.retry.delay_ms(a.retry, attempt)
+            io.emit("{\"type\":\"auto_retry_start\",\"attempt\":$attempt,\"maxAttempts\":${a.retry.max_retries},\"delayMs\":$wait,\"errorMessage\":${pi.tool.quoted(last.error)}}")
+            a.omit_last()
+            if a.pause(wait, steer, io) { continue }
+            retry_cancelled(attempt, io)
+            aborted = io.stop.is_cancelled()
+            break
+        }
+        if last.stop == pi.message.Stop.Error && attempt > 0 {
+            io.emit("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":$attempt,\"finalError\":${pi.tool.quoted(last.error)}}")
+            attempt = 0
+        }
+        if a.recover(last, mut recovered, io) { continue }
+        if io.stop.is_cancelled() { aborted = true; break }
+        a.drain(steer, io)
+        let queued = a.take(true, io)
+        if queued.is_empty() { queued = a.take(false, io) }
+        if queued.is_empty() { break }
+        for s in queued { next.push(a.said(s)) }
     }
+    io.emit("{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
+}
+
+fn retry_cancelled(attempt: u64, io: Io) needs { pi.World, std.tasks.Tasks } {
+    io.emit("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":$attempt,\"finalError\":\"Retry cancelled\"}")
+}
+
+fn Agent.said(a: Agent, text: str) -> pi.message.Message needs { pi.World } {
+    pi.message.Message.User { text: a.res.expand(text), images: [], at_ms: pi.now_ms() }
+}
+
+fn Agent.tell(mut a: Agent, move m: pi.message.Message, io: Io) needs { pi.World, std.tasks.Tasks } {
+    io.message("message_start", m)
+    io.message("message_end", m)
+    a.push(move m)
+}
+
+fn Agent.ended(mut a: Agent, from: u64, will_retry: bool, io: Io) needs { pi.World, std.tasks.Tasks } {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"type\":\"agent_end\",\"messages\":[")
-    for i in std.num.min<u64>(from, a.messages.len())..a.messages.len() {
-        if i > from { out.push_byte(',') }
+    let first = std.num.min<u64>(from, a.messages.len())
+    for i in first..a.messages.len() {
+        if i > first { out.push_byte(',') }
         a.messages[i].put(mut out)
     }
-    out.push_str("],\"willRetry\":false}")
+    out.push_str("],\"willRetry\":${if will_retry { "true" } else { "false" }}}")
     let end = out.to_str() ?? "{}"
     io.emit(end)
     let _ = a.host.emit("agent_end", end)
     a.flush(io)
-    io.emit("{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
+}
+
+/// Takes what arrived in `steer` into the two queues.
+fn Agent.drain(mut a: Agent, steer: std.sync.Channel<str>, io: Io) needs { pi.World, std.tasks.Tasks } {
+    let more = false
+    while steer.try_recv() is .Ok(s) {
+        if s == ABORT_RETRY { continue }
+        more = true
+        if s.starts_with(FOLLOW_UP) { a.follow_up.push(s[FOLLOW_UP.len()..].clone()) } else { a.steering.push(s.clone()) }
+    }
+    if more { a.queue_update(io) }
+}
+
+fn Agent.queue_update(a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    io.emit("{\"type\":\"queue_update\",\"steering\":${strings(a.steering)},\"followUp\":${strings(a.follow_up)}}")
+}
+
+fn strings(all: Vec<str>) -> str {
+    let out: Vec<str> = []
+    for s in all { out.push(pi.tool.quoted(s)) }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The next messages of one queue: the first, or all of them when its mode says so.
+fn Agent.take(mut a: Agent, steering: bool, io: Io) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let all = (if steering { a.steering_mode } else { a.follow_up_mode }) == "all"
+    let out: Vec<str> = []
+    loop {
+        if (if steering { a.steering.len() } else { a.follow_up.len() }) == 0 { break }
+        out.push(if steering { a.steering.remove(0) ?? break } else { a.follow_up.remove(0) ?? break })
+        if !all { break }
+    }
+    if out.len() > 0 { a.queue_update(io) }
+    out
+}
+
+/// Empties both queues and gives what was in them.
+pub fn Agent.clear_queue(mut a: Agent) -> (Vec<str>, Vec<str>) {
+    (std.mem.replace(mut a.steering, []), std.mem.replace(mut a.follow_up, []))
+}
+
+/// Waits before a retry. False when the run was stopped or the retry aborted.
+fn Agent.pause(mut a: Agent, ms: u64, steer: std.sync.Channel<str>, io: Io) -> bool needs { pi.World, std.tasks.Tasks } {
+    let until = std.sys.Clock.now() + ms * 1000000
+    loop {
+        while steer.try_recv() is .Ok(s) {
+            if s == ABORT_RETRY { return false }
+            if s.starts_with(FOLLOW_UP) { a.follow_up.push(s[FOLLOW_UP.len()..].clone()) } else { a.steering.push(s.clone()) }
+            a.queue_update(io)
+        }
+        if io.stop.is_cancelled() { return false }
+        let now = std.sys.Clock.now()
+        if now >= until { return true }
+        std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(10, (until - now) / 1000000 + 1).to_i64()))
+    }
+}
+
+/// Hides the last reply, and the results of its calls, from the model. The session file keeps them.
+fn Agent.omit_last(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    let at = a.messages.len()
+    while at > 0 { at -= 1; if a.messages[at] is .Assistant { .. } { break } }
+    while a.messages.len() > at {
+        let _ = try a.messages.pop()
+        if (try a.ids.pop()) is .Ok(id) { let _ = a.session.edit(id, "") }
+    }
+}
+
+/// What the finished run calls for: a compaction after an overflow or a full context. True when the
+/// request is to be made again.
+fn Agent.recover(mut a: Agent, reply: pi.message.Reply, mut recovered: bool, io: Io) -> bool needs { pi.World, std.tasks.Tasks } {
+    if !a.auto_compact { return false }
+    let same = reply.provider == a.model.provider && reply.model == a.model.id
+    let over = same && pi.retry.overflowed(reply, a.model.context)
+    let short = same && pi.retry.recoverable_length(reply, a.model.max_output)
+    if !over && !short {
+        if pi.compact.due(a.messages, a.model.context, a.reserve) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+        return false
+    }
+    // A reply that succeeded has nothing to run again.
+    if reply.stop == pi.message.Stop.Stop { let _ = pi.compact.run(mut a, "overflow", "", io); return false }
+    if recovered {
+        let why = if over { "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model." }
+            else { "Truncated response recovery failed after one compact-and-retry attempt." }
+        io.emit("{\"type\":\"compaction_end\",\"reason\":\"overflow\",\"aborted\":false,\"willRetry\":false,\"errorMessage\":${pi.tool.quoted(why)}}")
+        return false
+    }
+    recovered = true
+    a.omit_last()
+    pi.compact.retry(mut a, io).is_empty()
 }
