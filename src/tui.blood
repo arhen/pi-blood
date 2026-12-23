@@ -59,6 +59,7 @@ struct Ui {
     models: Vec<str> = [],
     sel: Option<pi.selector.Selector> = Option.None,
     resume: Option<pi.session_picker.Picker> = Option.None,
+    tree: Option<pi.tree_selector.Tree> = Option.None,
     armed: u64 = 0,
     escaped: u64 = 0,
     ext: pi.ext_ui.Screen = pi.ext_ui.Screen {},
@@ -86,6 +87,7 @@ enum Act {
     Command { line: str },
     Picked { what: pi.selector.Picked },
     Resume { event: pi.session_picker.Event },
+    Tree { event: pi.tree_selector.Event },
     Answer { line: str },
     Shortcut { key: str },
 }
@@ -348,6 +350,12 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
             return (out, at, col, false)
         }
     }
+    if u.tree is .Some(tree) && u.ext.open.is_none() {
+        let (lines, row, col) = tree.render(u.style.theme, u.cols - 1)
+        let at = out.len() + row
+        for l in lines { out.push(l.clone()) }
+        return (out, at, col, false)
+    }
     if u.sel is .Some(s) {
         let (lines, row, col) = s.render(u.style.theme, u.cols, u.rows)
         let at = out.len() + row
@@ -433,6 +441,12 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         let event = k.input(data, pi.now_ms())
         u.resume = .Some(move k)
         return if event is .None { Act.None } else { Act.Resume { event } }
+    }
+    if u.tree.is_some() && u.ext.open.is_none() {
+        let t = u.tree.take() ?? return Act.None
+        let event = t.input(data)
+        u.tree = .Some(move t)
+        return if event is .None { Act.None } else { Act.Tree { event } }
     }
     if u.sel.is_some() {
         let s = u.sel.take() ?? return Act.None
@@ -682,12 +696,17 @@ fn Ui.hold_early(mut u: Ui) {
 }
 
 /// Work the agent does while the screen stays live.
-enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Start, Stop }
+enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Navigate { to: str, summary: bool, focus: str }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Start, Stop }
 
 fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Channel<str>) -> str needs { pi.World, std.tasks.Tasks } {
     match job {
         .Prompt { text, images } => { a.run(text.clone(), images.clone(), io, steer); "" }
         .Compact { focus } => pi.compact.run(mut a, "manual", focus, io),
+        .Navigate { to, summary, focus } => {
+            let moved = pi.branch.navigate(mut a, to.clone(), summary, focus.clone(), false, "", io)
+            a.flush(io)
+            if moved.aborted { "a" } else if moved.cancelled { "c" } else if !moved.error.is_empty() { "e${moved.error}" } else { "o${moved.editor}" }
+        }
         .Start => { a.started(); a.flush(io); "" }
         .Stop => { a.shutdown_event("quit"); a.flush(io); "" }
         .Shortcut { key } => { a.shortcut(key, io); "" }
@@ -1206,6 +1225,93 @@ fn Ui.thinking_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
     u.status_line("Thinking: ${a.thinking}")
 }
 
+/// Waits for the answer to a dialog of the screen's own. `.None` when the user backs out.
+fn Ui.typed(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> needs { pi.Crew } {
+    u.ext.open = .Some(pi.ext_ui.Dialog { id: "own", kind: "editor", title: title.clone() })
+    u.dirty = true
+    loop {
+        u.draw()
+        match u.step(mut p, 500) {
+            .Answer { line } => {
+                let v = std.json.Value.parse(line) ?? return .None
+                return v.get_view("value").map({ move x => x.as_str() ?? "" }).map({ move s => s.clone() })
+            }
+            .Quit => { u.ext.open = .None; return .None }
+            _ => (),
+        }
+    }
+}
+
+/// The `/tree` view. Going back to an entry asks about a summary of the branch left behind.
+fn Ui.tree_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, initial: str) needs { pi.World, std.tasks.Tasks } {
+    if a.session.entries.len() == 0 { u.note("No entries in session", "muted"); return }
+    let set = pi.settings.Settings.load(a.host.dir)
+    let mode = set.value(["treeFilterMode"]).as_str() ?? ""
+    let filter = if mode == "no-tools" { pi.tree_selector.Filter.NoTools } else if mode == "user-only" { pi.tree_selector.Filter.UserOnly }
+        else if mode == "labeled-only" { pi.tree_selector.Filter.Labeled } else if mode == "all" { pi.tree_selector.Filter.All } else { pi.tree_selector.Filter.Default }
+    let t = pi.tree_selector.Tree.new(a.session, initial, filter, u.rows, u.keys)
+    t.home = a.host.home.clone()
+    t.mac = pi.clipboard.Machine.current().os == "darwin"
+    u.tree = .Some(move t)
+    u.dirty = true
+    let chosen = ""
+    while chosen.is_empty() {
+        u.draw()
+        let act = u.step(mut p, 500)
+        if act is .Quit { break }
+        let .Tree { event } = act else { continue }
+        match event {
+            .Chosen { id } => chosen = id.clone(),
+            .Copy { text } => {
+                if text.is_empty() { u.note("Selected entry has no text to copy", "error") }
+                else {
+                    let why = copy(text)
+                    u.note(if why.is_empty() { "Copied selected message to clipboard" } else { why }, if why.is_empty() { "muted" } else { "error" })
+                }
+            }
+            .Label { id, label } => {
+                let _ = a.session.set_label(id, label)
+                let shown = u.tree.take() ?? break
+                shown.set_label(id, label, std.time.format_rfc3339(std.sys.Clock.wall()))
+                u.tree = .Some(move shown)
+            }
+            _ => break,
+        }
+    }
+    u.tree = .None
+    u.dirty = true
+    if chosen.is_empty() { return }
+    let at = a.session.at(chosen) ?? return
+    let entry = a.session.entries[at].clone()
+    let returns = entry.kind == "custom_message" || (entry.kind == "message" && pi.tool.text_at((std.json.Value.parse(entry.raw) ?? std.json.Value.Null).get_view("message") ?? std.json.Value.Null, "role") == "user")
+    if chosen == a.session.leaf && !returns { u.note("Already at this point", "muted"); return }
+    let summary = false
+    let focus = ""
+    if !set.value(["branchSummary", "skipPrompt"]).as_bool().unwrap_or(false) {
+        loop {
+            let k = u.choose(mut p, "Summarize branch?", [row("No summary"), row("Summarize"), row("Summarize with custom prompt")])
+            let .Some(choice) = k else { u.tree_menu(mut a, mut p, chosen); return }
+            summary = choice != 0
+            if choice == 2 {
+                let .Some(text) = u.typed(mut p, "Custom summarization instructions") else { continue }
+                focus = text
+            }
+            break
+        }
+    }
+    let here = move u
+    let (back, said, _) = during(mut a, move here, Job.Navigate { to: chosen.clone(), summary, focus }, if summary { "Summarizing branch" } else { "Navigating" })
+    u = move back
+    if said == "a" { u.note("Branch summarization cancelled", "muted"); u.tree_menu(mut a, mut p, chosen) }
+    else if said == "c" { u.note("Navigation cancelled", "muted") }
+    else if said.starts_with("e") { u.note(said[1..].clone(), "error") }
+    else {
+        let typed = u.editor.text()
+        u.went_back(a, if typed.trim().is_empty() { said[1..].clone() } else { typed })
+        u.note("Navigated to selected point", "muted")
+    }
+}
+
 /// The user messages of the session, with whether each is on the current branch.
 fn asked(a: pi.agent.Agent) -> Vec<(u64, str, bool)> needs { pi.Crew } {
     let out: Vec<(u64, str, bool)> = []
@@ -1282,38 +1388,27 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
         u.note(o.text, "muted")
         return true
     }
-    if line == "/fork" || line == "/tree" {
+    if line == "/tree" { u.tree_menu(mut a, mut p, ""); return true }
+    if line == "/fork" {
         let all = asked(a)
         let found: Vec<(u64, str, bool)> = []
-        for x in all { if line == "/tree" || x.2 { found.push((x.0, x.1.clone(), x.2)) } }
-        if found.len() == 0 { u.note(if line == "/tree" { "Nothing to go back to" } else { "No messages to fork from" }, "muted"); return true }
+        for x in all { if x.2 { found.push((x.0, x.1.clone(), x.2)) } }
+        if found.len() == 0 { u.note("No messages to fork from", "muted"); return true }
         let rows: Vec<pi.selector.Row> = []
-        for x in found { rows.push(row("${if x.2 { "" } else { "(other branch) " }}${first_line(x.1)}")) }
-        let s = pi.selector.Selector.new(if line == "/tree" { "Go back to before a message" } else { "Fork from a message" }, move rows)
+        for x in found { rows.push(row(first_line(x.1))) }
+        let s = pi.selector.Selector.new("Fork from a message", move rows)
         s.at = found.len() - 1
         let (what, _) = u.ask(mut p, move s)
         let .Chosen { at } = what else { return true }
         let (i, text, _) = found[at].clone()
         let parent = a.session.entries[i].parent.clone()
-        if line == "/tree" {
-            let summary = !pi.settings.Settings.load(a.host.dir).value(["branchSummary", "skipPrompt"]).as_bool().unwrap_or(false)
-                && u.choose(mut p, "Summarize the branch you leave?", [row("No summary"), row("Summarize")]) == .Some(1)
-            let stop = std.tasks.CancelSource.new()
-            let quiet = pi.agent.Io.new(pi.agent.Out.None, stop)
-            let moved = pi.branch.navigate(mut a, a.session.entries[i].id.clone(), summary, "", false, "", quiet)
-            quiet.close()
-            std.tasks.CancelSource.close(move stop)
-            if moved.cancelled || !moved.error.is_empty() { u.note(if moved.error.is_empty() { "Cancelled" } else { moved.error.clone() }, "muted"); return true }
-        }
-        else {
-            if !a.allowed("session_before_fork", ",\"entryId\":${pi.tool.quoted(a.session.entries[i].id)},\"position\":\"before\"") { u.note("Cancelled by an extension", "muted"); return true }
-            let dir = if a.session.path.is_empty() { "" } else { a.sessions.clone() }
-            a.session = a.session.branched(parent, dir) ?? pi.session.Session.new(dir, a.host.cwd, "", a.session.path)
-            a.replay()
-            a.switched("fork")
-        }
+        if !a.allowed("session_before_fork", ",\"entryId\":${pi.tool.quoted(a.session.entries[i].id)},\"position\":\"before\"") { u.note("Cancelled by an extension", "muted"); return true }
+        let dir = if a.session.path.is_empty() { "" } else { a.sessions.clone() }
+        a.session = a.session.branched(parent, dir) ?? pi.session.Session.new(dir, a.host.cwd, "", a.session.path)
+        a.replay()
+        a.switched("fork")
         u.went_back(a, text)
-        u.note(if line == "/tree" { "Went back" } else { "Forked to new session" }, "muted")
+        u.note("Forked to new session", "muted")
         return true
     }
     false

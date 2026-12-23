@@ -452,8 +452,9 @@ export default function (pi) {
 		assert.match(s, /waved/);
 		assert.match(s, /out2/);
 		assert.match(s, /Thinking: high/);
-		s = await tui(at, "/resume\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.4");
+		s = await tui(at, "/resume\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.4", "/tree\\r", "@0.4", "\\r", "@0.3");
 		assert.match(s, /steered\n[\s\S]*Resumed session/);
+		assert.match(s, /Already at this point/);
 		plays({ hang: true });
 		s = await tui(at, "go\\r", "@0.5", "\\x1b", "@0.4");
 		assert.match(s, /partial[\s\S]*Operation aborted/);
