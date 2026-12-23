@@ -10,6 +10,11 @@ pub linear struct Host {
     defs: Vec<pi.tool.Def>,
     servers: Vec<pi.mcp.Server>,
     ext: pi.ext.Extensions,
+    /// Where extensions draw dialogs and status, while somebody is there to answer.
+    screen: Vec<pi.agent.Io>,
+    answers: std.sync.Channel<str>,
+    /// Command line flags meant for extensions: name and value, "" for a bare flag.
+    flags: Vec<(str, str)> = [],
     /// Codemode's `store()`: key to JSON text.
     store: Map<str, str>,
     /// Store writes not yet in the session file, as custom entry data.
@@ -43,14 +48,16 @@ pub linear struct Host {
 pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
     Host {
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [],
-        servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), store: Map.new<str, str>(),
+        servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), answers: std.sync.Channel.new<str>(0), store: Map.new<str, str>(),
         writes: [], loaded: [], notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
         default_tools: .None, tool_changes: [], no_builtin: false, stop: std.tasks.CancelSource.new(),
     }
 }
 
 pub fn Host.close(move h: Host) needs { pi.World, std.tasks.Tasks } {
-    let Host { servers, ext, stop, .. } = move h
+    let Host { servers, ext, stop, screen, answers, .. } = move h
+    screen.drain_with { move s => s.close() }
+    std.sync.Channel.release(move answers)
     std.tasks.CancelSource.close(move stop)
     ext.free()
     servers.drain_with { move s => s.close() }
@@ -405,15 +412,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
     }
     if h.ext.hears("tool_result") {
         for i in 0..calls.len() {
-            let event = "{\"type\":\"tool_result\",\"toolCallId\":${pi.tool.quoted(calls[i].id)},\"toolName\":${pi.tool.quoted(calls[i].name)},\"input\":${pi.json_repair.tool_arguments(calls[i].args).0},\"text\":${pi.tool.quoted(out[i].text)},\"isError\":${if out[i].failed { "true" } else { "false" }}}"
-            let answer = h.emit("tool_result", event)
-            if answer.get_view("text") is .Some(_) {
-                out[i].text = pi.tool.text_at(answer, "text")
-                out[i].structured = ""
-            }
-            let structured = pi.tool.raw_at(answer, "structuredContent")
-            if !structured.is_empty() { out[i].structured = structured }
-            out[i].failed = pi.tool.flag_at(answer, "isError", out[i].failed)
+            out[i] = h.tool_result(calls[i].clone(), out[i].clone())
         }
     }
     out
@@ -540,6 +539,7 @@ pub fn Host.mcp_section(h: Host) -> str {
 pub fn Host.declared(h: Host) -> Vec<pi.tool.Def> {
     let out: Vec<pi.tool.Def> = []
     for d in h.defs {
+        if h.ext.inactive.contains(d.name) { continue }
         let copy = d.clone()
         if h.codemode && d.name != "codemode" && d.reach == pi.tool.Reach.Direct {
             if h.only_scripts {

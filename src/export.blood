@@ -1,0 +1,146 @@
+namespace pi.share
+
+const VIEWER: str = "https://pi.dev/session/"
+
+/// The current branch as a session file of its own, each entry linked to the one before. `extra` is
+/// appended as one more entry: its members after `timestamp`, or "".
+pub fn jsonl(s: pi.session.Session, extra: str) -> str needs { pi.Crew } {
+    let when = pi.stamp()
+    let out = "{\"type\":\"session\",\"version\":3,\"id\":${pi.tool.quoted(s.id)},\"timestamp\":\"$when\",\"cwd\":${pi.tool.quoted(s.cwd)}}\n"
+    let parent = "null"
+    for i in s.branch() {
+        let e = s.entries[i]
+        out.push(pi.settings.set_in(e.raw, ["parentId"], parent))
+        out.push("\n")
+        parent = pi.tool.quoted(e.id)
+    }
+    if !extra.is_empty() { out.push("{\"type\":\"custom\",\"id\":\"${pi.random_hex(4)}\",\"parentId\":$parent,\"timestamp\":\"$when\",$extra}\n") }
+    out
+}
+
+/// What a viewer needs besides the conversation: the system prompt and the tool schemas.
+pub fn presentation(system: str, tools: Vec<pi.tool.Def>) -> str {
+    let list: Vec<str> = []
+    for t in tools { list.push("{\"name\":${pi.tool.quoted(t.name)},\"description\":${pi.tool.quoted(t.about)},\"parameters\":${t.schema}}") }
+    "\"customType\":\"pi.share\",\"data\":{\"systemPrompt\":${pi.tool.quoted(system)},\"tools\":[${std.text.join(list, ",")}]}"
+}
+
+fn write(path: str, text: str) -> Result<str, str> needs { pi.Crew } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        std.sys.Fs.write_atomic(path, text)?
+        .Ok(path.clone())
+    } catch { e => .Err(pi.tools.why(e)) }
+}
+
+fn file_stem(path: str) -> str {
+    let name = (path.split("/"))[path.split("/").len() - 1].clone()
+    if name.ends_with(".jsonl") { name[0..name.len() - 6].clone() } else { name }
+}
+
+/// Writes the session to `path`, as JSONL when its name says so, else as HTML. "" picks a name.
+/// `cwd` is where a relative `path` starts. Returns the file written.
+pub fn export(s: pi.session.Session, path: str, cwd: str, home: str, system: str, tools: Vec<pi.tool.Def>) -> Result<str, str> needs { pi.Crew } {
+    let named = if path.is_empty() { "" } else { pi.tools.resolve(path, cwd, home) }
+    if named.ends_with(".jsonl") { return write(named, jsonl(s, "")) }
+    if s.path.is_empty() { return .Err("Cannot export in-memory session to HTML") }
+    if !s.saved { return .Err("Nothing to export yet - start a conversation first") }
+    let listed: Vec<(str, str, str)> = []
+    for t in tools { listed.push((t.name.clone(), t.about.clone(), t.schema.clone())) }
+    let target = if named.is_empty() { "$cwd/pi-blood-session-${file_stem(s.path)}.html" } else { named }
+    write(target, pi.export_html.page(s, system, listed))
+}
+
+/// The `/export`, `--export` and `export_html` path for the running agent.
+pub fn export_agent(a: pi.agent.Agent, path: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    export(a.session, path, a.host.cwd, a.host.home, pi.context.system(a.res, a.host, a.custom, a.appended, a.model), a.host.declared())
+}
+
+/// `pi --export <session.jsonl> [out.html]`
+pub fn export_file(input: str, out: str, cwd: str, home: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let path = pi.tools.resolve(input, cwd, home)
+    if !(std.sys.Fs.exists(path) ?? false) { return .Err("File not found: $path") }
+    let s = pi.session.Session.open(path) ?? return .Err(pi.session.refusal(path))
+    let target = if out.is_empty() { "$cwd/pi-blood-session-${file_stem(path)}.html" } else { pi.tools.resolve(out, cwd, home) }
+    write(target, pi.export_html.page(s, "", []))
+}
+
+/// The path argument of `/export` and `/import`, which may be quoted.
+pub fn path_argument(args: str) -> str {
+    let t = args.trim()
+    if t.is_empty() { return "" }
+    let quote = t[0..1].clone()
+    if quote == "\"" || quote == "'" {
+        let end = t.find_from(quote, 1) ?? return ""
+        return t[1..end].clone()
+    }
+    t[0..t.find(" ") ?? t.len()].clone()
+}
+
+fn upload_radius(token: str, body: str) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let url = "${pi.login.radius_gateway()}/v1/artifacts?visibility=organization&title=Pi%20session"
+    let req = try {
+        http.ClientRequest.post(url)
+            .with_text_body(body.clone())
+            .with_header("content-type", "application/x-ndjson")?
+            .with_header("authorization", "Bearer $token")?
+    } catch { e => return .Err("Failed to upload Radius artifact: the request could not be built") }
+    let timed = req.with_timeout(http.ClientTimeout { headers_ms: 60000, total_ms: 0, idle_ms: 60000 })
+    let stream = try { http.HttpStream.open(timed, pi.mcp.policy(url))? } catch { e => return .Err("Failed to upload Radius artifact: ${e.describe()}") }
+    defer http.HttpStream.close(move stream)
+    let body_read = try { stream.read_all_text()? } catch { e => return .Err("Failed to upload Radius artifact: ${e.describe()}") }
+    let status = stream.status()
+    let v = std.json.Value.parse(body_read) ?? std.json.Value.Null
+    let link = if v.get_view("artifact") is .Some(a) { pi.tool.text_at(a, "canonical_url") } else { "" }
+    if status < 200 || status > 299 || link.is_empty() {
+        let why = pi.tool.text_at(v, "error")
+        return .Err("Failed to upload Radius artifact: ${if why.is_empty() { "$status" } else { why }}")
+    }
+    .Ok("Share URL: $link")
+}
+
+fn gh(args: Vec<str>) -> Option<std.sys.BytesOutput> needs { pi.Crew } {
+    let cmd = std.sys.command("/usr/bin/env")
+    cmd.args = args.clone()
+    cmd.args.insert(0, "gh") ?? {}
+    cmd.timeout_ns = 60000000000
+    let out = std.sys.run_bytes(cmd, 1000000) ?? return .None
+    .Some(out)
+}
+
+fn gist(a: pi.agent.Agent) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let missing = "GitHub CLI (gh) is not installed. Install it from https://cli.github.com/"
+    let check = gh(["auth", "status"]) ?? return .Err(missing)
+    if check.status is .Code { code: 127 } { return .Err(missing) }
+    if !(check.status is .Code { code: 0 }) { return .Err("GitHub CLI is not logged in. Run 'gh auth login' first.") }
+    let dir = "/tmp/pi-share-${pi.random_hex(8)}"
+    let made = export(a.session, "$dir/session.html", a.host.cwd, a.host.home, pi.context.system(a.res, a.host, a.custom, a.appended, a.model), a.host.declared())
+    if made is .Err(why) { return .Err("Failed to export session: $why") }
+    let done = gh(["gist", "create", "--public=false", "$dir/session.html"])
+    let _ = try std.sys.Fs.remove_tree(dir)
+    let out = done ?? return .Err("Failed to create gist: Unknown error")
+    if !(out.status is .Code { code: 0 }) { return .Err("Failed to create gist: ${std.text.from_utf8_lossy(out.stderr).trim()}") }
+    let address = std.text.from_utf8_lossy(out.stdout).trim()
+    let parts = address.split("/")
+    let id = parts[parts.len() - 1].clone()
+    if id.is_empty() { return .Err("Failed to parse gist ID from gh output") }
+    let viewer = std.sys.Env.var("PI_SHARE_VIEWER_URL") ?? VIEWER
+    .Ok("Share URL: $viewer#$id\nGist: $address")
+}
+
+/// `/share`: to Radius when signed in there, else as a secret gist. The setting
+/// `sessionShareDestination` ("gist" or "radius") picks one.
+pub fn run(a: pi.agent.Agent) -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
+    let set = pi.settings.Settings.open(a.host.dir, a.host.cwd, a.host.trusted)
+    let destination = set.string(["sessionShareDestination"])
+    if destination != "gist" {
+        if pi.login.token(a.models.dir, "radius", "") is .Ok(token) {
+            if !token.is_empty() {
+                let extra = presentation(pi.context.system(a.res, a.host, a.custom, a.appended, a.model), a.host.declared())
+                return upload_radius(token, jsonl(a.session, extra))
+            }
+        }
+        if destination == "radius" { return .Err("Radius authentication is not configured. Run '/login radius' first.") }
+    }
+    gist(a)
+}
