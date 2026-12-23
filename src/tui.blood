@@ -61,6 +61,8 @@ struct Ui {
     resume: Option<pi.session_picker.Picker> = Option.None,
     armed: u64 = 0,
     escaped: u64 = 0,
+    /// The `doubleEscapeAction` setting.
+    double_escape: str = "tree",
     caps: pi.term_image.Caps = pi.term_image.Caps {},
     /// The terminal's answers: keyboard protocol, program status support and colors.
     term: pi.terminal.Negotiation = pi.terminal.Negotiation {},
@@ -560,7 +562,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     let empty = u.editor.text().is_empty()
     if keys.matches(data, "app.interrupt") && !u.editor.showing_menu() {
         if u.busy { return Act.Abort }
-        if empty && now - u.escaped < TWICE { u.escaped = 0; return Act.Command { line: "/tree" } }
+        if empty && now - u.escaped < TWICE && u.double_escape != "none" { u.escaped = 0; return Act.Command { line: "/${u.double_escape}" } }
         u.escaped = now
         return Act.None
     }
@@ -1105,39 +1107,37 @@ fn Ui.save(mut u: Ui, a: pi.agent.Agent, keys: Vec<str>, value: str) needs { pi.
     if !wrong.is_empty() { u.note(wrong, "error") }
 }
 
-fn Ui.theme_menu(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
-    let names = pi.theme.available_from(a.themes)
-    let now = current_settings(a).theme_setting() ?? pi.theme.SYSTEM
-    let rows: Vec<pi.selector.Row> = []
-    for n in names { rows.push(pi.selector.Row { label: n.clone(), current: n == now }) }
-    let i = u.choose(mut p, "Theme", move rows) ?? return
-    u.save(a, ["theme"], pi.tool.quoted(names[i]))
-    u.use_theme(a.themes, names[i])
+fn Ui.pick_theme(mut u: Ui, a: pi.agent.Agent, name: str) needs { pi.World, std.tasks.Tasks } {
+    u.save(a, ["theme"], pi.tool.quoted(name))
+    u.use_theme(a.themes, name)
     u.redraw()
 }
 
-/// One row of `/settings`: the key path, the label, and the values it cycles through.
-const SETTINGS: str = "compaction.enabled=Auto compaction=true false
-hideThinkingBlock=Hide thinking=false true
-steeringMode=Steering messages=one-at-a-time all
-followUpMode=Follow-up messages=one-at-a-time all
-outputPad=Output padding=1 0
-terminal.showTerminalProgress=Terminal progress=false true
-enableSkillCommands=Skill commands=true false
-images.autoResize=Resize large images=true false
-images.blockImages=Block images=false true
-sessionShareDestination=Share destination=auto gist radius
-defaultProjectTrust=Trust of new projects=ask always never
-theme=Theme=";
-
-/// The value in effect for one row of `SETTINGS`, and the one choosing it gives ("" when it opens a menu).
-fn setting_cycle(set: pi.settings.Settings, line: str) -> (str, str) {
-    let parts = line.split("=")
-    let v = set.value(parts[0].split("."))
-    let choices = parts[2].split(" ")
-    let now = if parts[0] == "theme" { set.theme_setting() ?? pi.theme.SYSTEM } else if v.as_str() is .Some(s) { "$s" } else if v.is_null() { choices[0].clone() } else { v.encode() }
-    let k = choices.find_index({ c => c == now }) ?? 0
-    (now, if choices.len() > 1 { choices[(k + 1) % choices.len()].clone() } else { "" })
+/// The theme submenu: one theme, or one for each terminal appearance.
+fn Ui.theme_menu(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    let names = pi.theme.available_from(a.themes)
+    loop {
+        let setting = current_settings(a).theme_setting() ?? pi.theme.SYSTEM
+        if !setting.contains("/") {
+            let (what, list) = u.ask(mut p, pi.settings_screen.themes(names, setting, u.keys))
+            let .Chosen { at } = what else { return }
+            let value = list.rows[at].value.clone()
+            if value != pi.settings_screen.AUTOMATIC { u.pick_theme(a, value); return }
+            u.pick_theme(a, "$setting/$setting")
+            continue
+        }
+        let (what, list) = u.ask(mut p, pi.settings_screen.automatic(setting, u.keys))
+        let .Chosen { at } = what else { return }
+        let action = list.rows[at].value.clone()
+        let (light, dark) = pi.settings_screen.automatic_pair(setting)
+        if action == "apply" { return }
+        if action == "single" { u.pick_theme(a, if u.scheme == "light" { light } else { dark }); continue }
+        let lit = action == "light"
+        let (picked, themes) = u.ask(mut p, pi.settings_screen.side(names, if lit { "Light theme" } else { "Dark theme" }, if lit { light.clone() } else { dark.clone() }, u.keys))
+        let .Chosen { at: t } = picked else { continue }
+        let name = themes.rows[t].value.clone()
+        u.pick_theme(a, if lit { "$name/$dark" } else { "$light/$name" })
+    }
 }
 
 /// Lets the user decide whether the project's own settings and resources load, and saves it.
@@ -1155,31 +1155,39 @@ fn Ui.ask_trust(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs {
     u.note(if choice.trusted { "This project is trusted" } else { "This project is not trusted" }, "muted")
 }
 
+fn Ui.thinking_overrides(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    loop {
+        let models = a.models.available()
+        let (what, list) = u.ask(mut p, pi.settings_screen.thinking_models(current_settings(a), models, "${a.model.provider}/${a.model.id}", u.keys))
+        let .Chosen { at } = what else { return }
+        let key = list.rows[at].value.clone()
+        let found = models.find_index({ m => "${m.provider}/${m.id}" == key }) ?? continue
+        let (level, levels) = u.ask(mut p, pi.settings_screen.thinking_levels(current_settings(a), models[found], u.keys))
+        let .Chosen { at: l } = level else { continue }
+        let value = levels.rows[l].value.clone()
+        u.save(a, ["modelThinkingLevels", key.clone()], if pi.settings_screen.clears(value) { "" } else { pi.tool.quoted(value) })
+    }
+}
+
 fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
     let at: u64 = 0
     loop {
-        let set = current_settings(a)
-        let lines = SETTINGS.split("\n")
-        let rows: Vec<pi.selector.Row> = []
-        let next: Vec<str> = []
-        for line in lines {
-            let (now, then) = setting_cycle(set, line)
-            next.push(then)
-            rows.push(pi.selector.Row { label: line.split("=")[1].clone(), detail: now })
-        }
-        let s = pi.selector.Selector.new("Settings", move rows)
+        let s = pi.settings_screen.screen(current_settings(a))
         s.at = at
         let (what, back) = u.ask(mut p, move s)
         let .Chosen { at: i } = what else { return }
         at = back.at
-        let key = lines[i].split("=")[0].clone()
+        let key = back.rows[i].value.clone()
         if key == "theme" { u.theme_menu(a, mut p); continue }
-        let value = next[i].clone()
-        let bare = value == "true" || value == "false" || key == "outputPad"
-        u.save(a, key.split("."), if bare { value.clone() } else { pi.tool.quoted(value) })
+        if key == "modelThinkingLevels" { u.thinking_overrides(a, mut p); continue }
+        let value = pi.settings_screen.next(current_settings(a), key) ?? continue
+        u.save(a, key.split("."), value)
         if key == "compaction.enabled" { a.auto_compact = value == "true"; u.facts.auto = a.auto_compact }
         if key == "hideThinkingBlock" { u.style.hide_thinking = value == "true"; u.redraw() }
         if key == "outputPad" { u.style.pad = if value == "0" { 0 } else { 1 }; u.redraw() }
+        if key == "doubleEscapeAction" { u.double_escape = current_settings(a).value(["doubleEscapeAction"]).as_str() ?? "tree" }
+        // The agent reads the queue and transport settings again.
+        pi.configure(mut a)
     }
 }
 
@@ -1536,6 +1544,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.use_theme(a.themes, chosen_theme(a, set))
     u.style.pad = set.output_pad()
     u.style.hide_thinking = set.hide_thinking()
+    u.double_escape = set.value(["doubleEscapeAction"]).as_str() ?? "tree"
     u.style.links = u.caps.hyperlinks
     u.draw()
     let listing = pi.listing.of(a, set.quiet_startup(), verbose)
