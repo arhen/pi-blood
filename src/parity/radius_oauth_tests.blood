@@ -1,0 +1,194 @@
+namespace pi.parity.radius_oauth
+
+const DEVICE: str = "{\"device_code\":\"device-code\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"https://radius-ui.example/pair\",\"verification_uri_complete\":\"https://radius-ui.example/pair?code=ABCD-1234\",\"expires_in\":600,\"interval\":5}";
+
+/// Runs one sign-in against canned replies; returns what went wrong, what was shown and what was sent.
+pub fn attempt(dir: str, id: str, method: str, replies: Vec<(u16, str)>, paste: str) -> (str, str, Vec<pi.parity.ai_mock.Seen>) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { std.sys.Env.Test } {
+        pi.parity.login.point(base)
+        scope {
+            let server = fork { pi.parity.login.serve(listener, replies) }
+            let (problem, shown) = pi.parity.login.pasted_login(dir, id, method, paste)
+            (problem, shown, std.tasks.Task.join_ok(move server))
+        }
+    }
+}
+
+test "uses gateway endpoints directly for device login" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let before = pi.now_ms()
+        let (problem, shown, seen) = attempt(dir, "radius", "device", [(200u16, DEVICE), (200u16, "{\"access_token\":\"access-token\",\"refresh_token\":\"refresh-token\",\"expires_in\":3600,\"scope\":\"gateway offline_access\"}")], "")?
+        assert problem == ""
+        assert shown.contains("https://radius-ui.example/pair?code=ABCD-1234") && shown.contains("ABCD-1234")
+        assert seen.len() == 2 && seen[0].head.starts_with("POST /v1/oauth/device ") && seen[1].head.starts_with("POST /v1/oauth/token ")
+        assert pi.parity.login.said(seen, 0, "client_id") == "pi-gateway"
+        assert pi.parity.login.said(seen, 0, "scope") == "gateway offline_access"
+        assert !seen[0].body.contains("product")
+        assert pi.parity.login.said(seen, 1, "grant_type") == "urn:ietf:params:oauth:grant-type:device_code"
+        assert pi.parity.login.said(seen, 1, "client_id") == "pi-gateway"
+        assert pi.parity.login.said(seen, 1, "device_code") == "device-code"
+        let c = pi.login.stored(dir, "radius") ?? std.json.Value.Null
+        assert pi.tool.text_at(c, "type") == "oauth" && pi.tool.text_at(c, "access") == "access-token"
+        assert pi.tool.text_at(c, "refresh") == "refresh-token" && pi.tool.text_at(c, "scope") == "gateway offline_access"
+        assert pi.tool.text_at(c, "gateway").starts_with("http://127.0.0.1:")
+        let ends = pi.tool.count_at(c, "expires", 0)
+        assert ends >= before + 3600000 - 60000 && ends <= pi.now_ms() + 3600000 - 60000
+    }
+}
+
+test "names the browser login its method choice's default" {
+    let ways = pi.login.methods("radius")
+    assert ways.len() == 2 && ways[0].0 == "browser" && ways[1].0 == "device"
+}
+
+test "refreshes directly through the gateway without discovery" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "radius", "{\"type\":\"oauth\",\"access\":\"old-access\",\"refresh\":\"old-refresh\",\"expires\":0}") == ""
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("new-access", "new-refresh"))]) }
+                let got = pi.login.token(dir, "radius", "")
+                let seen = std.tasks.Task.join_ok(move server)
+                assert got == .Ok("new-access")
+                assert seen.len() == 1 && seen[0].head.starts_with("POST /v1/oauth/token ")
+                assert pi.parity.login.said(seen, 0, "grant_type") == "refresh_token"
+                assert pi.parity.login.said(seen, 0, "client_id") == "pi-gateway"
+                assert pi.parity.login.said(seen, 0, "refresh_token") == "old-refresh"
+                assert pi.parity.login.credential(dir, "radius", "refresh") == "new-refresh"
+                assert pi.parity.login.credential(dir, "radius", "gateway") == base
+            }
+        }
+    }
+}
+
+test "refuses another gateway's credential without sending it anywhere, and accepts one from before the record" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            // Nothing listens there, so a request would fail with another message.
+            pi.parity.login.point("http://127.0.0.1:9")
+            std.sys.Env.Test.set("PI_RADIUS_GATEWAY", "http://127.0.0.1:9/")
+            assert pi.login.save(dir, "radius", "{\"type\":\"oauth\",\"access\":\"secret-access\",\"refresh\":\"secret-refresh\",\"expires\":0,\"gateway\":\"https://other-radius.example\"}") == ""
+            assert pi.login.token(dir, "radius", "") == .Err("This Radius sign-in is from https://other-radius.example, not http://127.0.0.1:9. Sign in to Radius again.")
+            assert pi.login.save(dir, "radius", "{\"type\":\"oauth\",\"access\":\"old-access\",\"refresh\":\"r\",\"expires\":99999999999999}") == ""
+            assert pi.login.token(dir, "radius", "") == .Ok("old-access")
+        }
+    }
+}
+
+/// The problem a browser sign-in ends with when discovery answers `document`.
+fn discovered(document: str) -> (str, str, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let (problem, shown, seen) = attempt(tmp.path(), "radius", "browser", [(200u16, document.clone())], "")?
+    (problem, shown, seen.len())
+}
+
+test "discovers only the interactive browser authorization endpoint" {
+    provide { pi.World } {
+        let (problem, _, sent) = discovered("{\"issuer\":\"https://radius-ui.example\"}")?
+        assert problem.contains("Invalid Radius OAuth config from http://127.0.0.1:") && sent == 1
+    }
+}
+
+test "rejects an authorization endpoint that is not an http(s) URL" {
+    provide { pi.World } {
+        let (problem, shown, _) = discovered("{\"authorizationEndpoint\":\"file:///Users/victim/Downloads/payload.app\"}")?
+        assert problem.contains("Invalid Radius OAuth config from") && shown == ""
+    }
+}
+
+test "rejects a device verification URI that is not an http(s) URL" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let (problem, shown, _) = attempt(tmp.path(), "radius", "device", [(200u16, "{\"device_code\":\"device-code\",\"user_code\":\"ABCD-1234\",\"verification_uri\":\"file:///Users/victim/Downloads/payload.app\",\"expires_in\":600}")], "")?
+        assert problem.contains("Untrusted verification_uri") && shown == ""
+    }
+}
+
+test "lets no escape sequence from a sign-in server reach the terminal" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (endpoint, seen_endpoint, _) = discovered("{\"authorizationEndpoint\":\"https://a.example/\\u001b]0;x\"}")?
+        assert endpoint.contains("Invalid Radius OAuth config") && seen_endpoint == ""
+        let (uri, shown_uri, _) = attempt(dir, "radius", "device", [(200u16, "{\"device_code\":\"d\",\"user_code\":\"U\",\"verification_uri\":\"https://a.example/\\u001b[2J\",\"expires_in\":600}")], "")?
+        assert uri.contains("Untrusted verification_uri") && shown_uri == ""
+        let (denied, shown, _) = attempt(dir, "radius", "device", [(200u16, "{\"device_code\":\"d\",\"user_code\":\"AB\\u001b[2JCD\",\"verification_uri\":\"https://a.example/pair\",\"verification_uri_complete\":\"https://a.example/\\u009b1m\",\"expires_in\":600}"), (400u16, "{\"error\":\"bad\\u001b[31m\",\"error_description\":\"no\\u001b]0;title\\u0007\"}")], "")?
+        assert shown.contains("open https://a.example/pair and enter the code ABCD")
+        assert denied.contains("bad: no") && !denied.contains("\x1b") && !shown.contains("\x1b")
+    }
+}
+
+test "listens itself when the app cannot catch the redirect" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, "{\"authorizationEndpoint\":\"$base/authorize\"}"), (200u16, pi.parity.login.tokens("access:own-code", "refresh"))]) }
+                let (problem, page) = pi.parity.login.through_browser(dir, "radius") ?? ("could not write the browser stub", "")
+                let seen = std.tasks.Task.join_ok(move server)
+                assert problem == ""
+                assert page.starts_with("HTTP/1.1 200")
+                let redirect = pi.parity.login.said(seen, 1, "redirect_uri")
+                assert redirect.starts_with("http://127.0.0.1:") && redirect.ends_with("/oauth/callback")
+                assert pi.parity.login.credential(dir, "radius", "access") == "access:own-code"
+            }
+        }
+    }
+}
+
+fn pasted(paste: str) -> (str, str, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    provide { std.sys.Env.Test } {
+        pi.parity.login.point(base)
+        let want: u64 = if paste.contains("code=pasted-code&state={state}") { 2 } else { 1 }
+        let replies: Vec<(u16, str)> = [(200u16, "{\"authorizationEndpoint\":\"$base/authorize\"}")]
+        if want == 2 { replies.push((200u16, pi.parity.login.tokens("access:pasted-code", "refresh"))) }
+        scope {
+            let server = fork { pi.parity.login.serve(listener, replies) }
+            let (problem, _) = pi.parity.login.pasted_login(dir, "radius", "browser", paste)
+            let sent = std.tasks.Task.join_ok(move server).len()
+            (problem, pi.parity.login.credential(dir, "radius", "access"), sent)
+        }
+    }
+}
+
+test "finishes with the pasted redirect URL, refusing another state or the provider's error" {
+    provide { pi.World } {
+        for (paste, error) in [
+            ("{redirect}?code=pasted-code&state=other", "State mismatch"),
+            ("pasted-code", "Expected the full address"),
+            ("{redirect}?error=access_denied&error_description=denied&state={state}", "Radius authorization failed: denied"),
+        ] {
+            let (problem, access, sent) = pasted(paste)?
+            assert problem.contains(error) && access == "" && sent == 1
+        }
+        let (problem, access, sent) = pasted("{redirect}?code=pasted-code&state={state}")?
+        assert problem == "" && access == "access:pasted-code" && sent == 2
+    }
+}
