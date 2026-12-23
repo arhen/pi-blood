@@ -44,7 +44,8 @@ refresh for all of them, on the callback server and PKCE code that `src/oauth.bl
 - `ported`: a Blood test asserts the same behavior. Column 4 is its exact name. Several upstream cases may share one
   table-driven Blood test only if every case's own input and expectation is in it.
 - `na`: cannot apply. The note starts with one of `js-runtime`, `js-api`, `live`, `windows`, `repo`, `user-dropped`,
-  then `: ` and why. `ledger.mjs` defines them. "pi-blood does not have this" is never a reason.
+  then `: ` and why. `ledger.mjs` defines them. "pi-blood does not have this" is never a reason. Neither is an SDK-shaped test: ask what a user would see if
+  the behavior were missing (a lost sign-in, an empty list, a frozen screen). If there is anything, port that.
 - `pending`: everything else. Leave honest pending rows, with a note on what is missing. A pending row is fine;
   a false `ported` or `na` is not. Your rows will be spot-checked against the upstream source.
 
@@ -94,7 +95,8 @@ You are in your own git worktree. Before anything else:
   `~/.pi`, `~/.pi-blood` or upstream. Other lanes work at the same time: keep changes to shared files small and
   local, do not reformat or reorganize, and put new features in new files where that is natural.
 - No network calls to real providers, no real credentials, no global installs. Tests use local mock servers,
-  a fresh directory under `/tmp`, and clean up after themselves. Never launch a browser.
+  a fresh directory under `/tmp`, and clean up after themselves. Never launch a browser: export
+  `BROWSER=/usr/bin/true` in your shell, since sign-in code opens the system browser otherwise.
 - About 15 agents share 10 cores and 16 GB. `parity/bin/blood` lets four compiler runs go at a time and queues the
   rest, so never call `~/.blood/bin/blood` directly. While you wait for a slot, nothing else is lost: batch your edits,
   use `blood check` and `blood test -k <your files>` while working, and the full test, build and e2e only before a commit.

@@ -28,6 +28,7 @@ const server = createServer((request, response) => {
 		const origin = `http://127.0.0.1:${server.address().port}`;
 		const url = new URL(request.url, origin);
 		const json = (status, value) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
+		if (script.stall?.includes(url.pathname)) return;
 		if (url.pathname === dropping) {
 			dropping = undefined;
 			return response.destroy();
