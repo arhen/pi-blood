@@ -1,0 +1,157 @@
+/// `coding-agent/test/branch-summarization.test.ts` and `agent-session-tree-navigation.test.ts`. The
+/// navigation cases need a real model upstream; here the conversation comes from a session file.
+namespace pi.parity.branch_summary
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn user(id: str, parent: str, t: str) -> str { pi.parity.session_kit.user(id, parent, t) }
+
+fn answer(id: str, parent: str, t: str) -> str { pi.parity.session_kit.answer(id, parent, t) }
+
+/// u1 -> a1 -> u2 -> a2 -> u3 -> a3
+fn talk() -> str {
+    pi.parity.session_kit.file([
+        user("u1", "", "Message one"), answer("a1", "u1", "one"), user("u2", "a1", "Message two"), answer("a2", "u2", "two"),
+        user("u3", "a2", "Message three"), answer("a3", "u3", "three"),
+    ])
+}
+
+fn go(target: str, summarize: bool, turns: Vec<pi.parity.ai_mock.Turn>) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play { session: talk(), prompts: [], go: target.clone(), summarize, turns: turns.clone() })?
+}
+
+fn entry(r: pi.parity.loop_kit.Ran, id: str) -> std.json.Value {
+    for raw in r.entries {
+        let v = std.json.Value.parse(raw) ?? continue
+        if pi.tool.text_at(v, "id") == id { return v.clone() }
+    }
+    std.json.Value.Null
+}
+
+fn parent(r: pi.parity.loop_kit.Ran, id: str) -> str { pi.tool.raw_at(entry(r, id), "parentId") }
+
+test "should navigate to user message and put text in editor" {
+    provide { pi.World } {
+        let r = go("u1", false, [])?
+        assert !r.moved.cancelled && r.moved.editor == "Message one"
+        assert r.leaf == ""
+    }
+}
+
+test "should navigate to non-user message without editor text" {
+    provide { pi.World } {
+        let r = go("a1", false, [])?
+        assert !r.moved.cancelled && r.moved.editor == ""
+        assert r.leaf == "a1"
+    }
+}
+
+test "should create branch summary when navigating with summarize=true" {
+    provide { pi.World } {
+        let r = go("u1", true, [text("what happened")])?
+        assert !r.moved.cancelled && r.moved.editor == "Message one"
+        assert pi.tool.text_at(entry(r, r.moved.summary), "type") == "branch_summary"
+        assert pi.tool.text_at(entry(r, r.moved.summary), "summary").contains("what happened")
+        assert parent(r, r.moved.summary) == "null"
+        assert r.leaf == r.moved.summary
+    }
+}
+
+test "should attach summary to correct parent when navigating to nested user message" {
+    provide { pi.World } {
+        let r = go("u2", true, [text("summary")])?
+        assert !r.moved.cancelled && r.moved.editor == "Message two"
+        assert parent(r, r.moved.summary) == "\"a1\""
+        assert parent(r, "u2") == "\"a1\""
+    }
+}
+
+test "should attach summary to selected node when navigating to assistant message" {
+    provide { pi.World } {
+        let r = go("a1", true, [text("summary")])?
+        assert !r.moved.cancelled && r.moved.editor == ""
+        assert parent(r, r.moved.summary) == "\"a1\""
+        assert r.leaf == r.moved.summary
+    }
+}
+
+test "should handle abort during summarization" {
+    provide { pi.World } {
+        let held = pi.parity.ai_mock.stall("anthropic-messages", pi.parity.ai_mock.Say { text: "slow" }, 3)
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { session: talk(), prompts: [], go: "u1", summarize: true, turns: [held], stop_after_ms: 100 })?
+        assert r.moved.cancelled && r.moved.aborted && r.moved.summary == ""
+        assert r.entries.len() == 6 && r.leaf == "a3"
+    }
+}
+
+test "should not create summary when navigating without summarize option" {
+    provide { pi.World } {
+        let r = go("u1", false, [])?
+        assert r.entries.len() == 6
+        for raw in r.entries { assert !raw.contains("\"type\":\"branch_summary\"") }
+    }
+}
+
+test "should handle navigation to same position (no-op)" {
+    provide { pi.World } {
+        let r = go("a3", false, [])?
+        assert !r.moved.cancelled && r.leaf == "a3" && r.entries.len() == 6
+    }
+}
+
+test "should support custom summarization instructions" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { session: talk(), prompts: [], go: "u1", summarize: true, focus: "MONKEY MONKEY MONKEY", turns: [text("MONKEY MONKEY MONKEY")] })?
+        assert r.requests[0].contains("Additional focus: MONKEY MONKEY MONKEY")
+        assert pi.tool.text_at(entry(r, r.moved.summary), "summary").contains("MONKEY MONKEY MONKEY")
+    }
+}
+
+fn asked(flags: str, level: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { session: talk(), prompts: [], go: "u1", summarize: true, turns: [text("summary")], model_flags: flags.clone(), thinking: level.clone() })?
+    r.requests[0].clone()
+}
+
+test "passes the thinking level only for reasoning-capable models" {
+    provide { pi.World } {
+        assert asked("ri", "xhigh")?.contains("\"thinking\":{\"type\":")
+        assert !asked("ri", "off")?.contains("\"budget_tokens\"")
+        assert !asked("i", "high")?.contains("\"thinking\"")
+    }
+}
+
+test "does not override tool choice for branch summaries" {
+    provide { pi.World } { assert !asked("ri", "off")?.contains("tool_choice") }
+}
+
+fn failed(turn: pi.parity.ai_mock.Turn) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { go("u1", true, [turn.clone()])?.moved.error.clone() }
+
+test "rejects tool calls from branch summaries" {
+    provide { pi.World } {
+        let call = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("tool-call-1", "read", "{\"path\":\"README.md\"}")] })
+        assert failed(call)? == "Branch summarization attempted to call a tool"
+    }
+}
+
+test "rejects length-limited branch summaries" {
+    provide { pi.World } {
+        let cut = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "partial", stop: "max_tokens" })
+        assert failed(cut)? == "Branch summarization failed: generation hit the token cap and the summary is incomplete"
+    }
+}
+
+test "applies context edits to branch entries" {
+    provide { pi.World } {
+        let s = pi.parity.session_kit.of([
+            user("u1", "", "Investigate login"), answer("failed", "u1", "FAILED_ATTEMPT"),
+            pi.parity.session_kit.line("context_edit", "e1", "failed", "\"targetId\":\"failed\",\"replacement\":null"),
+            answer("ok", "e1", "ORIGINAL_TEXT"),
+            pi.parity.session_kit.line("context_edit", "e2", "ok", "\"targetId\":\"ok\",\"replacement\":{\"content\":\"REPLACED_TEXT\"}"),
+        ])
+        let out = std.bytes.Bytes.new()
+        for m in pi.branch.messages(s, s.branch(), 0) { m.put(mut out) }
+        let serialized = out.to_str() ?? ""
+        assert serialized.contains("Investigate login") && !serialized.contains("FAILED_ATTEMPT")
+        assert !serialized.contains("ORIGINAL_TEXT") && serialized.contains("REPLACED_TEXT")
+    }
+}
