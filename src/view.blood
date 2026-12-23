@@ -1,0 +1,171 @@
+namespace pi.view
+
+// How one piece of the conversation looks. Everything here is a pure function of it and a `Style`.
+
+pub struct Style {
+    theme: pi.theme.Theme,
+    width: u64 = 80,
+    pad: u64 = 1,
+    hide_thinking: bool = false,
+    thinking_label: str = "Thinking...",
+    /// Whether tool output shows whole.
+    expanded: bool = false,
+}
+
+const ZONE_START: str = "\x1b]133;A\x07";
+const ZONE_END: str = "\x1b]133;B\x07\x1b]133;C\x07";
+
+const PREVIEW: u64 = 8;
+
+fn room(st: Style) -> u64 { if st.width > st.pad * 2 + 1 { st.width - st.pad * 2 } else { 1 } }
+
+/// Marks the lines as one message, for terminals that jump between prompts.
+fn zone(mut lines: Vec<str>) {
+    if lines.len() == 0 { return }
+    lines[0] = "$ZONE_START${lines[0]}"
+    let last = lines.len() - 1
+    lines[last] = "$ZONE_END${lines[last]}"
+}
+
+pub fn user(text: str, st: Style) -> Vec<str> {
+    let back = st.theme.bg_code("userMessageBg")
+    let fore = st.theme.fg_code("userMessageText")
+    let blank = "$back${" ".repeat(st.width)}\x1b[49m"
+    let pad = " ".repeat(st.pad)
+    let out: Vec<str> = [blank.clone()]
+    for l in pi.ansi.clean(text).split("\n") {
+        for w in move pi.ansi.wrap(l, room(st), 0) {
+            let used = pi.ansi.width(w) + st.pad
+            out.push("$back$fore$pad$w${" ".repeat(if st.width > used { st.width - used } else { 0 })}\x1b[39m\x1b[49m")
+        }
+    }
+    out.push(blank)
+    zone(mut out)
+    out
+}
+
+fn padded(st: Style, lines: Vec<str>, mut out: Vec<str>) {
+    let pad = " ".repeat(st.pad)
+    for l in lines { out.push("$pad$l") }
+}
+
+fn colored(st: Style, token: str, text: str, mut out: Vec<str>) {
+    let lines: Vec<str> = []
+    for l in pi.ansi.clean(text).split("\n") { for w in move pi.ansi.wrap(l, room(st), 0) { lines.push(st.theme.fg(token, w)) } }
+    padded(st, lines, mut out)
+}
+
+/// Reasoning as it shows when not hidden.
+pub fn thought(st: Style, text: str, mut out: Vec<str>) {
+    let code = "${st.theme.fg_code("thinkingText")}${pi.ansi.ITALIC}"
+    let lines: Vec<str> = []
+    for l in move pi.markdown.render(pi.ansi.clean(text), room(st)) { lines.push("$code${std.text.replace(l, pi.ansi.RESET, "${pi.ansi.RESET}$code")}${pi.ansi.RESET}") }
+    padded(st, lines, mut out)
+}
+
+/// The text and thinking of a reply, and how it ended. Tool calls are drawn on their own.
+pub fn assistant(reply: pi.message.Reply, st: Style) -> Vec<str> {
+    let out: Vec<str> = []
+    let gap = true
+    let i: u64 = 0
+    while i < reply.blocks.len() {
+        match reply.blocks[i] {
+            .Text { text } => {
+                if !text.trim().is_empty() {
+                    if gap { out.push(""); gap = false }
+                    padded(st, pi.markdown.render(pi.ansi.clean(text).trim(), room(st)), mut out)
+                }
+                i += 1
+            }
+            .Thinking { .. } => {
+                let parts: Vec<str> = []
+                while i < reply.blocks.len() {
+                    let .Thinking { text, signature } = reply.blocks[i] else { break }
+                    if !text.trim().is_empty() && !signature.starts_with(pi.message.REDACTED) { parts.push(text.trim()) }
+                    i += 1
+                }
+                if parts.len() == 0 || (st.hide_thinking && st.thinking_label.trim().is_empty()) { continue }
+                if gap { out.push("") }
+                if st.hide_thinking { padded(st, ["${pi.ansi.ITALIC}${st.theme.fg("thinkingText", st.thinking_label)}${pi.ansi.RESET}"], mut out) }
+                else { thought(st, std.text.join(parts, "\n\n"), mut out) }
+                gap = true
+            }
+            .Call { .. } => i += 1,
+        }
+    }
+    ending(reply, st, mut out)
+    if reply.calls().len() == 0 { zone(mut out) }
+    out
+}
+
+/// How a reply that did not end normally says so. A failed call says it itself.
+pub fn ending(reply: pi.message.Reply, st: Style, mut out: Vec<str>) {
+    let calls = reply.calls().len() > 0
+    if reply.stop is .Length { out.push(""); colored(st, "error", "Response was truncated before completion.", mut out) }
+    else if !calls && reply.stop is .Aborted {
+        out.push("")
+        colored(st, "error", if !reply.error.is_empty() && reply.error != "Request was aborted" { reply.error.clone() } else { "Operation aborted" }, mut out)
+    }
+    else if !calls && reply.stop is .Error { out.push(""); colored(st, "error", "Error: ${if reply.error.is_empty() { "Unknown error" } else { reply.error.clone() }}", mut out) }
+}
+
+fn first_line(s: str) -> str { let l = s.trim().lines(); if l.len() == 0 { "" } else if l.len() == 1 { l[0].clone() } else { "${l[0]} …" } }
+
+/// The name of a call and what it works on.
+/// `shown` is what an extension draws for the call instead, or "".
+pub fn title(name: str, args: str, shown: str, st: Style) -> str {
+    let v = std.json.Value.parse(args) ?? std.json.Value.Null
+    if !shown.is_empty() { return pi.ansi.clean(first_line(shown)) }
+    let what = if name == "bash" { "$$ ${first_line(pi.tool.text_at(v, "command"))}" }
+        else if name == "read" || name == "edit" || name == "write" || name == "ls" { pi.tool.text_at(v, "path") }
+        else if name == "codemode" { first_line(pi.tool.text_at(v, "code")) }
+        else { args.clone() }
+    "${pi.ansi.BOLD}${st.theme.fg("toolTitle", name)}\x1b[22m ${pi.ansi.clean(what)}"
+}
+
+fn diff(args: str, st: Style) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(args) ?? return out
+    let .Some(list) = v.get_view("edits") else { return out }
+    for i in 0..list.len() {
+        let .Some(e) = list.at_view(i) else { break }
+        for l in pi.tool.text_at(e, "oldText").split("\n") { out.push(pi.ansi.fit(st.theme.fg("toolDiffRemoved", "- ${pi.ansi.clean(l)}"), st.width - 2)) }
+        for l in pi.tool.text_at(e, "newText").split("\n") { out.push(pi.ansi.fit(st.theme.fg("toolDiffAdded", "+ ${pi.ansi.clean(l)}"), st.width - 2)) }
+    }
+    out
+}
+
+/// A finished call: a marked title and a part of the output. `args` is JSON text.
+pub fn tool(name: str, args: str, shown: str, text: str, failed: bool, ms: u64, st: Style) -> Vec<str> {
+    let mark = if failed { st.theme.fg("error", "✗") } else { st.theme.fg("success", "✓") }
+    let took = if ms >= 1000 { st.theme.fg("dim", " ${ms / 1000}.${ms / 100 % 10}s") } else { "" }
+    let out: Vec<str> = ["${pi.ansi.fit("$mark ${title(name, args, shown, st)}", st.width - 8)}$took"]
+    let lines: Vec<str> = []
+    if name == "edit" && !failed { lines = diff(args, st) } else if !text.trim().is_empty() {
+        for l in pi.ansi.clean(text).trim_end().split("\n") { lines.push(pi.ansi.fit(st.theme.fg(if failed { "error" } else { "toolOutput" }, l), st.width - 2)) }
+    }
+    let quiet = name == "read" && !failed
+    let most = if st.expanded { lines.len() } else if quiet { 0 } else { PREVIEW }
+    // The end of command output says how it went; the start of anything else says what it is.
+    let from = if name == "bash" && lines.len() > most { lines.len() - most } else { 0 }
+    let hidden = lines.len() - std.num.min<u64>(most, lines.len())
+    if hidden > 0 && from > 0 { out.push(st.theme.fg("muted", "  … $hidden more lines (ctrl+o to expand)")) }
+    for i in from..std.num.min<u64>(from + most, lines.len()) { out.push("  ${lines[i]}") }
+    if hidden > 0 && from == 0 { out.push(st.theme.fg("muted", "  … $hidden lines (ctrl+o to expand)")) }
+    out
+}
+
+/// A summary that stands for earlier messages: one line, or the whole text when expanded.
+pub fn summary(kind: str, text: str, st: Style) -> Vec<str> {
+    let out: Vec<str> = ["", "${" ".repeat(st.pad)}${st.theme.fg("customMessageLabel", "${pi.ansi.BOLD}[$kind]\x1b[22m")}"]
+    if st.expanded { padded(st, pi.markdown.render(pi.ansi.clean(text).trim(), room(st)), mut out) }
+    else { colored(st, "muted", "Earlier messages were summarized (ctrl+o to expand)", mut out) }
+    out
+}
+
+/// A line the program says, not the model.
+pub fn note(text: str, token: str, st: Style) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in pi.ansi.clean(text).trim().split("\n") { for w in move pi.ansi.wrap(l, st.width, 2) { out.push(if token.is_empty() { w.clone() } else { st.theme.fg(token, w) }) } }
+    out
+}
