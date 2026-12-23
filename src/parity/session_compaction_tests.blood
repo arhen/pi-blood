@@ -1,0 +1,195 @@
+/// `coding-agent/test/agent-session-compaction.test.ts`, `agent-session-branching.test.ts`, the 7911 regression
+/// and the `session_compact` fields of `compaction-extensions-example.test.ts`.
+namespace pi.parity.session_compaction
+
+const SMALL: str = "{\"compaction\":{\"keepRecentTokens\":1},\"retry\":{\"enabled\":false}}";
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+/// Two prompts, a compaction by hand and what comes after. The cut splits the second turn, so the
+/// summary takes two requests.
+fn run(then: Vec<str>) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [text("four"), text("six"), text("history summary"), text("turn summary"), text("Rome")], prompts: ["What is 2+2?", "What is 3+3?"], compact: true, then: then.clone(), settings: SMALL })?
+}
+
+fn compactions(r: pi.parity.loop_kit.Ran) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for e in r.entries {
+        let v = std.json.Value.parse(e) ?? continue
+        if pi.tool.text_at(v, "type") == "compaction" { out.push(v.clone()) }
+    }
+    out
+}
+
+test "should trigger manual compaction via compact()" {
+    provide { pi.World } {
+        let r = run([])?
+        assert r.problem == ""
+        let made = compactions(r)[0].clone()
+        assert !pi.tool.text_at(made, "summary").is_empty() && pi.tool.count_at(made, "tokensBefore", 0) > 0
+        assert r.messages.len() > 0
+        assert pi.parity.loop_kit.said(r)[0].contains("<summary>")
+    }
+}
+
+test "should maintain valid session state after compaction" {
+    provide { pi.World } {
+        let r = run(["What is the capital of Italy?"])?
+        assert r.messages.len() > 0
+        assert pi.parity.loop_kit.said(r)[r.messages.len() - 1] == "assistant:Rome"
+    }
+}
+
+test "should persist compaction to session file" {
+    provide { pi.World } {
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("hello"), text("bye"), text("history summary"), text("turn summary")], saved: true, settings: SMALL, until: "\"id\":\"3\"", steps: [("", "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"Say hello\"}"), ("agent_settled", "{\"id\":\"2\",\"type\":\"prompt\",\"message\":\"Say goodbye\"}"), ("agent_settled", "{\"id\":\"3\",\"type\":\"compact\"}")] })?
+        let found: Vec<std.json.Value> = []
+        for line in h.file.split("\n") {
+            let v = std.json.Value.parse(line) ?? continue
+            if pi.tool.text_at(v, "type") == "compaction" { found.push(v.clone()) }
+        }
+        assert found.len() == 1
+        assert !pi.tool.text_at(found[0], "summary").is_empty() && !pi.tool.text_at(found[0], "firstKeptEntryId").is_empty() && pi.tool.count_at(found[0], "tokensBefore", 0) > 0
+    }
+}
+
+test "should work with --no-session mode (in-memory only)" {
+    provide { pi.World } {
+        let r = run([])?
+        assert r.problem == "" && compactions(r).len() == 1
+    }
+}
+
+test "should emit compaction events during manual compaction" {
+    provide { pi.World } {
+        let r = run([])?
+        let events: Vec<str> = []
+        for line in r.events { let k = pi.parity.loop_kit.kind(line); if k == "compaction_start" || k == "compaction_end" { events.push(line.clone()) } }
+        assert events.len() == 2
+        assert events[0] == "{\"type\":\"compaction_start\",\"reason\":\"manual\"}"
+        assert events[1].contains("\"reason\":\"manual\",\"aborted\":false,\"willRetry\":false")
+        assert pi.parity.loop_kit.of(r, "message_end").len() > 0
+    }
+}
+
+test "includes cumulative usage without cumulative message snapshots" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [text("hello")], prompts: ["respond"] })?
+        let updates = pi.parity.loop_kit.of(r, "message_update")
+        let found = false
+        for v in updates {
+            let u = v.get_view("usage") ?? continue
+            if pi.tool.count_at(u, "totalTokens", 0) > 0 { found = true }
+            assert v.get_view("message").is_none()
+            assert (v.get_view("assistantMessageEvent").map({ move e => e.get_view("partial").is_none() }) ?? false)
+        }
+        assert found
+    }
+}
+
+test "compact event should have correct fields" {
+    provide { pi.World } {
+        let code = "export default (pi) => { pi.on(\"session_compact\", (e) => { const c = e.compactionEntry; pi.appendEntry(\"seen\", [c.type, typeof c.summary, typeof c.tokensBefore, typeof e.fromExtension].join(\" \")) }) }"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: code, turns: [text("four"), text("summary")], prompts: ["What is 2+2?"], compact: true, settings: SMALL })?
+        assert r.entries.any({ e => e.contains("\"data\":\"compaction string number boolean\"") })
+    }
+}
+
+fn forking(prompts: Vec<str>, saved: bool, pick: u64) -> pi.parity.rpc_kit.Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let turns: Vec<pi.parity.ai_mock.Turn> = []
+    let steps: Vec<(str, str)> = []
+    for i in 0..prompts.len() {
+        turns.push(text("reply $i"))
+        steps.push((if i == 0 { "" } else { "agent_settled" }, "{\"id\":\"p$i\",\"type\":\"prompt\",\"message\":\"${prompts[i]}\"}"))
+    }
+    steps.push(("agent_settled", "{\"id\":\"points\",\"type\":\"get_fork_messages\"}"))
+    pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns, saved, steps, until: "\"id\":\"points\"" })?
+}
+
+fn points(h: pi.parity.rpc_kit.Heard) -> Vec<(str, str)> {
+    let all = pi.parity.rpc_kit.data(h, "points").get_view("messages").map({ move v => v.to_owned() }) ?? std.json.Value.Null
+    let out: Vec<(str, str)> = []
+    for i in 0..all.len() {
+        let m = all.at_view(i) ?? break
+        out.push((pi.tool.text_at(m, "entryId"), pi.tool.text_at(m, "text")))
+    }
+    out
+}
+
+/// The same conversation again, then a fork from the `pick`th user message.
+fn forked(prompts: Vec<str>, saved: bool, pick: u64) -> pi.parity.rpc_kit.Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let lines: Vec<str> = []
+    let parent = ""
+    for i in 0..prompts.len() {
+        lines.push(pi.parity.session_kit.user("u$i", parent, prompts[i]))
+        lines.push(pi.parity.session_kit.answer("a$i", "u$i", "reply $i"))
+        parent = "a$i"
+    }
+    let steps: Vec<(str, str)> = [
+        ("", "{\"id\":\"fork\",\"type\":\"fork\",\"entryId\":\"u$pick\"}"), ("\"id\":\"fork\"", "{\"id\":\"state\",\"type\":\"get_state\"}"),
+        ("\"id\":\"state\"", "{\"id\":\"messages\",\"type\":\"get_messages\"}"),
+    ]
+    pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { session: pi.parity.session_kit.file(lines), saved, steps, until: "\"id\":\"messages\"" })?
+}
+
+fn roles(h: pi.parity.rpc_kit.Heard) -> Vec<str> {
+    let all = pi.parity.rpc_kit.data(h, "messages").get_view("messages").map({ move v => v.to_owned() }) ?? std.json.Value.Null
+    let out: Vec<str> = []
+    for i in 0..all.len() { out.push(pi.tool.text_at(all.at_view(i) ?? break, "role")) }
+    out
+}
+
+test "should allow forking from single message" {
+    provide { pi.World } {
+        let listed = points(forking(["Say hello"], true, 0)?)
+        assert listed.len() == 1 && listed[0].1 == "Say hello"
+        let h = forked(["Say hello"], true, 0)?
+        assert pi.parity.rpc_kit.at(h, "fork", "cancelled") == "false" && pi.parity.rpc_kit.at(h, "fork", "text") == "\"Say hello\""
+        assert roles(h).len() == 0
+        // The new session has a file name but no file yet.
+        let file = pi.tool.text_at(pi.parity.rpc_kit.data(h, "state"), "sessionFile")
+        assert !file.is_empty() && (try std.sys.Fs.stat(file)) is .Err(_)
+    }
+}
+
+test "should support in-memory forking in --no-session mode" {
+    provide { pi.World } {
+        let first = forking(["Say hi"], false, 0)?
+        assert points(first).len() == 1 && first.requests.len() == 1
+        let h = forked(["Say hi"], false, 0)?
+        assert pi.parity.rpc_kit.at(h, "fork", "cancelled") == "false" && pi.parity.rpc_kit.at(h, "fork", "text") == "\"Say hi\""
+        assert roles(h).len() == 0
+        assert pi.tool.text_at(pi.parity.rpc_kit.data(h, "state"), "sessionFile") == ""
+    }
+}
+
+test "should fork from middle of conversation" {
+    provide { pi.World } {
+        let all: Vec<str> = ["Say one", "Say two", "Say three"]
+        assert points(forking(all, true, 1)?).len() == 3
+        let h = forked(all, true, 1)?
+        assert pi.parity.rpc_kit.at(h, "fork", "text") == "\"Say two\""
+        assert roles(h) == ["user", "assistant"]
+    }
+}
+
+test "resumes after threshold compaction when only agent-level queued messages exist" {
+    provide { pi.World } {
+        let full = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "two", input: 190000 })
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [text("one"), full, text("history"), text("turn"), text("queued answered")], prompts: ["first", "second"], settings: SMALL, send: [(1, pi.agent.follow_up("queued custom"))] })?
+        assert pi.parity.loop_kit.of(r, "compaction_start").len() == 1
+        assert r.requests[r.requests.len() - 1].contains("queued custom")
+        assert pi.parity.loop_kit.said(r)[r.messages.len() - 1] == "assistant:queued answered"
+    }
+}
+
+test "includes effective system and tool context in edited estimates" {
+    provide { pi.World } {
+        let code = "export default (pi) => { pi.on(\"before_agent_start\", () => ({ systemPrompt: \"system prompt \".repeat(3000) })) }"
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "ask"), pi.parity.session_kit.answer("a1", "u1", "done"), pi.parity.session_kit.line("context_edit", "e1", "a1", "\"targetId\":\"u1\",\"replacement\":{\"content\":\"ask\"}")])
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: code, session: past, turns: [pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "ok", input: 0, output: 0 }), text("history"), text("turn")], prompts: ["next"], compact: true, settings: SMALL })?
+        let found: u64 = 0
+        for v in pi.parity.loop_kit.of(r, "compaction_end") { found = pi.tool.count_at(v.get_view("result").map({ move x => x.to_owned() }) ?? std.json.Value.Null, "tokensBefore", 0) }
+        assert found > 10000
+    }
+}
