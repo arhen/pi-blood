@@ -173,3 +173,46 @@ test "removes extension-owned event-bus listeners on reload and dispose" {
         assert told(r) == ["heard", "heard", "heard"]
     }
 }
+
+/// The RPC answer to `bash`, the events before it, and whether the command ran here.
+fn over_rpc(move source: str) -> (str, str, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path().clone()
+    let agent = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), pi.model.Model { provider: "p", id: "m", name: "m", api: "anthropic-messages", base: "" }, "off", pi.session.Session.new("", dir, "", ""))
+    defer agent.close()
+    pi.parity.extensions_input_event.load(mut agent.host, dir, [source])
+    let events = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move events)
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.queued(events, stop)
+    let request = std.json.Value.parse(r#"{"id":"bash-request","type":"bash","command":"echo local; echo ran > marker"}"#) ?? std.json.Value.Null
+    let answer = pi.rpc.answer(mut agent, request, io)
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    let told = ""
+    while events.try_recv() is .Ok(line) { told.push(line) }
+    let ran: u64 = if std.sys.Fs.exists("$dir/marker") ?? false { 1 } else { 0 }
+    (answer, told, ran)
+}
+
+test "fails the RPC bash request without executing when a user_bash handler fails" {
+    provide { pi.World } {
+        for (source, error) in [
+            (r#"export default function (pi) { pi.on("user_bash", async () => { throw new Error("Routing failed"); }); }"#, "Routing failed"),
+            (r#"export default function (pi) { pi.on("user_bash", async () => ({})); }"#, "Invalid user_bash handler result"),
+            (r#"export default function (pi) { pi.on("user_bash", async () => undefined); }"#, ""),
+        ] {
+            let (answer, told, ran) = over_rpc(source.clone())?
+            let v = std.json.Value.parse(answer) ?? std.json.Value.Null
+            assert pi.tool.text_at(v, "id") == "bash-request" && pi.tool.text_at(v, "command") == "bash"
+            if error.is_empty() {
+                assert answer.contains("\"success\":true") && answer.contains("\"output\":\"local\\n\"") && ran == 1
+            } else {
+                assert answer.contains("\"success\":false") && pi.tool.text_at(v, "error").contains(error)
+                assert told.contains("\"type\":\"extension_error\"") && told.contains("\"event\":\"user_bash\"") && told.contains(error)
+                assert ran == 0
+            }
+        }
+    }
+}
