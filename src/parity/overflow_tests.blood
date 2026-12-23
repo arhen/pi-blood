@@ -1,0 +1,120 @@
+namespace pi.parity.overflow
+
+fn errored(error: str, provider: str) -> pi.message.Reply {
+    pi.message.Reply { api: "openai-completions", provider: provider.clone(), model: "qwen3.5:35b", stop: pi.message.Stop.Error, error: error.clone() }
+}
+
+fn over(error: str, context: u64) -> bool { pi.retry.overflowed(errored(error, "ollama"), context) }
+
+fn all_over(errors: Vec<str>, context: u64) {
+    for e in errors { assert over(e, context) }
+}
+
+fn none_over(errors: Vec<str>, context: u64) {
+    for e in errors { assert !over(e, context) }
+}
+
+test "detects provider-independent request-size overflow" {
+    let errors: Vec<str> = [
+        r#"github-copilot API error (413): {"message":"failed to parse request","code":""}"#,
+        "custom-provider API error (413): Payload Too Large",
+        r#"413 {"error":{"message":"failed to parse request","code":""}}"#,
+        r#"413: {"code":"plugin_request_too_large","message":"request too large"}"#,
+        "413",
+    ]
+    all_over(errors.clone(), 1000000)
+    all_over(errors, 0)
+}
+
+test "detects OpenCode Go request body size overflow sent as HTTP 400" {
+    let e = r#"400: {"param":null,"type":"invalid_request_error","code":"invalid_request_error","message":"Upstream request failed: [invalid_request_error] decoded body exceeds 50331648 bytes (request_id: gw-ede9672ddf8c-33635dd)"}"#
+    assert pi.retry.overflowed(errored(e, "opencode-go"), 1000000)
+}
+
+test "detects a complete request-size error code" {
+    all_over(["request_too_large", r#"400 {"error":{"type":"request_too_large","message":"Request exceeds the maximum size"}}"#, "Anthropic error: REQUEST_TOO_LARGE"], 0)
+}
+
+test "does not match request-size error codes inside longer identifiers" {
+    none_over([
+        r#"400 {"code":"plugin_request_too_large","message":"plugin input rejected"}"#,
+        "400 invalid_request_error: my_plugin_request_too_large_flag was set",
+        "Unknown error code xrequest_too_large",
+        "Unknown error code request_too_large2",
+        "Unknown error code request_too_large_flag",
+    ], 200000)
+}
+
+test "does not mistake unrelated errors for request-size overflow" {
+    none_over([
+        r#"github-copilot API error (400): {"message":"failed to parse request","code":""}"#,
+        "custom-provider API error (429): Too many requests",
+        r#"github-copilot API error (400): {"message":"failed to parse request: invalid value 413"}"#,
+        "custom-provider API error (400): upstream mentioned OpenAI API error (413): invalid input",
+        "custom-provider API error (4130): invalid input",
+        "4130 failed to parse request",
+    ], 0)
+}
+
+test "limits HTTP-status matching to failed responses" {
+    for stop in [pi.message.Stop.Aborted, pi.message.Stop.Stop] {
+        let r = errored(r#"OpenAI API error (413): {"message":"failed to parse request"}"#, "ollama")
+        r.stop = stop
+        assert !pi.retry.overflowed(r, 0)
+    }
+}
+
+test "detects explicit Ollama prompt-too-long errors" { all_over(["400 `prompt too long; exceeded max context length by 100918 tokens`"], 32768) }
+
+test "detects z.ai prompt-too-long errors" { assert pi.retry.overflowed(errored(r#"400 {"code":"1261","message":"Prompt too long"}"#, "zai"), 1048576) }
+
+test "detects z.ai CN endpoint prompt-exceeds-max-length errors" { assert pi.retry.overflowed(errored(r#"400 {"code":"1261","message":"Prompt exceeds max length"}"#, "zai"), 1048576) }
+
+test "detects Together AI context length errors" { all_over(["400 The input (516368 tokens) is longer than the model's context length (262144 tokens)."], 262144) }
+
+test "detects LiteLLM-wrapped OpenAI maximum context length errors" {
+    all_over(["Error: 503 litellm.ServiceUnavailableError: litellm.MidStreamFallbackError: litellm.APIConnectionError: APIConnectionError: OpenAIException - Requested token count exceeds the model's maximum context length of 131072 tokens."], 131072)
+}
+
+test "detects LiteLLM pre-call ContextWindowExceededError" {
+    all_over(["400: {\"message\":\"litellm.ContextWindowExceededError: litellm.BadRequestError: litellm._pre_call_checks: Context Window exceeded for given call. No models have context window large enough for this call.\nModel=Qwen3.8-Flash-Next, Max Input Tokens=262144, Got=265262\nmodel=Qwen3.8-Flash-Next. context_window_fallbacks=None. fallbacks=[].\"}"], 262144)
+}
+
+test "detects OpenAI-compatible parenthesized maximum context length errors" { all_over(["Error: 400 Input length (265330) exceeds model's maximum context length (262144)."], 262144) }
+
+test "detects OpenRouter Poolside maximum allowed input length errors" { all_over(["Provider returned error: Input length 131393 exceeds the maximum allowed input length of 131040 tokens."], 131072) }
+
+test "detects DS4 configured context size errors" {
+    all_over(["400 Prompt has 256468 tokens, but the configured context size is 256000 tokens", "Prompt has 5,958,968 tokens, but the configured context size is 256,000 tokens"], 256000)
+}
+
+test "does not treat generic non-overflow Ollama errors as overflow" { none_over(["500 `model runner crashed unexpectedly`"], 32768) }
+
+test "only treats bodyless 400 errors as overflow for Cerebras" {
+    assert pi.retry.overflowed(errored("400 status code (no body)", "cerebras"), 131072)
+    assert !pi.retry.overflowed(errored("400 status code (no body)", "opencode-go"), 1000000)
+}
+
+test "does not treat Bedrock throttling 'Too many tokens' as overflow" { none_over(["Throttling error: Too many tokens, please wait before trying again."], 200000) }
+
+test "does not treat Bedrock service unavailable as overflow" { none_over(["Service unavailable: The service is temporarily unavailable."], 200000) }
+
+test "does not treat generic rate limit errors as overflow" { none_over(["Rate limit exceeded, please retry after 30 seconds."], 200000) }
+
+test "does not treat HTTP 429 style errors as overflow" { none_over(["Too many requests. Please slow down."], 200000) }
+
+fn cut(input: u64, cache_read: u64, output: u64) -> pi.message.Reply {
+    pi.message.Reply { api: "openai-completions", provider: "test-provider", model: "test-model", stop: pi.message.Stop.Length, usage: pi.message.Usage { input, cache_read, output } }
+}
+
+test "detects Xiaomi-style overflow (length stop with zero output and filled context)" { assert pi.retry.overflowed(cut(58, 1048512, 0), 1048576) }
+
+test "treats a length stop below the desired output limit as recoverable" { assert pi.retry.recoverable_length(cut(3, 253584, 16), 128000) }
+
+test "does not recover a length stop that reached the desired output limit" { assert !pi.retry.recoverable_length(cut(4062, 0, 1024), 1024) }
+
+test "treats zero-output length stops as recoverable without context metadata" { assert pi.retry.recoverable_length(cut(100, 0, 0), 128000) }
+
+test "does not treat normal length stops with output as context overflow" { assert !pi.retry.overflowed(cut(1000, 0, 4096), 200000) }
+
+test "does not treat zero-output length stops far below context as context overflow" { assert !pi.retry.overflowed(cut(100, 0, 0), 200000) }
