@@ -1,0 +1,83 @@
+/// `coding-agent/test/suite/agent-session-bash-persistence.test.ts`: RPC `bash` and the real loop.
+namespace pi.parity.agent_session_bash_persistence
+
+fn talk(t: pi.parity.rpc_kit.Talk) -> pi.parity.rpc_kit.Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { pi.parity.rpc_kit.talk(t)? }
+
+fn bash(command: str) -> str { "{\"type\":\"bash\",\"command\":${pi.tool.quoted(command)}}" }
+
+const MESSAGES: str = "{\"type\":\"get_messages\"}";
+
+fn has(h: pi.parity.rpc_kit.Heard, part: str) -> bool { h.lines.any({ l => l.contains(part) }) }
+
+fn answer(h: pi.parity.rpc_kit.Heard, command: str) -> str {
+    for line in h.lines { if line.contains("\"type\":\"response\"") && line.contains("\"command\":\"$command\"") { return line.clone() } }
+    ""
+}
+
+test "records bash results immediately while idle" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", bash("echo hi")), ("\"command\":\"bash\"", MESSAGES)], until: "\"command\":\"get_messages\"" })?
+        assert answer(h, "get_messages").contains("\"role\":\"bashExecution\"")
+        assert answer(h, "get_messages").contains("\"command\":\"echo hi\"")
+    }
+}
+
+test "executes bash commands and records the result" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", bash("printf 'hello'")), ("\"command\":\"bash\"", MESSAGES)], until: "\"command\":\"get_messages\"" })?
+        assert answer(h, "bash").contains("\"output\":\"hello\"")
+        assert answer(h, "get_messages").contains("\"role\":\"bashExecution\"")
+    }
+}
+
+test "cancels running bash commands with abortBash" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", bash("echo started; sleep 20")), ("", "{\"type\":\"abort_bash\"}")], until: "\"command\":\"bash\"" })?
+        assert answer(h, "bash").contains("\"cancelled\":true")
+    }
+}
+
+test "does not emit message_end for bash execution messages" {
+    provide { pi.World } {
+        let h = talk(pi.parity.rpc_kit.Talk { steps: [("", bash("echo hi"))], until: "\"command\":\"bash\"" })?
+        assert !has(h, "\"type\":\"message_end\"")
+    }
+}
+
+fn kinds(r: pi.parity.loop_kit.Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in r.entries {
+        let v = std.json.Value.parse(e) ?? continue
+        let t = pi.tool.text_at(v, "type")
+        if t == "custom_message" { out.push("custom") }
+        if v.get_view("message") is .Some(m) { out.push(pi.tool.text_at(m, "role")) }
+    }
+    out
+}
+
+test "persists user, assistant, toolResult, and custom messages in order" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.registerCommand('note', { description: 'd', handler: () => pi.sendMessage({ customType: 'note', content: 'hello', display: true, details: { a: 1 } }) })"
+        let call = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("t1", "bash", "{\"command\":\"echo echo:hello\"}")] })
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [call, pi.parity.loop_kit.text("done")], prompts: ["/note", "start"], scripted: true, extension })?
+        assert kinds(r) == ["custom", "system", "user", "assistant", "toolResult", "assistant"]
+    }
+}
+
+test "persists aborted assistant messages" {
+    provide { pi.World } {
+        let held = pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse(["{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"xxxx\"}}"]), hold: true }
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [held], prompts: ["hi"], when: "message_update", do: "stop" })?
+        let last = r.entries[r.entries.len() - 1].clone()
+        assert last.contains("\"role\":\"assistant\"") && last.contains("\"stopReason\":\"aborted\"")
+    }
+}
+
+test "records bash output through custom operations" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('user_bash', () => ({ operations: { exec: async (command, cwd, options) => { options.onData('hello from custom ops'); return { exitCode: 0 } } } }))"
+        let h = talk(pi.parity.rpc_kit.Talk { extension, steps: [("", bash("anything")), ("\"command\":\"bash\"", MESSAGES)], until: "\"command\":\"get_messages\"" })?
+        assert answer(h, "bash").contains("hello from custom ops")
+        assert answer(h, "get_messages").contains("\"role\":\"bashExecution\"") && answer(h, "get_messages").contains("hello from custom ops")
+    }
+}
