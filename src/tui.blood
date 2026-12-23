@@ -870,7 +870,8 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
         if u.progressed > 0 && std.sys.Clock.now() - u.progressed >= 1000000000 { u.show_progress(true) }
         u.draw()
         match u.step(mut p, FRAME_MS) {
-            .Submit { text } => { u.queued.push(text.clone()); let _ = steer.try_send(text.clone()) }
+            // A new prompt replaces the cache refresh under way.
+            .Submit { text } => { u.queued.push(text.clone()); let _ = steer.try_send(text.clone()); if u.status == WARMING { stop.cancel() } }
             .Abort => { u.status = "Stopping"; stop.cancel() }
             .Answer { line } => { let _ = answers.try_send(line.clone()) }
             .Quit => { quit.store(true, std.sync.Ordering.Release); stop.cancel() }
@@ -905,13 +906,16 @@ fn Ui.hold_early(mut u: Ui) {
     u.queued.clear()
 }
 
+const WARMING: str = "Warming cache";
+
 /// Work the agent does while the screen stays live.
-enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Tree { target: str, summary: bool }, Start, Stop }
+enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Tree { target: str, summary: bool }, Warm, Start, Stop }
 
 fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Channel<str>) -> str needs { pi.World, std.tasks.Tasks } {
     match job {
         .Prompt { text, images } => { a.run(text.clone(), images.clone(), io, steer); "" }
         .Compact { focus } => pi.compact.run(mut a, "manual", focus, io),
+        .Warm => pi.cache_warmer.tick(mut a, io.stop),
         .Start => { a.started(); a.flush(io); "" }
         .Stop => { a.shutdown_event("quit"); a.flush(io); "" }
         .Tree { target, summary } => {
@@ -975,7 +979,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     done.dirty = true
     done.tools.clear()
     // What was typed during `/compact` is sent after it, as upstream does.
-    if starting || job is .Compact { .. } { done.hold_early() }
+    if starting || job is .Compact { .. } || job is .Warm { done.hold_early() }
     // Prompts typed too late to join the run go back to the editor.
     if done.queued.len() > 0 { let late = done.queued.clone(); done.queued.clear(); let keep = done.follow.clone(); done.follow.clear(); for l in late { done.queued.push(l.clone()) }; done.dequeue(); for k in keep { done.follow.push(k.clone()) } }
     let left = quit.load(std.sync.Ordering.Acquire)
@@ -1817,8 +1821,13 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         else if waiting.len() > 0 { line = waiting.remove(0) ?? "" }
         else if u.follow.len() > 0 { line = u.follow.remove(0) ?? "" }
         else {
-            let warmed = pi.cache_warmer.tick(mut a)
-            if !warmed.is_empty() { u.note(warmed, "muted") }
+            if a.warmer.due(pi.cache_warmer.now_ms()) {
+                let (after, warmed, left) = during(mut a, move u, Job.Warm, WARMING)
+                u = move after
+                if !warmed.is_empty() { u.note(warmed, "muted") }
+                if left { break }
+                continue
+            }
             u.draw()
             match u.step(mut p, 500) {
                 .Submit { text } => line = text.clone(),
