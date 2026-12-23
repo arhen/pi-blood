@@ -1,7 +1,7 @@
 #!/bin/bash
 # Merges every finished subagent branch into main, keeps only merges that check, then runs all tests.
 # Usage: parity/integrate.sh [lane...]
-export PATH=$HOME/.blood/bin:$PATH
+export PATH=$HOME/.blood/bin:$PATH BROWSER=/usr/bin/true
 cd "$(dirname "$0")/.." || exit 1
 [ -z "$(git status --porcelain)" ] || { echo "main has uncommitted changes"; exit 1; }
 before=$(git rev-parse HEAD)
