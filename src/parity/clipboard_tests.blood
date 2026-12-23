@@ -1,0 +1,519 @@
+namespace pi.parity.clipboard
+
+// The system programs are stand-in shell scripts in a directory that is the whole search path.
+
+const PNG: str = r#"printf '\211PNG\r\n\032\n\000\000\000\015IHDR'"#
+
+fn png() -> Vec<u8> { [0x89u8, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52] }
+
+fn scratch() -> str needs { pi.Crew } {
+    let dir = "/tmp/pi-clip-${pi.random_hex(8)}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    dir
+}
+
+fn clean(dir: str) needs { pi.Crew } { let _ = try std.sys.Fs.remove_tree(dir) }
+
+/// Each program writes its name and arguments to the log, then runs `body`.
+fn fake(dir: str, name: str, body: str) needs { pi.World, std.tasks.Tasks } {
+    let script = "#!/bin/sh\nPATH=/usr/bin:/bin\nd='$dir'\nprintf '%s\\n' \"$name $$*\" >> \"$$d/log\"\n$body\n"
+    let _ = try std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str(script).view_of())
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["+x", "$dir/$name"]
+    let _ = try std.sys.run_bytes(cmd, 1000)
+}
+
+fn log(dir: str) -> Vec<str> needs { pi.Crew } {
+    let out: Vec<str> = []
+    for line in (std.sys.Fs.read_text("$dir/log") ?? "").lines() { out.push(line.clone()) }
+    out
+}
+
+fn names(dir: str) -> Vec<str> needs { pi.Crew } {
+    let out: Vec<str> = []
+    for line in log(dir) {
+        let name = line.split(" ")[0].clone()
+        let known: Vec<str> = ["pbcopy", "pbpaste", "osascript", "wl-copy", "wl-paste", "xclip", "xsel", "wslpath", "powershell.exe", "termux-clipboard-get", "termux-clipboard-set"]
+        if known.contains(name) { out.push(name) }
+    }
+    out
+}
+
+fn machine(dir: str, os: str, set: Vec<(str, str)>) -> pi.clipboard.Machine {
+    let env: Map<str, str> = Map.new<str, str>()
+    for (k, v) in set { env.insert(k.clone(), v.clone()) }
+    pi.clipboard.Machine { os: os.clone(), env, path: dir.clone() }
+}
+
+fn said(text: str) -> str { "printf '%s' '$text'" }
+
+test "awaits native clipboard text and catches rejected reads" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "pbpaste", said("clipboard text"))
+        assert pi.clipboard.read_text(machine(dir, "darwin", [])) == .Some("clipboard text")
+        fake(dir, "pbpaste", "exit 1")
+        assert pi.clipboard.read_text(machine(dir, "darwin", [])).is_none()
+        clean(dir)
+    }
+}
+
+test "${command} result %j stops fallback" {
+    provide { pi.World } {
+        let one: Vec<str> = ["xclip"]
+        let two: Vec<str> = ["xclip", "xsel"]
+        let wl: Vec<str> = ["wl-paste"]
+        for (variable, command, args, calls) in [
+            ("WAYLAND_DISPLAY", "wl-paste", "--no-newline --type text", wl),
+            ("DISPLAY", "xclip", "-selection clipboard -out", ["xclip"]),
+            ("DISPLAY", "xsel", "--clipboard --output", ["xclip", "xsel"]),
+        ] {
+            for text in ["clipboard text", ""] {
+                let dir = scratch()
+                for name in ["wl-paste", "xclip", "xsel"] { fake(dir, name, if name == command { said(text) } else { "exit 1" }) }
+                let env: Vec<(str, str)> = [("DISPLAY", ":0")]
+                if variable != "DISPLAY" { env.push((variable.clone(), "1")) }
+                let got = pi.clipboard.read_text(machine(dir, "linux", env))
+                assert got == if text.is_empty() { .None } else { .Some(text.clone()) }
+                assert names(dir) == calls
+                let lines = log(dir)
+                assert lines[lines.len() - 1] == "$command $args"
+                clean(dir)
+            }
+        }
+    }
+}
+
+test "Termux reads termux-clipboard-get result %j on Android" {
+    provide { pi.World } {
+        for text in ["clipboard text", ""] {
+            let dir = scratch()
+            fake(dir, "termux-clipboard-get", said(text))
+            let got = pi.clipboard.read_text(machine(dir, "android", [("TERMUX_VERSION", "0.119")]))
+            assert got == if text.is_empty() { .None } else { .Some(text.clone()) }
+            assert names(dir) == ["termux-clipboard-get"]
+            clean(dir)
+        }
+    }
+}
+
+test "falls back to X11 tools when wl-paste is unavailable" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "xclip", said("from x11"))
+        assert pi.clipboard.read_text(machine(dir, "linux", [("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")])) == .Some("from x11")
+        assert names(dir) == ["xclip"]
+        clean(dir)
+    }
+}
+
+test "local native success skips OSC 52 and commands" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "pbcopy", "cat > \"$$d/written\"")
+        let done = pi.clipboard.copy(machine(dir, "darwin", []), "hello")
+        assert done.ok && done.osc.is_empty()
+        assert names(dir) == ["pbcopy"]
+        assert std.sys.Fs.read_text("$dir/written")? == "hello"
+        clean(dir)
+    }
+}
+
+test "Linux skips the native writer" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "pbcopy", "cat >/dev/null")
+        fake(dir, "xclip", "cat >/dev/null")
+        assert pi.clipboard.copy(machine(dir, "linux", [("DISPLAY", ":0")]), "hello").ok
+        assert names(dir) == ["xclip"]
+        clean(dir)
+    }
+}
+
+test "waits for the native write before emitting remote OSC 52" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "pbcopy", "sleep 0.2\ncat > \"$$d/written\"")
+        let done = pi.clipboard.copy(machine(dir, "darwin", [("SSH_CONNECTION", "client server")]), "hello")
+        // The sequence reaches the caller only after the writer has finished.
+        assert std.sys.Fs.read_text("$dir/written")? == "hello"
+        assert done.osc == "\x1b]52;c;aGVsbG8=\x07"
+        clean(dir)
+    }
+}
+
+test "PI_CLIPBOARD_OSC52=1 emits OSC 52 after a successful %s copy" {
+    provide { pi.World } {
+        for os in ["darwin", "linux"] {
+            let dir = scratch()
+            for name in ["pbcopy", "xclip"] { fake(dir, name, "cat >/dev/null") }
+            let done = pi.clipboard.copy(machine(dir, os, [("PI_CLIPBOARD_OSC52", "1"), ("DISPLAY", ":0")]), "hello")
+            assert done.ok && !done.osc.is_empty()
+            assert names(dir).len() == 1
+            clean(dir)
+        }
+    }
+}
+
+test "a rejected native write falls back to pbcopy" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "pbcopy", "cat > \"$$d/written\"")
+        assert pi.clipboard.copy(machine(dir, "darwin", []), "hello").ok
+        assert std.sys.Fs.read_text("$dir/written")? == "hello"
+        clean(dir)
+    }
+}
+
+test "wl-copy copies as text/plain" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "wl-copy", "cat > \"$$d/written\"")
+        assert pi.clipboard.copy(machine(dir, "linux", [("WAYLAND_DISPLAY", "wayland-0")]), "hello").ok
+        assert log(dir) == ["wl-copy -t text/plain"]
+        assert std.sys.Fs.read_text("$dir/written")? == "hello"
+        clean(dir)
+    }
+}
+
+test "tries xclip and xsel after wl-copy fails" {
+    provide { pi.World } {
+        let dir = scratch()
+        for name in ["wl-copy", "xclip"] { fake(dir, name, "cat >/dev/null\nexit 1") }
+        fake(dir, "xsel", "cat >/dev/null")
+        assert pi.clipboard.copy(machine(dir, "linux", [("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]), "hello").ok
+        assert names(dir) == ["wl-copy", "xclip", "xsel"]
+        clean(dir)
+    }
+}
+
+test "local Linux failure does not report an unverified OSC 52 write as success" {
+    provide { pi.World } {
+        let dir = scratch()
+        let done = pi.clipboard.copy(machine(dir, "linux", [("DISPLAY", ":0")]), "hello")
+        assert !done.ok && done.osc.is_empty()
+        assert done.error == "Clipboard unavailable: install `xclip` or `xsel`, or check X11 access"
+        clean(dir)
+    }
+}
+
+test "display-less Linux falls back to OSC 52" {
+    provide { pi.World } {
+        let dir = scratch()
+        let done = pi.clipboard.copy(machine(dir, "linux", []), "hello")
+        assert done.ok && !done.osc.is_empty()
+        clean(dir)
+    }
+}
+
+test "WSL without a display writes the Windows clipboard through PowerShell" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "wslpath", "cat \"$$2\" > \"$$d/written\"\necho \"$$2\" > \"$$d/file\"\nprintf '%s\\n' '\\\\wsl.localhost\\Ubuntu\\tmp\\clip.txt'")
+        fake(dir, "powershell.exe", "")
+        let done = pi.clipboard.copy(machine(dir, "linux", [("WSL_DISTRO_NAME", "Ubuntu")]), "h\u{e9}llo")
+        assert done.ok && done.osc.is_empty()
+        assert names(dir) == ["wslpath", "powershell.exe"]
+        assert std.sys.Fs.read_text("$dir/written")? == "h\u{e9}llo"
+        assert !(std.sys.Fs.exists((std.sys.Fs.read_text("$dir/file")?).trim()) ?? true)
+        let script = std.sys.Fs.read_text("$dir/log")?
+        assert script.contains("Set-Clipboard") && script.contains("'\\\\wsl.localhost\\Ubuntu\\tmp\\clip.txt'")
+        clean(dir)
+    }
+}
+
+test "WSL falls back to OSC 52 when Windows interop is unavailable" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "wslpath", "exit 1")
+        let done = pi.clipboard.copy(machine(dir, "linux", [("WSL_DISTRO_NAME", "Ubuntu")]), "hello")
+        assert done.ok && !done.osc.is_empty()
+        assert names(dir) == ["wslpath"]
+        clean(dir)
+    }
+}
+
+test "WSL in Windows Terminal prefers OSC 52 over PowerShell" {
+    provide { pi.World } {
+        let dir = scratch()
+        let done = pi.clipboard.copy(machine(dir, "linux", [("WSL_DISTRO_NAME", "Ubuntu"), ("WT_SESSION", "session")]), "hello")
+        assert done.ok && !done.osc.is_empty() && names(dir).len() == 0
+        clean(dir)
+    }
+}
+
+test "WSL in Windows Terminal emits OSC 52 once in a remote session" {
+    provide { pi.World } {
+        let dir = scratch()
+        let done = pi.clipboard.copy(machine(dir, "linux", [("WSL_DISTRO_NAME", "Ubuntu"), ("WT_SESSION", "session"), ("SSH_CONNECTION", "client server")]), "hello")
+        assert done.osc == "\x1b]52;c;aGVsbG8=\x07" && names(dir).len() == 0
+        clean(dir)
+    }
+}
+
+test "WSL in Windows Terminal uses PowerShell for oversized OSC 52 payloads" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "wslpath", "printf '%s' 'C:\\clip.txt'")
+        fake(dir, "powershell.exe", "")
+        let done = pi.clipboard.copy(machine(dir, "linux", [("WSL_DISTRO_NAME", "Ubuntu"), ("WT_SESSION", "session")]), "x".repeat(80000))
+        assert done.ok && done.osc.is_empty()
+        assert names(dir) == ["wslpath", "powershell.exe"]
+        clean(dir)
+    }
+}
+
+test "WSL with a display prefers the Linux clipboard tools" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "wl-copy", "cat >/dev/null")
+        let done = pi.clipboard.copy(machine(dir, "linux", [("WSL_DISTRO_NAME", "Ubuntu"), ("WAYLAND_DISPLAY", "wayland-0")]), "hello")
+        assert done.ok && done.osc.is_empty() && names(dir) == ["wl-copy"]
+        clean(dir)
+    }
+}
+
+test "reports the Wayland clipboard tool instead of the X11 fallback" {
+    provide { pi.World } {
+        let dir = scratch()
+        for name in ["wl-copy", "xclip", "xsel"] { fake(dir, name, "cat >/dev/null\nexit 1") }
+        let done = pi.clipboard.copy(machine(dir, "linux", [("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]), "hello")
+        assert done.error == "Clipboard unavailable: install `wl-clipboard` (`wl-copy`) or check Wayland access"
+        assert names(dir) == ["wl-copy", "xclip", "xsel"]
+        clean(dir)
+    }
+}
+
+test "Termux on Android writes through termux-clipboard-set" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "termux-clipboard-set", "cat > \"$$d/written\"")
+        let done = pi.clipboard.copy(machine(dir, "android", [("TERMUX_VERSION", "0.119")]), "hello")
+        assert done.ok && done.osc.is_empty()
+        assert log(dir) == ["termux-clipboard-set "]
+        assert std.sys.Fs.read_text("$dir/written")? == "hello"
+        clean(dir)
+    }
+}
+
+test "reports the Termux:API requirement on Android" {
+    provide { pi.World } {
+        let dir = scratch()
+        let done = pi.clipboard.copy(machine(dir, "android", [("TERMUX_VERSION", "0.119")]), "hello")
+        assert done.error == "Clipboard unavailable: install the Termux:API app and `termux-api` package"
+        clean(dir)
+    }
+}
+
+test "uses OSC 52 when native and command writes fail in a remote session" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "pbcopy", "cat >/dev/null\nexit 1")
+        let done = pi.clipboard.copy(machine(dir, "darwin", [("SSH_CONNECTION", "client server")]), "hello")
+        assert done.ok && !done.osc.is_empty()
+        clean(dir)
+    }
+}
+
+test "does not emit oversized OSC 52 payloads" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "pbcopy", "cat >/dev/null\nexit 1")
+        let done = pi.clipboard.copy(machine(dir, "darwin", [("SSH_CONNECTION", "client server")]), "x".repeat(80000))
+        assert done.error == "Clipboard unavailable: text exceeds the OSC 52 size limit" && done.osc.is_empty()
+        clean(dir)
+    }
+}
+
+fn run(script: str, input: Option<str>, timeout_ms: u64, limit: u64) -> Option<Vec<u8>> needs { pi.Crew } {
+    pi.clipboard.command("/bin/sh", ["-c", script.clone()], input, timeout_ms, limit)
+}
+
+test "preserves binary output and distinguishes empty success from failure" {
+    provide { pi.World } {
+        assert run(r#"printf '\000\377\n'"#, .None, 3000, 1000) == .Some([0u8, 255, 10])
+        assert run("true", .None, 3000, 1000) == .Some(Vec.new<u8>())
+        assert run("exit 1", .None, 3000, 1000).is_none()
+        assert pi.clipboard.command("pi-clipboard-command-does-not-exist", [], .None, 3000, 1000).is_none()
+    }
+}
+
+test "sends Unicode input to clipboard writers" {
+    provide { pi.World } {
+        assert run("test \"$$(cat)\" = 'caf\u{e9} \u{65e5}\u{672c}\u{8a9e}'", .Some("caf\u{e9} \u{65e5}\u{672c}\u{8a9e}"), 3000, 1000) == .Some(Vec.new<u8>())
+    }
+}
+
+test "runs commands outside pi's process group" {
+    provide { pi.World } {
+        let got = run("ps -o pgid= -p $$$$; ps -o pgid= -p $$PPID", .None, 3000, 1000) ?? []
+        let lines = std.text.from_utf8_lossy(got).trim().lines()
+        assert lines.len() == 2
+        let child = std.num.parse_u64(lines[0].trim())?
+        let own = std.num.parse_u64(lines[1].trim())?
+        assert child != own
+    }
+}
+
+test "runs commands from the filesystem root" {
+    provide { pi.World } {
+        assert std.text.from_utf8_lossy(run("pwd", .None, 3000, 1000) ?? []).trim() == "/"
+    }
+}
+
+test "rejects output above the buffer limit" {
+    provide { pi.World } {
+        assert run("head -c 1024 /dev/zero", .None, 3000, 16).is_none()
+    }
+}
+
+/// A clipboard program that lists `types` and hands out the PNG.
+fn picture_tool(dir: str, name: str, types: str) needs { pi.World, std.tasks.Tasks } {
+    fake(dir, name, "case \"$$*\" in *--list-types*|*TARGETS*) printf '$types';; *) $PNG;; esac")
+}
+
+test "${backend}: command image present=%s stops fallback" {
+    provide { pi.World } {
+        for command in ["wl-paste", "xclip"] {
+            for present in [true, false] {
+                let dir = scratch()
+                picture_tool(dir, command, if present { "text/plain\\nimage/png\\n" } else { "text/plain\\n" })
+                let set: Vec<(str, str)> = [("DISPLAY", ":0")]
+                if command == "wl-paste" { set.push(("WAYLAND_DISPLAY", "1")) }
+                let found = pi.clipboard.read_image(machine(dir, "linux", set))
+                let .Ok(got) = found else { assert false; return }
+                if present {
+                    let .Some(p) = got else { assert false; return }
+                    assert p.bytes == png() && p.mime == "image/png"
+                } else { assert got.is_none() }
+                assert names(dir) == if present { [command.clone(), command.clone()] } else { [command.clone()] }
+                clean(dir)
+            }
+        }
+    }
+}
+
+fn nothing(found: Result<Option<pi.clipboard.Picture>, str>) -> bool {
+    match found { .Ok(p) => p.is_none(), .Err(_) => false }
+}
+
+test "X11 does not probe image types when TARGETS fails" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "xclip", "case \"$$*\" in *TARGETS*) exit 1;; *) printf hello;; esac")
+        assert nothing(pi.clipboard.read_image(machine(dir, "linux", [("DISPLAY", ":0")])))
+        assert log(dir) == ["xclip -selection clipboard -t TARGETS -o"]
+        clean(dir)
+    }
+}
+
+test "X11 does not probe unadvertised image types" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "xclip", "case \"$$*\" in *TARGETS*) printf 'image/png\\n';; *image/png*) exit 1;; *) printf hello;; esac")
+        assert nothing(pi.clipboard.read_image(machine(dir, "linux", [("DISPLAY", ":0")])))
+        assert log(dir) == ["xclip -selection clipboard -t TARGETS -o", "xclip -selection clipboard -t image/png -o"]
+        clean(dir)
+    }
+}
+
+test "Wayland: falls back to X11 after %s" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "wl-paste", "exit 1")
+        picture_tool(dir, "xclip", "image/png\\n")
+        let found = pi.clipboard.read_image(machine(dir, "linux", [("WAYLAND_DISPLAY", "1")]))
+        let .Ok(.Some(p)) = found else { assert false; return }
+        assert p.bytes == png() && p.mime == "image/png"
+        clean(dir)
+    }
+}
+
+test "WSL: tries PowerShell before a broken native X11 bridge" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "wl-paste", "exit 1")
+        fake(dir, "xclip", "exit 1")
+        fake(dir, "wslpath", "echo \"$$2\" > \"$$d/file\"\nprintf '%s\\n' \"C:\\\\Users\\\\O'Hare\\\\clip.png\"")
+        fake(dir, "powershell.exe", "$PNG > \"$$(cat \"$$d/file\")\"\necho ok")
+        let found = pi.clipboard.read_image(machine(dir, "linux", [("WSL_DISTRO_NAME", "Ubuntu")]))
+        let .Ok(.Some(p)) = found else { assert false; return }
+        assert p.bytes == png() && p.mime == "image/png"
+        assert std.sys.Fs.read_text("$dir/log")?.contains("$$path = 'C:\\Users\\O''Hare\\clip.png'")
+        clean(dir)
+    }
+}
+
+/// osascript that writes the PNG to the file its script names, or says the pasteboard is empty.
+fn pasteboard(dir: str, holds: bool) needs { pi.World, std.tasks.Tasks } {
+    let body = if holds { "f=$$(printf '%s\\n' \"$$2\" | sed -n 's/.*POSIX file \"\\(.*\\)\"/\\1/p')\n$PNG > \"$$f\"\necho ok" } else { "echo empty" }
+    fake(dir, "osascript", body)
+}
+
+test "${platform}: reads native image %j once" {
+    provide { pi.World } {
+        for holds in [true, false] {
+            let dir = scratch()
+            pasteboard(dir, holds)
+            let found = pi.clipboard.read_image(machine(dir, "darwin", []))
+            let .Ok(got) = found else { assert false; return }
+            if holds {
+                let .Some(p) = got else { assert false; return }
+                assert p.bytes == png() && p.mime == "image/png"
+            } else { assert got.is_none() }
+            assert names(dir) == ["osascript"]
+            clean(dir)
+        }
+    }
+}
+
+test "Termux does not read image clipboards" {
+    provide { pi.World } {
+        let dir = scratch()
+        assert nothing(pi.clipboard.read_image(machine(dir, "linux", [("TERMUX_VERSION", "0.119")])))
+        assert names(dir).len() == 0
+        clean(dir)
+    }
+}
+
+test "%s: converts command/native BMP to PNG" {
+    provide { pi.World } {
+        let dir = scratch()
+        let _ = try std.sys.Fs.write_atomic("$dir/bmp", pi.parity.images.bmp().view_of())
+        fake(dir, "wl-paste", "case \"$$*\" in *--list-types*) printf 'image/bmp\\n';; *) cat \"$$d/bmp\";; esac")
+        let found = pi.clipboard.read_image(machine(dir, "linux", [("WAYLAND_DISPLAY", "wayland-0")]))
+        let .Ok(.Some(p)) = found else { assert false; return }
+        assert p.mime == "image/png" && p.bytes.view_of()[0..4] == png().view_of()[0..4]
+        clean(dir)
+    }
+}
+
+test "native image errors abort paste without reading text or changing the editor" {
+    provide { pi.World } {
+        let dir = scratch()
+        fake(dir, "osascript", "exit 1")
+        fake(dir, "pbpaste", said("text"))
+        let got = pi.clipboard.paste(machine(dir, "darwin", []))
+        let .Err(why) = got else { assert false; return }
+        assert why.starts_with("Failed to paste from clipboard: ")
+        assert names(dir) == ["osascript"]
+        clean(dir)
+    }
+}
+
+test "ctrl+v pastes the path of a clipboard image, else the text" {
+    provide { pi.World } {
+        let dir = scratch()
+        pasteboard(dir, true)
+        fake(dir, "pbpaste", said("text"))
+        let got = pi.clipboard.paste(machine(dir, "darwin", []))
+        let .Ok(path) = got else { assert false; return }
+        assert path.ends_with(".png") && std.sys.Fs.read(path)? == png()
+        let _ = try std.sys.Fs.remove_tree(path)
+        pasteboard(dir, false)
+        let again = pi.clipboard.paste(machine(dir, "darwin", []))
+        let .Ok(text) = again else { assert false; return }
+        assert text == "text"
+        clean(dir)
+    }
+}
