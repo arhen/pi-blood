@@ -1,0 +1,355 @@
+namespace pi.parity.mistral
+
+const LEVELS: str = "\"off\":\"none\",\"minimal\":null,\"low\":null,\"medium\":null,\"high\":\"high\",\"xhigh\":null,\"max\":null";
+
+fn thought(text: str) -> str { "{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"$text\"}]}" }
+
+fn named(sent: Vec<(str, str)>, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for (n, v) in sent { if std.text.lower(n) == name { out.push(v.clone()) } }
+    out
+}
+
+fn model(id: str) -> pi.model.Model { pi.parity.ai_mock.model("mistral", id, "mistral-conversations") }
+
+fn hello() -> pi.provider.Ask { pi.parity.ai_mock.question([pi.parity.ai_mock.user("hello")]) }
+
+fn events(data: Vec<str>) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.Turn { body: pi.parity.ai_mock.sse(data) } }
+
+fn done(finish: str) -> str { "{\"id\":\"mistral-response-id\",\"choices\":[{\"index\":0,\"finish_reason\":\"$finish\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}" }
+
+fn delta(d: str) -> str { "{\"id\":\"response-1\",\"choices\":[{\"index\":0,\"finish_reason\":null,\"delta\":$d}]}" }
+
+fn answered(m: pi.model.Model, q: pi.provider.Ask, turn: pi.parity.ai_mock.Turn) -> (pi.message.Reply, pi.parity.ai_mock.Seen) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.ai_mock.ask(m, q, turn)?
+}
+
+/// The blocks of a reply as "kind:content".
+fn blocks(r: pi.message.Reply) -> Vec<str> {
+    let out: Vec<str> = []
+    for b in r.blocks {
+        match b {
+            .Text { text } => out.push("text:$text")
+            .Thinking { text, .. } => out.push("thinking:$text")
+            .Call { id, name, args } => out.push("call:$id:$name:$args")
+        }
+    }
+    out
+}
+
+test "serializes SDK-style payloads to the Mistral wire format" {
+    provide { pi.World } {
+        let m = model("mistral-large-latest")
+        let q = pi.parity.ai_mock.question([pi.message.Message.User { text: "describe", images: [pi.tool.Image { mime: "image/png", data: "aGVsbG8=" }], at_ms: 1 }])
+        q.system = "Be precise"
+        q.tools = [pi.parity.ai_mock.tool("lookup", "Look something up", "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}")]
+        q.headers = [("x-custom", "value")]
+        q.max_tokens = 123
+        q.session = "session-1"
+        q.tool_choice = "{\"type\":\"function\",\"function\":{\"name\":\"lookup\"}}"
+        let (r, seen) = answered(m, q, events([done("stop"), "[DONE]"]))?
+        assert r.stop == pi.message.Stop.Stop && seen.head.starts_with("POST /v1/chat/completions ")
+        let head = std.text.lower(seen.head)
+        assert head.contains("authorization: bearer test-key") && head.contains("accept: text/event-stream")
+        assert head.contains("x-affinity: session-1") && head.contains("x-custom: value")
+        assert r.responses.len() == 1 && r.responses[0].0 == 200
+        let body = seen.body.clone()
+        assert body.contains("\"max_tokens\":123") && body.contains("\"prompt_cache_key\":\"session-1\"")
+        assert body.contains("\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"lookup\"}}")
+        assert !body.contains("maxTokens") && !body.contains("promptCacheKey")
+        assert body.contains("\"messages\":[{\"role\":\"system\",\"content\":\"Be precise\"},{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"describe\"},{\"type\":\"image_url\",\"image_url\":\"data:image/png;base64,aGVsbG8=\"}]}]")
+    }
+}
+
+test "serializes assistant thinking, tool calls, and tool results for replay" {
+    provide { pi.World } {
+        let m = model("mistral-large-latest")
+        let reply = pi.message.Reply { api: m.api.clone(), provider: "mistral", model: m.id.clone(), stop: pi.message.Stop.ToolUse, blocks: [
+            pi.message.Block.Thinking { text: "reason", signature: "" }, pi.message.Block.Text { text: "answer" }, pi.message.Block.Call { id: "abc123456", name: "lookup", args: "{\"query\":\"pi\"}" },
+        ] }
+        let q = pi.parity.ai_mock.question([pi.message.Message.Assistant { reply }, pi.parity.ai_mock.result("abc123456", "lookup", "found", [pi.tool.Image { mime: "image/png", data: "aGVsbG8=" }])])
+        q.system = ""
+        let (r, seen) = answered(m, q, events([done("stop"), "[DONE]"]))?
+        assert r.stop == pi.message.Stop.Stop
+        assert seen.body.contains("\"messages\":[{\"role\":\"assistant\",\"prefix\":false,\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"reason\"}]},{\"type\":\"text\",\"text\":\"answer\"}],\"tool_calls\":[{\"id\":\"abc123456\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"query\\\":\\\"pi\\\"}\"},\"index\":0}]},{\"role\":\"tool\",\"tool_call_id\":\"abc123456\",\"name\":\"lookup\",\"content\":[{\"type\":\"text\",\"text\":\"found\"},{\"type\":\"image_url\",\"image_url\":\"data:image/png;base64,aGVsbG8=\"}]}]")
+    }
+}
+
+test "parses native thinking, text, fragmented tool calls, and cached-token usage" {
+    provide { pi.World } {
+        let (r, _) = answered(model("mistral-large-latest"), hello(), events([
+            delta("{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"reason\"}]}]}"),
+            delta("{\"content\":[{\"type\":\"text\",\"text\":\"answer\"}]}"),
+            delta("{\"tool_calls\":[{\"id\":\"abc123456\",\"index\":0,\"function\":{\"name\":\"lookup\",\"arguments\":\"{\\\"query\\\":\"}}]}"),
+            "{\"id\":\"response-1\",\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"\",\"arguments\":\"\\\"pi\\\"}\"}}]}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":4,\"total_tokens\":14,\"prompt_tokens_details\":{\"cached_tokens\":3}}}",
+            "[DONE]",
+        ]))?
+        assert r.stop == pi.message.Stop.ToolUse && r.raw_stop == "tool_calls" && r.response_id == "response-1"
+        assert blocks(r) == ["thinking:reason", "text:answer", "call:abc123456:lookup:{\"query\":\"pi\"}"]
+        assert r.usage.input == 7 && r.usage.output == 4 && r.usage.cache_read == 3 && r.usage.cache_write == 0
+    }
+}
+
+test "ignores empty content deltas" {
+    provide { pi.World } {
+        let call = "{\"content\":\"\",\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"\",\"arguments\":"
+        let (r, _) = answered(model("zai-glm-5-3"), hello(), events([
+            delta("{\"content\":\"\"}"), delta("{\"content\":[${thought("first part,")}]}"), delta("{\"content\":\"\"}"), delta("{\"content\":[{\"type\":\"text\",\"text\":\"\"}]}"),
+            delta("{\"content\":[${thought(" second part.")},{\"type\":\"text\",\"text\":\"Reading.\"}]}"),
+            delta("{\"content\":\"\",\"tool_calls\":[{\"index\":0,\"id\":\"abc123456\",\"function\":{\"name\":\"read\",\"arguments\":\"\"}}]}"),
+            delta("$call\"{\\\"path\\\":\"}}]}"), delta("$call\"\\\"a.txt\\\"}\"}}]}"),
+            "{\"id\":\"response-1\",\"choices\":[{\"index\":0,\"finish_reason\":\"tool_calls\",\"delta\":{\"content\":\"\"}}]}", "[DONE]",
+        ]))?
+        assert blocks(r) == ["thinking:first part, second part.", "text:Reading.", "call:abc123456:read:{\"path\":\"a.txt\"}"]
+    }
+}
+
+test "forwards each parsed SSE payload before normalizing it" {
+    provide { pi.World } {
+        let sent = [
+            "{\"id\":\"response-1\",\"provider_metadata\":{\"request\":\"test\"},\"choices\":[{\"index\":0,\"finish_reason\":null,\"delta\":{\"content\":\"hello\"}}]}",
+            "{\"id\":\"response-1\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}",
+        ]
+        let q = hello()
+        q.observe = true
+        let (r, _) = answered(model("mistral-large-latest"), q, events([sent[0].clone(), sent[1].clone(), "[DONE]"]))?
+        assert r.raw == sent && r.stop == pi.message.Stop.Stop && blocks(r) == ["text:hello"]
+    }
+}
+
+test "parses SSE and UTF-8 sequences split across transport chunks" {
+    provide { pi.World } {
+        let (r, _) = answered(model("mistral-large-latest"), hello(), events([
+            "{\"id\":\"response-bytewise\",\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{\"content\":\"héllo 🌍\"}}]}", "[DONE]",
+        ]))?
+        assert r.stop == pi.message.Stop.Stop && blocks(r) == ["text:héllo 🌍"]
+    }
+}
+
+test "honors case-insensitive header overrides and explicit affinity suppression" {
+    provide { pi.World } {
+        let m = model("mistral-large-latest")
+        m.headers = [("Authorization", "Bearer model-key"), ("X-Affinity", "model-affinity")]
+        let q = hello()
+        q.session = "automatic-affinity"
+        q.headers = [("authorization", ""), ("x-affinity", ""), ("User-Agent", "custom-agent")]
+        let sent = pi.provider.headers(m, pi.provider.prepare(q), "request-key", m.headers)
+        assert named(sent, "authorization").len() == 0 && named(sent, "x-affinity").len() == 0 && named(sent, "user-agent") == ["custom-agent"]
+    }
+}
+
+test "aborts while waiting for an SSE chunk" {
+    provide { pi.World } {
+        let stop = std.tasks.CancelSource.new()
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        let r = scope {
+            let later = fork { std.sys.Clock.sleep(std.time.millis(200)); stop.cancel() }
+            let got = try pi.parity.ai_mock.exchange(model("mistral-large-latest"), hello(), pi.parity.ai_mock.Turn { hold: true }, io)
+            std.tasks.Task.join_ok(move later)
+            got
+        }
+        io.close()
+        std.tasks.CancelSource.close(move stop)
+        let (reply, _) = r?
+        assert reply.stop == pi.message.Stop.Aborted
+    }
+}
+
+test "applies the request timeout while waiting for response headers" {
+    provide { pi.World } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let m = model("mistral-large-latest")
+        m.base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let q = hello()
+        q.header_ms = 50
+        let stop = std.tasks.CancelSource.new()
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        let (r, _) = pi.provider.stream(m, q, "test", io)
+        io.close()
+        std.tasks.CancelSource.close(move stop)
+        assert r.stop == pi.message.Stop.Error && r.error == "Mistral response headers timed out after 50ms"
+    }
+}
+
+/// Sends a thinking delta every 100 ms, then ends.
+fn trickle(listener: std.os.Fd) needs { pi.Crew, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let _ = pi.parity.ai_mock.read_request(fd)
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")
+        for _ in 0..5 {
+            let _ = try std.sys.Net.send(fd, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":[{\"type\":\"thinking\",\"thinking\":[{\"type\":\"text\",\"text\":\"x\"}]}]}}]}\n\n")
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+        let _ = try std.sys.Net.send(fd, "data: {\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"delta\":{}}]}\n\ndata: [DONE]\n\n")
+        return
+    }
+}
+
+test "does not abort an active stream that lasts longer than the request timeout" {
+    provide { pi.World } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let m = model("mistral-large-latest")
+        m.base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+        let q = hello()
+        q.header_ms = 300
+        let stop = std.tasks.CancelSource.new()
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        let r = scope {
+            let server = fork { trickle(listener) }
+            let (reply, _) = pi.provider.stream(m, q, "test", io)
+            std.tasks.Task.join_ok(move server)
+            reply
+        }
+        io.close()
+        std.tasks.CancelSource.close(move stop)
+        assert r.stop == pi.message.Stop.Stop && blocks(r) == ["thinking:xxxxx"]
+    }
+}
+
+test "preserves HTTP status and response bodies in errors" {
+    provide { pi.World } {
+        let (r, _) = answered(model("mistral-large-latest"), hello(), pi.parity.ai_mock.Turn { status: 403, body: "{\"message\":\"blocked by gateway\"}" })?
+        assert r.stop == pi.message.Stop.Error && r.error == "Mistral API error (403): {\"message\":\"blocked by gateway\"}"
+    }
+}
+
+fn stopped(finish: str) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (r, _) = answered(model("mistral-medium-latest"), hello(), events([done(finish), "[DONE]"]))?
+    r
+}
+
+test "preserves raw Mistral finish reasons for successful stops" {
+    provide { pi.World } {
+        let r = stopped("stop")?
+        assert r.stop == pi.message.Stop.Stop && r.raw_stop == "stop" && r.error == ""
+    }
+}
+
+test "preserves raw Mistral finish reasons for provider error stops" {
+    provide { pi.World } {
+        let r = stopped("error")?
+        assert r.stop == pi.message.Stop.Error && r.raw_stop == "error" && r.error == "Provider stopped with: error"
+        assert pi.retry.retryable(r.error)
+    }
+}
+
+test "treats unknown Mistral finish reasons as provider error stops" {
+    provide { pi.World } {
+        let r = stopped("unmapped_error")?
+        assert r.stop == pi.message.Stop.Error && r.raw_stop == "unmapped_error" && r.error == "Provider stopped with: unmapped_error"
+        assert !pi.retry.retryable(r.error)
+    }
+}
+
+// ---- reasoning mode ----
+
+fn made(id: str, reasoning: bool, levels: str) -> pi.model.Model {
+    pi.model.Model { provider: "mistral", id: id.clone(), name: id.clone(), api: "mistral-conversations", base: "", flags: if reasoning { "r" } else { "" }, compat: if levels.is_empty() { "" } else { "{\"thinkingLevelMap\":{$levels}}" } }
+}
+
+/// The reasoning controls of a request.
+fn controls(m: pi.model.Model, thinking: str) -> (str, str) needs { pi.World, std.tasks.Tasks } {
+    let q = hello()
+    q.thinking = thinking.clone()
+    let v = std.json.Value.parse(pi.mistral.body(m, pi.provider.prepare(q))) ?? std.json.Value.Null
+    (pi.tool.text_at(v, "prompt_mode"), pi.tool.text_at(v, "reasoning_effort"))
+}
+
+fn small() -> pi.model.Model { made("mistral-small-2603", true, LEVELS) }
+
+fn medium() -> pi.model.Model { made("mistral-medium-latest", true, LEVELS) }
+
+fn glm(map: str) -> pi.model.Model { made("zai-glm", true, map) }
+
+const GLM_5_2: str = "\"off\":\"none\",\"minimal\":null,\"low\":null,\"medium\":null,\"high\":\"high\",\"xhigh\":null,\"max\":\"max\"";
+
+const GLM_5_3: str = "\"off\":null,\"minimal\":null,\"low\":\"low\",\"medium\":null,\"high\":\"high\",\"xhigh\":null,\"max\":\"max\"";
+
+test "uses prompt_mode for reasoning models without a thinking level map (Magistral)" {
+    provide { pi.World } { assert controls(made("magistral-medium-latest", true, ""), "medium") == ("reasoning", "") }
+}
+
+test "omits reasoning controls for Magistral when thinking is off" {
+    provide { pi.World } { assert controls(made("magistral-medium-latest", true, ""), "off") == ("", "") }
+}
+
+test "uses reasoning_effort when thinking is enabled" {
+    provide { pi.World } { for m in [small(), medium(), glm(GLM_5_2)] { assert controls(m, "high") == ("", "high") } }
+}
+
+test "clamps unsupported levels to a supported effort" {
+    provide { pi.World } { for m in [small(), medium(), glm(GLM_5_2)] { assert controls(m, "low").1 == "high" } }
+}
+
+test "sends reasoning_effort none when thinking is off" {
+    provide { pi.World } { for m in [small(), medium(), glm(GLM_5_2)] { assert controls(m, "off") == ("", "none") } }
+}
+
+test "sends max for GLM-5.2" {
+    provide { pi.World } { assert controls(glm(GLM_5_2), "max").1 == "max" }
+}
+
+test "sends reasoning_effort %s" {
+    provide { pi.World } { for level in ["low", "high", "max"] { assert controls(glm(GLM_5_3), level.clone()) == ("", level.clone()) } }
+}
+
+test "maps medium to high" {
+    provide { pi.World } { assert controls(glm(GLM_5_3), "medium").1 == "high" }
+}
+
+test "omits reasoning controls for non-reasoning models" {
+    provide { pi.World } { assert controls(made("mistral-medium-2505", false, ""), "medium") == ("", "") }
+}
+
+fn cache_key(cache: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let q = hello()
+    q.session = "session-123"
+    q.cache = cache.clone()
+    let v = std.json.Value.parse(pi.mistral.body(made("mistral-large-latest", false, ""), pi.provider.prepare(q))) ?? std.json.Value.Null
+    pi.tool.text_at(v, "prompt_cache_key")
+}
+
+test "uses the session id as prompt cache key" {
+    provide { pi.World } { assert cache_key("") == "session-123" }
+}
+
+test "omits prompt cache key when cache retention is disabled" {
+    provide { pi.World } { assert cache_key("none") == "" }
+}
+
+// ---- tool schemas ----
+
+fn tools_of(strict_mode: bool, sampling: str, schema: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    let m = made("mistral-medium-latest", false, "")
+    if strict_mode { m.compat = "{\"supportsStrictMode\":true}" }
+    let q = hello()
+    q.tools = [pi.tool.Def { name: "inspect_schema", about: "Inspect the schema", schema: schema.clone(), sampling: sampling.clone() }]
+    let v = std.json.Value.parse(pi.mistral.body(m, pi.provider.prepare(q))) ?? std.json.Value.Null
+    pi.classify.items(pi.classify.field(v, "tools"))[0].clone()
+}
+
+test "strips TypeBox symbol keys before the SDK validates tool schemas" {
+    provide { pi.World } {
+        let nested = "{\"type\":\"object\",\"properties\":{\"nested\":{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\"}},\"required\":[\"value\"]}},\"required\":[\"nested\"]}"
+        let f = pi.classify.field(tools_of(true, "require", nested), "function")
+        assert pi.tool.flag_at(f, "strict", false)
+        assert pi.classify.field(pi.classify.field(f, "parameters"), "properties").encode().contains("\"nested\":{\"type\":\"object\"")
+    }
+}
+
+test "does not send strict tools unless the model enables strict mode" {
+    provide { pi.World } {
+        let schema = "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"limit\":{\"type\":\"number\"}},\"required\":[\"path\"]}"
+        let f = pi.classify.field(tools_of(false, "prefer", schema), "function")
+        assert !pi.tool.flag_at(f, "strict", true)
+        assert pi.classify.field(pi.classify.field(f, "parameters"), "required").encode() == "[\"path\"]"
+    }
+}
