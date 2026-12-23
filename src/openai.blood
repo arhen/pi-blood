@@ -147,7 +147,7 @@ pub fn encode_signature(s: Signature) -> str {
 
 // ---- messages ----
 
-fn assistant(m: pi.model.Model, c: pi.compat.Compat, reply: pi.message.Reply) -> Option<Msg> {
+fn assistant(m: pi.model.Model, c: pi.compat.Compat, custom: Vec<(str, str)>, reply: pi.message.Reply) -> Option<Msg> {
     let same = reply.provider == m.provider && reply.api == m.api && reply.model == m.id
     let out = Msg { role: "assistant", null: !(c.flag("requiresAssistantAfterToolResult") || c.flag("requiresNonNullAssistantContent")) }
     let parts: Vec<str> = []
@@ -172,6 +172,12 @@ fn assistant(m: pi.model.Model, c: pi.compat.Compat, reply: pi.message.Reply) ->
             }
             .Call { id, name, args } => {
                 let id = if same { id.clone() } else { normal_id(m, id) }
+                let property = pi.grammar.property_of(custom, name)
+                if !property.is_empty() {
+                    let raw = match pi.grammar.input(name, args, property) { .Ok(t) => t.clone(), .Err(_) => args.clone() }
+                    calls.push("{\"id\":${pi.tool.quoted(id)},\"type\":\"custom\",\"custom\":{\"name\":${pi.tool.quoted(name)},\"input\":${pi.tool.quoted(raw)}}}")
+                    continue
+                }
                 calls.push("{\"id\":${pi.tool.quoted(id)},\"type\":\"function\",\"function\":{\"name\":${pi.tool.quoted(name)},\"arguments\":${pi.tool.quoted(if args.is_empty() { "{}" } else { args })}}}")
             }
         }
@@ -214,6 +220,7 @@ fn messages(m: pi.model.Model, c: pi.compat.Compat, q: pi.provider.Ask) -> Vec<M
     }
     let sees = m.has("i")
     let renamed: Vec<(str, str)> = []
+    let custom = pi.grammar.properties(m, q.tools)
     let pictures: Vec<str> = []
     let after_result = false
     for i in 0..history.len() {
@@ -233,7 +240,7 @@ fn messages(m: pi.model.Model, c: pi.compat.Compat, q: pi.provider.Ask) -> Vec<M
                 if !(reply.provider == m.provider && reply.api == m.api && reply.model == m.id) {
                     for call in reply.calls() { renamed.push((call.id.clone(), normal_id(m, call.id))) }
                 }
-                if assistant(m, c, reply) is .Some(msg) { out.push(msg.clone()) }
+                if assistant(m, c, custom, reply) is .Some(msg) { out.push(msg.clone()) }
             }
             .Result { call, tool, text, images, .. } => {
                 let id = call.clone()
@@ -381,7 +388,8 @@ pub fn strict_or_why(schema: std.json.Value) -> Result<str, str> {
     .Ok("{${std.text.join(fields, ",")}}")
 }
 
-fn tool_json(c: pi.compat.Compat, d: pi.tool.Def) -> str {
+fn tool_json(c: pi.compat.Compat, grammar: bool, d: pi.tool.Def) -> str {
+    if pi.grammar.resolve(d, grammar) is .Ok(.Some(custom)) { return pi.grammar.chat_tool_json(d, custom) }
     let strict_ok = c.flag("supportsStrictMode")
     let schema = d.schema.clone()
     let strict = false
@@ -520,7 +528,7 @@ pub fn body(m: pi.model.Model, q: pi.provider.Ask) -> str {
     let long = cache == "long" && c.flag("supportsLongCacheRetention")
     let history = messages(m, c, q)
     let tools: Vec<str> = []
-    for d in q.tools { if d.reach == pi.tool.Reach.Direct { tools.push(tool_json(c, d)) } }
+    for d in q.tools { if d.reach == pi.tool.Reach.Direct { tools.push(tool_json(c, pi.grammar.supported(m), d)) } }
     if c.text("cacheControlFormat") == "anthropic" && cache != "none" {
         let mark = if long { "{\"type\":\"ephemeral\",\"ttl\":\"1h\"}" } else { "{\"type\":\"ephemeral\"}" }
         for i in 0..history.len() {
@@ -628,6 +636,8 @@ pub struct Chat {
     /// `reasoning_details` entries as ordered key and raw JSON pairs.
     details: Vec<Vec<(str, str)>> = [],
     field: str = "",
+    /// Blocks of custom tool calls, whose arguments are still open.
+    custom: Vec<u64> = [],
     opaque: str = "",
     finished: bool = false,
     native: str = "",
@@ -747,7 +757,9 @@ pub fn reported_cost(v: std.json.Value) -> Option<u64> {
 fn take_call(mut f: pi.stream.Fold, t: std.json.Value) {
     let name = ""
     let args = ""
+    let input: Option<str> = .None
     if t.get_view("function") is .Some(fun) { name = pi.tool.text_at(fun, "name"); args = pi.tool.text_at(fun, "arguments") }
+    else if t.get_view("custom") is .Some(own) { name = pi.tool.text_at(own, "name"); input = .Some(pi.tool.text_at(own, "input")) }
     let id = pi.tool.text_at(t, "id")
     let index: Option<u64> = .None
     if t.get_view("index") is .Some(x) { index = x.as_u64() }
@@ -759,6 +771,13 @@ fn take_call(mut f: pi.stream.Fold, t: std.json.Value) {
     if index is .Some(i) { if f.chat.by_index.find_index({ p => p.0 == i }).is_none() { f.chat.by_index.push((i, at)) } }
     if !id.is_empty() && f.chat.by_id.find_index({ p => p.0 == id }).is_none() { f.chat.by_id.push((id.clone(), at)) }
     f.extend_call(at, id, name, args)
+    let raw = input ?? return
+    if !f.chat.custom.contains(at) {
+        let property = pi.grammar.property_of(f.inputs, if f.r.blocks[at] is .Call { name, .. } { name.clone() } else { "" })
+        f.extend_call(at, "", "", "{${pi.tool.quoted(if property.is_empty() { "input" } else { property })}:\"")
+        f.chat.custom.push(at)
+    }
+    pi.responses.custom_delta(mut f, at, raw)
 }
 
 pub fn fold(mut f: pi.stream.Fold, data: str) fails { std.json.Bad } {
@@ -828,6 +847,8 @@ fn finish_reason(mut f: pi.stream.Fold, why: str) {
 
 /// Ends the stream of `m`: closes the blocks and settles how the reply stopped.
 pub fn finish(mut f: pi.stream.Fold, m: pi.model.Model) {
+    // A custom tool's input is raw text; only the end of the stream says it is complete.
+    for at in f.chat.custom.clone() { f.extend_call(at, "", "", "\"}") }
     f.settle()
     let c = pi.compat.of(m)
     if f.r.stop == pi.message.Stop.Error { return }
