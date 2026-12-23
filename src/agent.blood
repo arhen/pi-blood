@@ -291,7 +291,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         pi.message.put_field(mut tail, "toolName", c.name)
         tail.push_str(",\"result\":")
         put_result(mut tail, o)
-        let shown = a.host.draw("result", c.name, "{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}],\"isError\":${if o.failed { "true" } else { "false" }}${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}}")
+        let shown = a.host.draw("result", c.name, "{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}],\"isError\":${if o.failed { "true" } else { "false" }}${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}${if o.details.is_empty() { "" } else { ",\"details\":${o.details}" }}}")
         if !shown.is_empty() { pi.message.put_field(mut tail, "shown", shown) }
         tail.push_str(",\"isError\":${if o.failed { "true" } else { "false" }},\"durationMs\":${o.ms}}")
         a.tell(io, tail.to_str() ?? "{}")
@@ -309,19 +309,22 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
 pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
     std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, move io.stop.share()))
     let from = a.messages.len()
-    let text = a.res.expand(prompt)
-    if !a.input(mut text, mut images, "") { a.flush(io); return }
+    // A message of `pi.sendMessage` that starts a run comes marked with a NUL.
+    let custom = if prompt.starts_with("\x00") { prompt[1..].clone() } else { "" }
+    let text = if custom.is_empty() { a.res.expand(prompt) } else { custom_text(custom) }
+    if custom.is_empty() && !a.input(mut text, mut images, "") { a.flush(io); return }
     a.host.connect(true)
     a.running = true
-    let aborted = a.answer(from, move text, move images, io, steer)
+    let aborted = a.answer(from, move text, move images, io, steer, custom)
     // What a handler queued at the end of the run is part of it: the run settles once.
     while !aborted && a.host.ext.say.len() > 0 {
         let next = a.host.ext.say.remove(0) ?? break
-        let said = a.res.expand(next)
+        let marked = if next.starts_with("\x00") { next[1..].clone() } else { "" }
+        let said = if marked.is_empty() { a.res.expand(next) } else { custom_text(marked) }
         let none: Vec<pi.tool.Image> = []
-        if !a.input(mut said, mut none, "followUp") { a.flush(io); continue }
+        if marked.is_empty() && !a.input(mut said, mut none, "followUp") { a.flush(io); continue }
         let at = a.messages.len()
-        aborted = a.answer(at, move said, move none, io, steer)
+        aborted = a.answer(at, move said, move none, io, steer, marked)
     }
     a.running = false
     a.tell(io, "{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
@@ -329,20 +332,22 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
 }
 
 /// Answers one user message, from `agent_start` to `agent_end`. Returns whether it was aborted.
-fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>) -> bool needs { pi.World, std.tasks.Tasks } {
+fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>, custom: str) -> bool needs { pi.World, std.tasks.Tasks } {
     a.tell(io, "{\"type\":\"agent_start\"}")
     a.tell(io, "{\"type\":\"turn_start\"}")
     let system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
     a.system = system.clone()
-    let added = a.before_start(text, images, mut system)
+    let added = a.before_start(text, images, mut system, if custom.is_empty() { "user" } else { "custom" })
     // What a handler wrote stays for the whole run; our own prompt follows the tools.
     let written = system != a.system
     a.system = system.clone()
     if pi.compact.due(a.messages, a.model.context, a.compaction, a.model) && a.auto_compact { let _ = pi.compact.run(mut a, "threshold", "", io) }
-    let user = pi.message.Message.User { text, images, at_ms: pi.now_ms() }
-    a.message_event(io, "message_start", user)
-    a.message_event(io, "message_end", user)
-    a.push(move user)
+    if custom.is_empty() {
+        let user = pi.message.Message.User { text, images, at_ms: pi.now_ms() }
+        a.message_event(io, "message_start", user)
+        a.message_event(io, "message_end", user)
+        a.push(move user)
+    } else { a.custom_message(custom, io) }
     for m in added { a.custom_message(m, io) }
     let aborted = false
     let shrunk = false
@@ -365,7 +370,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
         turn.push_str("]}")
         let done = turn.to_str() ?? "{}"
         io.emit(done)
-        let _ = a.host.emit("turn_end", done)
+        let _ = a.ask_extensions("turn_end", done)
         a.flush(io)
         if io.stop.is_cancelled() { aborted = true; break }
         // One compaction may rescue a request that was too long; a second would not.
@@ -399,7 +404,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
     out.push_str("],\"willRetry\":false}")
     let end = out.to_str() ?? "{}"
     io.emit(end)
-    let _ = a.host.emit("agent_end", end)
+    let _ = a.ask_extensions("agent_end", end)
     a.flush(io)
     aborted
 }
