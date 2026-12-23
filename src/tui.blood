@@ -17,6 +17,7 @@ struct Ui {
     ready: Vec<str> = [],
     keys: std.bytes.Bytes,
     field: pi.keys.Field = pi.keys.Field {},
+    clipboard: Option<pi.clipboard.Machine> = .None,
     past: Vec<str> = [],
     past_at: u64 = 0,
     /// Reply text that is not on the scrollback yet.
@@ -39,7 +40,7 @@ struct Ui {
     dirty: bool = true,
 }
 
-enum Act { None, Submit { text: str }, Quit, Abort, Thinking, Model, Chosen { at: u64 }, Dropped }
+enum Act { None, Submit { text: str }, Quit, Abort, Thinking, Model, Chosen { at: u64 }, Dropped, Paste }
 
 fn Ui.say(mut u: Ui, line: str) { u.ready.push(line.clone()); u.dirty = true }
 
@@ -389,6 +390,7 @@ fn Ui.press(mut u: Ui, k: pi.keys.Key) -> Act needs { pi.Crew } {
             }
             if c == 'd' && u.field.text.is_empty() { return Act.Quit }
             if c == 'l' { return Act.Model }
+            if c == 'v' { return Act.Paste }
             if c == 'o' {
                 u.wide = !u.wide
                 if u.wide && !u.last.is_empty() { let s = u.last.clone(); u.note(s, pi.ansi.DIM) } else { u.note(if u.wide { "Showing whole tool output" } else { "Showing short tool output" }, pi.ansi.DIM) }
@@ -408,6 +410,7 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
     loop {
         while pi.keys.next(mut u.keys, idle) is .Some(k) {
             let act = u.press(k)
+            if act is .Paste { u.paste(); continue }
             if !(act is .None) { return act }
         }
         if idle || (u.dirty && u.keys.len() == 0) { return Act.None }
@@ -417,6 +420,17 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
         if n == 0 { idle = true; continue }
         if (std.sys.Stdio.read_in(mut u.keys) ?? 0) == 0 { return Act.Quit }
     }
+}
+
+/// Ctrl+V: an image on the clipboard goes in as the path of a file, else the text.
+fn Ui.paste(mut u: Ui) needs { pi.Crew } {
+    if u.clipboard.clone() is .Some(m) {
+        match pi.clipboard.paste(m) {
+            .Ok(text) => if !text.is_empty() { let _ = u.field.edit(pi.keys.Key.Paste { s: text.clone() }) },
+            .Err(why) => u.note(why, pi.ansi.BAD),
+        }
+    }
+    u.dirty = true
 }
 
 fn poller() -> std.sys.Poller needs { pi.Crew } fails { std.sys.IoError } {
@@ -600,18 +614,14 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) {
 }
 
 const KEYS_HELP: str = "enter send · shift+enter, alt+enter or \\ enter new line · esc stop · ctrl+c clear, twice to quit
-shift+tab thinking level · ctrl+l model · ctrl+o whole tool output · tab complete · up/down history
+shift+tab thinking level · ctrl+l model · ctrl+o whole tool output · ctrl+v paste image · tab complete · up/down history
 @path attaches a file · !command runs a shell command · !!command keeps it out of the conversation";
 
-fn copy(text: str) needs { pi.World, std.tasks.Tasks } {
-    let _ = try std.sys.Stdio.write_out("\x1b]52;c;${std.enc.base64_str(text, std.enc.Base64.Standard)}\x07")
-    // Not every terminal takes the escape above.
-    if std.sys.Fs.exists("/usr/bin/pbcopy") ?? false {
-        let k = std.sys.spawn_io(std.sys.command("/usr/bin/pbcopy"), std.sys.SpawnOptions.piped()) ?? return
-        let _ = try k.write_all(text)
-        k.close_stdin()
-        let _ = try std.sys.IoChild.wait(move k)
-    }
+/// Returns why nothing was copied, or "".
+fn copy(text: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let done = pi.clipboard.copy(pi.clipboard.Machine.current(), text)
+    if !done.osc.is_empty() { let _ = try std.sys.Stdio.write_out(done.osc) }
+    done.error.clone()
 }
 
 fn model_key(a: pi.agent.Agent, m: pi.model.Model) -> bool needs { pi.World, std.tasks.Tasks } { !a.models.key(m).is_empty() || m.base.starts_with("http://") }
@@ -632,7 +642,10 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     if line == "/copy" {
         let raw = std.json.Value.parse(pi.rpc.last_text(a)) ?? std.json.Value.Null
         let text = raw.as_str() ?? ""
-        if text.is_empty() { u.note("There is no answer to copy", pi.ansi.BAD) } else { copy(text); u.note("Copied the last answer", pi.ansi.DIM) }
+        if text.is_empty() { u.note("There is no answer to copy", pi.ansi.BAD) } else {
+            let why = copy(text)
+            if why.is_empty() { u.note("Copied the last answer", pi.ansi.DIM) } else { u.note(why, pi.ansi.BAD) }
+        }
         return true
     }
     if line == "/thinking" {
@@ -689,13 +702,13 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     false
 }
 
-fn attached(text: str, cwd: str, home: str, mut images: Vec<pi.tool.Image>) -> str needs { pi.World, std.tasks.Tasks } {
+fn attached(text: str, cwd: str, home: str, shrink: bool, limits: pi.images.Limits, mut images: Vec<pi.tool.Image>) -> str needs { pi.World, std.tasks.Tasks } {
     let extra = ""
     for w in text.split(" ") {
         for word in w.split("\n") {
             if !word.starts_with("@") || word.len() < 2 { continue }
             let path = pi.tools.resolve(word[1..].clone(), cwd, home)
-            let o = pi.tools.read(path, 0, 0)
+            let o = pi.tools.read_with(path, 0, 0, shrink, limits)
             if o.failed { continue }
             for i in o.images { images.push(i.clone()) }
             extra.push("\n\n<file name=\"$path\">\n${o.text}\n</file>")
@@ -714,6 +727,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     let p = poller()?
     let u = blank()
     u.cwd = a.host.cwd.clone()
+    u.clipboard = .Some(pi.clipboard.Machine.current())
     u.draw()
     u.say("${pi.ansi.BOLD}pi-blood${pi.ansi.RESET} ${pi.ansi.DIM}${pi.VERSION} · /help shows commands and keys${pi.ansi.RESET}")
     for f in a.res.files { u.note("Read ${f.0}", pi.ansi.DIM) }
@@ -724,16 +738,10 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     u.say("")
     if resume { let _ = u.menu_command(mut a, mut p, "/resume") } else if a.messages.len() > 0 { u.replay(a) }
     let waiting = prompts.clone()
-    let warned = false
     let first = images.clone()
     loop {
         u.refresh(a)
         let line = ""
-        if !warned && a.model.provider == "anthropic" && a.models.key(a.model).contains("sk-ant-oat") {
-            let warning = pi.login.claude_warning(a.models.dir)
-            if !warning.is_empty() { u.note(warning, pi.ansi.WARN) }
-            warned = true
-        }
         if a.host.ext.say.len() > 0 { line = a.host.ext.say.remove(0) ?? "" }
         else if waiting.len() > 0 { line = waiting.remove(0) ?? "" }
         else {
@@ -770,7 +778,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         else if !line.starts_with("/") {
             let mine = first.clone()
             first.clear()
-            let text = attached(line, a.host.cwd, a.host.home, mut mine)
+            let text = attached(line, a.host.cwd, a.host.home, a.host.shrink, a.host.limits, mut mine)
             job = Job.Prompt { text, images: mine }
         }
         let (after, answer, left) = during(mut a, move u, job, status)

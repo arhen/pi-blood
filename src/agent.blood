@@ -73,12 +73,16 @@ pub linear struct Agent {
     appended: str,
     auto_compact: bool,
     retry: pi.retry.Policy,
+    /// The session whose strict tools Claude refused; its later requests send preferred tools non-strict.
+    loose_session: str = "",
     mcp: bool,
     extensions: bool,
     /// The model patterns of `--models` or the `enabledModels` setting.
     scope: Vec<str> = [],
     /// "tui", "rpc" or "print", as extensions see it.
     ui_mode: str = "print",
+    /// The `images.blockImages` setting.
+    block_images: bool = false,
 }
 
 pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.model.Model, thinking: str, session: pi.session.Session) -> Agent {
@@ -124,6 +128,7 @@ pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
 pub fn Agent.set_model(mut a: Agent, m: pi.model.Model) needs { pi.World, std.tasks.Tasks } {
     let previous = a.model.clone()
     a.model = m.clone()
+    a.host.limits = pi.images.Limits.read(m.resize)
     let _ = a.session.add_model(m.provider, m.id)
     a.model_selected(previous, "set")
 }
@@ -167,19 +172,22 @@ fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.W
     let blank = pi.message.Reply { api: a.model.api.clone(), provider: a.model.provider.clone(), model: a.model.id.clone() }
     let policy = a.retry
     let window = a.model.context
-    pi.retry.run(policy, window, blank, { step, mut reply =>
+    let loose = !a.loose_session.is_empty() && a.loose_session == a.session.id
+    let answer = pi.retry.run(policy, window, blank, { step, mut reply =>
         match step {
             .Call => {
                 let tools = a.host.declared()
                 let sent = a.context_messages()
                 let q = pi.provider.Ask {
-                    system: system.clone(), tools: tools.clone(), messages: move sent,
+                    system: system.clone(), tools: tools.clone(), messages: if a.block_images { pi.images.block(sent) } else { sent.clone() },
                     max_tokens: pi.estimate.output_limit(a.model, pi.estimate.context(system, tools, a.messages).tokens, a.model.max_output), thinking: a.thinking.clone(), session: a.session.id.clone(),
+                    loose_strict: loose,
                 }
                 a.provider_hooks(mut q)
                 reply.at_ms = pi.now_ms()
                 a.message_event(io, "message_start", pi.message.Message.Assistant { reply: reply.clone() })
                 let (got, _) = pi.login.stream(a.models, a.model, q, io)
+                if got.diagnostics.any({ d => d.contains("anthropic_strict_tools_fallback") }) { loose = true }
                 reply = move got
             }
             .Scheduled { attempt, max, delay_ms } => {
@@ -190,6 +198,8 @@ fn Agent.ask(mut a: Agent, system: str, io: Io) -> pi.message.Reply needs { pi.W
             .Finished { success, attempt } => io.emit("{\"type\":\"auto_retry_end\",\"success\":$success,\"attempt\":$attempt}"),
         }
     }, { wait => io.stop.token().wait_timeout(wait * 1000000) || io.stop.is_cancelled() })
+    if loose { a.loose_session = a.session.id.clone() }
+    answer
 }
 
 fn put_result(mut out: std.bytes.Bytes, o: pi.tool.Outcome) {
@@ -225,7 +235,8 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
     } else { got = a.host.batch(calls, false, 0) }
     for i in 0..calls.len() {
         let c = calls[i]
-        let o = got[i]
+        let o = got[i].clone()
+        pi.images.fit(mut o, a.host.shrink, a.host.limits)
         let tail = std.bytes.Bytes.new()
         tail.push_str("{\"type\":\"tool_execution_end\"")
         pi.message.put_field(mut tail, "toolCallId", c.id)
