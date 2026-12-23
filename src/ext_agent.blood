@@ -244,7 +244,8 @@ fn Agent.apply(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
         let (op, raw) = a.host.ext.actions.remove(0) ?? break
         let v = std.json.Value.parse(raw) ?? continue
         if op == "entry" {
-            let _ = a.session.add("custom", "\"customType\":${pi.tool.quoted(pi.tool.text_at(v, "customType"))},\"data\":${pi.tool.raw_at(v, "data")}")
+            let id = a.session.add("custom", "\"customType\":${pi.tool.quoted(pi.tool.text_at(v, "customType"))},\"data\":${pi.tool.raw_at(v, "data")}")
+            if a.session.at(id) is .Some(i) { let line = "{\"type\":\"entry_appended\",\"entry\":${a.session.entries[i].raw}}"; a.tell(io, line) }
             let shown = pi.tool.text_at(v, "shown")
             if !shown.is_empty() { notice(io, shown) }
         } else if op == "say" {
@@ -262,9 +263,7 @@ fn Agent.apply(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
                 io.emit(a.queue_event())
             } else if pi.tool.flag_at(v, "triggerTurn", false) { a.host.ext.say.push("\x00$raw") } else { a.custom_message(raw, io) }
         } else if op == "name" {
-            a.name = pi.tool.text_at(v, "name")
-            let _ = a.session.add("session_info", "\"name\":${pi.tool.quoted(a.name)}")
-            let _ = a.ask_extensions("session_info_changed", "{\"type\":\"session_info_changed\",\"name\":${pi.tool.quoted(a.name)}}")
+            a.rename(pi.tool.text_at(v, "name"), io)
         } else if op == "label" {
             let label = pi.tool.text_at(v, "label")
             let _ = a.session.add("label", "\"targetId\":${pi.tool.quoted(pi.tool.text_at(v, "entryId"))}${if label.is_empty() { "" } else { ",\"label\":${pi.tool.quoted(label)}" }}")
@@ -293,7 +292,10 @@ fn Agent.apply(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
         }
         else if op == "reload" { a.reload() }
         else if op == "new" { let _ = pi.commands.scripted(mut a, "/new", io) }
-        else if op == "tree" { let _ = a.go_to(pi.tool.text_at(v, "targetId")) }
+        else if op == "tree" {
+            let moved = pi.branch.navigate(mut a, pi.tool.text_at(v, "targetId"), false, "", false, "", io)
+            if !moved.error.is_empty() { notice(io, moved.error) }
+        }
         else if op == "switch" { let _ = pi.commands.scripted(mut a, "/resume ${pi.tool.text_at(v, "path")}", io) }
         else if op == "fork" {
             let id = pi.tool.text_at(v, "entryId")
@@ -333,14 +335,20 @@ pub fn Agent.extension_command(mut a: Agent, name: str, args: str, io: Io) -> Op
 
 /// `!command`: what an extension answers instead of running it here, if one does. A handler that failed gives a
 /// failed outcome without `structured`, and the command must not run.
-pub fn Agent.user_bash(mut a: Agent, command: str, excluded: bool) -> Option<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+pub fn Agent.user_bash(mut a: Agent, command: str, excluded: bool, each: |str| -> ()) -> Option<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
     if !a.host.ext.hears("user_bash") { return .None }
     let v = a.ask_extensions("user_bash", "{\"type\":\"user_bash\",\"command\":${pi.tool.quoted(command)},\"excludeFromContext\":${flag(excluded)},\"cwd\":${pi.tool.quoted(a.host.cwd)}}")
     // A handler that fails must not let the command run here instead.
     if v.get_view("error") is .Some(_) { return .Some(pi.tool.bad(pi.tool.text_at(v, "error"))) }
     let .Some(r) = v.get_view("result") else { return .None }
     let code = pi.tool.count_at(r, "exitCode", 0)
-    .Some(pi.tool.Outcome { text: pi.tool.text_at(r, "output"), failed: code != 0, structured: "{\"exit_code\":$code}" })
+    let text = pi.tool.text_at(r, "output")
+    if v.get_view("chunks") is .Some(_) {
+        let deltas = pi.tools.cleaned(pi.tool.strings_at(v, "chunks"))
+        for d in deltas { each(d.clone()) }
+        text = std.text.join(deltas, "")
+    }
+    .Some(pi.tool.Outcome { text, failed: code != 0, structured: "{\"exit_code\":$code}" })
 }
 
 /// Asks the user's extensions whether to trust a project that brings resources of its own.
@@ -355,10 +363,16 @@ fn Agent.trust(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
 
 /// Tells extensions that a session is in front of them, and takes the resource paths they add.
 pub fn Agent.started(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
-    if !live(a) { return }
     // A front end that listens already hears what the handlers add.
     let quiet = if a.host.screen.len() > 0 { a.host.screen[0].share() } else { Io.new(Out.None, a.host.stop) }
-    a.apply(quiet)
+    a.started_to(quiet)
+    quiet.close()
+}
+
+/// As `started`, and streams what the handlers appended to `io`.
+pub fn Agent.started_to(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    if !live(a) { return }
+    a.apply(io)
     let reason = a.host.ext.reason.clone()
     a.host.ext.reason = "reload"
     if !a.pinned { a.restore_virtual() }
@@ -369,8 +383,7 @@ pub fn Agent.started(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     for p in pi.tool.strings_at(found, "skillPaths") { want.extra_skills.push(p.clone()); more = true }
     for p in pi.tool.strings_at(found, "promptPaths") { want.extra_templates.push(p.clone()); more = true }
     if more { a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, want) }
-    a.apply(quiet)
-    quiet.close()
+    a.apply(io)
 }
 
 fn cut_off(over: std.sync.Atomic<bool>, stop: std.tasks.CancelSource) needs { pi.Crew } {
@@ -410,33 +423,22 @@ pub fn Agent.allowed(mut a: Agent, name: str, fields: str) -> bool needs { pi.Wo
 }
 
 /// Whether a handler cancels this compaction, or the summary and first kept entry it gives instead of the model's.
-pub fn Agent.before_compact(mut a: Agent, reason: str, focus: str, first: str, before: u64) -> (bool, str, str) needs { pi.World, std.tasks.Tasks } {
-    let v = a.ask_extensions("session_before_compact", "{\"type\":\"session_before_compact\",\"reason\":\"$reason\",\"customInstructions\":${pi.tool.quoted(focus)},\"preparation\":{\"firstKeptEntryId\":${pi.tool.quoted(first)},\"tokensBefore\":$before}}")
+pub fn Agent.before_compact(mut a: Agent, reason: str, focus: str, first: str, before: u64, again: bool = false) -> (bool, str, str) needs { pi.World, std.tasks.Tasks } {
+    let v = a.ask_extensions("session_before_compact", "{\"type\":\"session_before_compact\",\"reason\":\"$reason\",\"willRetry\":${flag(again)},\"customInstructions\":${pi.tool.quoted(focus)},\"preparation\":{\"firstKeptEntryId\":${pi.tool.quoted(first)},\"tokensBefore\":$before}}")
     if pi.tool.flag_at(v, "cancel", false) { return (true, "", "") }
     let .Some(c) = v.get_view("compaction") else { return (false, "", "") }
     let kept = pi.tool.text_at(c, "firstKeptEntryId")
     (false, pi.tool.text_at(c, "summary"), if kept.is_empty() { first.clone() } else { kept })
 }
 
-pub fn Agent.compacted(mut a: Agent, reason: str, id: str, from_extension: bool) needs { pi.World, std.tasks.Tasks } {
+pub fn Agent.compacted(mut a: Agent, reason: str, id: str, from_extension: bool, again: bool = false) needs { pi.World, std.tasks.Tasks } {
     if !a.host.ext.hears("session_compact") { return }
     let i = a.session.at(id) ?? return
-    let _ = a.ask_extensions("session_compact", "{\"type\":\"session_compact\",\"reason\":\"$reason\",\"fromExtension\":${flag(from_extension)},\"compactionEntry\":${a.session.entries[i].raw}}")
+    let _ = a.ask_extensions("session_compact", "{\"type\":\"session_compact\",\"reason\":\"$reason\",\"willRetry\":${flag(again)},\"fromExtension\":${flag(from_extension)},\"compactionEntry\":${a.session.entries[i].raw}}")
 }
 
-/// Moves to another point of the session tree. False when a handler cancels.
-pub fn Agent.go_to(mut a: Agent, leaf: str) -> bool needs { pi.World, std.tasks.Tasks } {
-    let old = a.session.leaf.clone()
-    if !a.allowed("session_before_tree", ",\"preparation\":{\"targetId\":${pi.tool.quoted(leaf)},\"oldLeafId\":${pi.tool.quoted(old)}}") { return false }
-    a.session.leaf = leaf.clone()
-    a.replay()
-    let _ = a.ask_extensions("session_tree", "{\"type\":\"session_tree\",\"newLeafId\":${pi.tool.quoted(leaf)},\"oldLeafId\":${pi.tool.quoted(old)}}")
-    true
-}
-
-/// The session in front changed.
-pub fn Agent.switched(mut a: Agent, reason: str) needs { pi.World, std.tasks.Tasks } {
-    let _ = a.ask_extensions("session_start", "{\"type\":\"session_start\",\"reason\":\"$reason\",\"sessionId\":\"${a.session.id}\"}")
+pub fn Agent.moved_tree(mut a: Agent, old: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = a.ask_extensions("session_tree", "{\"type\":\"session_tree\",\"newLeafId\":${pi.tool.quoted(a.session.leaf)},\"oldLeafId\":${pi.tool.quoted(old)}}")
 }
 
 fn Agent.model_selected(mut a: Agent, previous: pi.model.Model, source: str) needs { pi.World, std.tasks.Tasks } {

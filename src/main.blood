@@ -75,10 +75,20 @@ fn text_or_file(text: str) -> str needs { World, std.tasks.Tasks } {
 }
 
 /// The working directory, by the name the user reached it by when the shell knows one.
-fn here() -> str needs { World } {
+fn here() -> str needs { World } { match working_dir() { .Ok(path) => path.clone(), .Err(_) => "." } }
+
+fn working_dir() -> Result<str, str> needs { World } {
     let named = std.sys.Env.var("PWD") ?? ""
-    let real = std.sys.Fs.resolve(".") ?? "."
-    if !named.is_empty() && (std.sys.Fs.resolve(named) ?? "") == real { named } else { real }
+    let found = try std.sys.Fs.resolve(".")
+    let real = match found { .Ok(path) => path.clone(), .Err(e) => return .Err(lost(e.kind)) }
+    .Ok(if !named.is_empty() && (std.sys.Fs.resolve(named) ?? "") == real { named } else { real })
+}
+
+/// Why the working directory cannot be named.
+fn lost(kind: std.sys.IoKind) -> str {
+    if kind is .NotFound { "The current working directory no longer exists. Change to an existing directory and try again." }
+    else if kind is .Denied { "The current working directory cannot be read: permission denied (EACCES)." }
+    else { "The current working directory cannot be read." }
 }
 
 fn thousands(n: u64) -> str { if n >= 1000000 { "${n / 1000000}M" } else { "${n / 1000}K" } }
@@ -95,11 +105,15 @@ fn show_models(r: pi.model.Registry, search: str) needs { World, std.tasks.Tasks
 }
 
 /// Opens the session the options ask for, or an error text. `dir` holds this project's sessions.
-fn open_session(a: pi.args.Args, dir: str, root: str, cwd: str) -> Result<pi.session.Session, str> needs { World, std.tasks.Tasks } {
+fn open_session(a: pi.args.Args, dir: str, root: str, cwd: str, mut notes: Vec<str>) -> Result<pi.session.Session, str> needs { World, std.tasks.Tasks } {
     let id = a.session_id.clone()
     let saved_in = if a.no_session { "" } else { dir.clone() }
     if !id.is_empty() && !pi.session.valid_id(id) { return .Err("Session id must be non-empty, contain only alphanumeric characters, '-', '_', and '.', and start and end with an alphanumeric character") }
+    // A directory of the user's own can hold several projects.
+    let ours = if a.session_dir.is_empty() { "" } else { cwd.clone() }
+    let taken = if id.is_empty() || a.no_session { "" } else { pi.session.by_id(dir, ours, id) }
     let want = if a.fork_of.is_empty() { a.session.clone() } else { a.fork_of.clone() }
+    if !a.fork_of.is_empty() && !taken.is_empty() { return .Err("Session already exists with id '$id'") }
     if !want.is_empty() {
         let path = pi.session.locate(dir, root, want)
         if path.is_empty() { return .Err("no session matches $want") }
@@ -108,14 +122,13 @@ fn open_session(a: pi.args.Args, dir: str, root: str, cwd: str) -> Result<pi.ses
         }
         return .Ok(if a.fork_of.is_empty() { s } else { s.copy_to(saved_in, cwd, id) })
     }
-    // A directory of the user's own can hold several projects.
-    let ours = if a.session_dir.is_empty() { "" } else { cwd.clone() }
     if a.cont {
         let path = pi.session.most_recent(dir, ours)
         if !path.is_empty() { if pi.session.Session.open(path) is .Some(s) { return .Ok(s.clone()) } }
     }
-    if !id.is_empty() {
-        for f in pi.session.list(dir, ours) { if f.id == id { if pi.session.Session.open(f.path) is .Some(s) { return .Ok(s.clone()) } } }
+    if !id.is_empty() && !a.no_session {
+        if !taken.is_empty() { if pi.session.Session.open(taken) is .Some(s) { return .Ok(s.clone()) } }
+        notes.push("Warning: No project session found with id '$id'; creating a new session with that id.")
     }
     .Ok(pi.session.Session.new(saved_in, cwd, id, ""))
 }
@@ -216,7 +229,7 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     let split = pi.args.take_agent_dir(args)
     let (argv, named_dir) = match split { .Ok(found) => found, .Err(text) => return refuse(text) }
     let home = std.sys.Env.var("HOME") ?? "/"
-    let cwd = here()
+    let cwd = match working_dir() { .Ok(path) => path.clone(), .Err(why) => return refuse(why) }
     let dir = if named_dir is .Some(d) { pi.tools.resolve(d, cwd, home) } else { std.sys.Env.var("PI_BLOOD_DIR") ?? "$home/.pi-blood" }
     if argv.len() > 0 && (argv[0] == "mcp" || argv[0] == "auth") { return pi.admin.run(argv, dir, cwd, home)? }
     if argv.len() > 0 && pi.pkg_cli.COMMANDS.split(" ").contains(argv[0]) {
@@ -252,8 +265,14 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     a.session_dir = custom
     let root = if a.session_dir.is_empty() { "$dir/sessions" } else { pi.tools.resolve(a.session_dir, cwd, home) }
     let here_dir = if a.session_dir.is_empty() { pi.session.dir_for(root, cwd) } else { root.clone() }
-    let opened = open_session(a, here_dir, root, cwd)
+    let notes: Vec<str> = []
+    let opened = open_session(a, here_dir, root, cwd, mut notes)
     let session = match opened { .Ok(s) => s, .Err(text) => return refuse(text) }
+    for n in notes { std.sys.Stdio.eprintln(n) }
+    // Named before anything can refuse the run.
+    if a.name is .Some(n) { let _ = session.set_name(n.trim()) }
+    // A stored session is worked on in its own directory.
+    let work = if !session.cwd.is_empty() && (std.sys.Fs.exists(session.cwd) ?? false) { session.cwd.clone() } else { cwd.clone() }
     let past = session.context()
 
     let all = models.all()
@@ -275,6 +294,8 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
     let mode = if a.mode.is_empty() { "text" } else { a.mode.clone() }
     let ui = tty && !a.print && mode == "text"
+    // The terminal asks what to do; without one the run cannot go on somewhere else unasked.
+    if !ui && pi.session.missing_cwd(session, cwd) is .Some(why) { return refuse(why) }
     let model = match picked {
         .Some(m) => m,
         // The terminal session starts, so that /login can choose one.
@@ -291,9 +312,10 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     if level.is_empty() { level = if cli.model is .None { first_choice.level.clone() } else { set.thinking_for(model.provider, model.id) } }
     if level.is_empty() { level = "medium" }
 
-    let host = pi.host.Host.new(cwd, home, dir)
-    host.trusted = trusted
-    host.ask_trust = decided.is_none()
+    let host = pi.host.Host.new(work, home, dir)
+    let allowed = if work == cwd { decided } else { pi.trust.decide(dir, work, home, a.trust, set.default_trust()) }
+    host.trusted = allowed ?? false
+    host.ask_trust = allowed.is_none()
     for p in a.extensions { if !p.starts_with("builtin:") { host.extra_extensions.push(pi.tools.resolve(p, cwd, home)) } }
     host.listener.push_linear(listener.share())
     choose_tools(mut host, a)
@@ -315,11 +337,10 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     defer agent.close()
     agent.replay()
     agent.ui_mode = if mode == "rpc" { "rpc" } else if ui { "tui" } else if mode == "json" { "json" } else { "print" }
-    agent.defer_start = ui || mode == "rpc"
+    agent.defer_start = ui || mode == "rpc" || mode == "json"
     agent.reload()
     if !model.is_none() && (past.model != model.id || past.provider != model.provider) { agent.set_model(model) }
     if !past.thought || past.thinking != agent.thinking { let l = agent.thinking.clone(); agent.set_thinking(l) }
-    if a.name is .Some(n) { let _ = agent.session.set_name(n.trim()); agent.name = agent.session.name() }
     for w in warnings { agent.host.notes.push("Warning: $w") }
     if decided.is_none() && !ui { agent.host.notes.push("This project has its own settings or resources, which are not loaded. --approve loads them.") }
     if mode == "rpc" {
@@ -343,7 +364,9 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     if ui {
         announce(mut agent, trusted)
         if !agent.wanted.offline { pi.remote_catalog.in_background(std.sys.Process.self_path() ?? "", dir) }
-        return pi.tui.run(mut agent, prompts, images, a.resume, a.verbose)?
+        let code = pi.tui.run(mut agent, prompts, images, a.resume, a.verbose, a.use_theme)?
+        pi.radius.keep_fresh(dir)
+        return code
     }
     for n in agent.host.notes { if !warned.contains(n) { std.sys.Stdio.eprintln("pi: $n") } }
     if prompts.len() == 0 || (prompts[0].trim().is_empty() && images.len() == 0) { return refuse("no prompt given") }
@@ -354,15 +377,14 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     defer std.sync.Channel.release(move steer)
     let io = pi.agent.Io.new(if mode == "json" { pi.agent.Out.Stdout } else { pi.agent.Out.None }, stop)
     defer io.close()
-    if mode == "json" { io.emit(agent.session.header) }
     let over = std.sync.Atomic.new(false)
     let ready = std.sync.Atomic.new(false)
     let heard = agent.ending.share()
     let cancelled = agent.ending.share()
-    let failed = scope {
+    let done = scope {
         let watcher = fork { pi.shutdown.watch(heard, over, true, ready) }
         let canceller = fork { pi.shutdown.cancel_on(cancelled, over, stop) }
-        let got = prompted(mut agent, prompts, images, mode, io, steer)
+        let got = pi.print_mode.run(mut agent, prompts, images, mode == "json", io, steer)
         over.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move watcher)
         std.tasks.Task.join_ok(move canceller)
@@ -370,35 +392,11 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     }
     std.sync.Shared.release_atomic(move heard)
     std.sync.Shared.release_atomic(move cancelled)
-    if failed is .Some(o) { return refuse(o) }
-    agent.shutdown_event("quit")
-    agent.flush(io)
     if agent.signalled() != 0 { return agent.signalled().to_u8() }
-    let k = agent.messages.len()
-    while k > 0 {
-        k -= 1
-        let .Assistant { reply } = agent.messages[k] else { continue }
-        if reply.stop == pi.message.Stop.Error { return refuse(reply.error) }
-        if mode == "text" { std.sys.Stdio.write_out("${reply.text()}\n")? }
-        break
-    }
+    if !done.out.is_empty() { std.sys.Stdio.write_out(done.out)? }
+    if !done.error.is_empty() { return refuse(done.error) }
     pi.radius.keep_fresh(dir)
     0
-}
-
-/// Gives the agent each prompt of `pi -p`. Returns why a command among them failed.
-fn prompted(mut agent: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, mode: str, io: pi.agent.Io, steer: std.sync.Channel<str>) -> Option<str> needs { pi.World, std.tasks.Tasks } {
-    for i in 0..prompts.len() {
-        let mine: Vec<pi.tool.Image> = []
-        if i == 0 { mine = images.clone() }
-        if pi.commands.scripted(mut agent, prompts[i], io) is .Some(o) {
-            if o.failed { return .Some(o.text.clone()) }
-            if mode != "json" && !o.text.is_empty() { let _ = try std.sys.Stdio.write_out("${o.text}\n") }
-        } else { agent.run(prompts[i].clone(), mine, io, steer) }
-        while agent.host.ext.say.len() > 0 { let more = agent.host.ext.say.remove(0) ?? break; agent.run(more, [], io, steer) }
-        if agent.host.ext.quit || agent.signalled() != 0 { break }
-    }
-    .None
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {

@@ -1,6 +1,6 @@
 """Drives ./pi in a pseudo-terminal and prints the screen after each step. Usage: tui.py <base-url or - for no key> <home> <step>...
 A step is text to type (escapes like \\r allowed), @seconds to wait, kill:TERM to signal pi, lose to take the terminal away, or ? to print the screen now."""
-import os, pty, select, sys, time, struct, fcntl, termios
+import os, pty, select, signal, sys, time, struct, fcntl, termios
 base, home, steps = sys.argv[1], sys.argv[2], sys.argv[3:]
 ROWS, COLS = 30, 90
 pid, fd = pty.fork()
@@ -10,7 +10,25 @@ if pid == 0:
     if base == "-":
         os.execv(os.environ["PI"], ["pi"])
     os.environ.update(ANTHROPIC_API_KEY="k", ANTHROPIC_BASE_URL=base)
-    os.execv(os.environ["PI"], ["pi", "--model", "anthropic/claude-opus-5-5"])
+    run = lambda: os.execv(os.environ["PI"], ["pi", "--model", "anthropic/claude-opus-5-5"])
+    if not os.environ.get("JOB"): run()
+    # A shell with job control: ctrl+z stops pi only when something can continue it.
+    signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+    child = os.fork()
+    if child == 0:
+        os.setpgid(0, 0)
+        os.tcsetpgrp(0, os.getpid())
+        signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+        run()
+    while True:
+        _, status = os.waitpid(child, os.WUNTRACED)
+        if not os.WIFSTOPPED(status): os._exit(os.waitstatus_to_exitcode(status))
+        os.tcsetpgrp(0, os.getpgrp())
+        cooked = bool(termios.tcgetattr(0)[3] & termios.ICANON)
+        os.write(1, b"\r\n[stopped cooked=%d]\r\n" % cooked)
+        time.sleep(0.2)
+        os.tcsetpgrp(0, child)
+        os.killpg(child, signal.SIGCONT)
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 raw = b""
 # A busy machine draws late, and these steps wait by the clock.
@@ -83,6 +101,7 @@ for s in steps:
     os.write(fd, s.encode().decode("unicode_escape").encode("latin1") if "\\" in s else s.encode())
     pump(0.15)
 print(screen())
+if os.environ.get("JOB"): print("--- stopped in a cooked terminal" if b"[stopped cooked=1]" in raw else "--- never stopped")
 alive = pump(1.0)
 if alive: os.kill(pid, 9); os.waitpid(pid, 0)
 print("--- alive" if alive else "--- exited %d" % os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
