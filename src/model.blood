@@ -20,6 +20,8 @@ pub struct Model {
     /// `level=value` pairs for levels the provider names differently.
     levels: str = "",
     extra: str = "",
+    /// The provider quirks as upstream's `compat` JSON object, with `thinkingLevelMap` added.
+    compat: str = "",
     /// Unresolved key and headers from `models.json`.
     key: str = "",
     headers: Vec<(str, str)> = [],
@@ -46,13 +48,37 @@ const LEVELS: str = "off minimal low medium high xhigh max";
 
 pub fn known_level(level: str) -> bool { LEVELS.split(" ").contains(level) }
 
-/// The nearest level this model has.
+/// What `thinkingLevelMap` says about `level`: `.None` when it says nothing, `.Some("")` when it says null.
+pub fn Model.mapped(m: Model, level: str) -> Option<str> {
+    let v = std.json.Value.parse(m.compat) ?? return .None
+    let .Some(map) = v.get_view("thinkingLevelMap") else { return .None }
+    let .Some(x) = map.get_view(level) else { return .None }
+    .Some(x.as_str() ?? "")
+}
+
+fn Model.offers(m: Model, level: str) -> bool {
+    if m.mapped(level) is .Some(v) { return !v.is_empty() }
+    if level == "xhigh" || level == "max" { return m.extra.split(",").contains(level) }
+    level != "off" || !m.has("t")
+}
+
+/// The thinking levels this model has, lowest first.
+pub fn Model.thinking_levels(m: Model) -> Vec<str> {
+    let out: Vec<str> = []
+    if !m.has("r") { out.push("off"); return out }
+    for l in LEVELS.split(" ") { if m.offers(l) { out.push(l.clone()) } }
+    out
+}
+
+/// The nearest level this model has, looking upwards first.
 pub fn Model.clamp(m: Model, level: str) -> str {
-    if !m.has("r") { return "off" }
-    if level == "off" && m.has("t") { return "low" }
-    if level == "max" && !m.extra.contains("max") { return if m.extra.contains("xhigh") { "xhigh" } else { "high" } }
-    if level == "xhigh" && !m.extra.contains("xhigh") { return "high" }
-    level.clone()
+    let have = m.thinking_levels()
+    if have.contains(level) { return level.clone() }
+    let all = LEVELS.split(" ")
+    let .Some(at) = all.find_index({ l => l == level }) else { return if have.len() > 0 { have[0].clone() } else { "off" } }
+    for i in at..all.len() { if have.contains(all[i]) { return all[i].clone() } }
+    for i in 0..at { if have.contains(all[at - 1 - i]) { return all[at - 1 - i].clone() } }
+    if have.len() > 0 { have[0].clone() } else { "off" }
 }
 
 fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
@@ -64,6 +90,7 @@ fn row(line: str) -> Option<Model> {
         provider: c[0].clone(), id: c[1].clone(), name: c[2].clone(), api: c[3].clone(), base: c[4].clone(), flags: c[5].clone(),
         context: number(c[6]), max_output: number(c[7]), input: number(c[8]), output: number(c[9]),
         cache_read: number(c[10]), cache_write: number(c[11]), format: c[12].clone(), levels: c[13].clone(), extra: c[14].clone(),
+        compat: if c.len() > 15 { c[15].clone() } else { "" },
     })
 }
 
@@ -75,6 +102,42 @@ const DEFAULTS: str = "anthropic=claude-opus-5-5 openai=gpt-6.2-sol google=gemin
 fn paired(table: str, key: str) -> str {
     for pair in table.split(" ") { if pair.starts_with("$key=") { return pair[key.len() + 1..].clone() } }
     ""
+}
+
+/// The catalog's entry for `id` of `provider`, without what `models.json` changes.
+pub fn builtin(provider: str, id: str) -> Option<Model> {
+    let prefix = "$provider\t$id\t"
+    for line in pi.catalog.ROWS.split("\n") { if line.starts_with(prefix) { return row(line) } }
+    .None
+}
+
+/// One object out of two `compat` objects; `over` wins key by key.
+fn merged(under: str, over: std.json.Value) -> str {
+    let .Some(.Object { keys, values }) = Option.Some(over.clone()) else { return under.clone() }
+    let out = std.bytes.Bytes.new()
+    out.push_byte('{')
+    let first = true
+    if (try std.json.Value.parse(if under.is_empty() { "{}" } else { under })) is .Ok(.Object { keys: had, values: was }) {
+        for i in 0..was.len() {
+            let replaced = false
+            for k in 0..keys.len() { if keys[k] == had[i] { replaced = true } }
+            if replaced { continue }
+            if !first { out.push_byte(',') }
+            first = false
+            pi.message.put_str(mut out, had[i])
+            out.push_byte(':')
+            out.push_str(was[i].encode())
+        }
+    }
+    for i in 0..values.len() {
+        if !first { out.push_byte(',') }
+        first = false
+        pi.message.put_str(mut out, keys[i])
+        out.push_byte(':')
+        out.push_str(values[i].encode())
+    }
+    out.push_byte('}')
+    out.to_str() ?? ""
 }
 
 /// The name of the environment variable that holds `provider`'s key.
@@ -140,8 +203,22 @@ fn add_provider(mut r: Registry, provider: str, p: std.json.Value) {
             m.cache_read = price_at(c, "cacheRead")
             m.cache_write = price_at(c, "cacheWrite")
         }
+        if x.get_view("thinkingLevelMap") is .Some(.Object { keys, values }) {
+            let pairs: Vec<str> = []
+            let extra: Vec<str> = []
+            for k in 0..values.len() {
+                let name = values[k].as_str() ?? ""
+                if !name.is_empty() && name != keys[k] { pairs.push("${keys[k]}=$name") }
+                if !name.is_empty() && (keys[k] == "xhigh" || keys[k] == "max") { extra.push(keys[k].clone()) }
+                if keys[k] == "off" && values[k].is_null() { m.flags.push("t") }
+            }
+            m.levels = std.text.join(pairs, ",")
+            m.extra = std.text.join(extra, ",")
+            m.compat = "{\"thinkingLevelMap\":${pi.tool.raw_at(x, "thinkingLevelMap")}}"
+        }
         for c in [p.get_view("compat"), x.get_view("compat")] {
             let .Some(q) = c else { continue }
+            m.compat = merged(m.compat, q.clone())
             if pi.tool.flag_at(q, "forceAdaptiveThinking", false) { m.flags.push("a") }
             if pi.tool.text_at(q, "maxTokensField") == "max_tokens" { m.flags.push("m") }
             if !pi.tool.flag_at(q, "supportsDeveloperRole", true) { m.flags.push("s") }
