@@ -82,6 +82,9 @@ struct Ui {
     recolor: bool = false,
     apple: bool = false,
     progress: bool = false,
+    /// An extension transforms Markdown: a reply shows once it is complete, from the texts it gives.
+    held: bool = false,
+    transformed: Vec<str> = [],
     /// When the progress indicator was last written; 0 while it is off.
     progressed: u64 = 0,
     ext: pi.ext_ui.Screen = pi.ext_ui.Screen {},
@@ -147,7 +150,7 @@ fn Ui.draws(u: Ui, item: Item) -> Vec<str> {
 
 /// Draws the image where the terminal can, else says what it is.
 fn Ui.picture(mut u: Ui, mime: str, data: str) needs { pi.Crew } {
-    let view = pi.term_image.View { id: pi.term_image.image_id(std.sys.Clock.now()) }
+    let view = pi.term_image.View { id: pi.term_image.image_id(std.sys.Clock.now()), cell: u.term.cell ?? pi.term_image.Cell {} }
     let drawn = pi.term_image.lines(data, mime, .None, view, u.caps, u.style.width) { d =>
         if pi.images.convert_png(d, mime) is .Some(png) { .Some(png.data.clone()) } else { .None }
     }
@@ -155,6 +158,8 @@ fn Ui.picture(mut u: Ui, mime: str, data: str) needs { pi.Crew } {
 }
 
 fn Ui.add(mut u: Ui, move item: Item) {
+    // A prompt that just arrived shows as the extensions transformed it.
+    if u.transformed.len() > 0 && item is .User { .. } { item = Item.User { text: u.transformed[0].clone() }; u.transformed.clear() }
     for l in move u.draws(item) { u.say(l) }
     u.log.push(move item)
 }
@@ -183,7 +188,7 @@ fn Ui.settle(mut u: Ui, all: bool) {
     let done = u.text[0..end].clone()
     u.text = u.text[end..].clone()
     let pad = " ".repeat(u.style.pad)
-    for l in move pi.markdown.render(done.trim_end(), u.cols - u.style.pad * 2) { u.say("$pad$l") }
+    for l in move pi.view.markdown(done.trim_end(), u.style) { u.say("$pad$l") }
     u.say("")
 }
 
@@ -267,11 +272,16 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     u.tell(status)
     if kind == "turn_start" || kind == "compaction_start" { u.show_progress(true) }
     if kind == "compaction_end" { u.show_progress(false) }
+    if kind == "markdown_shown" {
+        u.transformed.clear()
+        if v.get_view("texts") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(t) { u.transformed.push(t.as_str() ?? "") } } }
+        return
+    }
     if kind == "message_update" {
         let .Some(e) = v.get_view("assistantMessageEvent") else { return }
         let what = pi.tool.text_at(e, "type")
-        if what == "text_delta" { u.text.push(pi.tool.text_at(e, "delta")); u.settle(false) }
-        else if what == "text_end" { u.settle(true) }
+        if what == "text_delta" { u.text.push(pi.tool.text_at(e, "delta")); if !u.held { u.settle(false) } }
+        else if what == "text_end" { if !u.held { u.settle(true) } }
         else if what == "toolcall_start" { u.coming.push(Coming { at: pi.tool.count_at(e, "contentIndex", 0), name: pi.tool.text_at(e, "toolName"), args: pi.stream_json.Arguments {} }) }
         else if what == "toolcall_delta" {
             let at = pi.tool.count_at(e, "contentIndex", 0)
@@ -301,10 +311,16 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         let .Some(m) = v.get_view("message") else { return }
         if pi.tool.text_at(m, "role") != "assistant" { return }
         u.coming.clear()
+        let .Some(x) = pi.message.Message.read(m) else { return }
+        let shown = u.transformed.clone()
+        u.transformed.clear()
+        if u.held && x is .Assistant { reply } { u.text = if shown.len() > 0 { std.text.join(shown, "") } else { reply.text() } }
         u.settle(true)
         u.thought = ""
-        let .Some(x) = pi.message.Message.read(m) else { return }
         if x is .Assistant { reply } {
+            let reply = reply.clone()
+            let n: u64 = 0
+            for i in 0..reply.blocks.len() { if reply.blocks[i] is .Text { .. } && n < shown.len() { reply.blocks[i] = pi.message.Block.Text { text: shown[n].clone() }; n += 1 } }
             let out: Vec<str> = []
             pi.view.ending(reply, u.style, mut out)
             for l in move out { u.say(l) }
@@ -401,7 +417,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         pi.view.thought(u.style, u.thought, mut lines)
         tail(lines, std.num.min<u64>(room, 6), mut out)
     }
-    if !u.text.is_empty() { tail(pi.markdown.render(u.text, u.cols - u.style.pad * 2), room, mut out) }
+    if !u.text.is_empty() { tail(pi.view.markdown(u.text, u.style), room, mut out) }
     for c in u.coming {
         if out.len() < room + 4 { out.push(pi.ansi.fit("${u.paint("dim", "○")} ${pi.view.title(c.name, c.args.shown, "", u.style)}", u.cols - 1)) }
     }
@@ -910,6 +926,8 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     u.busy = true
     u.linked = false
     u.progress = current_settings(a).show_terminal_progress()
+    a.host.columns = u.cols
+    u.held = a.host.ext.markdown > 0
     u.status = status.clone()
     u.began = std.sys.Clock.now()
     let events = std.sync.Channel.new<str>(0)
@@ -1611,6 +1629,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         pi.screen.guard(true)
     } else { u.go_inline() }
     write(u.enter())
+    if !u.caps.images.is_empty() { write(pi.terminal.CELL_QUERY) }
     let _ = u.colors.ask()
     write(pi.terminal.color_query())
     u.clipboard = .Some(pi.clipboard.Machine.current())
