@@ -1,0 +1,126 @@
+namespace pi.parity.system_message_replay
+
+fn tool(name: str, about: str) -> pi.tool.Def { pi.tool.Def { name: name.clone(), about: about.clone(), schema: "{\"type\":\"object\",\"properties\":{}}" } }
+
+fn plain(name: str) -> pi.tool.Def { tool(name, "$name tool") }
+
+fn system(change: pi.transcript.Change, at: u64) -> pi.message.Message { pi.message.Message.System { change: change.clone(), at_ms: at } }
+
+fn user(text: str) -> pi.message.Message { pi.message.Message.User { text: text.clone(), images: [], at_ms: 11 } }
+
+fn patch(a: Option<str>, b: Option<str>, c: Option<str>) -> pi.transcript.Sections {
+    let out = pi.transcript.Sections {}
+    out.set("a", a)
+    out.set("b", b)
+    out.set("c", c)
+    out
+}
+
+fn transcript() -> Vec<pi.message.Message> {
+    let reply = pi.message.Reply { api: "faux", provider: "faux", model: "faux", blocks: [pi.message.Block.Text { text: "ok" }], stop: pi.message.Stop.Stop }
+    [
+        system(pi.transcript.Change { text: "base", sections: pi.transcript.Sections.of([("a", "<a>1</a>"), ("b", "<b>1</b>")]), added: [plain("first")] }, 10),
+        user("hello"),
+        system(pi.transcript.Change { text: "also do this" }, 12),
+        pi.message.Message.Assistant { reply },
+        system(pi.transcript.Change { sections: patch(.Some("<a>2</a>"), .None, .Some("<c>1</c>")), added: [plain("second")], removed: ["first"] }, 14),
+    ]
+}
+
+fn names(list: Vec<pi.tool.Def>) -> str {
+    let out: Vec<str> = []
+    for d in list { out.push("${d.name}=${d.about}") }
+    std.text.join(out, " ")
+}
+
+fn roles(list: Vec<pi.message.Message>) -> str {
+    let out: Vec<str> = []
+    for m in list {
+        let one = std.bytes.Bytes.new()
+        m.put(mut one)
+        let v = std.json.Value.parse(one.to_str() ?? "") ?? std.json.Value.Null
+        out.push(pi.tool.text_at(v, "role"))
+    }
+    std.text.join(out, " ")
+}
+
+test "replays content, sections, and tools into one leading message" {
+    let now = pi.transcript.current(transcript()) ?? { assert false; pi.transcript.Change {} }
+    assert now.text == "base\n\nalso do this"
+    assert now.sections.names == ["a", "c"]
+    assert now.sections.get("a") == .Some("<a>2</a>") && now.sections.get("c") == .Some("<c>1</c>")
+    assert names(now.added) == "second=second tool" && now.removed.is_empty()
+    assert pi.transcript.prompt(transcript()) == "base\n\nalso do this\n\n<a>2</a>\n\n<c>1</c>"
+}
+
+test "collapse keeps only non-system messages after the replayed head" {
+    let collapsed = pi.transcript.collapse(transcript())
+    assert roles(collapsed) == "system user assistant"
+    let again = pi.transcript.collapse(collapsed)
+    assert roles(again) == "system user assistant"
+    assert pi.transcript.prompt(again) == pi.transcript.prompt(collapsed)
+    assert names(pi.transcript.tools(again)) == names(pi.transcript.tools(collapsed))
+}
+
+test "replay of a transcript without system messages is empty" {
+    let list: Vec<pi.message.Message> = [user("hi")]
+    assert pi.transcript.current(list).is_none()
+    assert pi.transcript.prompt(list) == ""
+    assert roles(pi.transcript.collapse(list)) == "user"
+}
+
+test "a late full patch on a transcript without a leading message replays as the prompt" {
+    let late = pi.transcript.Change { sections: pi.transcript.Sections.of([("preamble", "You are pi.")]), added: [plain("x")] }
+    let list: Vec<pi.message.Message> = [user("old session"), system(late, 2)]
+    assert pi.transcript.prompt(list) == "You are pi."
+    let collapsed = pi.transcript.collapse(list)
+    let first = pi.transcript.head(collapsed) ?? { assert false; pi.transcript.Change {} }
+    assert names(first.added) == "x=x tool"
+}
+
+test "renders complete prompts and framed updates" {
+    let list = transcript()
+    let leading = pi.transcript.head(list) ?? { assert false; pi.transcript.Change {} }
+    let update = pi.transcript.changes(list)[2].clone()
+    assert leading.render() == "base\n\n<a>1</a>\n\n<b>1</b>"
+    assert update.update() == "Updated system prompt section \"a\":\n\n<a>2</a>\n\nRemoved system prompt section \"b\".\n\nUpdated system prompt section \"c\":\n\n<c>1</c>"
+}
+
+test "normalizes the legacy prompt and tool fields into a leading system message" {
+    let list: Vec<pi.message.Message> = [user("hi")]
+    assert roles(pi.transcript.lead("", [], list)) == "user"
+    let led = pi.transcript.lead("be brief", [plain("a")], list)
+    assert roles(led) == "system user"
+    let first = pi.transcript.head(led) ?? { assert false; pi.transcript.Change {} }
+    assert first.text == "be brief" && names(first.added) == "a=a tool"
+}
+
+test "compares tool declarations without executable or undefined fields" {
+    let executable = plain("a")
+    executable.runner = pi.tool.Runner.Extension
+    executable.snippet = "Runs a"
+    executable.guidelines = ["Use a."]
+    assert pi.transcript.declaration(executable) == pi.transcript.declaration(plain("a"))
+    assert pi.transcript.declaration(plain("a")) != pi.transcript.declaration(tool("a", "changed"))
+}
+
+test "tool state changes treat changed definitions as removal plus addition" {
+    let (added, removed) = pi.transcript.tool_changes([plain("a"), plain("b")], [tool("b", "changed"), plain("c")])
+    assert names(added) == "b=changed c=c tool"
+    assert removed == ["a", "b"]
+    let (more, gone) = pi.transcript.tool_changes([plain("a")], [plain("a")])
+    assert more.is_empty() && gone.is_empty()
+}
+
+/// Whether an addition-only transport has to move its tool list past the leading message.
+fn non_additive(list: Vec<pi.message.Message>) -> bool {
+    pi.transcript.split(list, pi.transcript.Support.Additions).folded > 1
+}
+
+fn added(d: pi.tool.Def, at: u64) -> pi.message.Message { system(pi.transcript.Change { added: [d.clone()] }, at) }
+
+test "detects non-additive tool history and redefinitions" {
+    assert non_additive(transcript())
+    assert !non_additive([added(plain("a"), 1), added(plain("b"), 2)])
+    assert non_additive([added(plain("a"), 1), added(tool("a", "changed"), 2)])
+}

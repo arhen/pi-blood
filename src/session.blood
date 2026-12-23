@@ -230,7 +230,13 @@ pub fn Session.add_compaction(mut s: Session, summary: str, first_kept: str, tok
 
 /// `details` is JSON text or ""; `from_hook` marks a summary an extension wrote.
 pub fn Session.add_compaction_with(mut s: Session, summary: str, first_kept: str, tokens: u64, usage: str, details: str, from_hook: bool) -> str needs { pi.World, std.tasks.Tasks } {
-    let id = s.add("compaction", "\"summary\":${pi.tool.quoted(summary)},\"firstKeptEntryId\":${pi.tool.quoted(first_kept)},\"tokensBefore\":$tokens${usage_member(usage)}${extra_members(details, from_hook)}")
+    // The prompt and tools at the boundary lead the compacted context.
+    let system = std.bytes.Bytes.new()
+    if pi.transcript.current(s.context().messages) is .Some(change) {
+        system.push_str(",\"systemMessage\":")
+        pi.message.Message.System { change, at_ms: pi.now_ms() }.put(mut system)
+    }
+    let id = s.add("compaction", "\"summary\":${pi.tool.quoted(summary)},\"firstKeptEntryId\":${pi.tool.quoted(first_kept)},\"tokensBefore\":$tokens${usage_member(usage)}${extra_members(details, from_hook)}${system.to_str() ?? ""}")
     if first_kept.is_empty() && s.at(id) is .Some(i) {
         s.entries[i].raw = std.text.replace(s.entries[i].raw, "\"firstKeptEntryId\":\"\"", "\"firstKeptEntryId\":\"$id\"")
         if s.saved { let _ = s.rewrite() }
@@ -387,10 +393,17 @@ pub fn Session.context_entries(s: Session, leaf: str) -> Vec<u64> {
     let kept = false
     for i in 0..at {
         if s.entries[path[i]].id == first { kept = true }
-        if kept { out.push(path[i]) }
+        // The compaction's system message stands for those before it.
+        if kept && !is_system(s, path[i]) { out.push(path[i]) }
     }
     for i in at + 1..path.len() { out.push(path[i]) }
     out
+}
+
+fn is_system(s: pi.session.Session, i: u64) -> bool {
+    if s.entries[i].kind != "message" { return false }
+    let m = s.value(i).get_view("message") ?? return false
+    pi.tool.text_at(m, "role") == "system"
 }
 
 /// What a branch replays to. `ids` names the entry each message came from.
@@ -441,6 +454,7 @@ pub fn edited(m: pi.message.Message, replacement: std.json.Value) -> Option<pi.m
     let images: Vec<pi.tool.Image> = []
     let text = pi.message.read_content(replacement, mut images)
     .Some(match m {
+        .System { change, at_ms } => pi.message.Message.System { change: change.clone(), at_ms },
         .User { at_ms, .. } => pi.message.Message.User { text, images, at_ms },
         .Result { call, tool, failed, at_ms, calls, usage, .. } => pi.message.Message.Result { call: call.clone(), tool: tool.clone(), text, images, failed, at_ms, calls: calls.clone(), usage: usage.clone() },
         .Assistant { reply } => {
@@ -489,6 +503,11 @@ pub fn Session.projection(s: Session, leaf: str) -> Vec<(u64, Option<pi.message.
     let out: Vec<(u64, Option<pi.message.Message>)> = []
     for k in 0..used.len() {
         let id = s.entries[used[k]].id.clone()
+        if k == 0 && s.entries[used[k]].kind == "compaction" {
+            if s.value(used[k]).get_view("systemMessage") is .Some(raw) {
+                if pi.message.Message.read(raw) is .Some(x) { out.push((used[k], .Some(x.clone()))) }
+            }
+        }
         let m = projected(s.entries[used[k]].kind, s.value(used[k]), k == 0)
         if edits.contains(id) {
             let new = s.value(edits.get(id) ?? 0).get_view("replacement") ?? std.json.Value.Null
@@ -591,7 +610,7 @@ pub fn info(path: str) -> Option<Found> needs { pi.World, std.tasks.Tasks } {
         let at = pi.tool.count_at(m, "timestamp", millis(pi.tool.text_at(v, "timestamp")))
         out.modified = std.num.max<u64>(out.modified, at)
         let words = pi.message.Message.read(m) ?? continue
-        let said_here = match words { .User { text, .. } => text.clone(), .Assistant { reply } => reply.text(), .Result { .. } => "" }
+        let said_here = match words { .User { text, .. } => text.clone(), .Assistant { reply } => reply.text(), .Result { .. } => "", .System { .. } => "" }
         if said_here.is_empty() { continue }
         if out.first.is_empty() && role == "user" { out.first = said_here.clone() }
         said.push(said_here)
