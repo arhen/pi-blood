@@ -1,0 +1,519 @@
+namespace pi.mermaid
+
+// `graph` / `flowchart` and `stateDiagram`. Both are lenient: a statement gives whatever parsed, and the rest is
+// dropped with a warning.
+
+fn parse_flowchart(src: str) -> Option<Graph> {
+    let sts = statements(src)
+    let head = words(sts[0])
+    let g = Graph { dir: parse_dir(if head.len() > 1 { head[1].clone() } else { "TB" }) }
+    let stack: Vec<u64> = []
+    let classes: Vec<(Vec<str>, Vec<str>)> = []
+    let hrefs: Vec<(str, str)> = []
+    for i in 1..sts.len() {
+        let st = sts[i].clone()
+        let word = first_word(st)
+        let first = std.text.ascii_lower_str(word)
+        let rest = st[word.len()..].clone()
+        if first == "subgraph" {
+            if g.groups.len() >= MAX_GROUPS || stack.len() >= MAX_GROUP_DEPTH {
+                g.truncate("subgraph cap ($MAX_GROUPS groups, depth $MAX_GROUP_DEPTH) reached")
+                if g.truncated.is_empty() { continue }
+            } else {
+                let (id, label) = subgraph_decl(rest.trim())
+                let parent: i64 = if stack.len() > 0 { stack[stack.len() - 1].to_i64() } else { -1 }
+                g.groups.push(Group { id, label, parent })
+                stack.push(g.groups.len() - 1)
+                g.cur_group = (g.groups.len() - 1).to_i64()
+                continue
+            }
+        } else if first == "end" {
+            if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+            g.cur_group = if stack.len() > 0 { stack[stack.len() - 1].to_i64() } else { -1 }
+            continue
+        } else if first == "classdef" {
+            g.class_def(rest)
+            continue
+        } else if first == "class" {
+            if parse_class_assign(rest) is .Some(a) { classes.push(a.clone()) }
+            continue
+        } else if first == "click" {
+            if parse_href(rest) is .Some(h) { hrefs.push(h.clone()) }
+            continue
+        } else if first == "style" || first == "linkstyle" || first == "direction" {
+            continue
+        }
+        if g.truncated.is_empty() { flow_statement(st, mut g) }
+        if !g.truncated.is_empty() { break }
+    }
+    g.apply_classes(classes)
+    g.apply_hrefs(hrefs)
+    g.close()
+    if g.nodes.len() == 0 { .None } else { .Some(g) }
+}
+
+/// `subgraph id[Title]`, `subgraph "Title"`, or a bare title.
+fn subgraph_decl(rest: str) -> (str, str) {
+    if rest.starts_with("\"") {
+        let parts = rest.split("\"")
+        if parts.len() > 2 { return (parts[1].clone(), decode_entities(parts[1])) }
+    }
+    if split_once(rest, "[") is .Some(p) {
+        let (id, after) = p.clone()
+        let inner = after.clone()
+        while inner.ends_with("]") { inner = inner[0..inner.len() - 1].clone() }
+        let label = clean_label(inner.trim())
+        if !id.trim().is_empty() && !label.is_empty() { return (id.trim().clone(), label) }
+    }
+    (rest.clone(), rest.clone())
+}
+
+/// A chain of `node link node ...`, each link fanning out over `&`.
+fn flow_statement(st: str, mut g: Graph) {
+    let c = chars(st)
+    let i: u64 = 0
+    let Some(prev) = node_group(c, mut i, mut g) else {
+        if g.truncated.is_empty() { g.warnings.push("dropped, does not start with a node: \"$st\"") }
+        return
+    }
+    let last = prev.clone()
+    loop {
+        spaces(c, mut i)
+        if i >= c.len() { break }
+        let Some(link) = parse_link(c, mut i) else {
+            if g.truncated.is_empty() { g.warnings.push("dropped, expected a link: \"${join(c, i, c.len())}\"") }
+            break
+        }
+        spaces(c, mut i)
+        let Some(target) = node_group(c, mut i, mut g) else {
+            if g.truncated.is_empty() { g.warnings.push("dropped, link has no target: \"$st\"") }
+            break
+        }
+        for f in last {
+            for t in target {
+                // `A <-- B` reads right to left.
+                let reversed = link.left == "arrow" && link.right != "arrow"
+                let e = Edge {
+                    from: if reversed { t } else { f },
+                    to: if reversed { f } else { t },
+                    label: link.label.clone(),
+                    head_to: if reversed { "arrow" } else { link.right.clone() },
+                    head_from: if reversed { link.right.clone() } else { link.left.clone() },
+                    line: link.line.clone(),
+                }
+                if !g.push_edge(move e) { return }
+            }
+        }
+        last = target.clone()
+    }
+}
+
+fn node_group(c: Vec<str>, mut i: u64, mut g: Graph) -> Option<Vec<u64>> {
+    let first = flow_node(c, mut i, mut g) ?? return .None
+    let out: Vec<u64> = [first]
+    loop {
+        let j = i
+        spaces(c, mut j)
+        if ch(c, j) != "&" { break }
+        j += 1
+        let next = flow_node(c, mut j, mut g) ?? return .None
+        out.push(next)
+        i = j
+    }
+    .Some(out)
+}
+
+fn spaces(c: Vec<str>, mut i: u64) { while i < c.len() && (c[i] == " " || c[i] == "\t") { i += 1 } }
+
+struct Shaped { shape: str, label: Option<str> = Option.None, after: u64, unclosed: str = "" }
+
+fn flow_node(c: Vec<str>, mut at: u64, mut g: Graph) -> Option<u64> {
+    let i = at
+    spaces(c, mut i)
+    let start = i
+    // `-` joins the id only before an id character, so that `-->` still ends it.
+    while i < c.len() && (is_id(c[i]) || (c[i] == "-" && is_id(ch(c, i + 1)))) { i += 1 }
+    if i == start { return .None }
+    let id = join(c, start, i)
+    let s = if ch(c, i) == "@" && ch(c, i + 1) == "{" { at_shape(c, i + 2) } else { shape_at(c, i) }
+    if !s.unclosed.is_empty() { g.warnings.push("node \"$id\": label is missing its closing `${s.unclosed}`") }
+    let index = g.node(id, s.label.clone(), s.shape) ?? return .None
+    let next = s.after
+    if ch(c, next) == ":" && ch(c, next + 1) == ":" && ch(c, next + 2) == ":" {
+        let k = next + 3
+        while k < c.len() && (is_id(c[k]) || c[k] == "-") { k += 1 }
+        while k > next + 3 && c[k - 1] == "-" { k -= 1 }
+        if k > next + 3 { g.add_class(index, join(c, next + 3, k)); next = k }
+    }
+    at = next
+    .Some(index)
+}
+
+fn shape_at(c: Vec<str>, i: u64) -> Shaped {
+    let a = ch(c, i)
+    let b = ch(c, i + 1)
+    if a == "[" {
+        if b == "[" { return read_shape(c, i + 2, "]]", "rect") }
+        if b == "(" { return read_shape(c, i + 2, ")]", "round") }
+        return read_shape(c, i + 1, "]", "rect")
+    }
+    if a == "(" {
+        if b == "(" { return read_shape(c, i + 2, "))", "round") }
+        if b == "[" { return read_shape(c, i + 2, "])", "round") }
+        return read_shape(c, i + 1, ")", "round")
+    }
+    if a == "{" {
+        if b == "{" { return read_shape(c, i + 2, "}}", "diamond") }
+        return read_shape(c, i + 1, "}", "diamond")
+    }
+    if a == ">" { return read_shape(c, i + 1, "]", "rect") }
+    Shaped { shape: "rect", after: i }
+}
+
+/// The label up to `closer`, which does not count inside the quotes of a quoted label.
+fn read_shape(c: Vec<str>, start: u64, closer: str, shape: str) -> Shaped {
+    let j = start
+    spaces(c, mut j)
+    let quoted = ch(c, j) == "\""
+    let i = start
+    let text = ""
+    let inside = false
+    while i < c.len() {
+        if quoted && c[i] == "\"" {
+            inside = !inside
+            text.push(c[i])
+            i += 1
+            continue
+        }
+        if !inside && join(c, i, i + closer.len()) == closer { return Shaped { shape: shape.clone(), label: .Some(clean_label(text)), after: i + closer.len() } }
+        text.push(c[i])
+        i += 1
+    }
+    Shaped { shape: shape.clone(), label: .Some(clean_label(text)), after: c.len(), unclosed: closer.clone() }
+}
+
+const ROUND_SHAPES: str = " rounded stadium pill terminal cyl cylinder database db circle circ sm-circ small-circle dbl-circ double-circle fr-circ framed-circle start stop event delay cloud bang ";
+const DIAMOND_SHAPES: str = " diam diamond decision question hex hexagon prepare ";
+
+/// `id@{shape: cyl, label: "..."}`, from past the `@{`.
+fn at_shape(c: Vec<str>, start: u64) -> Shaped {
+    let i = start
+    let depth: u64 = 0
+    let quoted = false
+    while i < c.len() {
+        let x = c[i].clone()
+        if quoted { if x == "\"" { quoted = false } }
+        else if x == "\"" { quoted = true }
+        else if x == "{" { depth += 1 }
+        else if x == "}" {
+            if depth == 0 { break }
+            depth -= 1
+        }
+        i += 1
+    }
+    let body = join(c, start, i)
+    let closed = ch(c, i) == "}"
+    let shape = "rect"
+    let label: Option<str> = .None
+    for pair in split_top(body, ",") {
+        let (k, v) = split_once(pair, ":") ?? continue
+        let key = std.text.ascii_lower_str(k.trim())
+        if key == "shape" {
+            let name = std.text.ascii_lower_str(v.trim())
+            shape = if ROUND_SHAPES.contains(" $name ") { "round" } else if DIAMOND_SHAPES.contains(" $name ") { "diamond" } else { "rect" }
+        } else if key == "label" {
+            let text = clean_label(v)
+            label = if text.is_empty() { .None } else { .Some(text) }
+        }
+    }
+    Shaped { shape, label, after: if closed { i + 1 } else { c.len() }, unclosed: if closed { "" } else { "}" } }
+}
+
+struct Link { left: str, right: str, line: str, label: str = "", next: u64 = 0 }
+
+fn link_char(c: str) -> bool { c == "-" || c == "." || c == "=" || c == "<" || c == ">" }
+
+fn line_kind(op: str) -> str { if op.contains("=") { "thick" } else if op.contains(".") { "dotted" } else { "solid" } }
+
+/// A trailing `o`/`x` head counts only at a boundary.
+fn trailing_head(c: Vec<str>, mut i: u64) -> str {
+    let head = if ch(c, i) == "o" { "circle" } else if ch(c, i) == "x" { "cross" } else { return "" }
+    let after = ch(c, i + 1)
+    if after != "" && after != " " && after != "\t" && after != "|" && after != "&" && after != ";" { return "" }
+    i += 1
+    head
+}
+
+/// A link operator and its label, as `-->|text|` or `-- text -->`.
+fn parse_link(c: Vec<str>, mut at: u64) -> Option<Link> {
+    let i = at
+    spaces(c, mut i)
+    let left = ""
+    let next = ch(c, i + 1)
+    if (ch(c, i) == "o" || ch(c, i) == "x") && (next == "-" || next == "." || next == "=") {
+        left = if c[i] == "o" { "circle" } else { "cross" }
+        i += 1
+    }
+    let op_start = i
+    while i < c.len() && link_char(c[i]) { i += 1 }
+    if i == op_start { return .None }
+    let op = join(c, op_start, i)
+    if left.is_empty() && op.starts_with("<") { left = "arrow" }
+    let line = line_kind(op)
+    let right = if op.contains(">") { "arrow" } else { "" }
+    if right.is_empty() { right = trailing_head(c, mut i) }
+    if ch(c, i) == "|" {
+        i += 1
+        let start = i
+        let quoted = false
+        while i < c.len() && (quoted || c[i] != "|") {
+            if c[i] == "\"" { quoted = !quoted }
+            i += 1
+        }
+        let label = clean_label(join(c, start, i))
+        if ch(c, i) == "|" { i += 1 }
+        at = i
+        return .Some(Link { left, right, line, label })
+    }
+    if right.is_empty() {
+        let text = i
+        spaces(c, mut text)
+        let j = text
+        // The label runs to the closing operator, which starts with two link characters.
+        while j < c.len() {
+            if c[j] == "\"" {
+                j += 1
+                while j < c.len() && c[j] != "\"" { j += 1 }
+                if j < c.len() { j += 1 }
+            } else if link_char(c[j]) && link_char(ch(c, j + 1)) {
+                break
+            } else {
+                j += 1
+            }
+        }
+        if j < c.len() && j > text && c[j] != "<" {
+            let label = join(c, text, j)
+            let second = j
+            while j < c.len() && link_char(c[j]) { j += 1 }
+            let op2 = join(c, second, j)
+            if op2.contains(">") { right = "arrow" } else { right = trailing_head(c, mut j) }
+            if line == "solid" { line = line_kind(op2) }
+            at = j
+            return .Some(Link { left, right, line, label: clean_label(label) })
+        }
+    }
+    at = i
+    .Some(Link { left, right, line })
+}
+
+// ---- state diagrams ----
+
+struct Open { base: u64, part: i64 = -1 }
+
+fn new_group(mut g: Graph, depth: u64, id: str, label: str) -> i64 {
+    if g.groups.len() >= MAX_GROUPS || depth >= MAX_GROUP_DEPTH {
+        g.truncate("subgraph cap ($MAX_GROUPS groups, depth $MAX_GROUP_DEPTH) reached")
+        return -1
+    }
+    let parent = g.cur_group
+    g.groups.push(Group { id: id.clone(), label: label.clone(), parent })
+    (g.groups.len() - 1).to_i64()
+}
+
+fn scope_of(stack: Vec<Open>) -> i64 {
+    if stack.len() == 0 { return -1 }
+    let top = stack[stack.len() - 1]
+    if top.part >= 0 { top.part } else { top.base.to_i64() }
+}
+
+fn has_space(s: str) -> bool { words(s).len() > 1 || s != s.trim() }
+
+fn parse_state(src: str) -> Option<Graph> {
+    let sts = statements(src)
+    let g = Graph {}
+    let note = false
+    let classes: Vec<(Vec<str>, Vec<str>)> = []
+    let stack: Vec<Open> = []
+    for n in 1..sts.len() {
+        let st = sts[n].clone()
+        if note {
+            if std.text.ascii_lower_str(st) == "end note" { note = false }
+            continue
+        }
+        let word = first_word(st)
+        let first = std.text.ascii_lower_str(word)
+        let rest = st[word.len()..].clone()
+        if first == "direction" {
+            let w = words(st)
+            g.dir = parse_dir(if w.len() > 1 { w[1].clone() } else { "" })
+        } else if first == "note" {
+            if !st.contains(":") { note = true }
+        } else if first == "state" {
+            let body = rest.trim().clone()
+            if !body.ends_with("{") {
+                if !state_decl(body, mut g) { g.drop(st) }
+            } else {
+                // The `{` is taken, so even an unreadable name opens a frame.
+                let named = composite_name(body[0..body.len() - 1].trim())
+                if named is .None { g.drop(st) }
+                let (id, label) = named ?? ("anon ${g.groups.len()}", "")
+                let gi = new_group(mut g, stack.len(), id, label)
+                if gi >= 0 { stack.push(Open { base: gi.to_u64() }); g.cur_group = gi }
+            }
+        } else if first == "}" {
+            if stack.len() > 0 { stack.truncate(stack.len() - 1) }
+            g.cur_group = scope_of(stack)
+        } else if first == "--" {
+            // Members so far move into the first region; each divider opens the next.
+            if stack.len() > 0 {
+                let top = stack[stack.len() - 1]
+                if top.part < 0 {
+                    let first_region = new_group(mut g, stack.len(), "region ${g.groups.len()}", "")
+                    if first_region >= 0 {
+                        for i in 0..g.node_group.len() { if g.node_group[i] == top.base.to_i64() { g.node_group[i] = first_region } }
+                        for i in 0..g.groups.len() { if i.to_i64() != first_region && g.groups[i].parent == top.base.to_i64() { g.groups[i].parent = first_region } }
+                    }
+                }
+                g.cur_group = top.base.to_i64()
+                let next = new_group(mut g, stack.len(), "region ${g.groups.len()}", "")
+                stack[stack.len() - 1] = Open { base: top.base, part: next }
+                g.cur_group = if next >= 0 { next } else { top.base.to_i64() }
+            }
+        } else if first == "classdef" {
+            g.class_def(rest)
+        } else if first == "class" {
+            if parse_class_assign(rest) is .Some(a) { classes.push(a.clone()) }
+        } else if first == "hide" || first == "scale" {
+        } else if st.contains("-->") {
+            if !transition(st, mut g) { g.drop(st) }
+        } else if !state_desc(st, mut g) {
+            g.drop(st)
+        }
+        if !g.truncated.is_empty() { g.close(); break }
+    }
+    g.apply_classes(classes)
+    if g.nodes.len() == 0 { .None } else { .Some(g) }
+}
+
+fn composite_name(body: str) -> Option<(str, str)> {
+    if body.starts_with("\"") {
+        let parts = body.split("\"")
+        if parts.len() < 3 { return .None }
+        let label = decode_entities(parts[1])
+        let after = body[parts[1].len() + 2..].trim().clone()
+        let (id, _) = take_tags(if after.starts_with("as") { after[2..].trim() } else { label.clone() })
+        return if id.is_empty() { .None } else { .Some((id.clone(), label)) }
+    }
+    let (id, _) = take_tags(body.split("<<")[0].trim())
+    if id.is_empty() || has_space(id) { .None } else { .Some((id.clone(), id.clone())) }
+}
+
+/// `state "Label" as id` or `state id <<choice>>`.
+fn state_decl(rest: str, mut g: Graph) -> bool {
+    if rest.is_empty() { return true }
+    if rest.starts_with("\"") {
+        let parts = rest.split("\"")
+        if parts.len() < 3 { return false }
+        let label = parts[1].clone()
+        let after = rest[label.len() + 2..].trim().clone()
+        let (id, tags) = take_tags(if after.starts_with("as") { after[2..].trim() } else { label.clone() })
+        let i = g.relabel(id, decode_entities(label)) ?? return false
+        for t in tags { g.add_class(i, t) }
+        return true
+    }
+    let shape = "round"
+    let token = rest.clone()
+    let stereotyped = false
+    if split_once(rest, "<<") is .Some(p) {
+        let (before, after) = p.clone()
+        let kind = if after.ends_with(">>") { after[0..after.len() - 2].trim() } else { after.trim() }
+        if kind == "choice" { shape = "diamond" }
+        token = before.trim().clone()
+        stereotyped = true
+    }
+    let (id, tags) = take_tags(token)
+    if id.is_empty() || has_space(id) { return false }
+    let i = g.node(id, if stereotyped { .Some(id.clone()) } else { .None }, shape) ?? return false
+    for t in tags { g.add_class(i, t) }
+    true
+}
+
+/// `[*]` is a start or an end by its side of the arrow, one of each per composite.
+fn endpoint(mut g: Graph, id: str, source: bool) -> Option<u64> {
+    if id == "[*]" {
+        let scope = if g.cur_group < 0 { "" } else { " g${g.cur_group}" }
+        return g.node("[*]${if source { "start" } else { "end" }}$scope", .Some("●"), "round")
+    }
+    g.node(id, .None, "round")
+}
+
+fn dashless(s: str) -> str {
+    let out = s.clone()
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    out.trim().clone()
+}
+
+/// `A --> B: label`, also as a chain.
+fn transition(st: str, mut g: Graph) -> bool {
+    let rest = st.clone()
+    let prev: i64 = -1
+    loop {
+        let (lhs, rhs) = split_once(rest, "-->") ?? break
+        let (from_id, from_tags) = take_tags(dashless(pi.ansi.trim_end(lhs)))
+        let from: u64 = 0
+        if prev >= 0 {
+            if !from_id.is_empty() { return false }
+            from = prev.to_u64()
+        } else {
+            if from_id.is_empty() { return false }
+            from = endpoint(mut g, from_id, true) ?? return false
+            for t in from_tags { g.add_class(from, t) }
+        }
+        let found = rhs.find("-->") ?? rhs.len()
+        let arrow: i64 = if found < rhs.len() { found.to_i64() } else { -1 }
+        let colon = split_colon(rhs)
+        let label_first = if colon is .Some(p) { arrow < 0 || p.0.len().to_i64() < arrow } else { false }
+        let to_part = rhs.clone()
+        let label = ""
+        let tail = ""
+        if label_first {
+            let (before, after) = split_colon(rhs) ?? ("", "")
+            to_part = before.clone()
+            label = decode_entities(after.trim())
+        } else if arrow >= 0 {
+            to_part = rhs[0..arrow.to_u64()].clone()
+            tail = rhs[arrow.to_u64()..].clone()
+        }
+        let lead = to_part.trim().clone()
+        while lead.starts_with(">") { lead = lead[1..].clone() }
+        let (to_id, to_tags) = take_tags(dashless(pi.ansi.trim_end(lead)))
+        if to_id.is_empty() { return false }
+        let to = endpoint(mut g, to_id, false) ?? return false
+        for t in to_tags { g.add_class(to, t) }
+        if !g.push_edge(Edge { from, to, label, head_to: "arrow" }) { return true }
+        prev = to.to_i64()
+        rest = tail
+    }
+    true
+}
+
+/// `id: description`, or a bare state name.
+fn state_desc(st: str, mut g: Graph) -> bool {
+    let colon = split_colon(st)
+    let (id, tags) = take_tags(if colon is .Some(p) { p.0.trim() } else { st.trim() })
+    if id.is_empty() || has_space(id) { return false }
+    let index: Option<u64> = .None
+    if colon is .Some(p) {
+        let desc = p.1.trim().clone()
+        if desc.is_empty() { return false }
+        let before = if g.find(id) is .Some(i) { g.nodes[i].label.clone() } else { id.clone() }
+        let text = decode_entities(desc)
+        // Repeated descriptions add up.
+        index = g.relabel(id, if before != id { "$before $text" } else { text })
+    } else {
+        index = g.node(id, .None, "round")
+    }
+    let i = index ?? return false
+    for t in tags { g.add_class(i, t) }
+    true
+}
