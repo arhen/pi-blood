@@ -44,7 +44,7 @@ def pump(secs):
     return True
 def screen():
     # Enough of a terminal for what pi prints: CR, LF, up, right, clear below, SGR.
-    g, y, x, i = [[]], 0, 0, 0
+    g, y, x, i, main = [[]], 0, 0, 0, None
     s = raw.decode("utf8", "replace")
     while i < len(s):
         c = s[i]
@@ -57,10 +57,21 @@ def screen():
             n = int(arg) if arg.isdigit() else 1
             if op == "A": y = max(0, y - n)
             elif op == "C": x += n
+            elif op == "D": x = max(0, x - n)
+            elif op == "G": x = n - 1
+            elif op == "B":
+                y += n
+                while len(g) <= y: g.append([])
             elif op == "J":
                 if arg in ("2", "3"): g, y, x = [[]], 0, 0
                 else: g = g[:y+1]; g[y] = g[y][:x]
-            elif op == "H": y, x = 0, 0
+            elif op == "H":
+                at = (arg or "1;1").split(";")
+                y, x = int(at[0] or 1) - 1, int(at[1]) - 1 if len(at) > 1 else 0
+                while len(g) <= y: g.append([])
+            elif op == "K": g[y] = [] if arg == "2" else g[y][:x]
+            elif arg == "?1049" and op == "h": main, g, y, x = (g, y, x), [[]], 0, 0
+            elif arg == "?1049" and op == "l" and main: (g, y, x), main = main, None
             continue
         if c == "\r": x = 0
         elif c == "\n":

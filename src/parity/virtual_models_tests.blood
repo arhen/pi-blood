@@ -1,0 +1,335 @@
+/// Upstream's `test/virtual-models.test.ts`.
+namespace pi.parity.virtual_models
+
+/// `faux/small`, `faux/large` and the router `router/auto` over them; `/add <provider> <id>` registers
+/// another virtual model, `/drop <provider> <id>` removes one.
+const SOURCE: str = r#"
+export default function (pi) {
+  pi.registerProvider("faux", { api: "anthropic-messages", baseUrl: "http://127.0.0.1:9", apiKey: "k", models: [
+    { id: "small", contextWindow: 1000, maxTokens: 100 },
+    { id: "large", contextWindow: 50000, maxTokens: 5000, input: ["text", "image"], reasoning: true },
+  ] });
+  let target;
+  const definition = { provider: "router", id: "auto", name: "Auto", thinkingLevels: ["low", "high"], route(request, ctx) {
+    pi.appendEntry("request", { previous: request.previous && request.previous.model.id + ":" + request.previous.thinkingLevel, failed: request.failed && request.failed.model.id + ":" + request.failed.thinkingLevel + ":" + request.failed.message.errorMessage });
+    return { model: target ?? ctx.modelRegistry.find("faux", request.thinkingLevel === "high" ? "large" : "small"), thinkingLevel: "high" };
+  } };
+  pi.registerVirtualModel(definition);
+  pi.registerCommand("add", { description: "add", handler: async (args) => { const [provider, id] = args.split(" "); pi.registerVirtualModel({ ...definition, provider, id }); } });
+  pi.registerCommand("drop", { description: "drop", handler: async (args) => pi.unregisterVirtualModel(...args.split(" ")) });
+  pi.registerCommand("aim", { description: "aim", handler: async (args) => { const [provider, id] = args.split(" "); target = { provider, id }; } });
+}
+"#;
+
+fn physical(id: str) -> pi.model.Model {
+    pi.model.Model { provider: "faux", id: id.clone(), name: id.clone(), api: "anthropic-messages", base: "http://127.0.0.1:9", flags: "r", context: 50000, max_output: 5000, input: 0, output: 0, cache_read: 0, cache_write: 0 }
+}
+
+/// An agent in `dir` with the extension loaded.
+fn agent(dir: str) -> pi.agent.Agent needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    std.sys.Fs.write_atomic("$dir/extensions/router.js", SOURCE)?
+    let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), physical("none"), "off", pi.session.Session.new("", dir, "", ""))
+    a.reload()
+    a
+}
+
+fn routed(mut a: pi.agent.Agent, reason: str, failed: Option<pi.message.Reply>) -> pi.agent.Routed needs { pi.World, std.tasks.Tasks } {
+    match a.route(reason, failed) { .Ok(to) => to.clone(), .Err(why) => pi.agent.Routed { model: physical(why), thinking: "" } }
+}
+
+fn command(mut a: pi.agent.Agent, line: str) needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let _ = pi.commands.scripted(mut a, line, io)
+}
+
+fn named(a: pi.agent.Agent, provider: str, id: str) -> pi.model.Model {
+    for m in a.models.all() { if m.provider == provider && m.id == id { return m.clone() } }
+    physical("missing")
+}
+
+fn ids(a: pi.agent.Agent, provider: str) -> str {
+    let out: Vec<str> = []
+    for m in a.models.all() { if m.provider == provider { out.push(m.id.clone()) } }
+    std.text.join(out, " ")
+}
+
+fn reply(model: str, api: str, provider: str, stop: pi.message.Stop) -> pi.message.Message {
+    pi.message.Message.Assistant { reply: pi.message.Reply { api: api.clone(), provider: provider.clone(), model: model.clone(), stop, blocks: [pi.message.Block.Text { text: "answer" }] } }
+}
+
+fn user(text: str) -> pi.message.Message { pi.message.Message.User { text: text.clone(), images: [], at_ms: 1 } }
+
+/// What the router was told, as the data of its entries; applies what it appended first.
+fn told(mut a: pi.agent.Agent) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    command(mut a, "/add router noop")
+    let out: Vec<str> = []
+    for e in a.session.entries { if e.raw.contains("\"customType\":\"request\"") { out.push(e.raw.clone()) } }
+    out
+}
+
+fn answered(mut s: pi.session.Session, model: str) needs { pi.World, std.tasks.Tasks } { let _ = s.add_message(reply(model, "anthropic-messages", "faux", pi.message.Stop.Stop)) }
+
+fn selected(s: pi.session.Session) -> str {
+    let router = pi.model.Model { provider: "router", id: "auto", name: "Auto", api: pi.virtual_models.API, base: "", flags: "", context: 0, max_output: 0, input: 0, output: 0, cache_read: 0, cache_write: 0 }
+    let (provider, id) = pi.virtual_models.selection(s, s.leaf, [router]) ?? ("", "")
+    "$provider/$id"
+}
+
+test "looks up only the last model_change" {
+    provide { pi.World } {
+        let s = pi.session.Session.new("", "/p", "one", "")
+        let _ = s.add_model("faux", "small")
+        for _ in 0..100 { answered(mut s, "large") }
+        assert selected(s) == "faux/large"
+        let routed = pi.session.Session.new("", "/p", "two", "")
+        let _ = routed.add_model("faux", "small")
+        answered(mut routed, "small")
+        let _ = routed.add_model("router", "auto")
+        for _ in 0..100 { answered(mut routed, "large") }
+        assert selected(routed) == "router/auto"
+    }
+}
+
+test "uses the last model_change without responses after it" {
+    provide { pi.World } {
+        let s = pi.session.Session.new("", "/p", "one", "")
+        let _ = s.add_model("router", "auto")
+        answered(mut s, "small")
+        let _ = s.add_model("faux", "small")
+        assert selected(s) == "faux/small"
+    }
+}
+
+test "uses the latest physical response without a model_change" {
+    provide { pi.World } {
+        let s = pi.session.Session.new("", "/p", "one", "")
+        answered(mut s, "small")
+        answered(mut s, "large")
+        // Failed routing leaves the virtual model on its message.
+        let _ = s.add_message(reply("auto", pi.virtual_models.API, "router", pi.message.Stop.Error))
+        assert selected(s) == "faux/large"
+    }
+}
+
+test "lists a virtual model and routes it to a physical model with a clamped thinking level" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        let auto = named(a, "router", "auto")
+        assert auto.context == 0 && auto.max_output == 0 && auto.has("i")
+        assert std.text.join(auto.thinking_levels(), " ") == "low high"
+        let answer = pi.message.Reply { api: "anthropic-messages", provider: "faux", model: "large", stop: pi.message.Stop.Stop, thinking: "medium" }
+        a.messages = [user("first"), pi.message.Message.Assistant { reply: answer }, user("second")].to_vec()
+        a.model = auto
+        a.thinking = "low"
+        let low = routed(mut a, "user", .None)
+        // The router asked for "high", but the small model does not reason.
+        assert low.model.id == "small" && low.thinking == "off"
+        assert told(mut a)[0].contains("\"previous\":\"large:medium\"")
+        a.thinking = "high"
+        let high = routed(mut a, "user", .None)
+        assert high.model.id == "large" && high.thinking == "high"
+    }
+}
+
+test "reports the failed request of a retry separately from the latest successful response" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        a.messages = [user("first"), reply("small", "anthropic-messages", "faux", pi.message.Stop.Stop), user("second")].to_vec()
+        a.model = named(a, "router", "auto")
+        a.thinking = "low"
+        let failed = pi.message.Reply { api: "anthropic-messages", provider: "faux", model: "large", stop: pi.message.Stop.Error, thinking: "high", error: "overloaded_error" }
+        let _ = routed(mut a, "retry", .Some(failed))
+        // A routing failure names the virtual model, so there is no failed physical request to report.
+        let unrouted = pi.message.Reply { api: pi.virtual_models.API, provider: "router", model: "auto", stop: pi.message.Stop.Error, error: "no" }
+        let _ = routed(mut a, "retry", .Some(unrouted))
+        let asked = told(mut a)
+        assert asked.len() == 2 && asked[0].contains("\"failed\":\"large:high:overloaded_error\"") && asked[0].contains("\"previous\":\"small:undefined\"")
+        assert !asked[1].contains("\"failed\"")
+    }
+}
+
+test "lists several virtual models under a provider with physical models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        command(mut a, "/add faux auto")
+        command(mut a, "/add faux fast")
+        command(mut a, "/add router second")
+        assert ids(a, "faux") == "small large auto fast" && ids(a, "router") == "auto second"
+        // Virtual models on a physical provider are available when the provider is.
+        let available: Vec<str> = []
+        for m in a.models.available() { if m.provider == "faux" { available.push(m.id.clone()) } }
+        assert std.text.join(available, " ") == "small large auto fast"
+        a.model = named(a, "faux", "fast")
+        assert routed(mut a, "user", .None).model.id == "small"
+        command(mut a, "/add faux large")
+        assert a.host.notes.any({ n => n.contains("conflicts with a physical model") }) && named(a, "faux", "large").api != pi.virtual_models.API
+        command(mut a, "/drop faux fast")
+        command(mut a, "/drop router auto")
+        assert ids(a, "faux") == "small large auto" && ids(a, "router") == "second"
+    }
+}
+
+test "rejects routes to virtual or unknown models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        a.model = named(a, "router", "auto")
+        for target in ["router auto", "faux missing"] {
+            command(mut a, "/aim $target")
+            let got = a.route("user", .None)
+            assert got is .Err(why) && why.contains("which is not a physical model")
+        }
+    }
+}
+
+test "does not forward caller credentials to a routed model of another provider" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        let small = named(a, "faux", "small")
+        a.models.override_key = "caller-key"
+        a.models.override_provider = "router"
+        assert a.models.key(small) != "caller-key"
+        // The provider's own virtual model keeps them.
+        a.models.override_provider = "faux"
+        assert a.models.key(small) == "caller-key"
+    }
+}
+
+test "fails unrouted stream calls on virtual models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let (got, _) = pi.provider.stream(named(a, "router", "auto"), pi.provider.Ask { system: "", tools: [], messages: [user("hi")], max_tokens: 10 }, "", io)
+        assert got.stop == pi.message.Stop.Error && got.error.contains("must be routed before streaming")
+    }
+}
+
+/// A branch where the virtual model was selected and the large model answered, then taken up by the agent.
+fn resume(mut a: pi.agent.Agent, provider: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = a.session.add_model(provider, "auto")
+    let _ = a.session.add_message(user("hi"))
+    let _ = a.session.add_message(reply("large", "anthropic-messages", "faux", pi.message.Stop.Stop))
+    a.messages = a.session.context().messages.clone()
+}
+
+test "restores the virtual selection instead of the physical model that answered" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        resume(mut a, "router")
+        assert pi.commands.restore_model(mut a) == ""
+        assert a.model.provider == "router" && a.model.id == "auto" && a.limits_model().id == "large"
+    }
+}
+
+test "restores a virtual selection registered right before the session opens" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        command(mut a, "/add late auto")
+        resume(mut a, "late")
+        a.restore_virtual()
+        assert a.model.provider == "late" && a.model.id == "auto"
+    }
+}
+
+test "falls back to the physical model when the virtual model is not registered" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        command(mut a, "/drop router auto")
+        resume(mut a, "router")
+        assert pi.commands.restore_model(mut a) == ""
+        assert a.model.provider == "faux" && a.model.id == "large" && a.limits_model().id == "large"
+    }
+}
+
+test "falls back to the last physical response when the transcript ends with a routing failure" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        resume(mut a, "router")
+        let _ = a.session.add_message(user("again"))
+        let _ = a.session.add_message(reply("auto", pi.virtual_models.API, "router", pi.message.Stop.Error))
+        command(mut a, "/drop router auto")
+        assert pi.commands.restore_model(mut a) == ""
+        assert a.model.provider == "faux" && a.model.id == "large"
+    }
+}
+
+test "resumes the selection made before tree navigation left its model_change on another branch" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        let auto = named(a, "router", "auto")
+        let large = named(a, "faux", "large")
+        for (before, after) in [(auto.clone(), large.clone()), (large.clone(), auto.clone())] {
+            a.session = pi.session.Session.new("", tmp.path(), "", "")
+            a.model = before.clone()
+            a.record_selection()
+            let _ = a.session.add_message(user("one"))
+            let first = a.session.add_message(reply("large", "anthropic-messages", "faux", pi.message.Stop.Stop))
+            a.set_model(after.clone())
+            a.record_selection()
+            let _ = a.session.add_message(user("two"))
+            answered(mut a.session, "large")
+            // Back before the switch: `after` stays selected, but its model_change is on the old branch.
+            let _ = a.session.move_to(first)
+            a.record_selection()
+            let _ = a.session.add_message(user("three"))
+            answered(mut a.session, "large")
+            a.model = physical("none")
+            assert pi.commands.restore_model(mut a) == ""
+            assert a.model.provider == after.provider && a.model.id == after.id
+        }
+    }
+}
+
+test "records an explicit model override on resume with the next prompt" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path())?
+        defer a.close()
+        resume(mut a, "router")
+        a.model = named(a, "faux", "small")
+        // Opening the session does not write to it.
+        assert selected(a.session) == "router/auto"
+        a.record_selection()
+        assert selected(a.session) == "faux/small"
+    }
+}

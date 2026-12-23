@@ -1,0 +1,155 @@
+/// `agent/test/agent-loop.test.ts`: the loop's hooks as pi-blood's extension events, and its events as `--mode json`
+/// and RPC clients see them.
+namespace pi.parity.agent_loop_hooks
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn calls(list: Vec<(str, str, str)>) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: list.clone() }) }
+
+fn run(p: pi.parity.loop_kit.Play) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { pi.parity.loop_kit.play(p)? }
+
+fn said(r: pi.parity.loop_kit.Ran) -> str { std.text.join(pi.parity.loop_kit.said(r), "|") }
+
+/// An extension with an `echo` tool that returns `body`, plus `more`.
+fn echo(more: str) -> str {
+    "export default (pi) => { pi.registerTool({ name: 'echo', description: 'Echo tool', parameters: { type: 'object', properties: { value: { type: 'string' } } }, execute: (a) => ({ content: [{ type: 'text', text: 'echoed: ' + a.value }], terminate: a.value === 'stop', usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, totalTokens: 10 } }) }); $more }"
+}
+
+fn results(r: pi.parity.loop_kit.Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in r.messages { if m is .Result { call, text, .. } { out.push("$call $text") } }
+    out
+}
+
+fn ids(r: pi.parity.loop_kit.Ran, type_: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for v in pi.parity.loop_kit.of(r, type_) { out.push(pi.tool.text_at(v, "toolCallId")) }
+    out
+}
+
+test "should emit events with AgentMessage types" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: [text("Hi there!")], prompts: ["Hello"] })?
+        let order = pi.parity.loop_kit.order(r)
+        for want in ["agent_start", "turn_start", "message_start:user", "message_end:user", "message_start:assistant", "message_end:assistant", "turn_end", "agent_end"] { assert order.contains(want) }
+        assert said(r) == "user:Hello|assistant:Hi there!"
+    }
+}
+
+test "should handle custom message types via convertToLlm" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('before_agent_start', () => { pi.sendMessage({ customType: 'note', content: 'from the extension', display: true }) })"
+        let r = run(pi.parity.loop_kit.Play { turns: [text("Response")], prompts: ["Hello"], extension })?
+        // A role the model does not know reaches it as a user message.
+        let request = std.json.Value.parse(r.requests[0]) ?? std.json.Value.Null
+        let roles: Vec<str> = []
+        if request.get_view("messages") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { roles.push(pi.tool.text_at(x, "role")) } } }
+        assert roles == ["user", "user"] && r.requests[0].contains("from the extension")
+        assert r.entries.any({ e => e.contains("\"type\":\"custom_message\"") })
+    }
+}
+
+test "should apply transformContext before convertToLlm" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.on('context', (e) => ({ messages: e.messages.slice(-2) }))"
+        let r = run(pi.parity.loop_kit.Play { turns: [text("old response one"), text("Response")], prompts: ["old message one", "new message"], extension })?
+        let last = r.requests[r.requests.len() - 1].clone()
+        assert last.contains("new message") && last.contains("old response one") && !last.contains("old message one")
+    }
+}
+
+test "should handle tool calls and results" {
+    provide { pi.World } {
+        let extension = echo("pi.on('tool_result', (e) => { pi.notify('saw ' + e.usage.totalTokens); return { usage: { input: 5, output: 6, cacheRead: 7, cacheWrite: 8, totalTokens: 26 } } })")
+        let r = run(pi.parity.loop_kit.Play { turns: [calls([("tool-1", "echo", "{\"value\":\"hello\"}")]), text("done")], prompts: ["echo something"], extension })?
+        assert results(r) == ["tool-1 echoed: hello"]
+        assert pi.parity.loop_kit.of(r, "tool_execution_start").len() == 1
+        assert pi.parity.loop_kit.field(r, "tool_execution_end", "isError") == "false"
+        assert pi.parity.loop_kit.field(r, "extension_notice", "text") == "\"saw 10\""
+        assert r.entries.any({ e => e.contains("\"role\":\"toolResult\"") && e.contains("\"usage\":{\"input\":5,\"output\":6,\"cacheRead\":7,\"cacheWrite\":8,\"totalTokens\":26") })
+    }
+}
+
+test "should execute mutated beforeToolCall args without revalidation" {
+    provide { pi.World } {
+        let extension = echo("pi.on('tool_call', (e) => { e.input.value = 123 })")
+        let r = run(pi.parity.loop_kit.Play { turns: [calls([("tool-1", "echo", "{\"value\":\"hello\"}")]), text("done")], prompts: ["echo something"], extension })?
+        assert results(r) == ["tool-1 echoed: 123"]
+    }
+}
+
+test "should prepare tool arguments for validation" {
+    provide { pi.World } {
+        let call = calls([("tool-1", "edit", "{\"path\":\"a.txt\",\"oldText\":\"before\",\"newText\":\"after\"}")])
+        let r = run(pi.parity.loop_kit.Play { turns: [call, text("done")], prompts: ["edit something"], init: "printf before > a.txt" })?
+        assert pi.parity.loop_kit.field(r, "tool_execution_end", "isError") == "false"
+        assert results(r)[0].contains("a.txt")
+    }
+}
+
+test "answers every tool call of a sequential batch aborted mid-batch" {
+    provide { pi.World } {
+        let extension = "export default (pi) => pi.registerTool({ name: 'slow', description: 'Slow tool', parameters: { type: 'object' }, execute: (a, ctx) => { pi.notify('ran ' + a.value); ctx.abort(); throw new Error('interrupted') } })"
+        let three = calls([("tool-1", "slow", "{\"value\":\"first\"}"), ("tool-2", "slow", "{\"value\":\"second\"}"), ("tool-3", "slow", "{\"value\":\"third\"}")])
+        let r = run(pi.parity.loop_kit.Play { turns: [three], prompts: ["run three"], extension })?
+        assert pi.parity.loop_kit.field(r, "extension_notice", "text") == "\"ran first\""
+        let got = results(r)
+        assert got.len() == 3 && got[0].contains("interrupted") && got[1] == "tool-2 Operation aborted" && got[2] == "tool-3 Operation aborted"
+        assert ids(r, "tool_execution_start") == ["tool-1", "tool-2", "tool-3"]
+        assert ids(r, "tool_execution_end") == ["tool-1", "tool-2", "tool-3"]
+    }
+}
+
+test "answers every tool call of a parallel batch aborted while calls are prepared" {
+    provide { pi.World } {
+        let extension = echo("pi.on('tool_call', (e, ctx) => { pi.notify(e.toolCallId); if (e.toolCallId === 'tool-2') ctx.abort() })")
+        let three = calls([("tool-1", "echo", "{\"value\":\"first\"}"), ("tool-2", "echo", "{\"value\":\"second\"}"), ("tool-3", "echo", "{\"value\":\"third\"}")])
+        let r = run(pi.parity.loop_kit.Play { turns: [three], prompts: ["run three"], extension })?
+        assert pi.parity.loop_kit.field(r, "extension_notice", "text") == "\"tool-1\" \"tool-2\""
+        assert results(r) == ["tool-1 Operation aborted", "tool-2 Operation aborted", "tool-3 Operation aborted"]
+        assert ids(r, "tool_execution_start") == ["tool-1", "tool-2", "tool-3"]
+        assert ids(r, "tool_execution_end") == ["tool-1", "tool-2", "tool-3"]
+    }
+}
+
+fn batch(values: Vec<str>, extension: str) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let list: Vec<(str, str, str)> = []
+    for i in 0..values.len() { list.push(("tool-${i + 1}", "echo", "{\"value\":\"${values[i]}\"}")) }
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [calls(list), text("after")], prompts: ["echo"], extension: extension.clone() })?
+}
+
+test "should stop after a tool batch when every tool result sets terminate=true" {
+    provide { pi.World } {
+        let r = batch(["stop"], echo(""))?
+        assert r.requests.len() == 1 && pi.parity.loop_kit.of(r, "turn_end").len() == 1
+        assert said(r) == "user:echo|assistant:|toolResult:echoed: stop"
+    }
+}
+
+test "should stop after a blocked tool call when beforeToolCall sets terminate=true" {
+    provide { pi.World } {
+        let r = batch(["hello"], echo("pi.on('tool_call', () => ({ block: true, reason: 'blocked', terminate: true }))"))?
+        assert r.requests.len() == 1 && results(r) == ["tool-1 blocked"]
+    }
+}
+
+test "should continue after a mixed batch with one terminating blocked call" {
+    provide { pi.World } {
+        let r = batch(["one", "two"], echo("pi.on('tool_call', (e) => e.toolCallId === 'tool-1' ? { block: true, reason: 'blocked', terminate: true } : undefined)"))?
+        assert r.requests.len() == 2 && results(r) == ["tool-1 blocked", "tool-2 echoed: two"]
+    }
+}
+
+test "should continue after parallel tool calls when not all tool results terminate" {
+    provide { pi.World } {
+        let r = batch(["stop", "go"], echo(""))?
+        assert r.requests.len() == 2 && pi.parity.loop_kit.of(r, "turn_end").len() == 2
+    }
+}
+
+test "should allow afterToolCall to mark a tool batch as terminating" {
+    provide { pi.World } {
+        let r = batch(["hello"], echo("pi.on('tool_result', () => ({ terminate: true }))"))?
+        assert r.requests.len() == 1
+    }
+}

@@ -21,17 +21,18 @@ pub fn Agent.sync(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
             let _ = have.insert(m.provider.clone(), k)
             k
         }
-        if known { models.push(model_fields(m)) }
+        if known || m.api == pi.virtual_models.API { models.push(model_fields(m)) }
     }
     let scoped: Vec<str> = []
     for pattern in a.scope { if pi.commands.find_model(a, pattern) is .Some(m) { scoped.push("{\"model\":${model_fields(m)}}") } }
     let entries: Vec<str> = []
     if a.host.ext.reads_session { for e in a.session.entries { entries.push(e.raw.clone()) } }
     let used = pi.compact.size(a.messages)
-    let percent = if a.model.context > 0 { "${used * 100 / a.model.context}" } else { "null" }
+    let window = a.limits_model().context
+    let percent = if window > 0 { "${used * 100 / window}" } else { "null" }
     let file = if a.session.path.is_empty() { "null" } else { pi.tool.quoted(a.session.path) }
     let name = if a.name.is_empty() { "null" } else { pi.tool.quoted(a.name) }
-    a.host.ext.state = "{\"model\":${model_fields(a.model)},\"models\":[${std.text.join(models, ",")}],\"scopedModels\":[${std.text.join(scoped, ",")}],\"thinking\":\"${a.thinking}\",\"sessionId\":\"${a.session.id}\",\"sessionFile\":$file,\"sessionName\":$name,\"mode\":\"${a.ui_mode}\",\"idle\":${flag(!a.running)},\"systemPrompt\":${pi.tool.quoted(a.system)},\"contextUsage\":{\"tokens\":$used,\"contextWindow\":${a.model.context},\"percent\":$percent},\"entries\":[${std.text.join(entries, ",")}],\"leaf\":${pi.tool.quoted(a.session.leaf)}}"
+    a.host.ext.state = "{\"model\":${model_fields(a.model)},\"models\":[${std.text.join(models, ",")}],\"scopedModels\":[${std.text.join(scoped, ",")}],\"thinking\":\"${a.thinking}\",\"sessionId\":\"${a.session.id}\",\"sessionFile\":$file,\"sessionName\":$name,\"mode\":\"${a.ui_mode}\",\"idle\":${flag(!a.running)},\"systemPrompt\":${pi.tool.quoted(a.system)},\"contextUsage\":{\"tokens\":$used,\"contextWindow\":$window,\"percent\":$percent},\"entries\":[${std.text.join(entries, ",")}],\"leaf\":${pi.tool.quoted(a.session.leaf)}}"
     a.host.ext.stale = true
 }
 
@@ -50,9 +51,28 @@ fn Agent.tell(mut a: Agent, io: Io, line: str) needs { pi.World, std.tasks.Tasks
 }
 
 fn Agent.message_event(mut a: Agent, io: Io, kind: str, m: pi.message.Message) needs { pi.World, std.tasks.Tasks } {
+    a.shown_markdown(kind, m)
     io.message(kind, m)
     if !a.host.ext.hears(kind) { return }
     let _ = a.ask_extensions(kind, event_of(kind, m))
+}
+
+/// Tells the terminal screen what the extensions show in place of a message's text.
+fn Agent.shown_markdown(mut a: Agent, kind: str, m: pi.message.Message) needs { pi.World, std.tasks.Tasks } {
+    let width = a.host.columns
+    if width == 0 || a.host.ext.markdown == 0 || a.host.screen.len() == 0 { return }
+    let texts: Vec<str> = []
+    match m {
+        .User { text, .. } => if kind == "message_start" { texts.push(a.host.markdown("user", text, width)) },
+        .Assistant { reply } => if kind == "message_end" {
+            for b in reply.blocks { if b is .Text { text } { texts.push(a.host.markdown("assistant", text, width)) } }
+        },
+        _ => (),
+    }
+    if texts.len() == 0 { return }
+    let quoted: Vec<str> = []
+    for t in texts { quoted.push(pi.tool.quoted(t)) }
+    a.host.screen[0].emit("{\"type\":\"markdown_shown\",\"texts\":[${std.text.join(quoted, ",")}]}")
 }
 
 fn event_of(kind: str, m: pi.message.Message) -> str {
@@ -70,6 +90,7 @@ fn Agent.message_end(mut a: Agent, io: Io, move m: pi.message.Message) -> pi.mes
         let v = a.ask_extensions("message_end", event_of("message_end", out))
         if v.get_view("message") is .Some(raw) { if pi.message.Message.read(raw) is .Some(changed) { out = changed.clone() } }
     }
+    a.shown_markdown("message_end", out)
     io.message("message_end", out)
     out
 }
@@ -100,6 +121,10 @@ fn Agent.before_start(mut a: Agent, prompt: str, images: Vec<pi.tool.Image>, mut
     let v = a.ask_extensions("before_agent_start", "{\"type\":\"before_agent_start\",\"prompt\":${pi.tool.quoted(prompt)},\"systemPrompt\":${pi.tool.quoted(system)}}")
     if v.get_view("systemPrompt") is .Some(_) { system = pi.tool.text_at(v, "systemPrompt") }
     if v.get_view("messages") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(x) { added.push(x.encode()) } } }
+    a.sections.clear()
+    if v.get_view("sections") is .Some(.Object { keys, values }) {
+        for i in 0..keys.len() { if values[i].as_str() is .Some(text) && !text.is_empty() { a.sections.push((keys[i].clone(), text.clone())) } }
+    }
     added
 }
 
@@ -210,6 +235,7 @@ fn Agent.apply(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
                 a.thinking = a.model.clamp(level)
             }
         } else if op == "provider" { a.provider_change(v) }
+        else if op == "virtual" { a.virtual_change(v) }
         else if op == "mcp" {
             let name = pi.tool.text_at(v, "name")
             let config = pi.tool.raw_at(v, "config")
@@ -288,6 +314,7 @@ pub fn Agent.started(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     a.apply(quiet)
     let reason = a.host.ext.reason.clone()
     a.host.ext.reason = "reload"
+    if !a.pinned { a.restore_virtual() }
     let _ = a.ask_extensions("session_start", "{\"type\":\"session_start\",\"reason\":\"$reason\",\"sessionId\":\"${a.session.id}\"}")
     let found = a.ask_extensions("resources_discover", "{\"type\":\"resources_discover\",\"cwd\":${pi.tool.quoted(a.host.cwd)},\"reason\":\"${if reason == "reload" { "reload" } else { "startup" }}\"}")
     let want = a.composed.clone()
@@ -352,6 +379,7 @@ fn Agent.thinking_selected(mut a: Agent, previous: str) needs { pi.World, std.ta
 
 /// Shows handlers what the server answered. The call cannot run them while it streams, so they hear it now.
 fn Agent.provider_heard(mut a: Agent, r: pi.message.Reply) needs { pi.World, std.tasks.Tasks } {
+    a.billed(r)
     for (status, headers) in r.responses {
         let shown: Vec<str> = []
         for (name, value) in headers { shown.push("${pi.tool.quoted(name)}:${pi.tool.quoted(value)}") }
@@ -360,6 +388,26 @@ fn Agent.provider_heard(mut a: Agent, r: pi.message.Reply) needs { pi.World, std
     for data in r.raw {
         if (try std.json.Value.parse(data)) is .Ok(_) { let _ = a.ask_extensions("provider_stream_event", "{\"type\":\"provider_stream_event\",\"data\":$data}") }
     }
+}
+
+/// Warns once when a Radius model goes from membership credits to pay-as-you-go.
+fn Agent.billed(mut a: Agent, r: pi.message.Reply) {
+    for (status, headers) in r.responses {
+        if status < 200 || status >= 300 { continue }
+        let pool = ""
+        if r.api == "pi-messages" { for (name, value) in headers { if std.text.lower(name) == "x-radius-credit-pool" { pool = value.clone() } } }
+        // Other providers and routes with the user's own key report none.
+        if pool != "plan" && pool != "payg" { a.credit_pool = ""; continue }
+        let own = "${r.provider}/${r.model} "
+        if pool == "payg" && a.credit_pool == "${own}plan" { a.host.notes.push("Your Radius membership credits have been used up. This model is now using pay-as-you-go credits.") }
+        a.credit_pool = "$own$pool"
+    }
+}
+
+/// "(sub)" or "(payg)" for the selected model's credit pool, "" when its last response named none.
+pub fn Agent.credit_label(a: Agent) -> str {
+    let own = "${a.model.provider}/${a.model.id} "
+    if a.credit_pool == "${own}plan" { "(sub)" } else if a.credit_pool == "${own}payg" { "(payg)" } else { "" }
 }
 
 /// Shows handlers the request about to be sent: its headers, then its body.

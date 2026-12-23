@@ -1,0 +1,389 @@
+/// Text selection with the mouse, and copying it.
+namespace pi.screen
+
+fn Screen.clear_selection(mut s: Screen) {
+    s.stop_auto()
+    s.view.pressing = false
+    s.view.anchor = .None
+    s.view.head = .None
+    s.view.unit = 0
+    s.view.initial = .None
+    s.view.pressed_url = ""
+    s.view.dragged = false
+}
+
+/// Drops the selection and the count of clicks, as when the transcript is replaced.
+pub fn Screen.reset_selection(mut s: Screen) {
+    s.clear_selection()
+    s.view.click = .None
+    s.change()
+}
+
+/// The selection's ends in reading order.
+fn Screen.selection(s: Screen) -> Option<(Point, Point)> {
+    let .Some(a) = s.view.anchor else { return .None }
+    let .Some(b) = s.view.head else { return .None }
+    if a.scroll != b.scroll || (a.row == b.row && a.col == b.col) { return .None }
+    if a.row < b.row || (a.row == b.row && a.col < b.col) { .Some((copy_point(a), copy_point(b))) }
+    else { .Some((copy_point(b), copy_point(a))) }
+}
+
+/// The columns selected on `row`, between `low` and `high`.
+fn columns(line: str, row: i64, from: Point, to: Point, low: i64, high: i64) -> (i64, i64) {
+    let width = count(pi.ansi.width(line))
+    let start = std.num.max<i64>(0, low)
+    let end = std.num.min<i64>(width, high)
+    if row == from.row {
+        start = if pi.ansi.cell_range(line, size(from.col)) is .Some(r) { count(r.0) } else { std.num.min<i64>(from.col, width) }
+    }
+    if row == to.row {
+        end = if to.boundary { std.num.min<i64>(to.col, width) }
+            else if pi.ansi.cell_range(line, size(to.col)) is .Some(r) { count(r.1) }
+            else { std.num.min<i64>(to.col + 1, width) }
+    }
+    (std.num.max<i64>(low, start), std.num.min<i64>(high, end))
+}
+
+/// The line a point is on: of a scroll view's content, or of the screen.
+fn Screen.source_line(s: Screen, p: Point) -> str {
+    if p.scroll is .Some(node) {
+        if s.view.frame.scroll_box(node) is .Some(box) {
+            if s.view.frame.boxes[box].content is .Some(at) {
+                let row = size(p.row)
+                return if row < s.view.frame.store[at].len() { s.view.frame.store[at][row].clone() } else { "" }
+            }
+        }
+    }
+    let row = size(p.row)
+    if row < s.view.previous.len() { s.view.previous[row].clone() } else { "" }
+}
+
+fn Screen.selected_text(s: Screen) -> Option<str> {
+    let (from, to) = s.selection() ?? return .None
+    let out = ""
+    let row = from.row
+    while row <= to.row {
+        let line = s.source_line(Point { row, col: 0, scroll: from.scroll })
+        let (start, end) = columns(line, row, from, to, 0, count(pi.ansi.width(line)))
+        let part = pi.ansi.slice(line, size(start), size(end - start), true)
+        if row > from.row { out.push("\n") }
+        out.push(pi.ansi.trim_end(pi.ansi.strip(part)))
+        row += 1
+    }
+    if out.is_empty() { .None } else { .Some(out) }
+}
+
+pub fn Screen.has_selection(s: Screen) -> bool { s.selected_text().is_some() }
+
+/// Copies the selection, if there is one. With `host_copy` the answer comes later, through `copied`.
+pub fn Screen.copy_selection(mut s: Screen) -> bool {
+    let .Some(text) = s.selected_text() else { return false }
+    if s.view.host_copy { s.signals.push(Signal.Copy { text: text.clone() }) }
+    else {
+        s.write("\x1b]52;c;${std.enc.base64_str(std.bytes.of_str(text), std.enc.Base64.Standard)}\x07")
+        s.flash("Copied!")
+    }
+    true
+}
+
+/// How the program's copy went: "" for well, else what to say.
+pub fn Screen.copied(mut s: Screen, failure: str) {
+    if failure.is_empty() { s.flash("Copied!") } else { s.flash(failure, 5000) }
+}
+
+pub fn Screen.signal(mut s: Screen) -> Option<Signal> { if s.signals.len() == 0 { .None } else { (try s.signals.remove(0)).ok() } }
+
+// ---- words ----
+
+struct Segment { start: i64, end: i64, selectable: bool, joiner: bool }
+
+fn word_char(c: u32) -> bool { c == '_' || (!pi.words.space(c) && !pi.words.punctuation(c)) }
+
+/// Runs of word characters, runs of spaces, and every other character alone.
+fn segments(line: str, mut out: Vec<Segment>) {
+    let at: u64 = 0
+    let col: i64 = 0
+    while at < line.len() {
+        let (c, n) = pi.words.char_at(line, at)
+        let end = at + n
+        let kind: u64 = if pi.words.space(c) { 1 } else if word_char(c) { 2 } else { 0 }
+        while kind != 0 && end < line.len() {
+            let (d, m) = pi.words.char_at(line, end)
+            let next: u64 = if pi.words.space(d) { 1 } else if word_char(d) { 2 } else { 0 }
+            if next != kind { break }
+            end += m
+        }
+        let word = line[at..end].clone()
+        let width = count(pi.ansi.width(word))
+        let joiner = word.len() == 1 && "/-+\\~_.".contains(word)
+        out.push(Segment { start: col, end: col + width, selectable: kind == 2 || joiner, joiner })
+        col += width
+        at = end
+    }
+}
+
+fn joins(a: Segment, b: Segment) -> bool { a.selectable && b.selectable && (a.joiner || b.joiner) }
+
+fn Screen.word_at(s: Screen, p: Point) -> Option<(Point, Point)> {
+    let parts: Vec<Segment> = []
+    segments(pi.ansi.strip(s.source_line(p)), mut parts)
+    for i in 0..parts.len() {
+        if p.col < parts[i].start || p.col >= parts[i].end { continue }
+        let first = i
+        while first > 0 && joins(parts[first - 1], parts[first]) { first -= 1 }
+        let last = i
+        while last + 1 < parts.len() && joins(parts[last], parts[last + 1]) { last += 1 }
+        return .Some((
+            Point { row: p.row, col: parts[first].start, scroll: p.scroll },
+            Point { row: p.row, col: parts[last].end, scroll: p.scroll, boundary: true },
+        ))
+    }
+    .None
+}
+
+fn Screen.line_at(s: Screen, p: Point) -> (Point, Point) {
+    let width = count(pi.ansi.width(s.source_line(p)))
+    (Point { row: p.row, col: 0, scroll: p.scroll }, Point { row: p.row, col: width, scroll: p.scroll, boundary: true })
+}
+
+fn Screen.move_head(mut s: Screen, p: Point) {
+    if s.view.unit == 0 || s.view.initial.is_none() { s.view.head = .Some(copy_point(p)); return }
+    let range: Option<(Point, Point)> = if s.view.unit == 1 { s.word_at(p) } else { .Some(s.line_at(p)) }
+    let .Some(r) = range else { return }
+    let .Some(first) = s.view.initial else { return }
+    if r.0.row < first.0.row || (r.0.row == first.0.row && r.0.col < first.0.col) {
+        let end = copy_point(first.1)
+        s.view.anchor = .Some(move end)
+        s.view.head = .Some(copy_point(r.0))
+    } else {
+        let start = copy_point(first.0)
+        s.view.anchor = .Some(move start)
+        s.view.head = .Some(copy_point(r.1))
+    }
+}
+
+/// The rows of a scroll view that are on the screen.
+fn Screen.visible_rows(s: Screen, node: u64) -> Option<(i64, i64, u64)> {
+    let box = s.view.frame.scroll_box(node) ?? return .None
+    let rect = s.view.frame.boxes[box].rect
+    let clip = s.view.frame.boxes[box].clip
+    if rect.h <= 0 || clip.h <= 0 { return .None }
+    let top = std.num.max<i64>(0, std.num.max<i64>(rect.y, clip.y))
+    let bottom = std.num.min<i64>(count(s.rows) - 1, std.num.min<i64>(rect.y + rect.h, clip.y + clip.h) - 1)
+    .Some((top, bottom, box))
+}
+
+fn Screen.scroll_point(s: Screen, node: u64, x: i64, y: i64) -> Option<Point> {
+    let (top, bottom, box) = s.visible_rows(node) ?? return .None
+    if bottom < top { return .None }
+    let rect = s.view.frame.boxes[box].rect
+    let row = std.num.max<i64>(top, std.num.min<i64>(bottom, y))
+    let lines = if s.view.frame.boxes[box].content is .Some(at) { count(s.view.frame.store[at].len()) } else { 1 }
+    let most = std.num.max<i64>(0, lines - 1)
+    .Some(Point {
+        row: std.num.max<i64>(0, std.num.min<i64>(most, s.nodes[node].scroll.top + row - rect.y)),
+        col: std.num.max<i64>(0, std.num.min<i64>(rect.w - 1, x - rect.x)),
+        scroll: .Some(node),
+    })
+}
+
+fn Screen.point_at(s: Screen, x: i64, y: i64, scroll: Option<u64>) -> Point {
+    if scroll is .Some(node) { if s.scroll_point(node, x, y) is .Some(p) { return p } }
+    Point { row: std.num.max<i64>(0, std.num.min<i64>(count(s.rows) - 1, y)), col: std.num.max<i64>(0, std.num.min<i64>(count(s.cols) - 1, x)) }
+}
+
+fn Screen.count_clicks(mut s: Screen, p: Point, word: Option<(Point, Point)>) -> u64 {
+    let .Some(w) = word else { s.view.click = .None; return 1 }
+    let n: u64 = 1
+    if s.view.click is .Some(c) {
+        if s.now - c.at <= DOUBLE_CLICK && c.row == p.row && c.scroll == p.scroll && c.from == w.0.col && c.to == w.1.col { n = c.count % 3 + 1 }
+    }
+    s.view.click = .Some(Click { at: s.now, count: n, row: p.row, scroll: p.scroll, from: w.0.col, to: w.1.col })
+    n
+}
+
+// ---- dragging past an edge ----
+
+fn Screen.stop_auto(mut s: Screen) { s.view.auto = 0 }
+
+fn Screen.update_auto(mut s: Screen, x: i64, y: i64) {
+    let node: Option<u64> = if s.view.anchor is .Some(a) { a.scroll } else { .None }
+    let .Some(n) = node else { s.stop_auto(); return }
+    let .Some(rows) = s.visible_rows(n) else { s.stop_auto(); return }
+    s.view.pointer_x = x
+    s.view.pointer_y = y
+    let direction: i64 = if y <= rows.0 { -1 } else if y >= rows.1 { 1 } else { 0 }
+    if direction != 0 && s.view.auto == 0 { s.view.next_auto = s.now + 50 }
+    s.view.auto = direction
+}
+
+fn Screen.auto_scroll(mut s: Screen) {
+    s.view.next_auto += 50
+    let node: Option<u64> = if s.view.anchor is .Some(a) { a.scroll } else { .None }
+    let .Some(n) = node else { s.stop_auto(); return }
+    let direction = s.view.auto
+    if s.scroll_by(n, direction) == direction { s.stop_auto(); return }
+    if s.scroll_point(n, s.view.pointer_x, s.view.pointer_y) is .Some(p) { s.move_head(p) }
+    s.change()
+}
+
+// ---- the mouse ----
+
+/// The hyperlink over a column of a line.
+pub fn link_at(line: str, column: u64) -> str {
+    let url = ""
+    let col: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        let n = pi.ansi.ansi_len(line, at)
+        if n > 0 {
+            let code = line[at..at + n].clone()
+            if code.starts_with("\x1b]8;") {
+                let body = code[4..code.len() - if code.ends_with("\x07") { 1 } else { 2 }].clone()
+                if at_of(body, ";") is .Some(k) { url = body[k + 1..body.len()].clone() }
+            }
+            at += n
+            continue
+        }
+        let end = at + std.text.decode_char(line, at).len
+        while end < line.len() && pi.ansi.ansi_len(line, end) == 0 { end += std.text.decode_char(line, end).len }
+        let w = pi.ansi.width(line[at..end].clone())
+        if column >= col && column < col + w { return url }
+        col += w
+        at = end
+    }
+    ""
+}
+
+fn Screen.select_mouse(mut s: Screen, r: Report) {
+    let button = r.button % 4
+    if button != 0 && !(r.release && button == 3) { return }
+    let held: Option<u64> = if s.view.anchor is .Some(a) { a.scroll } else { .None }
+    let point = s.point_at(r.x, r.y, held)
+    if r.release {
+        if !s.view.pressing { return }
+        s.view.pressing = false
+        s.stop_auto()
+        if s.view.anchor.is_none() { return }
+        s.move_head(point)
+        let click = false
+        if s.view.anchor is .Some(a) { click = !s.view.dragged && a.scroll == point.scroll && a.row == point.row && a.col == point.col }
+        let url = if click { s.view.pressed_url.clone() } else { "" }
+        s.view.pressed_url = ""
+        if !url.is_empty() {
+            s.view.anchor = .None
+            s.view.head = .None
+            s.signals.push(Signal.Open { url })
+            s.change()
+            return
+        }
+        if click {
+            let ev = s.event("click", r, 0, if s.view.click is .Some(c) { c.count } else { 1 })
+            let (over, hit) = s.dispatch_overlay(ev)
+            if hit is .None && !over { hit = s.dispatch_layout(ev) }
+            if hit is .Some(h) {
+                let redraw = s.apply(ev, h)
+                s.clear_selection()
+                if redraw { s.change_content() }
+                return
+            }
+        }
+        if s.view.copy_on_select { let _ = s.copy_selection() }
+        s.change()
+        return
+    }
+    if bit(r.button, 32) {
+        if !s.view.pressing || s.view.anchor.is_none() { return }
+        s.view.dragged = true
+        s.view.click = .None
+        s.view.pressed_url = ""
+        s.move_head(point)
+        s.update_auto(r.x, r.y)
+        s.change()
+        return
+    }
+    s.stop_auto()
+    s.view.pressing = true
+    let scroll: Option<u64> = Option.None
+    if !s.has_overlay() {
+        let found = s.view.frame.scrolls_at(r.x, r.y)
+        if found.len() > 0 { scroll = .Some(found[0]) }
+    }
+    let at = s.point_at(r.x, r.y, scroll)
+    let word = s.word_at(at)
+    let count_word: Option<(Point, Point)> = if word is .Some(w) { .Some((copy_point(w.0), copy_point(w.1))) } else { .None }
+    let clicks = s.count_clicks(at, count_word)
+    let range: Option<(Point, Point)> = if clicks == 2 { move word } else if clicks == 3 { .Some(s.line_at(at)) } else { .None }
+    s.view.unit = if range.is_none() { 0 } else if clicks == 2 { 1 } else { 2 }
+    s.view.dragged = false
+    if range is .Some(x) {
+        s.view.anchor = .Some(copy_point(x.0))
+        s.view.head = .Some(copy_point(x.1))
+        s.view.initial = .Some((copy_point(x.0), copy_point(x.1)))
+        s.view.pressed_url = ""
+    } else {
+        s.view.anchor = .Some(copy_point(at))
+        s.view.head = .Some(copy_point(at))
+        s.view.initial = .None
+        let row = size(std.num.max<i64>(0, std.num.min<i64>(count(s.rows) - 1, r.y)))
+        let column = size(std.num.max<i64>(0, std.num.min<i64>(count(s.cols) - 1, r.x)))
+        s.view.pressed_url = if row < s.view.previous.len() { link_at(s.view.previous[row], column) } else { "" }
+    }
+    s.change()
+}
+
+/// Reverse video that survives the style codes inside.
+fn reversed(text: str) -> str {
+    let out = "\x1b[7m"
+    let at: u64 = 0
+    while at < text.len() {
+        let n = pi.ansi.ansi_len(text, at)
+        if n == 0 {
+            let len = std.text.decode_char(text, at).len
+            out.push(text[at..at + len])
+            at += len
+            continue
+        }
+        let code = text[at..at + n].clone()
+        out.push(code)
+        if code.ends_with("m") { out.push("\x1b[7m") }
+        at += n
+    }
+    out.push("\x1b[27m")
+    out
+}
+
+fn Screen.apply_selection(s: Screen, mut screen: Vec<str>) {
+    let .Some(sel) = s.selection() else { return }
+    let (from, to) = sel
+    let low: i64 = 0
+    let high: i64 = count(screen.len()) - 1
+    let left: i64 = 0
+    let right: i64 = count(s.cols)
+    if from.scroll is .Some(node) {
+        let .Some(box) = s.view.frame.scroll_box(node) else { return }
+        let rect = s.view.frame.boxes[box].rect
+        let clip = s.view.frame.boxes[box].clip
+        low = std.num.max<i64>(0, std.num.max<i64>(rect.y, clip.y))
+        high = std.num.min<i64>(high, std.num.min<i64>(rect.y + rect.h, clip.y + clip.h) - 1)
+        left = std.num.max<i64>(0, std.num.max<i64>(rect.x, clip.x))
+        right = std.num.min<i64>(right, std.num.min<i64>(rect.x + rect.w, clip.x + clip.w))
+        let top = s.nodes[node].scroll.top
+        from.row += rect.y - top
+        from.col += rect.x
+        to.row += rect.y - top
+        to.col += rect.x
+    }
+    for i in 0..screen.len() {
+        let row = count(i)
+        if row < low || row > high || row < from.row || row > to.row { continue }
+        let line = screen[i].clone()
+        let width = count(pi.ansi.width(line))
+        let (start, end) = columns(line, row, from, to, left, right)
+        if end <= start { continue }
+        let before = pi.ansi.slice(line, 0, size(start), true)
+        let selected = pi.ansi.slice(line, size(start), size(end - start), true)
+        let after = pi.ansi.slice(line, size(end), size(width - end), true)
+        screen[i] = "$before${reversed(selected)}$after"
+    }
+}

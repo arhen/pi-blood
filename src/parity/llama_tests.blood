@@ -1,0 +1,546 @@
+/// Upstream's `llama-extension.test.ts`, `llama-model-kind.test.ts` and the model list of `llama-ui.test.ts`.
+namespace pi.parity.llama
+
+/// A llama-server: each request gets the next body of its path, the last one again after that; unknown paths 404.
+fn serve(listener: std.os.Fd, routes: Vec<(str, str)>, done: std.sync.Atomic<bool>) -> Vec<pi.parity.ai_mock.Seen> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<pi.parity.ai_mock.Seen> = []
+    let used: Set<u64> = Set.new<u64>()
+    let deadline = std.sys.Clock.now() + 20000000000
+    while !done.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let request = pi.parity.ai_mock.read_request(fd)
+        let parts = request.head.split(" ")
+        let path = if parts.len() > 1 { parts[1].clone() } else { "" }
+        let pick: Option<u64> = .None
+        for i in 0..routes.len() {
+            if routes[i].0 != path { continue }
+            pick = .Some(i)
+            if !used.contains(i) { break }
+        }
+        let status: u16 = if pick.is_some() { 200 } else { 404 }
+        let body = if pick is .Some(i) { let _ = used.insert(i); routes[i].1.clone() } else { "{}" }
+        // Answers with the code point of the first character, as a tokenizer of one token per character.
+        if body == "codepoint" {
+            let content = pi.tool.text_at(at(request.body), "content")
+            body = "{\"tokens\":[${if content.is_empty() { 0u8 } else { content.byte(content.len() - 1) }}]}"
+        }
+        let kind = if body.starts_with("data:") { "text/event-stream" } else { "application/json" }
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 $status X\r\ncontent-type: $kind\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")
+        seen.push(request)
+    }
+    seen
+}
+
+fn at(json: str) -> std.json.Value { std.json.Value.parse(json) ?? std.json.Value.Null }
+
+fn entries(json: str) -> Vec<pi.llama.Entry> {
+    match pi.llama.parse(at("{\"data\":$json}")) { .Ok(x) => x.clone(), .Err(_) => [] }
+}
+
+/// What `provider.setCatalog` makes of `json`.
+fn catalog(json: str, autoload: bool) -> pi.llama.Catalog { pi.llama.Catalog { url: "http://localhost:9931", entries: entries(json), autoload } }
+
+fn args(options: str) -> str { "[\"llama\",\"serve\",\"--host\",\"127.0.0.1\",\"--port\",\"0\",$options]" }
+
+/// Upstream's `fixtures/llama-router-catalog.ts`.
+fn router(draft: str) -> str {
+    let qwen = args("\"--hf-repo-draft\",\"z-lab/Qwen3.8-27B-DFlash2-GGUF\",\"--model-draft\",\"Qwen3.8-27B-DFlash2-Q4_K_M.gguf\",\"--alias\",\"qwen3.8-27b\",\"--hf-repo\",\"unsloth/Qwen3.8-27B-GGUF\",\"--hf-file\",\"Qwen3.8-27B-UD-Q4_K_M.gguf\"")
+    let gemma = args("\"--alias\",\"gemma-3-12b\",\"--hf-repo\",\"ggml-org/gemma-3-12b-it-GGUF\"")
+    let cache: Vec<str> = []
+    for (id, status) in [("unsloth/Qwen3.8-27B-GGUF:Q4_K_M", "unloaded"), ("z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M", draft.clone()), ("ggml-org/gemma-3-12b-it-GGUF:Q4_K_M", "unloaded"), ("ggml-org/gemma-3-12b-it-GGUF:Q8_0", "unloaded"), ("bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M", "loaded")] {
+        cache.push("{\"id\":\"$id\",\"source\":\"cache\",\"status\":{\"value\":\"$status\"}}")
+    }
+    "[{\"id\":\"qwen3.8-27b\",\"source\":\"preset\",\"status\":{\"value\":\"unloaded\",\"args\":$qwen}},{\"id\":\"gemma-3-12b\",\"source\":\"preset\",\"status\":{\"value\":\"loaded\",\"args\":$gemma}},{\"id\":\"my-finetune\",\"source\":\"models_dir\",\"status\":{\"value\":\"unloaded\",\"args\":${args("\"--model\",\"my-finetune.gguf\"")}}},${std.text.join(cache, ",")}]"
+}
+
+/// "id rank label" per model, in list order.
+fn listed(models: Vec<pi.model.Model>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in models { out.push("${m.id} ${m.rank} ${m.label}") }
+    out
+}
+
+const ROUTER_ORDER: str = "gemma-3-12b 0 preset|bartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M 1 hf cache|my-finetune 0 models-dir|qwen3.8-27b 0 preset|ggml-org/gemma-3-12b-it-GGUF:Q4_K_M 2 hf cache · same repo as gemma-3-12b|ggml-org/gemma-3-12b-it-GGUF:Q8_0 2 hf cache · same repo as gemma-3-12b|unsloth/Qwen3.8-27B-GGUF:Q4_K_M 2 hf cache · same repo as qwen3.8-27b|z-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M 3 hf cache · draft for qwen3.8-27b";
+
+test "ranks and labels every kind, listing loaded models first, then by rank and ID" {
+    let c = entries(router("unloaded"))
+    let out: Vec<str> = []
+    for i in pi.llama.ordered(c) { out.push("${c[i].id} ${pi.llama.kind(c, c[i]).0} ${pi.llama.kind(c, c[i]).1}") }
+    assert std.text.join(out, "|") == ROUTER_ORDER
+}
+
+test "matches only the named tag when a preset pins one, ignoring case" {
+    let c = entries(r#"[{"id":"qwen","source":"preset","status":{"value":"unloaded","args":["llama","serve","--hf-repo","Owner/Qwen-GGUF:Q4_K_M"]}},{"id":"owner/qwen-gguf:Q4_K_M","source":"cache","status":{"value":"unloaded"}},{"id":"owner/qwen-gguf:Q8_0","source":"cache","status":{"value":"unloaded"}},{"id":"owner/qwen-gguf-draft:Q4_K_M","source":"cache","status":{"value":"unloaded"}}]"#)
+    let out: Vec<str> = []
+    for i in pi.llama.ordered(c) { out.push("${c[i].id} ${pi.llama.kind(c, c[i]).0}") }
+    assert std.text.join(out, "|") == "qwen 0|owner/qwen-gguf-draft:Q4_K_M 1|owner/qwen-gguf:Q8_0 1|owner/qwen-gguf:Q4_K_M 2"
+}
+
+test "leaves models without a known source unranked and unlabelled" {
+    let c = entries(r#"[{"id":"model.gguf","status":{"value":"loaded"}}]"#)
+    assert pi.llama.kind(c, c[0]) == (0, "")
+}
+
+test "lists loaded models first, then by rank and ID, with each model's kind" {
+    let c = entries(router("unloaded"))
+    let out: Vec<str> = []
+    for i in pi.llama.ordered(c) { out.push("${c[i].id} | ${pi.llama.description(c, c[i])}") }
+    assert std.text.join(out, "\n") == "gemma-3-12b | preset · loaded\nbartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M | hf cache · loaded\nmy-finetune | models-dir\nqwen3.8-27b | preset\nggml-org/gemma-3-12b-it-GGUF:Q4_K_M | hf cache · same repo as gemma-3-12b\nggml-org/gemma-3-12b-it-GGUF:Q8_0 | hf cache · same repo as gemma-3-12b\nunsloth/Qwen3.8-27B-GGUF:Q4_K_M | hf cache · same repo as qwen3.8-27b\nz-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M | hf cache · draft for qwen3.8-27b"
+}
+
+test "lists loaded models first, then by rank and ID, with each model's rank and label" {
+    let c = catalog(router("unloaded"), true)
+    assert std.text.join(listed(pi.llama.chat(c)), "|") == ROUTER_ORDER
+    assert std.text.join(listed(pi.llama.classifiers(c)), "|") == ROUTER_ORDER
+}
+
+test "keeps labelling the repos of a preset that is not selectable" {
+    let out: Vec<str> = []
+    for m in pi.llama.chat(catalog(router("loaded"), false)) { out.push("${m.id}|${m.label}") }
+    assert std.text.join(out, "\n") == "gemma-3-12b|preset\nbartowski/Llama-3.2-3B-Instruct-GGUF:Q4_K_M|hf cache\nz-lab/Qwen3.8-27B-DFlash2-GGUF:Q4_K_M|hf cache · draft for qwen3.8-27b"
+}
+
+test "normalizes management and inference URLs" {
+    assert pi.llama.normalize("http://127.0.0.1:9931/v1/") == .Ok("http://127.0.0.1:9931")
+    assert pi.llama.normalize("https://example.com/prefix/v1") == .Ok("https://example.com/prefix")
+    assert pi.llama.normalize("file:///tmp/llama") == .Err("Server URL must use http or https")
+}
+
+test "names the server and the cause when it cannot be reached" {
+    provide { pi.World } {
+        let got = pi.llama.list(pi.llama.Server { url: "http://127.0.0.1:9", key: "" })
+        assert got is .Err(why) && why.starts_with("Could not reach llama.cpp server at http://127.0.0.1:9: ") && why.len() > 52
+    }
+}
+
+test "exposes loaded and sleeping models with router metadata" {
+    let models = pi.llama.chat(catalog(r#"[{"id":"loaded","status":{"value":"loaded","args":["llama-server","--n-gpu-layers","999"]},"architecture":{"input_modalities":["text","image"]},"meta":{"n_ctx":65536,"n_ctx_train":131072}},{"id":"sleeping","status":{"value":"sleeping"}},{"id":"unloaded","status":{"value":"unloaded"}},{"id":"loading","status":{"value":"loading"}}]"#, false))
+    assert models.len() == 2 && models[0].id == "loaded" && models[1].id == "sleeping"
+    assert models[0].base == "http://localhost:9931/v1" && models[1].base == "http://localhost:9931/v1"
+    assert models[0].context == 65536 && models[0].max_output == 65536 && models[0].has("i") && !models[1].has("i")
+}
+
+test "uses the trained context length the router reports for unloaded models" {
+    let out: Vec<str> = []
+    for m in pi.llama.chat(catalog(r#"[{"id":"trained","status":{"value":"unloaded"},"source":"preset","context_length":32768},{"id":"configured","status":{"value":"unloaded","args":["llama-server","--ctx-size","16384"]},"source":"preset","context_length":32768},{"id":"unknown","status":{"value":"unloaded"},"source":"preset"}]"#, true)) { out.push("${m.id} ${m.context}") }
+    assert std.text.join(out, "|") == "configured 16384|trained 32768|unknown 128000"
+}
+
+test "lists decision models that also output text for chat" {
+    let c = catalog(r#"[{"id":"decide","status":{"value":"sleeping"},"architecture":{"output_modalities":["decisions"]}},{"id":"hybrid","status":{"value":"loaded"},"architecture":{"output_modalities":["text","decisions"]}}]"#, false)
+    let chat = pi.llama.chat(c)
+    assert chat.len() == 1 && chat[0].id == "hybrid"
+    let out: Vec<str> = []
+    for m in pi.llama.classifiers(c) { out.push("${m.id} ${m.api}") }
+    assert std.text.join(out, "|") == "decide typesafe-system-one|hybrid typesafe-system-one"
+}
+
+/// The registry's llama.cpp models after a refresh against `routes`; `url` is the server's address.
+fn refreshed(dir: str, routes: Vec<(str, str)>, times: u64) -> (str, Vec<pi.parity.ai_mock.Seen>) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = pi.login.save(dir, "llama.cpp", "{\"type\":\"api_key\",\"key\":\"local\",\"env\":{\"LLAMA_BASE_URL\":\"$base\"}}")
+    let done = std.sync.Atomic.new(false)
+    let seen = scope {
+        let server = fork { serve(listener, routes, done) }
+        for _ in 0..times {
+            let found = pi.llama.configured(dir) ?? pi.llama.Server { url: "", key: "" }
+            let _ = pi.llama.refresh(dir, found)
+        }
+        done.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move server)
+    }
+    (base, seen)
+}
+
+fn models(dir: str) -> Vec<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<pi.model.Model> = []
+    for m in pi.model.Registry.offline(dir).all() { if m.provider == "llama.cpp" { out.push(m.clone()) } }
+    out
+}
+
+fn ids(list: Vec<pi.model.Model>) -> str {
+    let out: Vec<str> = []
+    for m in list { out.push(m.id.clone()) }
+    std.text.join(out, " ")
+}
+
+const QWEN_PROPS: str = r#"{"chat_template":"{% if enable_thinking %}{{ reasoning_effort }}{% endif %}","chat_template_caps":{"supports_reasoning_effort":true,"reasoning_effort_levels":["low","medium","xhigh"]}}"#;
+const ONE_LOADED: str = r#"{"data":[{"id":"qwen","status":{"value":"loaded"},"meta":{"n_ctx":32768}}]}"#;
+const PROPS_PATH: str = "/props?model=qwen&autoload=false";
+
+test "discovers chat-template thinking support for loaded models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let (_, seen) = refreshed(tmp.path(), [("/models", ONE_LOADED), (PROPS_PATH, "{\"chat_template\":\"{% if enable_thinking %}think{% endif %}\"}")].to_vec(), 1)?
+            assert seen.len() == 2 && seen[1].head.starts_with("GET /props?model=qwen&autoload=false ")
+            let m = models(tmp.path())[0].clone()
+            assert m.id == "qwen" && m.has("r") && std.text.join(m.thinking_levels(), " ") == "off medium"
+            assert m.compat.contains("\"thinkingFormat\":\"qwen-chat-template\"")
+        }
+    }
+}
+
+/// The chat request bodies each level of `levels` makes against a model whose `/props` is `props`.
+fn requests(dir: str, props: str, levels: Vec<str>) -> (pi.model.Model, Vec<str>) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = pi.login.save(dir, "llama.cpp", "{\"type\":\"api_key\",\"key\":\"local\",\"env\":{\"LLAMA_BASE_URL\":\"$base\"}}")
+    let answer = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
+    let routes: Vec<(str, str)> = [("/models", ONE_LOADED), (PROPS_PATH, props.clone()), ("/v1/chat/completions", answer.clone())]
+    let done = std.sync.Atomic.new(false)
+    scope {
+        let server = fork { serve(listener, routes, done) }
+        let registry = pi.model.Registry.load(dir)
+        let model = pi.model.Model { provider: "", id: "", name: "", api: "", base: "" }
+        for m in registry.all() { if m.provider == "llama.cpp" { model = m.clone() } }
+        let stop = std.tasks.CancelSource.new()
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        for level in levels {
+            let q = pi.provider.Ask { system: "", tools: [], messages: [pi.parity.ai_mock.user("hi")], max_tokens: 100, thinking: level.clone() }
+            let (got, _) = pi.provider.stream(model, q, "local", io)
+            if !got.error.is_empty() { model.name = got.error.clone() }
+        }
+        io.close()
+        std.tasks.CancelSource.close(move stop)
+        done.store(true, std.sync.Ordering.Release)
+        let bodies: Vec<str> = []
+        for s in std.tasks.Task.join_ok(move server) { if s.head.starts_with("POST ") { bodies.push(s.body.clone()) } }
+        (model, bodies)
+    }
+}
+
+fn kwargs(body: str) -> str {
+    let v = at(body)
+    assert v.get_view("reasoning_effort").is_none()
+    if v.get_view("chat_template_kwargs") is .Some(x) { x.encode() } else { "" }
+}
+
+test "offers the effort levels the chat template reports and sends them with enable_thinking" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let (m, bodies) = requests(tmp.path(), QWEN_PROPS, ["medium", "off"].to_vec())?
+            assert m.name == "qwen" && m.has("r") && std.text.join(m.thinking_levels(), " ") == "off low medium xhigh"
+            assert m.compat.contains("\"thinkingFormat\":\"chat-template\"")
+            assert bodies.len() == 2 && kwargs(bodies[0]) == r#"{"enable_thinking":true,"reasoning_effort":"medium"}"#
+            assert kwargs(bodies[1]) == r#"{"enable_thinking":false}"#
+        }
+    }
+}
+
+test "sends reasoning_effort none for off only when the template renders none as a level" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let props = r#"{"chat_template":"{{ reasoning_effort }}","chat_template_caps":{"supports_reasoning_effort":true,"reasoning_effort_levels":["none","low","high"]}}"#
+            let (m, bodies) = requests(tmp.path(), props, ["low", "off"].to_vec())?
+            assert std.text.join(m.thinking_levels(), " ") == "off low high"
+            assert kwargs(bodies[0]) == r#"{"enable_thinking":true,"reasoning_effort":"low"}"#
+            assert kwargs(bodies[1]) == r#"{"enable_thinking":false,"reasoning_effort":"none"}"#
+        }
+    }
+}
+
+test "keeps on and off for enable_thinking templates that report no effort level" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let _ = refreshed(tmp.path(), [("/models", ONE_LOADED), (PROPS_PATH, r#"{"chat_template":"{% if enable_thinking %}think{% endif %}","chat_template_caps":{"reasoning_effort_levels":["none"]}}"#)].to_vec(), 1)?
+            let m = models(tmp.path())[0].clone()
+            assert m.has("r") && std.text.join(m.thinking_levels(), " ") == "off medium"
+            assert m.compat.contains("\"thinkingFormat\":\"qwen-chat-template\"") && m.compat.contains("\"supportsReasoningEffort\":false")
+        }
+    }
+}
+
+test "reads the chat template of sleeping models" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let _ = refreshed(tmp.path(), [("/models", r#"{"data":[{"id":"qwen","status":{"value":"sleeping"}}]}"#), (PROPS_PATH, QWEN_PROPS)].to_vec(), 1)?
+            let found = models(tmp.path())
+            assert found.len() == 1 && std.text.join(found[0].thinking_levels(), " ") == "off low medium xhigh"
+        }
+    }
+}
+
+test "keeps the thinking support of models that were unloaded since a refresh saw them run" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let before = r#"{"data":[{"id":"qwen","status":{"value":"loaded"},"source":"preset"},{"id":"never-loaded","status":{"value":"unloaded"},"source":"preset"}]}"#
+            let after = r#"{"data":[{"id":"qwen","status":{"value":"unloaded"},"source":"preset"},{"id":"never-loaded","status":{"value":"unloaded"},"source":"preset"}]}"#
+            let _ = refreshed(tmp.path(), [("/models", before), ("/models", after), ("/props", r#"{"models_autoload":true}"#), (PROPS_PATH, QWEN_PROPS)].to_vec(), 2)?
+            let found = models(tmp.path())
+            assert ids(found) == "never-loaded qwen" && !found[0].has("r")
+            assert std.text.join(found[1].thinking_levels(), " ") == "off low medium xhigh"
+        }
+    }
+}
+
+test "persists and restores selectable models for cache-only startup refreshes" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let (base, _) = refreshed(tmp.path(), [("/models", r#"{"data":[{"id":"loaded","status":{"value":"loaded"},"meta":{"n_ctx":32768}},{"id":"sleeping","status":{"value":"sleeping"},"meta":{"n_ctx":32768}},{"id":"unloaded","status":{"value":"unloaded"}}]}"#)].to_vec(), 1)?
+            // The server is gone; the offline registry reads what was kept.
+            let found = models(tmp.path())
+            assert ids(found) == "loaded sleeping" && found.all({ m => m.base == "$base/v1" && m.context == 32768 })
+            let classifiers = pi.classify.listed(pi.model.Registry.offline(tmp.path()), "classifier", "llama.cpp")
+            assert ids(classifiers) == "loaded sleeping" && classifiers.all({ m => m.api == "llama-cpp-classify" && m.base == base && m.context == 32768 })
+        }
+    }
+}
+
+test "preserves cached llama.cpp context for unloaded autoload presets" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let running = r#"{"data":[{"id":"qwen","status":{"value":"loaded"},"source":"preset","meta":{"n_ctx":65536,"n_ctx_train":128000}}]}"#
+            let stopped = r#"{"data":[{"id":"qwen","status":{"value":"unloaded"},"source":"preset","context_length":128000}]}"#
+            let smaller = r#"{"data":[{"id":"qwen","status":{"value":"unloaded","args":["llama-server","--ctx-size","32768"]},"source":"preset","context_length":128000}]}"#
+            let _ = refreshed(tmp.path(), [("/models", running), ("/models", stopped), ("/props", r#"{"models_autoload":true}"#), (PROPS_PATH, "{}")].to_vec(), 2)?
+            assert models(tmp.path())[0].context == 65536
+            let _ = refreshed(tmp.path(), [("/models", smaller), ("/props", r#"{"models_autoload":true}"#)].to_vec(), 1)?
+            assert models(tmp.path())[0].context == 32768
+        }
+    }
+}
+
+test "exposes unloaded models when router autoload is enabled" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let list = r#"{"data":[{"id":"preset","status":{"value":"unloaded"},"source":"preset","meta":{"n_ctx":65536}},{"id":"failed-preset","status":{"value":"unloaded","failed":true},"source":"preset"},{"id":"cache","status":{"value":"unloaded"},"source":"cache"},{"id":"models-dir","status":{"value":"unloaded"},"source":"models_dir"}]}"#
+            let (_, seen) = refreshed(tmp.path(), [("/models", list), ("/props", r#"{"models_autoload":true}"#)].to_vec(), 1)?
+            assert seen.len() == 2 && seen.all({ s => std.text.lower(s.head).contains("authorization: bearer local") })
+            assert ids(models(tmp.path())) == "models-dir preset cache"
+        }
+    }
+}
+
+test "hides unloaded presets when router autoload is disabled" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let _ = refreshed(tmp.path(), [("/models", r#"{"data":[{"id":"preset","status":{"value":"unloaded"},"source":"preset"}]}"#), ("/props", r#"{"models_autoload":false}"#)].to_vec(), 1)?
+            assert models(tmp.path()).len() == 0
+        }
+    }
+}
+
+test "refreshes the catalog from LLAMA_BASE_URL and LLAMA_API_KEY without a stored credential" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            let (listener, base) = pi.parity.login.open()?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Env.Test.set("LLAMA_BASE_URL", "$base/v1")
+            std.sys.Env.Test.set("LLAMA_API_KEY", "env-secret")
+            let done = std.sync.Atomic.new(false)
+            let routes: Vec<(str, str)> = [("/models", r#"{"data":[{"id":"loaded","status":{"value":"loaded"},"meta":{"n_ctx":32768}}]}"#), ("/props?model=loaded&autoload=false", "{}")]
+            scope {
+                let server = fork { serve(listener, routes, done) }
+                let registry = pi.model.Registry.load(dir)
+                done.store(true, std.sync.Ordering.Release)
+                let seen = std.tasks.Task.join_ok(move server)
+                assert seen.all({ s => std.text.lower(s.head).contains("authorization: bearer env-secret") })
+                let found: Vec<str> = []
+                for m in registry.all() { if m.provider == "llama.cpp" { found.push("${m.id} ${m.base} ${m.context}") } }
+                assert std.text.join(found, "|") == "loaded $base/v1 32768"
+            }
+        }
+    }
+}
+
+test "stays dormant until configured and stores URL plus optional key" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            let off = pi.model.Registry.load(dir)
+            assert pi.llama.configured(dir).is_none() && !off.status("llama.cpp").configured && !off.all().any({ m => m.provider == "llama.cpp" })
+            let (listener, base) = pi.parity.login.open()?
+            defer std.sys.Net.close_quiet(move listener)
+            let done = std.sync.Atomic.new(false)
+            scope {
+                let server = fork { serve(listener, [("/models", "{\"data\":[]}")].to_vec(), done) }
+                assert pi.llama.login(dir, base, "secret") == ""
+                done.store(true, std.sync.Ordering.Release)
+                let seen = std.tasks.Task.join_ok(move server)
+                assert seen.len() == 1 && std.text.lower(seen[0].head).contains("authorization: bearer secret")
+            }
+            let c = pi.login.stored(dir, "llama.cpp") ?? std.json.Value.Null
+            assert c.encode() == "{\"type\":\"api_key\",\"key\":\"secret\",\"env\":{\"LLAMA_BASE_URL\":\"$base\"}}"
+            let found = pi.llama.configured(dir) ?? pi.llama.Server { url: "", key: "" }
+            assert found.url == base && found.key == "secret"
+        }
+    }
+}
+
+fn classified(dir: str, m: pi.model.Model, context: str) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    pi.parity.media_mock.run(m, context, pi.parity.media_mock.keyed(), [pi.parity.media_mock.Turn { body: "{\"answers\":{\"screenshot\":{\"type\":\"noul\",\"noul\":0.9}}}" }], false)?
+}
+
+test "sends images to decision models that advertise image input as data URLs" {
+    provide { pi.World } {
+        let c = catalog(r#"[{"id":"clef","status":{"value":"loaded"},"architecture":{"input_modalities":["text","image"],"output_modalities":["decisions"]}},{"id":"vision-chat","status":{"value":"loaded"},"architecture":{"input_modalities":["text","image"],"output_modalities":["text"]}}]"#, false)
+        let found = pi.llama.classifiers(c)
+        assert ids(found) == "clef vision-chat" && found[0].has("i") && !found[1].has("i")
+        let run = classified("", found[0], r#"{"state":{"task":"Check the screenshot."},"images":[{"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}],"questions":{"screenshot":{"type":"bool","instructions":"Is this a screenshot?","criteria":{"true":"","false":""}}}}"#)?
+        assert run.out.stop == pi.message.Stop.Stop && run.out.answers.contains("\"probability\":0.9")
+        assert run.seen.len() == 1 && !pi.parity.media_mock.head(run).contains("typesafe-danger-zone-images")
+        let body = run.seen[0].body.clone()
+        assert body.contains("\"model\":\"clef\"") && body.contains("\"images\":[\"data:image/png;base64,iVBORw0KGgo=\"]") && !body.contains("\"assets\"")
+    }
+}
+
+test "searches Hugging Face and reads quantizations plus access requirements" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let (listener, base) = pi.parity.login.open()?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Env.Test.set("PI_HUGGING_FACE_URL", base)
+            std.sys.Env.Test.set("HF_TOKEN", " hf-secret ")
+            assert pi.llama.token() == "hf-secret"
+            let files = r#"{"id":"owner/model-GGUF","gated":"manual","siblings":[{"rfilename":"model-Q5_K_M.gguf","size":6000},{"rfilename":"model-Q4_K_M-00001-of-00002.gguf","size":2000},{"rfilename":"model-Q4_K_M-00002-of-00002.gguf","size":3000},{"rfilename":"mmproj-F16.gguf","size":1000}]}"#
+            let routes: Vec<(str, str)> = [("/api/models?search=qwen%20coder&filter=gguf&sort=downloads&direction=-1&limit=20", r#"[{"id":"owner/model-GGUF","downloads":1200}]"#), ("/api/models/owner/model-GGUF?blobs=true", files.clone())]
+            let done = std.sync.Atomic.new(false)
+            scope {
+                let server = fork { serve(listener, routes, done) }
+                let found = pi.llama.search("qwen coder")
+                let details = pi.llama.details("owner/model-GGUF")
+                done.store(true, std.sync.Ordering.Release)
+                let seen = std.tasks.Task.join_ok(move server)
+                assert seen.len() == 2 && seen.all({ s => std.text.lower(s.head).contains("authorization: bearer hf-secret") })
+                assert found is .Ok(list) && list.len() == 1 && list[0] == ("owner/model-GGUF", 1200)
+                assert details is .Ok(d) && d.id == "owner/model-GGUF" && d.gated == "manual" && d.quantizations.len() == 2 && d.quantizations[0] == ("Q4_K_M", 5000) && d.quantizations[1] == ("Q5_K_M", 6000)
+            }
+        }
+    }
+}
+
+/// Runs `/llama <line>` against `routes` and returns the answer and what was told on the way.
+fn managed(dir: str, routes: Vec<(str, str)>, line: str) -> (str, bool, str) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Env.Test.set("LLAMA_BASE_URL", base)
+    let done = std.sync.Atomic.new(false)
+    let told = std.sync.Channel.new<str>(100)
+    defer std.sync.Channel.release(move told)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let (text, failed) = scope {
+        let server = fork { serve(listener, routes, done) }
+        let out = pi.llama.command(dir, line, stop, { s => let _ = told.try_send(s.clone()) })
+        done.store(true, std.sync.Ordering.Release)
+        let _ = std.tasks.Task.join_ok(move server)
+        out
+    }
+    let lines: Vec<str> = []
+    while told.try_recv() is .Ok(s) { lines.push(s.clone()) }
+    (text, failed, std.text.join(lines, "\n"))
+}
+
+test "downloads with byte progress and returns the refreshed catalog" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let downloading = r#"{"data":[{"id":"owner/repo:Q4_K_M","status":{"value":"downloading","progress":{"https://example/model.gguf":{"done":512,"total":1024}}}}]}"#
+            let there = r#"{"data":[{"id":"owner/repo:Q4_K_M","status":{"value":"unloaded"}}]}"#
+            let routes: Vec<(str, str)> = [("/models", "{}"), ("/models", downloading), ("/models", there.clone()), ("/models?reload=1", there.clone())]
+            let (text, failed, told) = managed(tmp.path(), routes, "download owner/repo:Q4_K_M")?
+            assert !failed && text == "Downloaded owner/repo:Q4_K_M"
+            assert told == "Downloading model\nDownloading model 50% (512 B / 1.00 KiB)"
+        }
+    }
+}
+
+test "loads a model and waits for the loaded catalog state" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            let routes: Vec<(str, str)> = [("/models/load", "{}"), ("/models", r#"{"data":[{"id":"test-model","status":{"value":"loading"}}]}"#), ("/models", r#"{"data":[{"id":"test-model","status":{"value":"loaded"}}]}"#)]
+            let (text, failed, told) = managed(tmp.path(), routes, "load test-model")?
+            assert !failed && text == "Loaded test-model" && told == "Loading model"
+        }
+    }
+}
+
+test "registers a native provider and /llama command" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        assert pi.commands.LIST.contains("\nllama=Manage llama.cpp router models\n")
+        assert pi.login.others(pi.model.Registry.offline(tmp.path())).contains("llama.cpp")
+    }
+}
+
+test "classifies with selectable models through llama-server" {
+    provide { pi.World } {
+        let found = pi.llama.classifiers(catalog(r#"[{"id":"qwen","status":{"value":"loaded"}}]"#, false))
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        let routes: Vec<(str, str)> = [("/tokenize", "codepoint"), ("/apply-template", "{\"prompt\":\"<|im_start|>assistant\\n\"}"), ("/completion", "{\"completion_probabilities\":[{\"top_logprobs\":[{\"id\":66,\"token\":\"B\",\"logprob\":-0.1},{\"id\":65,\"token\":\"A\",\"logprob\":-2.4}]}]}")]
+        let done = std.sync.Atomic.new(false)
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let m = found[0].clone()
+        // Provider auth resolves the OpenAI-compatible `/v1` address, which replaces the model's own.
+        m.base = "$base/v1"
+        scope {
+            let server = fork { serve(listener, routes, done) }
+            let out = pi.classify.classify(m, at(r#"{"state":{"message":"The build is red again."},"questions":{"kind":{"type":"choice","instructions":"What is this about?","criteria":{"billing":"","ci":""}}}}"#), pi.classify.Options { api_key: "local", max_retries: 0 }, io)
+            done.store(true, std.sync.Ordering.Release)
+            let seen = std.tasks.Task.join_ok(move server)
+            assert out.error == "" && out.answers.contains("\"choice\":\"ci\"")
+            assert seen.any({ s => s.head.starts_with("POST /completion ") }) && seen.all({ s => s.body.contains("\"model\":\"qwen\"") })
+        }
+    }
+}
+
+test "exposes decision models reported by the catalog as native System One classifiers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            let list = r#"{"data":[{"id":"qwen","status":{"value":"loaded"},"architecture":{"input_modalities":["text"],"output_modalities":["text"]},"meta":{"n_ctx":32768}},{"id":"kev","status":{"value":"loaded"},"architecture":{"input_modalities":["text"],"output_modalities":["decisions"]},"meta":{"n_ctx":8192}},{"id":"laya","status":{"value":"sleeping"},"architecture":{"input_modalities":["text"],"output_modalities":["decisions"]}},{"id":"legacy","status":{"value":"loaded"}}]}"#
+            let (base, seen) = refreshed(dir, [("/models", list), ("/props?model=qwen&autoload=false", "{}"), ("/props?model=legacy&autoload=false", "{}")].to_vec(), 1)?
+            // Decision models are neither probed nor asked for their chat template.
+            assert seen.len() == 3 && !seen.any({ s => s.head.contains("kev") || s.head.contains("laya") })
+            assert ids(models(dir)) == "legacy qwen"
+            let found = pi.classify.listed(pi.model.Registry.offline(dir), "classifier", "llama.cpp")
+            let out: Vec<str> = []
+            for m in found { out.push("${m.id} ${m.api} ${m.base}") }
+            assert std.text.join(out, "|") == "kev typesafe-system-one $base/v1|laya typesafe-system-one $base/v1|legacy llama-cpp-classify $base|qwen llama-cpp-classify $base"
+            assert found[0].context == 8192
+            let run = pi.parity.media_mock.run(found[0], r#"{"state":{"message":"I was charged twice."},"questions":{"angry":{"type":"bool","instructions":"Is the customer angry?","criteria":{"true":"angry","false":"calm"}}}}"#, pi.parity.media_mock.keyed(), [pi.parity.media_mock.Turn { body: "{\"model\":\"kev\",\"answers\":{\"angry\":{\"type\":\"noul\",\"noul\":0.82}},\"usage\":{\"input_tokens\":42,\"output_tokens\":0}}" }], false)?
+            assert run.out.error == "" && run.out.answers.contains("\"angry\":{\"type\":\"bool\",\"probability\":0.82}")
+            assert run.out.usage is .Some(u) && u.input == 42 && u.output == 0
+            assert run.seen[0].head.starts_with("POST /v1/systemone ") && run.seen[0].body.contains("\"angry\":{\"type\":\"noul\"")
+        }
+    }
+}
