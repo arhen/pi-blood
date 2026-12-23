@@ -1,0 +1,176 @@
+namespace pi.parity.version_check
+
+// `coding-agent/test/version-check.test.ts` and `management-http.test.ts`, against a server on this machine.
+
+/// Starts `test/fake-http.mjs` with `answers`; returns it with its address. `dir` holds what it saw.
+pub fn serve(dir: str, answers: Vec<str>) -> (std.sys.IoChild, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.pkg.write("$dir/answers", std.text.join(answers, "\n"))
+    let cmd = std.sys.command("node")
+    cmd.args = ["test/fake-http.mjs", dir.clone()]
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let port = ""
+    for _ in 0..500 {
+        port = std.sys.Fs.read_text("$dir/port") ?? ""
+        if port.ends_with("\n") { break }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    (child, "http://127.0.0.1:${port.trim()}/api/latest-version")
+}
+
+/// An answer line with `body` and status 200.
+pub fn answer(body: str) -> str { "{\"body\":${pi.tool.quoted(body)}}" }
+
+const DROP: str = r#"{"drop":true}"#;
+
+pub fn requests(dir: str) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for line in (std.sys.Fs.read_text("$dir/requests") ?? "").lines() { out.push(line.clone()) }
+    out
+}
+
+fn version_of(found: Option<pi.release.Release>) -> str {
+    if found is .Some(r) { r.version.clone() } else { "" }
+}
+
+fn latest(url: str, current: str, retries: u64) -> str needs { pi.World, std.tasks.Tasks } {
+    let got = pi.release.latest(url, current, retries)
+    match got { .Ok(.Some(r)) => r.version.clone(), .Ok(.None) => "", .Err(_) => "error" }
+}
+
+test "compares package versions" {
+    assert (pi.release.compare("0.70.6", "0.70.5") ?? 0) > 0
+    assert pi.release.compare("0.70.5", "0.70.5") == .Some(0)
+    assert (pi.release.compare("0.70.4", "0.70.5") ?? 0) < 0
+    assert (pi.release.compare("5.0.0-beta.20", "5.0.0-beta.9") ?? 0) > 0
+    assert !pi.semver.newer("0.70.5", "0.70.5")
+    assert pi.semver.newer("0.70.6", "0.70.5")
+}
+
+test "returns only newer versions" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (child, url) = serve(t, [answer(r#"{"version":"1.2.3"}"#)])?
+        defer std.sys.IoChild.abort(move child)
+        assert version_of(pi.release.check(url, "1.2.3", false)) == ""
+        assert version_of(pi.release.check(url, "1.2.2", false)) == "1.2.3"
+    }
+}
+
+test "uses the pi.dev version check api with a pi user agent" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (child, url) = serve(t, [answer(r#"{"version":"1.2.4"}"#)])?
+        defer std.sys.IoChild.abort(move child)
+        assert latest(url, "1.2.3", 0) == "1.2.4"
+        let seen = requests(t)[0]
+        assert seen.contains("\"url\":\"/api/latest-version\"") && seen.contains("\"accept\":\"application/json\"") && seen.contains("\"x-pi-client\":\"pi-blood/1.2.3\"")
+    }
+}
+
+test "retries a transient version request when explicitly requested" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (child, url) = serve(t, [DROP, DROP, answer(r#"{"version":"1.2.4"}"#)])?
+        defer std.sys.IoChild.abort(move child)
+        assert latest(url, "1.2.3", 2) == "1.2.4"
+        assert requests(t).len() == 3
+    }
+}
+
+test "keeps automatic version checks to one request" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (child, url) = serve(t, [DROP])?
+        defer std.sys.IoChild.abort(move child)
+        assert version_of(pi.release.check(url, "1.2.3", false)) == ""
+        assert requests(t).len() == 1
+    }
+}
+
+test "returns the active package metadata from the version check api" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (child, url) = serve(t, [answer(r#"{"packageName":"@new-scope/pi","version":"1.2.4"}"#)])?
+        defer std.sys.IoChild.abort(move child)
+        let got = pi.release.latest(url, "1.2.3", 0)
+        assert match got { .Ok(.Some(r)) => r.package == "@new-scope/pi" && r.version == "1.2.4" && r.note == "", _ => false }
+    }
+}
+
+test "returns update notes from the version check api" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (child, url) = serve(t, [answer(r#"{"note":" **Read this** ","version":"1.2.4"}"#)])?
+        defer std.sys.IoChild.abort(move child)
+        let got = pi.release.latest(url, "1.2.3", 0)
+        assert match got { .Ok(.Some(r)) => r.note == "**Read this**" && r.version == "1.2.4", _ => false }
+    }
+}
+
+test "skips automatic api calls when version checks are disabled" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (child, url) = serve(t, [answer(r#"{"version":"9.0.0"}"#)])?
+        defer std.sys.IoChild.abort(move child)
+        assert version_of(pi.release.check(url, "1.2.3", true)) == ""
+        assert requests(t).len() == 0
+    }
+}
+
+test "allows direct api calls when automatic version checks are disabled" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (child, url) = serve(t, [answer(r#"{"version":"1.2.4"}"#)])?
+        defer std.sys.IoChild.abort(move child)
+        // `latest` is the direct call; only `check` looks at the setting.
+        assert latest(url, "1.2.3", 0) == "1.2.4"
+        assert requests(t).len() == 1
+    }
+}
+
+fn status(url: str) -> u64 needs { pi.World, std.tasks.Tasks } {
+    let got = pi.release.fetch(url, "pi-blood/1", 2, 10000)
+    match got { .Ok(r) => r.status, .Err(_) => 0 }
+}
+
+/// How many requests a fetch made and the status it ended with.
+fn fetched(answers: Vec<str>) -> (u64, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let t = pi.parity.pkg.temp()
+    defer pi.parity.pkg.clean(t)
+    let (child, url) = serve(t, answers)?
+    defer std.sys.IoChild.abort(move child)
+    let s = status(url)
+    (requests(t).len(), s)
+}
+
+test "retries a transient transport failure once" {
+    provide { pi.World } {
+        assert fetched([DROP, DROP, answer("{}")])? == (3, 200)
+    }
+}
+
+test "retries transient HTTP responses and returns the successful response" {
+    provide { pi.World } {
+        assert fetched([r#"{"status":503}"#, answer("{}")])? == (2, 200)
+    }
+}
+
+test "shares the timeout budget across attempts" {
+    provide { pi.World } {
+        let t = pi.parity.pkg.temp()
+        defer pi.parity.pkg.clean(t)
+        let (child, url) = serve(t, [r#"{"hang":true}"#])?
+        defer std.sys.IoChild.abort(move child)
+        let started = pi.now_ms()
+        let got = pi.release.fetch(url, "pi-blood/1", 2, 1000)
+        assert got.is_err() && pi.now_ms() - started < 2500
+    }
+}
