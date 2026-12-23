@@ -7,6 +7,8 @@ root=$HOME/Code/personal/pi-blood q=/tmp/pi-blood-land
 export PATH=$root/parity/bin:$HOME/.blood/bin:$PATH BROWSER=/usr/bin/true
 mkdir -p $q; cd "$(git rev-parse --show-toplevel)" || exit 1
 b=$(git branch --show-current); l=${b##*/}
+# Lanes started one by one are all called task_1.
+[ "$l" = task_1 ] && { r=${b%/*}; l=${r##*/}; }
 [[ $b == subagents/* ]] || { echo "run this in your lane's worktree, on its branch"; exit 1; }
 [ "$1" = status ] && { [ -e $q/$l.ask ] && echo "waiting"; cat $q/$l.result 2>/dev/null || echo "no result yet"; exit 0; }
 [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "commit your work first"; exit 1; }
