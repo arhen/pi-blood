@@ -153,6 +153,9 @@ struct Ui {
     device: Option<Device> = .None,
     /// The program that opens pages, or "" for `$$BROWSER` and then the system's.
     browser: str = "",
+    /// The active mode as (name, color), and the names there are.
+    mode: Option<(str, str)> = .None,
+    mode_names: Vec<str> = [],
 }
 
 /// A `!command` that runs beside the response, shown under it until the run ends.
@@ -183,6 +186,7 @@ enum Act {
     Tree { event: pi.tree_selector.Event },
     Answer { line: str },
     Shortcut { key: str },
+    CycleMode { back: bool },
     /// Extensions have a say in the completion that waits in `offered`.
     Complete,
 }
@@ -864,6 +868,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         let at = (std.sys.Clock.now() / 80000000 % 10) * 3
         u.editor.spinner = u.paint(if u.retry is .Some(_) { "warning" } else { "accent" }, spin[at..at + 3].clone())
         u.editor.status = u.paint("muted", u.running_label(std.sys.Clock.now()))
+        u.mode_working(spin[at..at + 3].clone())
         // A chooser or dialog stands where the editor is, so the status then has a line of its own.
         if u.sel.is_some() || u.ext.top().is_some() || u.resume.is_some() {
             out.push("")
@@ -908,7 +913,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
     let token = if bash { "bashMode" } else { "thinking${std.text.upper(level[0..1])}${level[1..]}" }
     u.editor.rows = u.rows
     u.editor.keys = u.keys.clone()
-    u.editor.border = u.style.theme.fg_code(token)
+    pi.mode.dress(mut u.editor, u.style.theme, u.mode.clone(), u.style.theme.fg_code(token), u.busy)
     u.editor.accent = u.style.theme.fg_code("accent")
     u.editor.dim = u.style.theme.fg_code("muted")
     let screen = u.editor.render(u.cols)
@@ -1037,6 +1042,8 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         return Act.Command { line: "/confirm-device" }
     }
     for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
+    if pi.keys.matches(data, "alt+m", keys.mode) || pi.keys.matches(data, "ctrl+tab", keys.mode) { return Act.CycleMode { back: false } }
+    if pi.keys.matches(data, "ctrl+shift+tab", keys.mode) { return Act.CycleMode { back: true } }
     let now = std.sys.Clock.now()
     let empty = u.editor.text().is_empty()
     if keys.matches(data, "app.interrupt") && !u.editor.showing_menu() {
@@ -1166,6 +1173,7 @@ fn Ui.complete(mut u: Ui) needs { pi.Crew } {
             let all: Vec<(str, str)> = []
             if name == "/thinking" { for l in u.levels { all.push((l.clone(), "")) } }
             if name == "/model" { model_arguments(u.models, prefix, mut items) }
+            else if name == "/mode" { for n in u.mode_names { all.push((n.clone(), "")) }; matching(all, prefix, mut items) }
             else if name == "/login" { login_arguments(u.logins, prefix, mut items) }
             else { matching(all, prefix, mut items) }
         } else {
@@ -1480,6 +1488,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str
                 _ => (),
             }
             // Once the response is over, what still runs is the user's command.
+            .CycleMode { .. } => u.status_line("Finish the current turn before switching modes"),
             .Abort => if u.status == "Running" { pi.rpc.raise(aborts) } else { u.status = "Stopping"; stop.cancel() }
             .Answer { line } => { let _ = answers.try_send(line.clone()) }
             .Quit => { quit.store(true, std.sync.Ordering.Release); stop.cancel() }
@@ -1812,6 +1821,7 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     u.shortcuts.clear()
     for (key, _) in pi.ext.bound(a.host.ext.shortcuts, a.host.ext.keys).0 { u.shortcuts.push(key.clone()) }
     u.report.name = a.name.clone()
+    u.refresh_mode(a)
     u.dirty = true
 }
 
@@ -2570,8 +2580,10 @@ fn Ui.thinking_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
 }
 
 /// Waits for the answer to a dialog of the screen's own. `.None` when the user backs out.
-fn Ui.typed(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> needs { pi.Crew } {
-    u.ext.dialogs.push(pi.ext_ui.Dialog { id: "own", kind: "editor", title: title.clone() })
+fn Ui.typed(mut u: Ui, mut p: std.sys.Poller, title: str, kind: str = "editor", prefill: str = "") -> Option<str> needs { pi.Crew } {
+    let dialog = pi.ext_ui.Dialog { id: "own", kind: kind.clone(), title: title.clone() }
+    dialog.field.set(prefill)
+    u.ext.dialogs.push(move dialog)
     u.dirty = true
     loop {
         u.draw()
@@ -2723,6 +2735,7 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     if line == "/scoped-models" { u.scoped_menu(mut a, mut p); return true }
     if line.starts_with("/model ") && pi.model_command.find(mut a, line[7..].trim(), { s => u.note(s, "muted") }) is .None { u.model_menu(mut a, mut p, line[7..].trim()); return true }
     if line == "/settings" { u.settings_menu(mut a, mut p); return true }
+    if (line == "/mode" || line.starts_with("/mode ")) && !a.host.ext.commands.any({ c => c.0 == "mode" }) { u.mode_menu(mut a, mut p, line[5..].trim()); return true }
     if line == "/trust" { u.ask_trust(mut a, mut p); return true }
     if line == "/theme" { u.theme_menu(a, mut p); return true }
     if line == "/resume" { u.resume_menu(mut a, mut p); return true }
@@ -2983,6 +2996,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
                     continue
                 }
                 .Model => line = "/model",
+                .CycleMode { back } => { u.cycle_mode(mut a, back); continue }
                 .Shortcut { key } => {
                     let (after, _, left) = during(mut a, move u, Job.Shortcut { key: key.clone() }, "Working")
                     u = move after

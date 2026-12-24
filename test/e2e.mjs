@@ -559,6 +559,65 @@ export default function (pi) {
 		assert.deepEqual(JSON.parse(blocks[0].content.split("Output:\n")[1]), ["src/a.ts:2: TODO here", "src/a.ts\nsrc/deep/b.ts", "src/a.ts"]);
 		assert.equal(blocks[1].content.at(-1).source.media_type, "image/png");
 	},
+	async "modes: a mode changes the request that is sent, and leaving it does not"() {
+		const modes = { "Anak Magang": { instructions: "Ask before you act.", tools: "plan", model: "anthropic/claude-sonnet-5-6", color: "#ff0000" }, lost: { model: "9router/cc/claude-opus-5-6", instructions: "kept" } };
+		const at = setup({ ".pi-blood/modes.json": modes });
+		const tools = (k) => seen[k].body.tools.map((t) => t.name);
+		plays({ text: "one" });
+		let r = await run(at, ["-p", ...M, "--start-mode", "Anak Magang", "go"]);
+		assert.equal(r.code, 0, r.err);
+		assert.equal(seen[0].body.model, "claude-sonnet-5-6");
+		assert.match(JSON.stringify(seen[0].body.system), /<mode>\\nActive mode: Anak Magang\\n\\nAsk before you act\./);
+		assert.ok(tools(0).includes("grep") && !tools(0).includes("edit") && !tools(0).includes("write"));
+		plays({ text: "two" }, { text: "three" });
+		r = await run(at, ["-p", ...M, "/mode Anak Magang", "go", "/mode off", "again"]);
+		assert.equal(r.code, 0, r.err);
+		assert.equal(seen[0].body.model, "claude-sonnet-5-6");
+		assert.equal(seen[1].body.model, "claude-opus-5-5");
+		// The conversation keeps its first prompt; what changed follows it.
+		const changed = seen[1].all.filter((m) => m.role === "system").flatMap((m) => m.content);
+		const names = (type) => changed.filter((c) => c.type === type).map((c) => c.tool.name ?? c.tool.definition.name);
+		assert.deepEqual(names("tool_removal"), ["ls", "grep", "find"]);
+		assert.deepEqual(names("tool_addition"), ["edit", "write"]);
+		assert.match(changed.find((c) => c.type === "text").text, /mode/);
+		plays({ text: "four" });
+		r = await run(at, ["-p", ...M, "--start-mode", "lost", "go"]);
+		assert.match(r.err, /model 9router\/cc\/claude-opus-5-6 not found/);
+		assert.equal(seen[0].body.model, "claude-opus-5-5");
+	},
+	async "terminal: alt+m cycles modes, and /mode lists and edits them"() {
+		const at = setup({ ".pi-blood/modes.json": { review: { instructions: "Review only." } } });
+		const tui = async (...steps) => {
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
+			let out = "";
+			child.stdout.on("data", (d) => (out += d));
+			child.stderr.on("data", (d) => (out += d));
+			await new Promise((ok) => child.on("close", ok));
+			return out;
+		};
+		plays({ hang: true });
+		let s = await tui("\x1bm", "@0.4", "?", "go\r", "@1", "?", "\x1bm", "@0.3", "?", "\x1b", "@0.4");
+		assert.match(s, /Mode "review" active/);
+		assert.match(s, /── review standby ─/);
+		assert.match(s, /review is working\.\.\. \d+s/);
+		assert.match(s, /Finish the current turn before switching modes/);
+		assert.match(JSON.stringify(seen[0].body.system), /Active mode: review/);
+		s = await tui("/mode\r", "@0.4", "?", "\\x1b[B", "@0.1", " ", "@0.3", "?", "n", "@0.3", "quick one\r", "@0.4", "?", "\x1b", "@0.3", "\x1b", "@0.3", "\x03", "\x03", "@0.3");
+		assert.match(s, /Modes[\s\S]*default +built-in · vanilla pi[\s\S]*review +enabled · tools: default/);
+		assert.match(s, /review +disabled/);
+		assert.match(s, /Edit mode "quick one"/);
+		const saved = JSON.parse(readFileSync(join(at.dir, "modes.json"), "utf8"));
+		assert.deepEqual(saved, { review: { enabled: false, tools: "default", instructions: "Review only." }, "quick one": { enabled: true, tools: "default" } });
+	},
+	async "claude-code: a full model name reaches claude unchanged"() {
+		const at = setup({ "bin/claude": CLAUDE + `require("fs").appendFileSync("asked", after("--model") + "\\n"); done("hi");\n` });
+		chmodSync(join(at.home, "bin/claude"), 0o755);
+		const env = { PATH: join(at.home, "bin") + ":" + process.env.PATH };
+		const r = await run(at, ["-p", "--model", "claude-code/claude-opus-5-6", "go"], { env });
+		assert.equal(r.code, 0, r.err);
+		assert.equal(r.out.trim(), "hi");
+		assert.match(readFileSync(join(at.cwd, "asked"), "utf8"), /^claude-opus-5-6\n/);
+	},
 	async "terminal: chat, commands, choosers, steering and stopping"() {
 		const tui = async (at, ...steps) => {
 			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
