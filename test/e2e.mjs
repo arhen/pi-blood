@@ -479,6 +479,10 @@ export default function (pi) {
 		assert.doesNotMatch(s, /Navigated to selected point/);
 		s = await tui(at, "\\x03", "\\x03", "@0.3");
 		assert.match(s, /--- exited 0/);
+		// The tree opens while the reply streams; choosing an entry stops the reply, then moves there.
+		plays({ text: "first" }, { hang: true });
+		s = await tui(at, "ask\\r", "@0.5", "again\\r", "@0.5", "/tree\\r", "@0.5", "\\x1b[A", "@0.1", "\\r", "@0.4", "\\r", "@0.8");
+		assert.match(s, /Navigated to selected point/);
 	},
 	async "terminal: steering and follow-up queues, and taking them back"() {
 		const at = setup({});
