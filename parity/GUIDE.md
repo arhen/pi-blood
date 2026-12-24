@@ -139,6 +139,8 @@ You are in your own git worktree. Before anything else:
   rest, so never call `~/.blood/bin/blood` directly. While you wait for a slot, nothing else is lost: batch your edits,
   use `blood check` and `blood test -k <your files>` while working, and the full test, build and e2e only before a commit.
 - When `.blood` passes 1 GB, `rm -rf .blood/store-main` in your worktree; it is only the build cache.
+- Do not use `git stash`: all worktrees share one stash, so `git stash pop` can take another lane's work. To set work
+  aside, commit it on your branch and go on from there.
 - Commit and merge with `~/Code/personal/pi-blood/parity/commit.sh commit ...` and `... merge ...` instead of `git
   commit` and `git merge`. It signs; only when the signing agent does not answer, it commits unsigned and writes the
   commit to `.git/unsigned-commits.log`, since the user signs those later (his decision, 24 December). Do not pass
