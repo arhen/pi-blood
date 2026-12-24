@@ -1188,6 +1188,61 @@ fn short(value: str, git: bool) -> str {
 }
 
 /// Updates the configured packages, or the one `source` names. Returns "" or what failed.
+const GIT_UPDATES: u64 = 4;
+
+enum Job {
+    Npm { scope: str, stale: Vec<Pending> },
+    Git { target: Scope },
+}
+
+struct Done { failed: str = "", changes: Vec<str> = [], events: Vec<Event> = [] }
+
+/// Jobs `from..to` at once, each on its own copy of the manager; their results in the jobs' order.
+fn Manager.side_by_side(m: Manager, jobs: Vec<Job>, from: u64, to: u64) -> Vec<Done> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<Done> = []
+    scope {
+        let running = Vec.new_linear<std.tasks.Task<Done, std.tasks.NoError>>()
+        for i in from..to { running.push_linear(fork { done_of(m.clone(), jobs[i].clone()) }) }
+        running.drain_with { move t => out.push(std.tasks.Task.join_ok(move t)) }
+    }
+    out
+}
+
+fn done_of(move m: Manager, job: Job) -> Done needs { pi.World, std.tasks.Tasks } {
+    m.events = []
+    let out = Done {}
+    match job {
+        .Npm { scope, stale } => {
+            let label = if stale.len() == 1 { stale[0].source.clone() } else { "$scope npm packages" }
+            let specs: Vec<str> = []
+            for p in stale { specs.push(if p.parsed.version.is_empty() { "${p.parsed.name}@latest" } else { p.parsed.spec.clone() }) }
+            m.emit("start", "update", label, "Updating $label...")
+            out.failed = m.install_npm_specs(specs, scope)
+            m.emit(if out.failed.is_empty() { "complete" } else { "error" }, "update", label, out.failed)
+            if out.failed.is_empty() {
+                for p in stale {
+                    let now = installed_version(m.install_path(p.parsed, scope))
+                    // npm can install the old version while the registry metadata is stale.
+                    if !p.have.is_empty() && !p.want.is_empty() && now == p.have { m.emit("progress", "update", p.source, "${p.source} is still $now (registry reports ${p.want}); npm registry metadata may be stale, try again in a few minutes") }
+                    if now != p.have { out.changes.push("${p.source}${if scope == "project" { " (project)" } else { "" }} ${short(p.have, false)} -> ${short(now, false)}") }
+                }
+            }
+        }
+        .Git { target: e } => {
+            let s = parse_source(e.pkg.source)
+            let path = m.install_path(s, e.scope)
+            let before = if exists(path) { m.git(["rev-parse", "HEAD"], path).out } else { "" }
+            out.failed = m.with_progress("update", e.pkg.source, "Updating ${e.pkg.source}...", s, e.scope)
+            if out.failed.is_empty() {
+                let after = m.git(["rev-parse", "HEAD"], path).out
+                if before != after { out.changes.push("${e.pkg.source}${if e.scope == "project" { " (project)" } else { "" }} ${short(before, true)} -> ${short(after, true)}") }
+            }
+        }
+    }
+    out.events = m.events.clone()
+    out
+}
+
 pub fn Manager.update(mut m: Manager, source: str) -> str needs { pi.World, std.tasks.Tasks } {
     let key = if source.is_empty() { "" } else { m.input_key(source) }
     let targets: Vec<Scope> = []
@@ -1211,8 +1266,8 @@ pub fn Manager.update(mut m: Manager, source: str) -> str needs { pi.World, std.
         return "No matching package found for $source${if near.is_empty() { "" } else { ". Did you mean $near?" }}"
     }
     if m.offline { return "" }
-    let failed = ""
-    let changes: Vec<str> = []
+    // Looked up one after another, installed side by side: one npm run per scope and at most four git updates.
+    let jobs: Vec<Job> = []
     for scope in ["user", "project"] {
         let stale: Vec<Pending> = []
         for e in targets {
@@ -1225,30 +1280,21 @@ pub fn Manager.update(mut m: Manager, source: str) -> str needs { pi.World, std.
             if !have.is_empty() && !want.is_empty() && !pi.semver.newer(want, have) { continue }
             stale.push(Pending { source: e.pkg.source.clone(), scope: scope.clone(), parsed: s, have, want })
         }
-        if stale.len() == 0 { continue }
-        let label = if stale.len() == 1 { stale[0].source.clone() } else { "$scope npm packages" }
-        let specs: Vec<str> = []
-        for p in stale { specs.push(if p.parsed.version.is_empty() { "${p.parsed.name}@latest" } else { p.parsed.spec.clone() }) }
-        m.emit("start", "update", label, "Updating $label...")
-        let problem = m.install_npm_specs(specs, scope)
-        m.emit(if problem.is_empty() { "complete" } else { "error" }, "update", label, problem)
-        if !problem.is_empty() { failed = problem; continue }
-        for p in stale {
-            let now = installed_version(m.install_path(p.parsed, scope))
-            // npm can install the old version while the registry metadata is stale.
-            if !p.have.is_empty() && !p.want.is_empty() && now == p.have { m.emit("progress", "update", p.source, "${p.source} is still $now (registry reports ${p.want}); npm registry metadata may be stale, try again in a few minutes") }
-            if now != p.have { changes.push("${p.source}${if scope == "project" { " (project)" } else { "" }} ${short(p.have, false)} -> ${short(now, false)}") }
-        }
+        if stale.len() > 0 { jobs.push(Job.Npm { scope: scope.clone(), stale }) }
     }
-    for e in targets {
-        let s = parse_source(e.pkg.source)
-        if !(s.kind is .Git) { continue }
-        let target = m.install_path(s, e.scope)
-        let before = if exists(target) { m.git(["rev-parse", "HEAD"], target).out } else { "" }
-        let problem = m.with_progress("update", e.pkg.source, "Updating ${e.pkg.source}...", s, e.scope)
-        if !problem.is_empty() { failed = problem; continue }
-        let after = m.git(["rev-parse", "HEAD"], target).out
-        if before != after { changes.push("${e.pkg.source}${if e.scope == "project" { " (project)" } else { "" }} ${short(before, true)} -> ${short(after, true)}") }
+    let npm = jobs.len()
+    for e in targets { if parse_source(e.pkg.source).kind is .Git { jobs.push(Job.Git { target: e.clone() }) } }
+    let failed = ""
+    let changes: Vec<str> = []
+    let from: u64 = 0
+    while from < jobs.len() {
+        let to = std.num.min<u64>(jobs.len(), (if from == 0 { npm } else { from }) + GIT_UPDATES)
+        for done in m.side_by_side(jobs, from, to) {
+            if !done.failed.is_empty() { failed = done.failed.clone() }
+            for line in done.changes { changes.push(line.clone()) }
+            for e in done.events { m.events.push(e.clone()) }
+        }
+        from = to
     }
     for line in changes { m.emit("result", "update", line, line) }
     failed
