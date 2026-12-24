@@ -1,0 +1,59 @@
+/// coding-agent/test/suite/regressions/7443-model-command-cached-match.test.ts, the cache miss.
+namespace pi.parity.model_command
+
+const LIST: str = "[{\"id\":\"brand-new\",\"name\":\"Brand New\",\"api\":\"openai-responses\",\"baseUrl\":\"https://api.openai.com/v1\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":1000,\"maxTokens\":100}]";
+
+/// Answers `count` catalog requests with a list newer than the shipped one.
+fn catalog(listener: std.os.Fd, count: u64) -> u64 needs { pi.Crew, std.sys.Net } {
+    let served: u64 = 0
+    let deadline = std.sys.Clock.now() + 8000000000
+    while served < count && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let _ = pi.parity.ai_mock.read_request(fd)
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nlast-modified: Fri, 01 Jan 2100 00:00:00 GMT\r\nconnection: close\r\n\r\n$LIST")
+        served += 1
+    }
+    served
+}
+
+fn said(agent_dir: str, pattern: str, answers: u64, listener: std.os.Fd) -> (str, Vec<str>, u64) needs { pi.World, std.tasks.Tasks } {
+    let a = pi.agent.Agent.new(move pi.host.Host.new(agent_dir, agent_dir, agent_dir), pi.model.Registry.offline(agent_dir), pi.aag.catalog("openai", "gpt-5.4"), "off", pi.session.Session.new("", agent_dir, "", ""))
+    let told = std.sync.Channel.new<str>(8)
+    let found = ""
+    let requests = scope {
+        let server = fork { catalog(listener, answers) }
+        if pi.model_command.find(mut a, pattern, { s => let _ = told.try_send(s.clone()) }) is .Some(m) { found = m.id.clone() }
+        std.tasks.Task.join_ok(move server)
+    }
+    let lines: Vec<str> = []
+    while told.try_recv() is .Ok(line) { lines.push(line.clone()) }
+    told.release()
+    a.close()
+    (found, lines, requests)
+}
+
+test "uses a caller-owned deadline only after a cache miss" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PI_CATALOG_URL", base)
+            assert pi.login.save_key(dir, "openai", "k") == ""
+            // A cached name asks nobody.
+            let (cached, quiet, none) = said(dir, "gpt-5.4", 0, listener)
+            assert cached == "gpt-5.4" && quiet.len() == 0 && none == 0
+            // Past the deadline nobody is asked, and each provider says so.
+            assert pi.remote_catalog.refresh_all(dir, false, 1) == [("openai", pi.remote_catalog.LATE)]
+            let (found, lines, asked) = said(dir, "brand-new", 1, listener)
+            assert asked == 1
+            assert found == "brand-new"
+            assert lines == ["Refreshing model catalogs…"]
+        }
+    }
+}

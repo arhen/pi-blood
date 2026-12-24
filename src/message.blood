@@ -28,9 +28,15 @@ pub struct Usage {
     cost_write: u64 = 0,
     /// The part of `cache_write` kept for one hour.
     cache_write_1h: u64 = 0,
-    /// The total the provider itself billed, when it says so.
+    /// A total that is not the sum of the parts.
     billed: Option<u64> = .None,
+    /// `billed` is not the provider's own number: somebody set it, or a sum has a part the provider did not bill.
+    unreported: bool = false,
+    /// The part of `output` that made images.
+    image_output: Option<u64> = .None,
 }
+
+pub fn Usage.reported(u: Usage) -> bool { u.billed.is_some() && !u.unreported }
 
 pub struct Reply {
     api: str,
@@ -68,7 +74,8 @@ pub struct Reply {
 }
 
 pub enum Message {
-    User { text: str, images: Vec<pi.tool.Image>, at_ms: u64 },
+    /// `size` is what compaction counts where `text` wraps it, as it does a command the user ran.
+    User { text: str, images: Vec<pi.tool.Image>, at_ms: u64, size: Option<u64> = .None },
     Assistant { reply: Reply },
     Result { call: str, tool: str, text: str, images: Vec<pi.tool.Image>, failed: bool, at_ms: u64, details: str = "", calls: str = "", usage: str = "", ms: Option<u64> = .None },
     /// The system prompt and tool declarations, or a change to them.
@@ -110,7 +117,12 @@ pub fn Usage.total(u: Usage) -> u64 { u.input + u.output + u.cache_read + u.cach
 pub fn Usage.cost(u: Usage) -> u64 { u.billed ?? u.cost_input + u.cost_output + u.cost_read + u.cost_write }
 
 pub fn Usage.add(mut u: Usage, more: Usage) {
-    if u.billed.is_some() || more.billed.is_some() { u.billed = .Some(u.cost() + more.cost()) }
+    if u.billed.is_some() || more.billed.is_some() {
+        // A total that nothing was added to yet is no part of the sum.
+        u.unreported = !(more.reported() && (u.reported() || u.total() == 0 && u.cost() == 0))
+        u.billed = .Some(u.cost() + more.cost())
+    }
+    if u.image_output.is_some() || more.image_output.is_some() { u.image_output = .Some((u.image_output ?? 0) + (more.image_output ?? 0)) }
     u.input += more.input
     u.output += more.output
     u.cache_read += more.cache_read
@@ -146,12 +158,13 @@ pub fn Usage.put(u: Usage, mut out: std.bytes.Bytes) {
     if u.reasoning > 0 { put_count(mut out, "reasoning", u.reasoning) }
     put_count(mut out, "totalTokens", u.total())
     if u.cache_write_1h > 0 { put_count(mut out, "cacheWrite1h", u.cache_write_1h) }
+    if u.image_output is .Some(n) { put_count(mut out, "imageOutput", n) }
     put_cost(mut out, ",\"cost\":{\"input\":", u.cost_input)
     put_cost(mut out, ",\"output\":", u.cost_output)
     put_cost(mut out, ",\"cacheRead\":", u.cost_read)
     put_cost(mut out, ",\"cacheWrite\":", u.cost_write)
     put_cost(mut out, ",\"total\":", u.cost())
-    if u.billed.is_some() { out.push_str(",\"totalFromProvider\":true") }
+    if u.reported() { out.push_str(",\"totalFromProvider\":true") }
     out.push_str("}}")
 }
 
@@ -347,8 +360,10 @@ pub fn Usage.read(v: std.json.Value) -> Usage {
         let total = nano(c, "total")
         // A total that is not the sum of the parts is one somebody set, such as a `message_end` handler.
         let parts = u.cost_input + u.cost_output + u.cost_read + u.cost_write
-        if pi.tool.flag_at(c, "totalFromProvider", false) || c.get_view("total").is_some() && (total > parts + 4 || parts > total + 4) { u.billed = .Some(total) }
+        let flagged = pi.tool.flag_at(c, "totalFromProvider", false)
+        if flagged || c.get_view("total").is_some() && (total > parts + 4 || parts > total + 4) { u.billed = .Some(total); u.unreported = !flagged }
     }
+    if v.get_view("imageOutput") is .Some(n) { u.image_output = n.as_u64() }
     u
 }
 
@@ -385,7 +400,8 @@ pub fn Message.read(v: std.json.Value) -> Option<Message> {
     }
     if role == "bashExecution" {
         if pi.tool.flag_at(v, "excludeFromContext", false) { return .None }
-        return .Some(Message.User { text: bash_text(v), images: [], at_ms })
+        let size = pi.estimate.units(pi.tool.text_at(v, "command")) + pi.estimate.units(pi.tool.text_at(v, "output"))
+        return .Some(Message.User { text: bash_text(v), images: [], at_ms, size: .Some(size) })
     }
     if role == "toolResult" {
         let text = read_content(v, mut images)

@@ -88,6 +88,18 @@ struct Ui {
     sel: Option<pi.selector.Selector> = Option.None,
     resume: Option<pi.session_picker.Picker> = Option.None,
     tree: Option<pi.tree_selector.Tree> = Option.None,
+    /// The session's file, or its text when it has none: what `/tree` shows while a run holds the session.
+    session_file: str = "",
+    session_text: str = "",
+    /// Where `/tree` goes once the response it stopped has ended, and the labels set meanwhile.
+    goto: Option<Goto> = Option.None,
+    relabels: Vec<(str, str)> = [],
+    bashes: Vec<Aside> = [],
+    /// What a `!command` beside the run needs (`cwd`, `shell`, `prefix`); "" makes it wait for the run.
+    aside: str = "",
+    /// The `treeFilterMode` and `branchSummary.skipPrompt` settings.
+    tree_filter: str = "",
+    skip_summary: bool = false,
     armed: u64 = 0,
     escaped: u64 = 0,
     /// The `terminal.trueColor` setting.
@@ -109,7 +121,10 @@ struct Ui {
     progress: bool = false,
     /// An extension transforms Markdown: a reply shows once it is complete, from the texts it gives.
     held: bool = false,
-    transformed: Vec<str> = [],
+    /// The texts extensions show in place of others, by kind and text, for the width `shown_at`.
+    shown: Map<str, str> = Map.new<str, str>(),
+    shown_at: u64 = 0,
+    stale: bool = false,
     /// When the progress indicator was last written; 0 while it is off.
     progressed: u64 = 0,
     ext: pi.ext_ui.Screen = pi.ext_ui.Screen {},
@@ -133,6 +148,13 @@ struct Ui {
     /// The program that opens pages, or "" for `$$BROWSER` and then the system's.
     browser: str = "",
 }
+
+/// A `!command` that runs beside the response, shown under it until the run ends.
+struct Aside { id: u64, command: str, excluded: bool, text: str = "", status: Vec<(str, str)> = [] }
+
+struct Goto { to: str, summary: bool = false, focus: str = "" }
+
+const TREE_BUSY: str = "Wait for the current compaction or tree navigation to finish before navigating the session tree.";
 
 /// A device code sign-in that waits. Enter opens its page and copies the code, once.
 struct Device { url: str, code: str, note: str = "" }
@@ -182,6 +204,32 @@ fn Ui.forget(mut u: Ui) {
     u.flips.clear()
 }
 
+/// Another session took over during a job that started at item `from` of the log: the startup listing
+/// stays, then comes what the session holds, then what was said about the switch.
+fn Ui.replaced(mut u: Ui, a: pi.agent.Agent, from: u64) needs { pi.World, std.tasks.Tasks } {
+    let old = std.mem.replace(mut u.log, [])
+    u.forget()
+    let listed = old.find_index({ i => i is .Resources { .. } })
+    let top: u64 = if listed is .Some(k) { k + 1 } else { 0 }
+    let after: Vec<Item> = []
+    let i: u64 = 0
+    for item in move old {
+        if i < top { u.log.push(move item) } else if i >= from && item is .Note { .. } { after.push(move item) }
+        i += 1
+    }
+    u.redraw()
+    u.replay(a)
+    for item in move after { u.add(move item) }
+}
+
+/// The settings that change how the chat is drawn, read again after a reload.
+fn Ui.restyle(mut u: Ui, set: pi.settings.Settings) {
+    u.style.pad = set.output_pad()
+    u.style.hide_thinking = set.hide_thinking()
+    u.style.mermaid = set.mermaid()
+    u.double_escape = set.value(["doubleEscapeAction"]).as_str() ?? "tree"
+}
+
 /// A click on a row of the conversation: a run of thinking, or an item that folds, turns the other way.
 fn Ui.toggle_at(mut u: Ui, row: u64) {
     let i = u.ends.find_index({ end => end > row }) ?? return
@@ -191,7 +239,7 @@ fn Ui.toggle_at(mut u: Ui, row: u64) {
             // Found by its text: a reply that streamed in is laid out a little differently from one drawn again.
             let clicked = pi.ansi.strip(u.full.line(row)).trim()
             if clicked.is_empty() { return }
-            let (lines, runs) = pi.view.assistant_parts(reply, u.style, u.flipped(i))
+            let (lines, runs) = pi.view.assistant_parts(u.dressed(reply), u.style, u.flipped(i))
             part = runs.find_index({ r => shows(lines, r, clicked) }) ?? return
         }
         .Tool { .. } | .Script { .. } | .Summary { .. } | .Skill { .. } | .Shell { .. } => {}
@@ -216,7 +264,7 @@ fn Ui.flipped(u: Ui, i: u64) -> Vec<u64> {
 fn Ui.draws_at(u: Ui, i: u64, item: Item) -> Vec<str> {
     let flipped = u.flipped(i)
     if flipped.len() == 0 { return u.draws(item) }
-    if item is .Reply { reply } { return pi.view.assistant_parts(reply, u.style, flipped).0 }
+    if item is .Reply { reply } { return pi.view.assistant_parts(u.dressed(reply), u.style, flipped).0 }
     let style = u.style.clone()
     style.expanded = !style.expanded
     u.draws_in(item, style)
@@ -232,13 +280,13 @@ fn Ui.draws(u: Ui, item: Item) -> Vec<str> { u.draws_in(item, u.style) }
 
 fn Ui.draws_in(u: Ui, item: Item, style: pi.view.Style) -> Vec<str> {
     match item {
-        .User { text } => pi.view.user(text, style),
-        .Skill { call } => pi.view.skill(call.name, call.content, style),
-        .Reply { reply } => pi.view.assistant(reply, style),
+        .User { text } => pi.view.user(u.seen("user", text), style),
+        .Skill { call } => pi.view.skill(call.name, u.seen("custom", call.content), style),
+        .Reply { reply } => pi.view.assistant(u.dressed(reply), style),
         .Tool { row } => pi.tool_row.lines(row, style),
         .Script { args, details, text, failed, ms } => pi.codemode_view.block(args, details, text, failed, ms, style),
         .Shell { text, status } => pi.view.shell(text, style, status),
-        .Summary { kind, text } => pi.view.summary(kind, text, style),
+        .Summary { kind, text } => pi.view.summary(kind, u.seen("summary", text), style),
         .Note { text, token } => pi.view.note(text, token, style),
         .Line { text } => [text.clone()],
         .Resources { listing } => pi.listing.draw(listing, style),
@@ -264,8 +312,6 @@ fn Ui.said_by_user(mut u: Ui, text: str) {
 }
 
 fn Ui.add(mut u: Ui, move item: Item) {
-    // A prompt that just arrived shows as the extensions transformed it.
-    if u.transformed.len() > 0 && item is .User { .. } { item = Item.User { text: u.transformed[0].clone() }; u.transformed.clear() }
     for l in move u.draws(item) { u.say(l) }
     u.keep(move item)
 }
@@ -483,23 +529,69 @@ fn Ui.copy_sign_url(mut u: Ui) needs { pi.Crew } {
     if done.error.is_empty() { u.note("Copied URL to clipboard", "muted") } else { u.note(done.error, "error") }
 }
 
-/// The reply with its text and thinking as the extensions want them shown, `shown` being those in order.
-fn as_shown(reply: pi.message.Reply, shown: Vec<str>) -> pi.message.Reply {
+/// What the extensions show in place of `text`, once they were asked.
+fn Ui.seen(u: Ui, kind: str, text: str) -> str { u.shown.get("$kind\0$text") ?? text.clone() }
+
+/// The reply as shown; the one in the log keeps what the model said.
+fn Ui.dressed(u: Ui, reply: pi.message.Reply) -> pi.message.Reply {
     let out = reply.clone()
-    let n: u64 = 0
+    if u.shown.len() == 0 { return out }
     for i in 0..out.blocks.len() {
-        if n >= shown.len() { break }
         match out.blocks[i].clone() {
-            .Text { .. } => { out.blocks[i] = pi.message.Block.Text { text: shown[n].clone() }; n += 1 }
-            .Thinking { signature, .. } => { out.blocks[i] = pi.message.Block.Thinking { text: shown[n].clone(), signature: signature.clone() }; n += 1 }
+            .Text { text } => out.blocks[i] = pi.message.Block.Text { text: u.seen("assistant", text) },
+            .Thinking { text, signature } => out.blocks[i] = pi.message.Block.Thinking { text: u.seen("assistant-thinking", text), signature },
             _ => (),
         }
     }
     out
 }
 
+/// Asks the extensions again, for a change of width, theme or extensions.
+fn Ui.invalidate(mut u: Ui) {
+    u.shown.clear()
+    u.stale = true
+}
+
+fn Ui.shown_width(u: Ui) -> u64 { u.cols - 2 * u.style.pad }
+
+/// Runs the Markdown transformers over what the session holds and the screen has no answer for yet.
+fn Ui.transform(mut u: Ui, mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    if a.host.ext.markdown == 0 { return }
+    if u.shown_at != u.shown_width() { u.shown.clear() }
+    u.shown_at = u.shown_width()
+    u.stale = false
+    let wanted: Vec<(str, str, str, str)> = []
+    for item in a.session.projection(a.session.leaf) {
+        let v = a.session.value(item.0)
+        let id = a.session.entries[item.0].id.clone()
+        let stamp = pi.tool.text_at(v, "timestamp")
+        let kind = a.session.entries[item.0].kind.clone()
+        if kind == "compaction" || kind == "branch_summary" { wanted.push(("summary", pi.tool.text_at(v, "summary"), id, stamp)); continue }
+        match item.1 {
+            .Some(.User { text, .. }) => if pi.context.parse_skill(text) is .Some(call) {
+                wanted.push(("custom", call.content.clone(), id.clone(), stamp.clone()))
+                wanted.push(("user", call.said.trim(), id, stamp))
+            } else { wanted.push(("user", text.clone(), id, stamp)) },
+            .Some(.Assistant { reply }) => for b in reply.blocks {
+                match b {
+                    .Text { text } => wanted.push(("assistant", text.clone(), id.clone(), stamp.clone())),
+                    .Thinking { text, .. } => wanted.push(("assistant-thinking", text.clone(), id.clone(), stamp.clone())),
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    for (kind, text, id, stamp) in wanted {
+        let key = "$kind\0$text"
+        if !u.shown.contains(key) { let _ = u.shown.insert(key, a.host.markdown(kind, text, u.shown_at, id, stamp)) }
+    }
+    u.redraw()
+}
+
 /// Shows one agent event.
 fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
+    if u.aside_event(line) { return }
     // These repeat whole messages that were already shown.
     if line.starts_with("{\"type\":\"agent_end\"") || line.starts_with("{\"type\":\"turn_end\"") { return }
     let v = std.json.Value.parse(line) ?? return
@@ -513,8 +605,14 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if kind == "turn_start" || kind == "compaction_start" { u.show_progress(true) }
     if kind == "compaction_end" { u.show_progress(false) }
     if kind == "markdown_shown" {
-        u.transformed.clear()
-        if v.get_view("texts") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(t) { u.transformed.push(t.as_str() ?? "") } } }
+        if v.get_view("texts") is .Some(list) {
+            for i in 0..list.len() {
+                let t = list.at_view(i) ?? continue
+                let kind = t.at_view(0).map({ move x => x.as_str() ?? "" }) ?? ""
+                let text = t.at_view(1).map({ move x => x.as_str() ?? "" }) ?? ""
+                let _ = u.shown.insert("$kind\0$text", t.at_view(2).map({ move x => x.as_str() ?? "" }) ?? "")
+            }
+        }
         return
     }
     if kind == "message_update" {
@@ -553,15 +651,13 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         if pi.tool.text_at(m, "role") != "assistant" { return }
         u.coming.clear()
         let .Some(x) = pi.message.Message.read(m) else { return }
-        let shown = u.transformed.clone()
-        u.transformed.clear()
         if u.held && x is .Assistant { reply } { u.text = "" }
         u.settle(true)
         u.thought = ""
         if x is .Assistant { reply } {
-            let reply = as_shown(reply, shown)
+            let seen = u.dressed(reply)
             let out: Vec<str> = []
-            if u.held { out = pi.view.assistant(reply, u.style); out.push("") } else { pi.view.ending(reply, u.style, mut out) }
+            if u.held { out = pi.view.assistant(seen, u.style); out.push("") } else { pi.view.ending(seen, u.style, mut out) }
             for l in move out { u.say(l) }
             u.say_dropped(reply)
             u.keep(Item.Reply { reply: reply.clone() })
@@ -699,6 +795,12 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         tail(lines, std.num.min<u64>(room, 6), mut out)
     }
     if !u.text.is_empty() { tail(pi.view.markdown(u.text, u.style, "assistant", true), room, mut out) }
+    for b in u.bashes {
+        out.push(pi.ansi.fit("${" ".repeat(u.style.pad)}${u.paint("bashMode", "$$")} ${pi.ansi.clean(b.command)}", u.cols - 1))
+        let status: Vec<(str, str)> = []
+        for s in b.status { if !s.1.is_empty() { status.push((s.0.clone(), s.1.clone())) } }
+        if !b.text.is_empty() { tail(pi.view.shell(b.text, u.style, status), room, mut out) }
+    }
     for c in u.coming {
         if out.len() < room + 4 { out.push(pi.ansi.fit("${u.paint("dim", "○")} ${pi.tool_row.title_line(c.name, c.args.shown, "", u.style)}", u.cols - 1)) }
     }
@@ -867,6 +969,7 @@ fn Ui.take(mut u: Ui, out: pi.terminal.Out) -> Act needs { pi.Crew } {
 
 fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if u.reply_of_terminal(data) || pi.keys.is_release(data) { return Act.None }
+    if u.busy && u.status == RELOADING && u.sel.is_none() && u.ext.top().is_none() { return Act.None }
     u.dirty = true
     let keys = u.keys.clone()
     if u.resume.is_some() {
@@ -1290,7 +1393,7 @@ fn Ui.submit_busy(mut u: Ui, text: str, steer: std.sync.Channel<str>) -> bool {
     false
 }
 
-fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>, ending: std.sync.Shared<std.sync.Atomic<u64>>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
+fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str>, aborts: std.sync.Atomic<u64>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>, ending: std.sync.Shared<std.sync.Atomic<u64>>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
     let u = move ui
     let p = poller() ?? { while busy.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(20)) }; return u }
     loop {
@@ -1311,7 +1414,9 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
             .Submit { text } => {
                 let warming = u.status == WARMING
                 // A cache refresh is not work a reload has to wait for.
-                if warming && text == "/reload" { u.follow.push(text.clone()) } else if u.submit_busy(text, steer) { stop.cancel() }
+                if u.runs_beside(text) { let _ = side.try_send(u.beside(text, aborts.load(std.sync.Ordering.Acquire))) }
+                else if text == "/tree" { u.tree_busy(mut p, events, stop, quit) }
+                else if warming && text == "/reload" { u.follow.push(text.clone()) } else if u.submit_busy(text, steer) { stop.cancel() }
                 // A new prompt replaces the refresh under way.
                 if warming { stop.cancel() }
             }
@@ -1320,11 +1425,12 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
                 .Submit { text } => { let _ = steer.try_send(text.clone()) }
                 _ => (),
             }
-            .Abort => { u.status = "Stopping"; stop.cancel() }
+            // Once the response is over, what still runs is the user's command.
+            .Abort => if u.status == "Running" { pi.rpc.raise(aborts) } else { u.status = "Stopping"; stop.cancel() }
             .Answer { line } => { let _ = answers.try_send(line.clone()) }
             .Quit => { quit.store(true, std.sync.Ordering.Release); stop.cancel() }
             .Later { text } => { let _ = steer.try_send(pi.agent.follow_up(text)) }
-            .Command { line } => if line == "/dequeue" {
+            .Command { line } => if line == "/tree" { u.tree_busy(mut p, events, stop, quit) } else if line == "/dequeue" {
                 while steer.try_recv() is .Ok(_) {}
                 let _ = pi.agent.empty_queues(queues)
                 u.dequeue()
@@ -1333,7 +1439,43 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
         }
     }
     let _ = try std.sys.Poll.close(mut p)
+    u.arrive()
     u
+}
+
+/// Whether the history is being rewritten, so `/tree` cannot move in it.
+fn Ui.rewriting(u: Ui) -> bool { !u.compacting.is_empty() || u.status == "Summarizing branch" || u.status == "Navigating" }
+
+/// Takes a choice made in `/tree` while a run goes on. Returns whether the response has to stop for it.
+fn Ui.go_to(mut u: Ui, move to: Goto) -> bool {
+    if u.rewriting() { u.note(TREE_BUSY, "error"); return false }
+    u.goto = .Some(move to)
+    // A command of the user keeps running; the move waits for it.
+    if u.status == "Running" { return false }
+    u.status = "Stopping"
+    true
+}
+
+/// The stopped response has ended: something else may have started to rewrite the history meanwhile.
+fn Ui.arrive(mut u: Ui) {
+    if u.goto.is_some() && !u.compacting.is_empty() { u.goto = .None; u.note(TREE_BUSY, "error") }
+}
+
+/// `/tree` opened during a run. The run keeps the session, so the view shows what is saved of it.
+fn Ui.tree_busy(mut u: Ui, mut p: std.sys.Poller, events: std.sync.Channel<str>, stop: std.tasks.CancelSource, quit: std.sync.Atomic<bool>) needs { pi.Crew } {
+    let text = if u.session_file.is_empty() { u.session_text.clone() } else { std.sys.Fs.read_text(u.session_file) ?? u.session_text.clone() }
+    let session = pi.session.Session.parse(text) ?? return
+    let at = ""
+    loop {
+        let (chosen, leave) = u.tree_pick(session, mut p, at)
+        if leave { quit.store(true, std.sync.Ordering.Release); stop.cancel(); return }
+        if chosen.is_empty() { return }
+        if pi.branch.stays(session, chosen) { u.note("Already at this point", "muted"); return }
+        let .Some((summary, focus)) = u.ask_summary(mut p) else { at = chosen; continue }
+        while events.try_recv() is .Ok(line) { u.event(line) }
+        if u.go_to(Goto { to: chosen, summary, focus }) { stop.cancel() }
+        return
+    }
 }
 
 /// Puts what waits back into the editor, above what is typed there.
@@ -1375,13 +1517,69 @@ fn Ui.left_over(mut u: Ui, steer: std.sync.Channel<str>, move held: pi.agent.Que
     for q in after { u.follow.push(q.clone()) }
 }
 
+fn Ui.runs_beside(u: Ui, text: str) -> bool { !u.aside.is_empty() && text.starts_with("!") && u.compacting.is_empty() }
+
+/// Shows `line` under the response and returns what its runner has to do.
+fn Ui.beside(mut u: Ui, line: str, born: u64) -> str {
+    let excluded = line.starts_with("!!")
+    let command = line[if excluded { 2 } else { 1 }..].trim()
+    let id = u.bashes.len()
+    u.bashes.push(Aside { id, command: command.clone(), excluded })
+    "{${u.aside},\"id\":$id,\"command\":${pi.tool.quoted(command)},\"born\":$born,\"excluded\":$excluded}"
+}
+
+/// Output and the end of a command that runs beside the run. Returns false for another line.
+fn Ui.aside_event(mut u: Ui, line: str) -> bool {
+    if line == RUN_DONE { if u.bashes.any({ b => b.status.len() == 0 }) { u.status = "Running" }; u.dirty = true; return true }
+    let update = line.starts_with("{\"type\":\"bash_execution_update\"")
+    if !update && !(line.starts_with("{\"type\":\"response\"") && line.contains("\"command\":\"bash\"")) { return false }
+    let v = std.json.Value.parse(line) ?? return true
+    let i = pi.tool.count_at(v, "id", 0)
+    if i >= u.bashes.len() { return true }
+    u.dirty = true
+    let b = u.bashes[i].clone()
+    if update { b.text.push(pi.tool.text_at(v, "delta")) } else {
+        let data = v.get_view("data")
+        let ended = shell_item(data.map({ move d => d.to_owned() }) ?? std.json.Value.Null)
+        if ended is .Shell { text, status } {
+            b.text = text.clone()
+            b.status = status.clone()
+            // An empty status marks a command that still runs.
+            if b.status.len() == 0 { b.status.push(("", "")) }
+        }
+        if data.is_none() { b.text = pi.tool.text_at(v, "error"); b.status = [("error", "(failed)")] }
+    }
+    u.bashes[i] = b
+    true
+}
+
+/// The run has settled: what ran beside it moves into the chat.
+fn Ui.settle_asides(mut u: Ui) {
+    for b in std.mem.replace(mut u.bashes, []) {
+        u.add(Item.Line { text: "${" ".repeat(u.style.pad)}${u.paint("bashMode", "$$")} ${pi.ansi.clean(b.command)}" })
+        let status: Vec<(str, str)> = []
+        for s in b.status { if !s.1.is_empty() { status.push((s.0.clone(), s.1.clone())) } }
+        u.add(Item.Shell { text: b.text.clone(), status })
+    }
+}
+
+/// What was typed during a job that takes no steering is sent after it; during a response it was taken,
+/// or goes back into the editor.
+fn Ui.job_over(mut u: Ui, held_back: bool, steer: std.sync.Channel<str>, move held: pi.agent.Queues, stopped: bool) {
+    u.settle_asides()
+    if held_back { u.hold_early() } else { u.left_over(steer, move held, stopped) }
+}
+
 /// What was typed while the program started is sent once it is ready.
 fn Ui.hold_early(mut u: Ui) {
     for q in u.queued { u.follow.push(q.clone()) }
     u.queued.clear()
 }
 
+const RUN_DONE: str = "{\"type\":\"run_done\"}";
 const WARMING: str = "Warming cache";
+/// While a reload runs, the editor takes nothing.
+const RELOADING: str = "Reloading";
 
 /// Work the agent does while the screen stays live.
 enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Navigate { to: str, summary: bool, focus: str }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Warm, Tick, Start }
@@ -1429,13 +1627,26 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     u.held = a.host.ext.markdown > 0
     u.status = status.clone()
     u.began = std.sys.Clock.now()
+    u.tree_settings(a)
+    let session = a.session.id.clone()
+    let mark = u.log.len()
+    u.session_file = a.session.path.clone()
+    let saved: Vec<str> = [a.session.header.clone()]
+    for e in a.session.entries { saved.push(e.raw.clone()) }
+    u.session_text = std.text.join(saved, "\n")
     let events = std.sync.Channel.new<str>(0)
     let steer = std.sync.Channel.new<str>(0)
     let stop = std.tasks.CancelSource.new()
     let busy = std.sync.Atomic.new(true)
     let quit = std.sync.Atomic.new(false)
     let hand = std.sync.Channel.new<Ui>(1)
+    // A `user_bash` handler runs where the agent is, so with one the command waits for its turn.
+    u.aside = if job is .Prompt { .. } && !a.host.ext.hears("user_bash") { "\"cwd\":${pi.tool.quoted(a.host.cwd)},\"shell\":${pi.tool.quoted(a.host.shell)},\"prefix\":${pi.tool.quoted(a.host.shell_prefix)}" } else { "" }
     let _ = hand.try_send(move u)
+    let side = std.sync.Channel.new<str>(0)
+    let ran = std.sync.Channel.new<str>(0)
+    let aborts = std.sync.Atomic.new(0)
+    let inherited = pi.tools.inherited()
     let io = pi.agent.Io.queued(events, stop)
     let answer = ""
     let back: Vec<Ui> = []
@@ -1446,14 +1657,19 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     let starting = job is .Start || job is .Tick
     let ending = a.ending.share()
     scope {
-        let screen = fork { attend(hand.recv() ?? blank(), events, answers, steer, queues, stop, busy, quit, ending) }
+        let screen = fork { attend(hand.recv() ?? blank(), events, side, aborts, answers, steer, queues, stop, busy, quit, ending) }
+        let beside = fork { pi.rpc.runner(side, aborts, events, ran, inherited) }
         answer = perform(mut a, job, io, steer)
+        std.sync.Channel.close(side)
+        let _ = events.try_send(RUN_DONE.clone())
+        std.tasks.Task.join_ok(move beside)
         busy.store(false, std.sync.Ordering.Release)
         back.push(std.tasks.Task.join_ok(move screen))
     }
     std.sync.Shared.release_atomic(move ending)
     std.sync.Sink.release(move answers)
     std.sync.Shared.release_mutex(move queues)
+    pi.rpc.recorded(mut a, ran)
     io.close()
     while a.host.screen.len() > 0 { let s = a.host.screen.pop_linear() ?? break; s.close() }
     let done = back.pop() ?? blank()
@@ -1468,14 +1684,17 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     done.compacting = ""
     done.dirty = true
     done.tools.clear()
-    // What was typed during `/compact` is sent after it, as upstream does.
-    if starting || job is .Compact { .. } || job is .Warm { done.hold_early() }
-    else { done.left_over(steer, a.clear_queue(), stop.is_cancelled()) }
+    done.job_over(starting || job is .Compact { .. } || job is .Warm || (job is .Navigate { .. } && answer.starts_with("o")), steer, a.clear_queue(), stop.is_cancelled())
+    for (id, label) in done.relabels { let _ = a.session.set_label(id, label) }
+    done.relabels.clear()
     let left = quit.load(std.sync.Ordering.Acquire)
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move steer)
+    std.sync.Channel.release(move side)
+    std.sync.Channel.release(move ran)
     std.sync.Channel.release(move hand)
     std.tasks.CancelSource.close(move stop)
+    if a.session.id != session { done.replaced(a, mark) }
     (done, answer, left)
 }
 
@@ -1579,6 +1798,7 @@ fn Ui.shell_done(mut u: Ui, session: pi.session.Session, answer: str) {
 }
 
 fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    u.stale = true
     let costs = current_settings(a).notices().compaction_costs
     let items = a.session.projection(a.session.leaf)
     // The context starts with the latest compaction; on screen it follows the messages it kept.
@@ -1601,6 +1821,7 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
             continue
         }
         let m = match items[k].1 { .Some(x) => x.clone(), .None => continue }
+        if a.session.entries[at].kind == "branch_summary" { u.add(Item.Summary { kind: "branch", text: pi.tool.text_at(a.session.value(at), "summary") }); continue }
         match m {
             .System { .. } => {}
             .User { text, .. } => {
@@ -1974,6 +2195,19 @@ fn Ui.thinking_overrides(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) ne
     }
 }
 
+fn Ui.notices_menu(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    let at: u64 = 0
+    loop {
+        let s = pi.settings_screen.notices(current_settings(a), u.keys)
+        s.at = at
+        let (what, list) = u.ask(mut p, move s)
+        let .Chosen { at: i } = what else { return }
+        at = i
+        u.save(a, ["notices", list.rows[i].value.clone()], if list.rows[i].detail == "true" { "false" } else { "true" })
+        u.drop_notices = current_settings(a).notices().reasoning_drops
+    }
+}
+
 fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
     let at: u64 = 0
     loop {
@@ -1985,6 +2219,7 @@ fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
         let key = back.rows[i].value.clone()
         if key == "theme" { u.theme_menu(a, mut p); continue }
         if key == "modelThinkingLevels" { u.thinking_overrides(a, mut p); continue }
+        if key == "notices" { u.notices_menu(a, mut p); continue }
         let written = pi.settings_screen.next(current_settings(a), key) ?? continue
         u.save(a, key.split("."), written)
         let value = std.text.replace(written, "\"", "")
@@ -2193,32 +2428,56 @@ fn Ui.typed(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> needs {
 /// The `/tree` view. Going back to an entry asks about a summary of the branch left behind.
 fn Ui.tree_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, initial: str) needs { pi.World, std.tasks.Tasks } {
     if a.session.entries.len() == 0 { u.note("No entries in session", "muted"); return }
+    u.tree_settings(a)
+    let at = initial.clone()
+    loop {
+        let (chosen, _) = u.tree_pick(a.session, mut p, at)
+        for (id, label) in u.relabels { let _ = a.session.set_label(id, label) }
+        u.relabels.clear()
+        if chosen.is_empty() { return }
+        if pi.branch.stays(a.session, chosen) { u.note("Already at this point", "muted"); return }
+        let .Some((summary, focus)) = u.ask_summary(mut p) else { at = chosen; continue }
+        u.navigate(mut a, mut p, Goto { to: chosen, summary, focus })
+        return
+    }
+}
+
+fn Ui.tree_settings(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
     let set = pi.settings.Settings.load(a.host.dir)
-    let mode = set.value(["treeFilterMode"]).as_str() ?? ""
+    u.tree_filter = set.value(["treeFilterMode"]).as_str() ?? ""
+    u.skip_summary = set.value(["branchSummary", "skipPrompt"]).as_bool().unwrap_or(false)
+}
+
+/// Shows the tree until an entry is chosen or it is closed. Returns the entry, or "", and whether the
+/// user wants to leave.
+fn Ui.tree_pick(mut u: Ui, session: pi.session.Session, mut p: std.sys.Poller, initial: str) -> (str, bool) needs { pi.Crew } {
+    if session.entries.len() == 0 { u.note("No entries in session", "muted"); return ("", false) }
+    let mode = u.tree_filter.clone()
     let filter = if mode == "no-tools" { pi.tree_selector.Filter.NoTools } else if mode == "user-only" { pi.tree_selector.Filter.UserOnly }
         else if mode == "labeled-only" { pi.tree_selector.Filter.Labeled } else if mode == "all" { pi.tree_selector.Filter.All } else { pi.tree_selector.Filter.Default }
-    let t = pi.tree_selector.Tree.new(a.session, initial, filter, u.rows, u.keys)
-    t.home = a.host.home.clone()
-    t.mac = pi.clipboard.Machine.current().os == "darwin"
+    let t = pi.tree_selector.Tree.new(session, initial, filter, u.rows, u.keys)
+    t.home = u.style.home.clone()
+    if u.clipboard.clone() is .Some(m) { t.mac = m.os == "darwin" }
     u.tree = .Some(move t)
     u.dirty = true
     let chosen = ""
+    let leave = false
     while chosen.is_empty() {
         u.draw()
         let act = u.step(mut p, 500)
-        if act is .Quit { break }
+        if act is .Quit { leave = true; break }
         let .Tree { event } = act else { continue }
         match event {
             .Chosen { id } => chosen = id.clone(),
             .Copy { text } => {
                 if text.is_empty() { u.note("Selected entry has no text to copy", "error") }
                 else {
-                    let why = copy(text)
+                    let why = u.to_clipboard(text)
                     u.note(if why.is_empty() { "Copied selected message to clipboard" } else { why }, if why.is_empty() { "muted" } else { "error" })
                 }
             }
             .Label { id, label } => {
-                let _ = a.session.set_label(id, label)
+                u.relabels.push((id.clone(), label.clone()))
                 let shown = u.tree.take() ?? break
                 shown.set_label(id, label, std.time.format_rfc3339(std.sys.Clock.wall()))
                 u.tree = .Some(move shown)
@@ -2228,26 +2487,25 @@ fn Ui.tree_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, initial
     }
     u.tree = .None
     u.dirty = true
-    if chosen.is_empty() { return }
-    if pi.branch.stays(a.session, chosen) { u.note("Already at this point", "muted"); return }
-    let summary = false
-    let focus = ""
-    if !set.value(["branchSummary", "skipPrompt"]).as_bool().unwrap_or(false) {
-        loop {
-            let k = u.choose(mut p, "Summarize branch?", [row("No summary"), row("Summarize"), row("Summarize with custom prompt")])
-            let .Some(choice) = k else { u.tree_menu(mut a, mut p, chosen); return }
-            summary = choice != 0
-            if choice == 2 {
-                let .Some(text) = u.typed(mut p, "Custom summarization instructions") else { continue }
-                focus = text
-            }
-            break
-        }
+    (chosen, leave)
+}
+
+/// Whether to summarize the branch left behind, and with what focus. `.None` goes back to the tree.
+fn Ui.ask_summary(mut u: Ui, mut p: std.sys.Poller) -> Option<(bool, str)> needs { pi.Crew } {
+    if u.skip_summary { return .Some((false, "")) }
+    loop {
+        let choice = u.choose(mut p, "Summarize branch?", [row("No summary"), row("Summarize"), row("Summarize with custom prompt")]) ?? return .None
+        if choice != 2 { return .Some((choice != 0, "")) }
+        let .Some(text) = u.typed(mut p, "Custom summarization instructions") else { continue }
+        return .Some((true, text))
     }
+}
+
+fn Ui.navigate(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, to: Goto) needs { pi.World, std.tasks.Tasks } {
     let here = move u
-    let (back, said, _) = during(mut a, move here, Job.Navigate { to: chosen.clone(), summary, focus }, if summary { "Summarizing branch" } else { "Navigating" })
+    let (back, said, _) = during(mut a, move here, Job.Navigate { to: to.to.clone(), summary: to.summary, focus: to.focus.clone() }, if to.summary { "Summarizing branch" } else { "Navigating" })
     u = move back
-    if said == "a" { u.note("Branch summarization cancelled", "muted"); u.tree_menu(mut a, mut p, chosen) }
+    if said == "a" { u.note("Branch summarization cancelled", "muted"); u.tree_menu(mut a, mut p, to.to) }
     else if said == "c" { u.note("Navigation cancelled", "muted") }
     else if said.starts_with("e") { u.note(said[1..].clone(), "error") }
     else {
@@ -2302,7 +2560,7 @@ fn Ui.menu_command(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, line
     if line == "/thinking" { u.thinking_menu(mut a, mut p); return true }
     if line == "/model" { u.model_menu(mut a, mut p, ""); return true }
     if line == "/scoped-models" { u.scoped_menu(mut a, mut p); return true }
-    if line.starts_with("/model ") && pi.commands.find_model(a, line[7..].trim()) is .None { u.model_menu(mut a, mut p, line[7..].trim()); return true }
+    if line.starts_with("/model ") && pi.model_command.find(mut a, line[7..].trim(), { s => u.note(s, "muted") }) is .None { u.model_menu(mut a, mut p, line[7..].trim()); return true }
     if line == "/settings" { u.settings_menu(mut a, mut p); return true }
     if line == "/trust" { u.ask_trust(mut a, mut p); return true }
     if line == "/theme" { u.theme_menu(a, mut p); return true }
@@ -2510,19 +2768,24 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
     if !broken.is_empty() { u.note(broken, "warning") }
     for w in pi.ext.bound(a.host.ext.shortcuts, a.host.ext.keys).1 { u.note(w, "warning") }
     u.say("")
+    let moved = pi.session.missing_cwd(a.session, a.host.cwd) is .Some(_)
+    if !resume && !moved && a.messages.len() > 0 { u.replay(a) }
     let (greeted, _, _) = during(mut a, move u, Job.Start, "Starting")
     u = move greeted
     let back = pi.program.Resume { token: take_resume_token(), pid: std.sys.Process.pid().to_u64() }
     let flags = pi.app.resume_flags(std.os.args())
-    if pi.session.missing_cwd(a.session, a.host.cwd) is .Some(_) { let path = a.session.path.clone(); u.open_session(mut a, mut p, path) }
-    if resume { u.resume_menu(mut a, mut p, true) } else if a.messages.len() > 0 { u.replay(a) }
+    if moved { let path = a.session.path.clone(); u.open_session(mut a, mut p, path) }
+    if resume { u.resume_menu(mut a, mut p, true) }
     let waiting = prompts.clone()
     let first = images.clone()
     loop {
         if a.host.ext.quit || a.signalled() != 0 { break }
+        if u.goto.take() is .Some(to) { u.navigate(mut a, mut p, to); continue }
+        if a.host.ext.markdown > 0 && (u.stale || u.shown_at != u.shown_width()) { u.transform(mut a) }
         if u.recolor {
             u.recolor = false
             u.use_theme(a.themes, u.theme_selection(current_settings(a)))
+            u.invalidate()
             u.redraw()
         }
         u.refresh(a)
@@ -2613,7 +2876,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         }
         if line.is_empty() || u.menu_command(mut a, mut p, line) { continue }
         let job = Job.Command { line: line.clone() }
-        let status = "Working"
+        let status = if line == "/reload" { RELOADING } else { "Working" }
         if line.starts_with("/mcp login ") && !a.host.mcp_replaced() { u.sel = .Some(pi.mcp_menu.sign_in_screen(line[11..].trim())) }
         if line == "/mcp" && !a.host.mcp_replaced() {
             let (after, left) = manage_mcp(mut a, move u, mut p)
@@ -2642,12 +2905,16 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         if job is .Shell { .. } { u.shell_done(a.session, answer) } else if !answer.is_empty() { u.note(answer, "muted") }
         if job is .Command { .. } { u.account(a) }
         if line.starts_with("/login radius ") && answer.starts_with("Signed in") && u.offer_radius_mcp(mut p, a.models.dir) {
-            let (reloaded, said, _) = during(mut a, move u, Job.Command { line: "/reload" }, "Reloading")
+            let (reloaded, said, _) = during(mut a, move u, Job.Command { line: "/reload" }, RELOADING)
             u = move reloaded
             u.note(said, "muted")
             u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose))
         }
-        if line == "/reload" { u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose)) }
+        if line == "/reload" {
+            u.restyle(current_settings(a))
+            u.invalidate()
+            u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose))
+        }
         if job is .Prompt { .. } && a.messages.len() > 0 {
             if a.messages[a.messages.len() - 1] is .Assistant { reply } { if pi.bug.suggests(reply.stop, reply.error) { u.note(pi.bug.HINT, "muted") } }
         }
