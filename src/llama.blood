@@ -477,15 +477,24 @@ pub fn token() -> str needs { pi.World, std.tasks.Tasks } {
 }
 
 fn ask(path: str) -> Result<std.json.Value, str> needs { pi.World, std.tasks.Tasks } {
-    let got: Option<(u16, str, str)> = try {
-        let r = http.ClientRequest.get("${hub()}$path")
-        let key = token()
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    answered(get(hub(), path, token(), never.token()))
+}
+
+fn get(hub: str, path: str, key: str, stop: std.tasks.CancelToken) -> Option<(u16, str, str)> needs { http.Tls, std.sys.Net, http.HostLookup, std.sys.Clock, std.sys.Poll, std.tasks.Tasks } {
+    let out: Option<(u16, str, str)> = try {
+        let r = http.ClientRequest.get("$hub$path")
         if !key.is_empty() { r = r.with_bearer(key)? }
-        let open = http.HttpStream.open(r.with_timeout(http.ClientTimeout { headers_ms: 15000, total_ms: 15000, idle_ms: 15000 }), pi.mcp.policy(hub()))?
+        let open = http.HttpStream.open_with_cancel(r.with_timeout(http.ClientTimeout { headers_ms: 15000, total_ms: 15000, idle_ms: 15000 }), pi.mcp.policy(hub), stop)?
         defer http.HttpStream.close(move open)
         let wait = open.header("retry-after") ?? ""
         (open.status(), wait, open.read_all_text()?)
     }
+    out
+}
+
+fn answered(got: Option<(u16, str, str)>) -> Result<std.json.Value, str> {
     let (status, wait, text) = got ?? return .Err("Could not reach Hugging Face")
     let payload = std.json.Value.parse(text) ?? std.json.Value.Null
     if status == 429 { return .Err(if wait.is_empty() { "Hugging Face rate limit reached" } else { "Hugging Face rate limit reached; retry in ${wait}s" }) }
@@ -498,8 +507,23 @@ fn ask(path: str) -> Result<std.json.Value, str> needs { pi.World, std.tasks.Tas
 
 /// GGUF repositories matching `query`, most downloaded first, as (id, downloads).
 pub fn search(query: str) -> Result<Vec<(str, u64)>, str> needs { pi.World, std.tasks.Tasks } {
-    let asked = pi.oauth.form([("search", query.clone()), ("filter", "gguf"), ("sort", "downloads"), ("direction", "-1"), ("limit", "20")])
-    let payload = match ask("/api/models?$asked") { .Ok(v) => v.clone(), .Err(why) => return .Err(why.clone()) }
+    let payload = match ask(search_path(query)) { .Ok(v) => v.clone(), .Err(why) => return .Err(why.clone()) }
+    results(payload)
+}
+
+/// [[search]] for a fork, which cannot use its parent's services: `hub` and `key` come from [[search_from]].
+pub fn search_apart(hub: str, key: str, query: str, stop: std.tasks.CancelToken) -> Result<Vec<(str, u64)>, str> needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    let got = provide { http.tls.Live, pi.user_agent.Tls } { get(hub, search_path(query), key, stop) }
+    match answered(got) { .Ok(v) => results(v.clone()), .Err(why) => .Err(why.clone()) }
+}
+
+pub fn search_from() -> (str, str) needs { pi.World, std.tasks.Tasks } { (hub(), token()) }
+
+fn search_path(query: str) -> str {
+    "/api/models?${pi.oauth.form([("search", query.clone()), ("filter", "gguf"), ("sort", "downloads"), ("direction", "-1"), ("limit", "20")])}"
+}
+
+fn results(payload: std.json.Value) -> Result<Vec<(str, u64)>, str> {
     if !payload.is_array() { return .Err("Hugging Face returned invalid search results") }
     let out: Vec<(str, u64)> = []
     for i in 0..payload.len() {
