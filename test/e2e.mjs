@@ -1,5 +1,5 @@
 // Runs the built ./pi against a scripted model server. Usage: node test/e2e.mjs [name-filter]
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync } from "node:fs";
@@ -73,7 +73,7 @@ const model = createServer((req, res) => {
 		const names = req.rawHeaders.filter((_, i) => i % 2 === 0).map((n) => n.toLowerCase());
 		if (new Set(names).size !== names.length) return res.writeHead(400).end("a header was sent twice: " + names);
 		seen.push({ url: req.url, headers: req.headers, body: sent, all });
-		const r = script.shift() ?? { text: "(script ran out)" };
+		const r = (typeof script === "function" ? script(sent) : script.shift()) ?? { text: "(script ran out)" };
 		if (r.status) return res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: r.error } }));
 		const shape = req.url.startsWith("/radius/") ? "gateway" : req.url.includes("/messages") ? "anthropic" : req.url.includes("/responses") ? "responses" : req.url.includes("GenerateContent") ? "google" : "completions";
 		res.writeHead(200, { "content-type": "text/event-stream" });
@@ -154,6 +154,27 @@ const mcpServer = () => {
 	return { mcp, rpc };
 };
 `;
+
+
+// Subagents: the leader and its children share the model server, so replies are picked by who asks.
+const isChild = (sent) => JSON.stringify(sent.system).includes("You are running as a subagent");
+const texts = (sent) => JSON.stringify(sent.messages);
+const script_of = (code) => ({ calls: [["codemode", { code }]] });
+// `leader` replies in order; `child` answers each request of a child.
+function team(leader, child) {
+	seen = [];
+	script = (sent) => (isChild(sent) ? child(sent) : leader.shift() ?? { text: "(leader done)" });
+}
+const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+const leaderResult = () => lastResult(seen.map((q, i) => [q, i]).filter(([q]) => !isChild(q.body)).at(-1)[1]).join("\n");
+
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+async function until(done, why) {
+	for (let i = 0; !done(); i++) {
+		if (i > 1200) assert.fail(why());
+		await new Promise((ok) => setTimeout(ok, 25));
+	}
+}
 
 const tests = {
 	async "claude-code: a call that claude refuses does not run, and calls made at once all answer"() {
@@ -785,6 +806,100 @@ export default function (pi) {
 			closeSync(input);
 			assert.equal(out.includes('"command":"get_state","success":true'), answered, out);
 		}
+	},
+	async "subagent: two tasks run in their own processes and their answers come back"() {
+		const at = setup();
+		team([script_of('return await tools.subagent({ tasks: [{ agent: "a", task: "TASK-A" }, { agent: "b", task: "TASK-B" }], autoAwait: true })'), { text: "done" }], (sent) => ({ text: texts(sent).includes("TASK-A") ? "answer A" : "answer B" }));
+		const r = await run(at, ["-p", ...M, "go"]);
+		assert.equal(r.code, 0, r.err);
+		const got = leaderResult();
+		assert.match(got, /2\/2 succeeded/);
+		assert.match(got, /answer A/);
+		assert.match(got, /answer B/);
+		const leader = seen.find((q) => !isChild(q.body)).body;
+		assert.ok(!leader.tools.some((t) => /subagent/.test(t.name)), "no subagent tool is declared");
+		assert.match(JSON.stringify(leader.system), /describeNamespace/);
+		const child = seen.find((q) => isChild(q.body)).body;
+		const names = child.tools.map((t) => t.name);
+		for (const name of ["read", "codemode", "ask_parent", "notify_parent", "send_agent_message", "poll_agent_messages"]) assert.ok(names.includes(name), name + " in " + names);
+		assert.ok(!names.includes("bash") && !names.includes("subagent"), names.join());
+	},
+	async "subagent: a background run is told to the leader"() {
+		const at = setup();
+		let asked = false;
+		const leader = [script_of('return await tools.subagent({ agent: "a", task: "TASK-A" })'), { text: "waiting" }, { text: "seen" }];
+		team(leader, () => ({ text: "answer A" }));
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write('{"type":"prompt","message":"go"}\n');
+		await until(() => out.includes('"text":"seen"'), () => out);
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(out, /Task a \(task_1\) completed in run run_/);
+		assert.match(out, /answer A/);
+	},
+	async "subagent: a needs graph hands outputs on and a cycle starts nothing"() {
+		const at = setup();
+		team([script_of('return await tools.subagent({ tasks: [{ id: "one", agent: "a", task: "FIRST" }, { id: "two", agent: "b", task: "SECOND", needs: ["one"] }], autoAwait: true })'), script_of('return await tools.subagent({ tasks: [{ id: "x", agent: "a", task: "t", needs: ["y"] }, { id: "y", agent: "b", task: "t", needs: ["x"] }] }).catch((e) => e.message)'), { text: "done" }], (sent) => ({ text: texts(sent).includes("SECOND") ? "two done" : "map of one" }));
+		const r = await run(at, ["-p", ...M, "go"]);
+		assert.equal(r.code, 0, r.err);
+		const second = seen.find((q) => isChild(q.body) && texts(q.body).includes("SECOND"));
+		assert.match(texts(second.body), /## Output of one\\nmap of one\\n\\n---\\n\\nSECOND/);
+		assert.match(leaderResult(), /Cycle in subagent needs: x, y/);
+		assert.equal(seen.filter((q) => isChild(q.body)).length, 2);
+	},
+	async "subagent: a write task works on its own branch and stacks on what it needs"() {
+		const at = setup();
+		git(at.cwd, "init", "-q");
+		writeFileSync(join(at.cwd, "README"), "x\n");
+		git(at.cwd, "add", "-A");
+		git(at.cwd, "commit", "-qm", "start");
+		team([script_of('return await tools.subagent({ chain: [{ agent: "a", task: "WRITE-ONE", write: true }, { agent: "b", task: "WRITE-TWO", write: true }], autoAwait: true })'), { text: "done" }], (sent) => {
+			if (texts(sent).includes('"tool_result"')) return { text: "written" };
+			const two = texts(sent).includes("WRITE-TWO");
+			return { calls: [["bash", { command: two ? "test -f one.txt && echo 2 > two.txt" : "echo 1 > one.txt" }]] };
+		});
+		const r = await run(at, ["-p", ...M, "go"]);
+		assert.equal(r.code, 0, r.err);
+		const got = leaderResult();
+		const branches = [...got.matchAll(/Branch: (subagents\/run_[^ ]+)/g)].map((m) => m[1]);
+		assert.equal(branches.length, 2, got);
+		assert.match(got, /Stacked on subagents\//);
+		assert.equal(git(at.cwd, "show", branches[1] + ":one.txt"), "1");
+		assert.equal(git(at.cwd, "show", branches[1] + ":two.txt"), "2");
+		assert.equal(git(at.cwd, "status", "--porcelain"), "");
+		assert.equal(git(at.cwd, "worktree", "list").split("\n").length, 1);
+	},
+	async "subagent: a question of a child is answered by the leader"() {
+		const at = setup();
+		team([script_of('return await tools.subagent({ agent: "a", task: "ASK", autoAwait: true })'), script_of('const id = /run_\\w+/.exec(await tools.subagent_status({ runId: "x" }).catch(() => ""))'), { text: "done" }], () => ({ text: "unused" }));
+		const leader = [
+			script_of('const r = await tools.subagent({ agent: "a", task: "ASK", autoAwait: true }); const run = /run_[0-9a-z]+_[0-9a-f]+/.exec(r)[0]; store("run", run); return r'),
+			script_of('await tools.reply_subagent({ runId: load("run"), taskId: "task_1", message: "BLUE" }); return await tools.await_subagent({ runId: load("run") })'),
+			{ text: "done" },
+		];
+		team(leader, (sent) => (texts(sent).includes("tool_result") ? { text: "got " + (texts(sent).includes("BLUE") ? "BLUE" : "nothing") } : { calls: [["ask_parent", { question: "which color?" }]] }));
+		const r = await run(at, ["-p", ...M, "go"]);
+		assert.equal(r.code, 0, r.err);
+		assert.match(leaderResult(), /got BLUE/);
+		assert.match(JSON.stringify(seen.filter((q) => !isChild(q.body))[1].body.messages), /which color\?/);
+	},
+	async "subagent: cancel stops the child, and no child outlives a killed leader"() {
+		const at = setup();
+		team([script_of('const r = await tools.subagent({ agent: "a", task: "SLEEP", write: true }); const run = /run_[0-9a-z]+_[0-9a-f]+/.exec(r)[0]; await tools.bash({ command: "while [ ! -f started ]; do sleep 0.05; done" }); return await tools.subagent_cancel({ runId: run })'), { text: "done" }], () => ({ calls: [["bash", { command: "echo $$ > " + join(at.cwd, "started") + "; sleep 60" }]] }));
+		const r = await run(at, ["-p", ...M, "go"]);
+		assert.equal(r.code, 0, r.err);
+		assert.match(leaderResult(), /Canceled 1 task in run/);
+		await until(() => !alive(Number(readFileSync(join(at.cwd, "started"), "utf8"))), () => "the child's command still runs");
+
+		const again = setup();
+		team([script_of('return await tools.subagent({ agent: "a", task: "SLEEP", write: true, autoAwait: true })')], () => ({ calls: [["bash", { command: "echo $$ > " + join(again.cwd, "started") + "; sleep 60" }]] }));
+		const child = start(again, ["-p", ...M, "go"]);
+		child.stdin.end();
+		await until(() => existsSync(join(again.cwd, "started")) && readFileSync(join(again.cwd, "started"), "utf8").endsWith("\n"), () => "no child");
+		child.kill("SIGKILL");
+		await until(() => !alive(Number(readFileSync(join(again.cwd, "started"), "utf8"))), () => "the child's command outlived the leader");
 	},
 };
 
