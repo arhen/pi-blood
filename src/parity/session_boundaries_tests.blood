@@ -1,0 +1,139 @@
+/// `coding-agent/test/suite/agent-session-boundaries.test.ts`: recovery, retry and usage around compaction.
+namespace pi.parity.session_boundaries
+
+const SMALL: str = "{\"compaction\":{\"keepRecentTokens\":1,\"reserveTokens\":0},\"retry\":{\"enabled\":false}}";
+
+const RECOVER: str = "export default (pi) => { pi.on(\"session_before_compact\", (e) => ({ compaction: { summary: \"recovered input\", firstKeptEntryId: e.preparation.firstKeptEntryId, tokensBefore: e.preparation.tokensBefore } })) }";
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn say(s: pi.parity.ai_mock.Say) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(s) }
+
+fn partial(t: str) -> pi.parity.ai_mock.Turn { say(pi.parity.ai_mock.Say { text: t.clone(), stop: "max_tokens" }) }
+
+fn u(id: str, parent: str, t: str) -> str { pi.parity.session_kit.user(id, parent, t) }
+
+fn parsed(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? std.json.Value.Null }
+
+/// The ids of replies cut off by the output limit, and the targets of context edits.
+fn cut_and_edited(entries: Vec<str>) -> (Vec<str>, Vec<str>) {
+    let cut: Vec<str> = []
+    let edited: Vec<str> = []
+    for raw in entries {
+        let v = parsed(raw)
+        if pi.tool.text_at(v, "type") == "context_edit" { edited.push(pi.tool.text_at(v, "targetId")) }
+        if raw.contains("\"stopReason\":\"length\"") { cut.push(pi.tool.text_at(v, "id")) }
+    }
+    (cut, edited)
+}
+
+fn count(entries: Vec<str>, type_: str) -> u64 {
+    let n: u64 = 0
+    for raw in entries { if pi.tool.text_at(parsed(raw), "type") == type_ { n += 1 } }
+    n
+}
+
+test "does not treat retained pre-compaction assistant usage as post-compaction usage" {
+    provide { pi.World } {
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.answer("a1", "", "retained"), pi.parity.session_kit.compaction("c1", "a1", "summary", "a1")])
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { session: past, prompts: [] })?
+        let usage = parsed(r.stats).get_view("contextUsage").map({ move v => v.to_owned() }) ?? std.json.Value.Null
+        assert pi.tool.raw_at(usage, "tokens") == "null"
+    }
+}
+
+test "does not trigger threshold compaction from post-edit usage captured before a later compaction" {
+    provide { pi.World } {
+        let big = "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"answer\"}],\"api\":\"anthropic-messages\",\"provider\":\"mock\",\"model\":\"mock-model\",\"usage\":{\"input\":50000,\"output\":1,\"cacheRead\":0,\"cacheWrite\":0},\"stopReason\":\"stop\",\"timestamp\":2}"
+        let past = pi.parity.session_kit.file([
+            u("u1", "", "small input"), pi.parity.session_kit.line("context_edit", "e1", "u1", "\"targetId\":\"u1\",\"replacement\":{\"content\":\"edited input\"}"),
+            pi.parity.session_kit.line("message", "a1", "e1", "\"message\":$big"), pi.parity.session_kit.compaction("c1", "a1", "small summary", "u1"),
+        ])
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { session: past, context: 10000, settings: SMALL, turns: [pi.parity.ai_mock.failure(401, "invalid_api_key")] })?
+        assert pi.parity.loop_kit.of(r, "compaction_start").len() == 0
+    }
+}
+
+test "keeps truncated tool attempts in context for the natural next turn" {
+    provide { pi.World } {
+        let tool = "export default (pi) => { pi.registerTool({ name: \"unsafe_truncated_tool\", description: \"No\", parameters: { type: \"object\", properties: { value: { type: \"string\" } } }, execute: () => { pi.appendEntry(\"ran\", 1); return { content: [{ type: \"text\", text: \"executed\" }] } } }) }"
+        let call = say(pi.parity.ai_mock.Say { calls: [("t1", "unsafe_truncated_tool", "{\"value\":\"partial\"}")], stop: "max_tokens" })
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: tool, turns: [call, text("completed natural continuation")], prompts: ["start"] })?
+        // The tool ran if it wrote its entry.
+        assert !r.entries.any({ e => e.contains("\"data\":1") })
+        assert r.requests.len() == 2 && r.requests[1].contains("may be incomplete")
+        assert count(r.entries, "context_edit") == 0
+    }
+}
+
+test "resets length recovery after a successful intermediate assistant turn" {
+    provide { pi.World } {
+        let call = say(pi.parity.ai_mock.Say { calls: [("t1", "bash", "{\"command\":\"true\"}")] })
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: RECOVER, turns: [partial("first partial"), call, partial("second partial"), text("completed second recovery")], prompts: [std.text.repeat("x", 5000)], context: 1000, settings: SMALL })?
+        let (cut, edited) = cut_and_edited(r.entries)
+        assert cut.len() == 2 && edited.contains(cut[0]) && edited.contains(cut[1])
+        assert r.requests.len() == 3
+    }
+}
+
+test "gives a distinct queued follow-up its own length-recovery budget" {
+    provide { pi.World } {
+        let follow = "export default (pi) => { let queued = false; pi.on(\"session_before_compact\", (e) => ({ compaction: { summary: \"recovered input\", firstKeptEntryId: e.preparation.firstKeptEntryId, tokensBefore: e.preparation.tokensBefore } })); pi.on(\"agent_end\", (e) => { if (queued || !JSON.stringify(e.messages).includes(\"first recovered\")) return; queued = true; pi.sendUserMessage(\"distinct follow-up\", { deliverAs: \"followUp\" }) }) }"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: follow, turns: [partial("first partial"), text("first recovered"), partial("follow-up partial"), text("follow-up recovered")], prompts: [std.text.repeat("x", 5000)], context: 1000, settings: SMALL })?
+        let (cut, edited) = cut_and_edited(r.entries)
+        assert cut.len() == 2 && edited.contains(cut[0]) && edited.contains(cut[1])
+        assert r.requests.len() == 4
+    }
+}
+
+const RETRY: str = "{\"retry\":{\"enabled\":true,\"maxRetries\":2,\"baseDelayMs\":1}}";
+
+test "finishes retry bookkeeping when a retry receives a nonretryable error" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [pi.parity.ai_mock.failure(529, "overloaded_error"), pi.parity.ai_mock.failure(401, "invalid_api_key")], prompts: ["start"], settings: RETRY })?
+        assert r.requests.len() == 2
+        let ends = pi.parity.loop_kit.of(r, "auto_retry_end")
+        assert ends.len() == 1 && pi.tool.raw_at(ends[0], "success") == "false" && pi.tool.raw_at(ends[0], "attempt") == "1"
+        assert pi.tool.text_at(ends[0], "finalError").contains("invalid_api_key")
+    }
+}
+
+test "omits a recoverable projected replacement by its source entry ID" {
+    provide { pi.World } {
+        let cut = "{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"original partial\"}],\"api\":\"anthropic-messages\",\"provider\":\"mock\",\"model\":\"mock-model\",\"usage\":{\"input\":10,\"output\":5,\"cacheRead\":0,\"cacheWrite\":0},\"stopReason\":\"length\",\"timestamp\":2}"
+        let past = pi.parity.session_kit.file([
+            u("u1", "", std.text.repeat("x", 5000)), pi.parity.session_kit.line("message", "a1", "u1", "\"message\":$cut"),
+            pi.parity.session_kit.line("context_edit", "e1", "a1", "\"targetId\":\"a1\",\"replacement\":{\"content\":[{\"type\":\"text\",\"text\":\"edited partial\"}]}"),
+        ])
+        let veto = "export default (pi) => { pi.on(\"session_before_compact\", () => ({ cancel: true })) }"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: veto, session: past, turns: [text("new answer")], prompts: ["next prompt"], context: 1000, settings: SMALL })?
+        let last = ""
+        for raw in r.entries {
+            let v = parsed(raw)
+            if pi.tool.text_at(v, "type") == "context_edit" && pi.tool.text_at(v, "targetId") == "a1" { last = pi.tool.raw_at(v, "replacement") }
+        }
+        assert last == "null"
+        assert !pi.parity.loop_kit.said(r).any({ t => t.contains("edited partial") })
+    }
+}
+
+test "marks the exhausted retry run as final" {
+    provide { pi.World } {
+        let over = pi.parity.ai_mock.failure(529, "overloaded_error")
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [over.clone(), over.clone()], prompts: ["start"], settings: "{\"retry\":{\"enabled\":true,\"maxRetries\":1,\"baseDelayMs\":1}}" })?
+        assert pi.parity.loop_kit.field(r, "agent_end", "willRetry") == "true false"
+        let ends = pi.parity.loop_kit.of(r, "auto_retry_end")
+        assert ends.len() == 1 && pi.tool.raw_at(ends[0], "success") == "false" && pi.tool.raw_at(ends[0], "attempt") == "1"
+    }
+}
+
+test "keeps omissions and does not retry when recovery compaction fails" {
+    provide { pi.World } {
+        let bad = pi.parity.ai_mock.failure(400, "summary failed")
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [partial("partial response"), bad, text("must not retry")], prompts: [std.text.repeat("x", 5000)], context: 1000, settings: SMALL })?
+        assert count(r.entries, "context_edit") == 1 && count(r.entries, "compaction") == 0
+        assert r.entries.any({ raw => raw.contains("partial response") })
+        assert !pi.parity.loop_kit.said(r).any({ t => t.contains("partial response") })
+        assert r.requests.len() == 2
+    }
+}

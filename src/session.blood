@@ -228,15 +228,22 @@ pub fn Session.add_custom_message(mut s: Session, type_: str, content: str, disp
 
 fn usage_member(usage: str) -> str { if usage.is_empty() { "" } else { ",\"usage\":$usage" } }
 
+fn extra_members(details: str, from_hook: bool) -> str { "${if details.is_empty() { "" } else { ",\"details\":$details" }}${if from_hook { ",\"fromHook\":true" } else { "" }}" }
+
 /// An empty `first_kept` keeps nothing: the entry then names itself. `usage` is JSON text or "".
 pub fn Session.add_compaction(mut s: Session, summary: str, first_kept: str, tokens: u64, usage: str) -> str needs { pi.World, std.tasks.Tasks } {
+    s.add_compaction_with(summary, first_kept, tokens, usage, "", false)
+}
+
+/// `details` is JSON text or ""; `from_hook` marks a summary an extension wrote.
+pub fn Session.add_compaction_with(mut s: Session, summary: str, first_kept: str, tokens: u64, usage: str, details: str, from_hook: bool) -> str needs { pi.World, std.tasks.Tasks } {
     // The prompt and tools at the boundary lead the compacted context.
     let system = std.bytes.Bytes.new()
     if pi.transcript.current(s.context().messages) is .Some(change) {
         system.push_str(",\"systemMessage\":")
         pi.message.Message.System { change, at_ms: pi.now_ms() }.put(mut system)
     }
-    let id = s.add("compaction", "\"summary\":${pi.tool.quoted(summary)},\"firstKeptEntryId\":${pi.tool.quoted(first_kept)},\"tokensBefore\":$tokens${usage_member(usage)}${system.to_str() ?? ""}")
+    let id = s.add("compaction", "\"summary\":${pi.tool.quoted(summary)},\"firstKeptEntryId\":${pi.tool.quoted(first_kept)},\"tokensBefore\":$tokens${usage_member(usage)}${extra_members(details, from_hook)}${system.to_str() ?? ""}")
     if first_kept.is_empty() && s.at(id) is .Some(i) {
         s.entries[i].raw = std.text.replace(s.entries[i].raw, "\"firstKeptEntryId\":\"\"", "\"firstKeptEntryId\":\"$id\"")
         if s.saved { let _ = s.rewrite() }
@@ -269,7 +276,7 @@ pub fn Session.name(s: Session) -> str {
     ""
 }
 
-fn Session.value(s: Session, i: u64) -> std.json.Value { std.json.Value.parse(s.entries[i].raw) ?? std.json.Value.Null }
+pub fn Session.value(s: Session, i: u64) -> std.json.Value { std.json.Value.parse(s.entries[i].raw) ?? std.json.Value.Null }
 
 /// Labels `target`, or clears its label when `label` is "". Returns "" when there is no such entry.
 pub fn Session.set_label(mut s: Session, target: str, label: str) -> str needs { pi.World, std.tasks.Tasks } {
@@ -308,10 +315,14 @@ pub fn Session.reset_leaf(mut s: Session) { s.leaf = "" }
 /// Moves to `to` ("" for before the first entry) and records what the branch left behind said.
 /// Returns "" when there is no such entry.
 pub fn Session.branch_with_summary(mut s: Session, to: str, summary: str, usage: str) -> str needs { pi.World, std.tasks.Tasks } {
+    s.branch_with_summary_of(to, summary, usage, "", false)
+}
+
+pub fn Session.branch_with_summary_of(mut s: Session, to: str, summary: str, usage: str, details: str, from_hook: bool) -> str needs { pi.World, std.tasks.Tasks } {
     if !to.is_empty() && s.at(to).is_none() { return "" }
     let from = if s.leaf.is_empty() { "root" } else { s.leaf.clone() }
     s.leaf = to.clone()
-    s.add("branch_summary", "\"fromId\":${pi.tool.quoted(from)},\"summary\":${pi.tool.quoted(summary)}${usage_member(usage)}")
+    s.add("branch_summary", "\"fromId\":${pi.tool.quoted(from)},\"summary\":${pi.tool.quoted(summary)}${usage_member(usage)}${extra_members(details, from_hook)}")
 }
 
 /// Replaces what an earlier entry of this branch gives the model, or hides it when `content` is "".
@@ -431,7 +442,7 @@ pub fn branch_summary_text(summary: str) -> str {
 fn said(text: str) -> pi.message.Message { pi.message.Message.User { text: text.clone(), images: [], at_ms: 0 } }
 
 /// The message one entry gives the model, if any. `first` marks the compaction the context starts with.
-fn projected(kind: str, v: std.json.Value, first: bool) -> Option<pi.message.Message> {
+pub fn projected(kind: str, v: std.json.Value, first: bool) -> Option<pi.message.Message> {
     if kind == "message" {
         let raw = v.get_view("message") ?? return .None
         return pi.message.Message.read(raw)
@@ -447,14 +458,14 @@ fn projected(kind: str, v: std.json.Value, first: bool) -> Option<pi.message.Mes
     .None
 }
 
-fn edited(m: pi.message.Message, replacement: std.json.Value) -> Option<pi.message.Message> {
+pub fn edited(m: pi.message.Message, replacement: std.json.Value) -> Option<pi.message.Message> {
     if replacement.get_view("content") is .None { return .None }
     let images: Vec<pi.tool.Image> = []
     let text = pi.message.read_content(replacement, mut images)
     .Some(match m {
         .System { change, at_ms } => pi.message.Message.System { change: change.clone(), at_ms },
         .User { at_ms, .. } => pi.message.Message.User { text, images, at_ms },
-        .Result { call, tool, failed, at_ms, .. } => pi.message.Message.Result { call: call.clone(), tool: tool.clone(), text, images, failed, at_ms },
+        .Result { call, tool, failed, at_ms, calls, usage, .. } => pi.message.Message.Result { call: call.clone(), tool: tool.clone(), text, images, failed, at_ms, calls: calls.clone(), usage: usage.clone() },
         .Assistant { reply } => {
             let r = reply.clone()
             r.blocks = []
@@ -487,25 +498,34 @@ pub fn Session.context_at(s: Session, leaf: str) -> Context {
             if v.get_view("usage") is .Some(u) { c.usage.add(pi.message.Usage.read(u)) }
         }
     }
-    let used = s.context_entries(at)
-    let edits: Map<str, u64> = Map.new<str, u64>()
-    for i in used { if s.entries[i].kind == "context_edit" { edits.insert(pi.tool.text_at(s.value(i), "targetId"), i) } }
-    for k in 0..used.len() {
-        let e = s.entries[used[k]]
-        if k == 0 && e.kind == "compaction" {
-            if s.value(used[k]).get_view("systemMessage") is .Some(raw) {
-                if pi.message.Message.read(raw) is .Some(m) { c.messages.push(m.clone()); c.ids.push(e.id.clone()) }
-            }
-        }
-        let m = projected(e.kind, s.value(used[k]), k == 0) ?? continue
-        let by = edits.get(e.id) ?? used.len()
-        if edits.contains(e.id) {
-            let new = s.value(by).get_view("replacement") ?? std.json.Value.Null
-            c.messages.push(edited(m, new) ?? continue)
-        } else { c.messages.push(move m) }
-        c.ids.push(e.id.clone())
+    for (i, m) in s.projection(at) {
+        if m is .Some(x) { c.messages.push(x.clone()); c.ids.push(s.entries[i].id.clone()) }
     }
     c
+}
+
+/// Each context entry of `leaf` with the message it gives the model after the branch's context edits,
+/// `.None` for one that gives nothing.
+pub fn Session.projection(s: Session, leaf: str) -> Vec<(u64, Option<pi.message.Message>)> {
+    let used = s.context_entries(leaf)
+    let edits: Map<str, u64> = Map.new<str, u64>()
+    for i in used { if s.entries[i].kind == "context_edit" { edits.insert(pi.tool.text_at(s.value(i), "targetId"), i) } }
+    let out: Vec<(u64, Option<pi.message.Message>)> = []
+    for k in 0..used.len() {
+        let id = s.entries[used[k]].id.clone()
+        if k == 0 && s.entries[used[k]].kind == "compaction" {
+            if s.value(used[k]).get_view("systemMessage") is .Some(raw) {
+                if pi.message.Message.read(raw) is .Some(x) { out.push((used[k], .Some(x.clone()))) }
+            }
+        }
+        let m = projected(s.entries[used[k]].kind, s.value(used[k]), k == 0)
+        if edits.contains(id) {
+            let new = s.value(edits.get(id) ?? 0).get_view("replacement") ?? std.json.Value.Null
+            m = match m { .Some(x) => edited(x, new), .None => .None }
+        }
+        out.push((used[k], m))
+    }
+    out
 }
 
 /// A new session in `dir` holding only the branch that ends at `leaf`, with its labels. An empty `dir`
@@ -572,7 +592,7 @@ pub struct Found {
     count: u64,
 }
 
-fn millis(stamp: str) -> u64 {
+pub fn millis(stamp: str) -> u64 {
     let t = std.time.parse_rfc3339(stamp) ?? return 0
     (t.ns / 1000000).to_u64()
 }
@@ -706,4 +726,59 @@ pub fn locate(dir: str, root: str, want: str) -> str needs { pi.World, std.tasks
         }
     }
     ""
+}
+
+/// Counts and totals over every entry, so history that was compacted away is billed too.
+pub struct Stats { users: u64 = 0, replies: u64 = 0, results: u64 = 0, calls: u64 = 0, total: u64 = 0, usage: pi.message.Usage = pi.message.Usage {} }
+
+/// The usage an entry reports and who to bill it to: a model, or "Tools/summaries".
+fn billed(kind: str, v: std.json.Value) -> Option<(str, pi.message.Usage)> {
+    let from = v.clone()
+    let key = "Tools/summaries"
+    if kind == "usage" { key = "${pi.tool.text_at(v, "provider")}/${pi.tool.text_at(v, "model")}" }
+    if kind == "message" {
+        from = v.get_view("message").map({ move m => m.to_owned() }) ?? std.json.Value.Null
+        let role = pi.tool.text_at(from, "role")
+        if role == "assistant" {
+            let served = pi.tool.text_at(from, "responseModel")
+            key = "${pi.tool.text_at(from, "provider")}/${if served.is_empty() { pi.tool.text_at(from, "model") } else { served }}"
+        } else if role != "toolResult" { return .None }
+    } else if !(kind == "usage" || kind == "compaction" || kind == "branch_summary") { return .None }
+    let u = from.get_view("usage") ?? return .None
+    .Some((key, pi.message.Usage.read(u.to_owned())))
+}
+
+pub fn Session.stats(s: Session) -> Stats {
+    let out = Stats {}
+    for i in 0..s.entries.len() {
+        let kind = s.entries[i].kind.clone()
+        let v = s.value(i)
+        if billed(kind, v) is .Some((_, u)) { out.usage.add(u) }
+        if kind != "message" { continue }
+        out.total += 1
+        let m = v.get_view("message").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+        let role = pi.tool.text_at(m, "role")
+        if role == "user" { out.users += 1 }
+        if role == "toolResult" { out.results += 1 }
+        if role == "assistant" {
+            out.replies += 1
+            if pi.message.Message.read(m) is .Some(.Assistant { reply }) { out.calls += reply.calls().len() }
+        }
+    }
+    out
+}
+
+/// What each model cost, with tools and summaries apart, dearest first: (key, cost, tokens).
+pub fn Session.cost_breakdown(s: Session) -> Vec<(str, u64, u64)> {
+    let out: Vec<(str, u64, u64)> = []
+    for i in 0..s.entries.len() {
+        let (key, u) = billed(s.entries[i].kind, s.value(i)) ?? continue
+        if out.find_index({ x => x.0 == key }) is .Some(at) {
+            let (_, cost, tokens) = out[at].clone()
+            out[at] = (key, cost + u.cost(), tokens + u.total())
+        } else { out.push((key, u.cost(), u.total())) }
+    }
+    out.retain({ x => x.1 > 0 || x.2 > 0 })
+    out.sort_by({ (a: (str, u64, u64), b: (str, u64, u64)) -> Ordering => b.1.cmp(a.1) })
+    out
 }

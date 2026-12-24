@@ -1,0 +1,136 @@
+/// `coding-agent/test/settings-manager-compaction.test.ts`. Upstream's getters are `pi.compact.tokens`, its
+/// thrown errors `pi.compact.invalid`.
+namespace pi.parity.compaction_settings
+
+const KEY: str = "provider/family/model";
+
+fn of(provider: str, id: str) -> pi.model.Model { pi.parity.ai_mock.model(provider, id, "anthropic-messages") }
+
+fn model() -> pi.model.Model { of("provider", "family/model") }
+
+fn compaction(s: pi.settings.Settings) -> str { s.value(["compaction"]).encode() }
+
+fn memory(json: str) -> str { compaction(pi.settings.Settings.memory("{\"compaction\":$json}")) }
+
+fn both(settings: str, m: pi.model.Model) -> (u64, u64) { (pi.compact.tokens(settings, m, "reserveTokens"), pi.compact.tokens(settings, m, "keepRecentTokens")) }
+
+fn other() -> pi.model.Model { of("nobody", "nothing") }
+
+fn saved(global: str, project: str) -> (str, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = "/tmp/pi-compact-settings-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all("$dir/project/.pi-blood")?
+    std.sys.Fs.write_atomic("$dir/settings.json", global)?
+    std.sys.Fs.write_atomic("$dir/project/.pi-blood/settings.json", project)?
+    (dir.clone(), "$dir/project")
+}
+
+test "uses defaults without compaction settings" {
+    let none = compaction(pi.settings.Settings.memory("{}"))
+    assert both(none, other()) == (16384, 20000)
+    assert both(none, model()) == (16384, 20000)
+    assert pi.settings.Settings.memory("{}").compact
+}
+
+test "resolves each field independently and keeps individual getters consistent" {
+    provide { pi.World } {
+        let (dir, cwd) = saved("{\"compaction\":{\"reserveTokens\":8192,\"keepRecentTokens\":10000,\"modelOverrides\":{\"$KEY\":{\"reserveTokens\":400000}}}}", "{}")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let set = pi.settings.Settings.open(dir, cwd, true)
+        assert set.compact
+        assert both(compaction(set), model()) == (400000, 10000)
+        assert both(compaction(set), other()) == (8192, 10000)
+        set.apply_overrides("{\"compaction\":{\"modelOverrides\":{\"$KEY\":{\"keepRecentTokens\":30000}}}}")
+        assert both(compaction(set), model()) == (400000, 30000)
+    }
+}
+
+test "falls back to built-in defaults for missing fields" {
+    assert both(memory("{\"modelOverrides\":{\"$KEY\":{\"keepRecentTokens\":1024}}}"), model()) == (16384, 1024)
+}
+
+test "matches exact provider/model IDs, including IDs containing slashes" {
+    let s = memory("{\"modelOverrides\":{\"$KEY\":{\"reserveTokens\":400000},\"provider/*\":{\"reserveTokens\":1},\"family/model\":{\"reserveTokens\":2}}}")
+    assert pi.compact.tokens(s, model(), "reserveTokens") == 400000
+    for m in [of("other", "family/model"), of("provider", "other"), of("provider", "family/Model")] {
+        assert both(s, m) == (16384, 20000)
+    }
+}
+
+test "merges project model overrides per field before resolving fallbacks" {
+    provide { pi.World } {
+        let (dir, cwd) = saved(
+            "{\"compaction\":{\"reserveTokens\":8192,\"modelOverrides\":{\"$KEY\":{\"reserveTokens\":400000,\"keepRecentTokens\":30000},\"provider/other\":{\"keepRecentTokens\":4096}}}}",
+            "{\"compaction\":{\"reserveTokens\":1024,\"modelOverrides\":{\"$KEY\":{\"keepRecentTokens\":2000}}}}",
+        )?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let set = pi.settings.Settings.open(dir, cwd, true)
+        assert set.compact
+        assert both(compaction(set), model()) == (400000, 2000)
+        assert both(compaction(set), of("provider", "other")) == (1024, 4096)
+        set.reload()
+        assert pi.compact.tokens(compaction(set), model(), "keepRecentTokens") == 2000
+        set.trust_project(false)
+        assert pi.compact.tokens(compaction(set), model(), "keepRecentTokens") == 30000
+    }
+}
+
+test "keeps enabled global and preserves overrides when saving the toggle" {
+    provide { pi.World } {
+        let (dir, cwd) = saved("{\"compaction\":{\"modelOverrides\":{\"$KEY\":{\"enabled\":false,\"reserveTokens\":400000}}}}", "{}")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let set = pi.settings.Settings.open(dir, cwd, true)
+        assert set.compact
+        assert set.set(["compaction", "enabled"], "false") == ""
+        set.reload()
+        assert !set.compact
+        assert both(compaction(set), model()) == (400000, 20000)
+    }
+}
+
+/// Each bad value with how upstream prints it.
+fn bad() -> Vec<(str, str)> {
+    [("null", "null"), ("-1", "-1"), ("1.5", "1.5"), ("\"400000\"", "400000"), ("true", "true"), ("{}", "[object Object]"), ("[]", ""), ("9007199254740992", "9007199254740992")]
+}
+
+test "reports invalid token values" {
+    for field in ["reserveTokens", "keepRecentTokens"] {
+        for (value, shown) in bad() {
+            let s = memory("{\"modelOverrides\":{\"$KEY\":{\"$field\":$value}}}")
+            assert pi.compact.invalid(s, model()) == "Invalid compaction.modelOverrides[\"$KEY\"].$field setting: $shown. Expected a non-negative safe integer."
+            assert pi.compact.invalid(s, other()) == "" && both(s, other()) == (16384, 20000)
+            assert pi.compact.invalid(s, of("other", "family/model")) == ""
+        }
+    }
+}
+
+test "reports invalid values even when a valid model override exists" {
+    for field in ["reserveTokens", "keepRecentTokens"] {
+        for (value, shown) in bad() {
+            let s = memory("{\"$field\":$value,\"modelOverrides\":{\"$KEY\":{\"$field\":4096}}}")
+            let why = "Invalid compaction.$field setting: $shown. Expected a non-negative safe integer."
+            assert pi.compact.invalid(s, other()) == why
+            assert pi.compact.invalid(s, model()) == why
+        }
+    }
+}
+
+test "reports malformed model entries" {
+    let all: Vec<(str, str)> = [("null", "null"), ("false", "false"), ("42", "42"), ("\"invalid\"", "invalid"), ("[]", "")]
+    for (entry, shown) in all {
+        let s = memory("{\"modelOverrides\":{\"$KEY\":$entry}}")
+        assert pi.compact.invalid(s, model()) == "Invalid compaction.modelOverrides[\"$KEY\"] setting: $shown. Expected an object."
+    }
+}
+
+test "accepts zero in ordinary settings and model overrides" {
+    provide { pi.World } {
+        let (dir, cwd) = saved("{\"compaction\":{\"reserveTokens\":0,\"keepRecentTokens\":0}}", "{}")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let set = pi.settings.Settings.open(dir, cwd, true)
+        assert pi.compact.invalid(compaction(set), model()) == ""
+        assert set.compact && both(compaction(set), model()) == (0, 0)
+        set.apply_overrides("{\"compaction\":{\"reserveTokens\":1000,\"keepRecentTokens\":1000,\"modelOverrides\":{\"$KEY\":{\"reserveTokens\":0,\"keepRecentTokens\":0}}}}")
+        assert pi.compact.invalid(compaction(set), model()) == ""
+        assert set.compact && both(compaction(set), model()) == (0, 0)
+    }
+}

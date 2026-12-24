@@ -1,0 +1,214 @@
+/// `coding-agent/test/suite/agent-session-boundaries.test.ts`: the `turn_end` and `agent_before_settle` cases.
+namespace pi.parity.session_drafts
+
+const TALL: str = "{\"compaction\":{\"keepRecentTokens\":1,\"reserveTokens\":0},\"retry\":{\"enabled\":false}}";
+
+const PREPARED: str = "pi.on(\"session_before_compact\", (e) => ({ compaction: { summary: \"older history summary\", firstKeptEntryId: e.preparation.firstKeptEntryId, tokensBefore: e.preparation.tokensBefore } }));";
+
+const HANDOFF: str = "{ type: \"compaction\", summary: \"exact handoff\", firstKeptEntryId: null, details: { source: \"test\" } }";
+
+const USER: str = "const user = () => [...ctx.sessionManager.getBranch()].reverse().find((x) => x.type === \"message\" && x.message.role === \"user\");";
+
+fn ext(body: str) -> str { "export default (pi) => { let handled = false;\n$body\n}" }
+
+/// A handler of `name` that answers once with `result`, after running `before`.
+fn once(name: str, before: str, result: str) -> str { "pi.on(\"$name\", (event, ctx) => { if (handled) return; handled = true; $before return $result; });" }
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn say(s: pi.parity.ai_mock.Say) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(s) }
+
+fn texts(all: Vec<str>) -> Vec<pi.parity.ai_mock.Turn> {
+    let out: Vec<pi.parity.ai_mock.Turn> = []
+    for t in all { out.push(text(t)) }
+    out
+}
+
+fn run(extension: str, turns: Vec<pi.parity.ai_mock.Turn>) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(extension), turns: turns.clone(), prompts: ["start"] })?
+}
+
+fn parsed(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? std.json.Value.Null }
+
+fn entries(r: pi.parity.loop_kit.Ran, type_: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for raw in r.entries { let v = parsed(raw); if pi.tool.text_at(v, "type") == type_ { out.push(v.clone()) } }
+    out
+}
+
+fn custom(r: pi.parity.loop_kit.Ran, name: str) -> u64 {
+    let n: u64 = 0
+    for v in entries(r, "custom") { if pi.tool.text_at(v, "customType") == name { n += 1 } }
+    n
+}
+
+fn events(r: pi.parity.loop_kit.Ran, type_: str) -> u64 { pi.parity.loop_kit.of(r, type_).len() }
+
+test "commits a retain-none turn_end compaction and explicitly continues once" {
+    provide { pi.World } {
+        let code = "pi.on(\"turn_end\", (event) => { pi.appendEntry(\"seen\", event.messageEntryId); if (handled) return; handled = true; return { entries: [$HANDOFF], continue: true }; });"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(code), turns: texts(["discarded response", "continued from handoff"]), prompts: ["discarded prompt"] })?
+        let made = entries(r, "compaction")
+        assert made.len() == 1 && pi.tool.text_at(made[0], "summary") == "exact handoff"
+        assert pi.tool.text_at(made[0], "firstKeptEntryId") == pi.tool.text_at(made[0], "id")
+        assert r.requests.len() == 2
+        assert r.requests[1].contains("exact handoff") && !r.requests[1].contains("discarded prompt") && !r.requests[1].contains("discarded response")
+        assert custom(r, "seen") == 2
+        assert events(r, "agent_settled") == 1
+    }
+}
+
+test "preserves %s queue scheduling around a turn_end handoff" {
+    provide { pi.World } {
+        for kind in ["steering", "follow-up", "both"] {
+            let steer = if kind != "follow-up" { "pi.sendUserMessage(\"queued steering\", { deliverAs: \"steer\" });" } else { "" }
+            let later = if kind != "steering" { "pi.sendUserMessage(\"queued follow-up\", { deliverAs: \"followUp\" });" } else { "" }
+            let r = run(once("turn_end", "$steer $later", "{ entries: [$HANDOFF], continue: true }"), texts(["first", "second", "third"]))?
+            let next = r.requests[1].clone()
+            assert next.contains("exact handoff")
+            if kind == "steering" { assert r.requests.len() == 2 && next.contains("queued steering") && !next.contains("queued follow-up") }
+            else if kind == "follow-up" { assert r.requests.len() == 2 && next.contains("queued follow-up") }
+            else {
+                assert r.requests.len() == 3 && next.contains("queued steering") && !next.contains("queued follow-up")
+                assert r.requests[2].contains("queued follow-up")
+            }
+        }
+    }
+}
+
+test "keeps a boundary replacement verbatim through threshold compaction" {
+    provide { pi.World } {
+        let instruction = std.text.repeat("EXACT-REPLACEMENT-INSTRUCTION ", 100)
+        let code = once("turn_end", USER, "{ entries: [{ type: \"context_edit\", targetId: user().id, replacement: { content: \"EXACT-REPLACEMENT-INSTRUCTION \".repeat(100) } }, { type: \"context_edit\", targetId: event.messageEntryId, replacement: null }, { type: \"custom\", customType: \"bookkeeping\", data: { source: \"test\" } }], continue: true }")
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u0", "", "older input"), pi.parity.session_kit.answer("a0", "u0", "older answer")])
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext("$code\n$PREPARED"), session: past, turns: texts(["answered original input", "answered replacement"]), prompts: ["original input"], context: 2000, settings: TALL })?
+        assert events(r, "compaction_start") > 0
+        assert r.requests.len() == 2 && r.requests[1].contains(instruction)
+    }
+}
+
+test "keeps boundary input verbatim through threshold compaction when metadata follows it" {
+    provide { pi.World } {
+        let code = once("turn_end", "", "{ entries: [{ type: \"custom_message\", customType: \"next-work\", content: \"EXACT-UNSENT-INSTRUCTION \".repeat(100), display: false }, { type: \"custom\", customType: \"bookkeeping\", data: { source: \"test\" } }], continue: true }")
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext("$code\n$PREPARED"), turns: [say(pi.parity.ai_mock.Say { text: "first", input: 1500 }), text("second")], prompts: [std.text.repeat("old input ", 500)], context: 2000, settings: TALL })?
+        assert events(r, "compaction_start") > 0
+        assert r.requests.len() == 2 && r.requests[1].contains("EXACT-UNSENT-INSTRUCTION")
+    }
+}
+
+test "continues from an agent_before_settle custom message before final settlement" {
+    provide { pi.World } {
+        let r = run(once("agent_before_settle", "", "{ entries: [{ type: \"custom_message\", customType: \"test-continuation\", content: \"continue now\", display: false }], continue: true }"), texts(["first", "second"]))?
+        assert r.requests.len() == 2 && r.requests[1].contains("continue now")
+        assert entries(r, "custom_message").any({ v => pi.tool.text_at(v, "customType") == "test-continuation" && !pi.tool.flag_at(v, "display", true) })
+        assert events(r, "agent_start") == 2 && events(r, "agent_settled") == 1
+    }
+}
+
+test "persists custom context queued by agent_end before pre-settlement continuation" {
+    provide { pi.World } {
+        let settle = once("agent_before_settle", "", "{ continue: true }")
+        let code = "let first = true; pi.on(\"agent_end\", () => { if (!first) return; first = false; pi.sendMessage({ customType: \"agent-end-context\", content: \"queued after agent end\", display: false }, { triggerTurn: false }); });\n$settle"
+        let r = run(code, texts(["first", "second"]))?
+        assert r.requests.len() == 2 && r.requests[1].contains("queued after agent end")
+        assert entries(r, "custom_message").any({ v => pi.tool.text_at(v, "customType") == "agent-end-context" })
+    }
+}
+
+test "keeps a pre-settlement follow-up deferred until the explicit continuation would stop" {
+    provide { pi.World } {
+        let code = once("agent_before_settle", "pi.sendUserMessage(\"queued follow-up\", { deliverAs: \"followUp\" });", "{ entries: [{ type: \"custom_message\", customType: \"boundary\", content: \"boundary context\", display: false }], continue: true }")
+        let r = run(code, texts(["first", "second", "follow-up response"]))?
+        assert r.requests.len() == 3
+        assert r.requests[1].contains("boundary context") && !r.requests[1].contains("queued follow-up")
+        assert r.requests[2].contains("queued follow-up")
+    }
+}
+
+test "does not let an invalid explicit continuation suppress natural tool continuation" {
+    provide { pi.World } {
+        let code = "pi.on(\"turn_end\", (event, ctx) => { $USER return { entries: [user().id, event.messageEntryId, ...event.toolResultEntryIds].map((targetId) => ({ type: \"context_edit\", targetId, replacement: null })), continue: true }; });"
+        let call = say(pi.parity.ai_mock.Say { calls: [("t1", "bash", "{\"command\":\"true\"}")] })
+        let r = run(code, [call, text("must not run")])?
+        assert r.requests.len() == 2
+    }
+}
+
+test "does not compact from usage belonging to a boundary-omitted assistant" {
+    provide { pi.World } {
+        let code = once("turn_end", "", "{ entries: [{ type: \"context_edit\", targetId: event.messageEntryId, replacement: null }] }")
+        let big = say(pi.parity.ai_mock.Say { text: "short response", input: 9800, output: 1 })
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(code), turns: [big], prompts: ["small prompt"], context: 10000, settings: "{\"compaction\":{\"keepRecentTokens\":1,\"reserveTokens\":300}}" })?
+        assert events(r, "compaction_start") == 0
+        assert context_tokens(r) < 2000
+    }
+}
+
+fn context_tokens(r: pi.parity.loop_kit.Ran) -> u64 {
+    let usage = parsed(r.stats).get_view("contextUsage").map({ move v => v.to_owned() }) ?? std.json.Value.Null
+    pi.tool.count_at(usage, "tokens", 999999)
+}
+
+test "does not trigger successful-response overflow from usage captured before a boundary edit" {
+    provide { pi.World } {
+        let code = once("turn_end", USER, "{ entries: [{ type: \"context_edit\", targetId: user().id, replacement: null }] }")
+        let big = say(pi.parity.ai_mock.Say { text: "done", input: 5100, output: 1 })
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(code), turns: [big], prompts: ["large input that is later omitted"], context: 5000, settings: TALL })?
+        assert events(r, "compaction_start") == 0
+        assert context_tokens(r) < 2000
+    }
+}
+
+test "persists custom context sent during pre-settlement before continuing" {
+    provide { pi.World } {
+        let code = once("agent_before_settle", "pi.sendMessage({ customType: \"pending-boundary\", content: \"persist before continue\", display: false }, { triggerTurn: false });", "{ continue: true }")
+        let r = run(code, texts(["first", "second"]))?
+        assert r.requests.len() == 2 && r.requests[1].contains("persist before continue")
+        assert entries(r, "custom_message").any({ v => pi.tool.text_at(v, "customType") == "pending-boundary" })
+    }
+}
+
+test "does not consume queued input when pre-settlement drafts leave system-only context" {
+    provide { pi.World } {
+        let code = once("agent_before_settle", "pi.sendUserMessage(\"still queued\", { deliverAs: \"followUp\" }); const targets = ctx.sessionManager.getBranch().filter((x) => x.type === \"message\" && x.message.role !== \"system\");", "{ entries: targets.map((x) => ({ type: \"context_edit\", targetId: x.id, replacement: null })), continue: true }")
+        let r = run(code, texts(["first", "must not run"]))?
+        assert r.requests.len() == 1
+        assert r.pending == 1
+    }
+}
+
+test "commits pre-settlement drafts but suppresses continuation when aborted during the hook" {
+    provide { pi.World } {
+        let code = "pi.on(\"agent_before_settle\", (event, ctx) => { ctx.abort(); return { entries: [{ type: \"custom\", customType: \"committed-after-abort\", data: true }], continue: true }; });"
+        let r = run(code, texts(["first", "must not run"]))?
+        assert r.requests.len() == 1
+        assert custom(r, "committed-after-abort") == 1
+        assert pi.parity.loop_kit.field(r, "agent_settled", "aborted") == "true"
+    }
+}
+
+test "recovers an explicit overflow error after a retained boundary replacement" {
+    provide { pi.World } {
+        let code = "pi.on(\"turn_end\", (event) => { if (handled || event.outcome !== \"error\") return; handled = true; pi.appendEntry(\"overflow\", event.messageEntryId); return { entries: [{ type: \"context_edit\", targetId: event.messageEntryId, replacement: { content: [{ type: \"text\", text: \"retained error\" }] } }] }; });"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext("$code\n$PREPARED"), turns: [pi.parity.ai_mock.failure(400, "prompt is too long"), text("recovered")], prompts: [std.text.repeat("x", 5000)], context: 1000, settings: TALL })?
+        assert r.requests.len() == 2
+        let target = ""
+        for v in entries(r, "custom") { if pi.tool.text_at(v, "customType") == "overflow" { target = pi.tool.text_at(v, "data") } }
+        assert !target.is_empty()
+        let last = ""
+        for v in entries(r, "context_edit") { if pi.tool.text_at(v, "targetId") == target { last = pi.tool.raw_at(v, "replacement") } }
+        assert last == "null"
+    }
+}
+
+test "keeps follow-up work behind an automatic error retry" {
+    provide { pi.World } {
+        let code = "pi.on(\"turn_end\", (event) => { if (handled || event.outcome !== \"error\") return; handled = true; pi.sendUserMessage(\"queued follow-up\", { deliverAs: \"followUp\" }); });"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(code), turns: [pi.parity.ai_mock.failure(529, "overloaded_error"), text("retry recovered"), text("follow-up completed")], prompts: ["start"], settings: "{\"retry\":{\"enabled\":true,\"maxRetries\":2,\"baseDelayMs\":1}}" })?
+        assert r.requests.len() == 3
+        assert !r.requests[1].contains("queued follow-up") && r.requests[2].contains("queued follow-up")
+        let order: Vec<str> = []
+        for line in r.events { let k = pi.parity.loop_kit.kind(line); if k == "agent_end" || k == "auto_retry_start" { order.push(k.clone()) } }
+        assert order[0] == "agent_end" && order[1] == "auto_retry_start"
+    }
+}
