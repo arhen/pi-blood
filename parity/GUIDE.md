@@ -32,13 +32,14 @@ First: **OpenCode** (`opencode`, `opencode-go`), **GPT** (`openai` with an API k
 **Claude** (`anthropic` with an API key) and **Radius** (`radius`). Sign-in, model listing, streaming
 and errors of these four work end to end before anyone starts on another provider.
 
-**Claude works with an API key only** (user decision, 23 December): no sign-in with a Claude account, and nothing that
-presents pi-blood as Claude Code (client id, `claude-cli` user agent, "You are Claude Code", its tool names, its beta
-flags). Upstream cases about that are `na` with `user-dropped: Claude account sign-in`.
+**Accounts** (user decision, 24 December): sign-in for OpenAI (Codex/ChatGPT), Radius, OpenCode and Anthropic. Account
+sign-in for xAI, Kimi, Meta, GitHub Copilot and Google AI Ultra is dropped: `na`, `user-dropped: <provider> account
+sign-in`. API keys for them stay.
 
-Everything that belongs only to another provider waits: Bedrock, Mistral, Azure, Vertex, GitHub Copilot, Meta, xAI, Kimi,
-Google AI Ultra and OpenRouter sign-in. Leave their rows `pending` with the note `later: <provider>`. They are not `na`.
-What already works for them stays.
+**The Anthropic subscription goes through the user's installed `claude` program**, which signs in and talks to Anthropic
+as itself (`src/claude_cli.blood`). pi-blood never presents itself as Claude Code: not its client id, `claude-cli` user
+agent, "You are Claude Code", tool names or beta flags, and it never reads that program's stored credentials. Upstream
+cases that assert such a disguise stay `pending` with the note `not built: presents pi-blood as Claude Code`.
 
 Sign-in stays compact: `pi auth login` and `/login` without an argument list these four first; every other provider with
 an API key sits behind one "Other provider (API key)" entry. One module, `src/login.blood`, holds sign-in, storage and
