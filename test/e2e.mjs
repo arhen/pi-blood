@@ -12,6 +12,8 @@ const said = (message) => typeof message.content === "string" ? message.content 
 const root = resolve(import.meta.dirname, "..");
 const pi = join(root, "pi");
 const mcpServer = join(root, "test/mcp-server.mjs");
+// An installed `claude` must never run here: it would use the user's account.
+process.env.PATH = process.env.PATH.split(":").filter((dir) => !existsSync(join(dir, "claude"))).join(":");
 
 // The model: replies come from `script`, one per request; requests are kept in `seen`.
 let script = [];
@@ -122,6 +124,50 @@ const lastResult = (k = 1) => seen[k].body.messages.at(-1).content.map((b) => b.
 const M = ["--model", "anthropic/claude-opus-5-5"];
 
 const tests = {
+	async "claude-code: the installed claude answers, runs pi's tools over MCP and resumes"() {
+		const at = setup({
+			"work/a.txt": "from the file\n",
+			"bin/claude": `#!${process.execPath}
+const fs = require("fs"), { spawn } = require("child_process");
+const argv = process.argv.slice(2), after = (flag) => argv[argv.indexOf(flag) + 1];
+const emit = (o) => console.log(JSON.stringify({ session_id: "s1", ...o }));
+const say = (event) => emit({ type: "stream_event", event });
+const message = (block, delta, stop) => {
+	say({ type: "message_start", message: { id: "m", usage: { input_tokens: 4, output_tokens: 1 } } });
+	say({ type: "content_block_start", index: 0, content_block: block });
+	say({ type: "content_block_delta", index: 0, delta });
+	say({ type: "content_block_stop", index: 0 });
+	say({ type: "message_delta", delta: { stop_reason: stop }, usage: { output_tokens: 2 } });
+	say({ type: "message_stop" });
+};
+const done = (text) => { message({ type: "text", text: "" }, { type: "text_delta", text }, "end_turn"); emit({ type: "result", subtype: "success", is_error: false, result: text }); };
+const input = fs.readFileSync(0, "utf8");
+if (argv.includes("--resume")) return done("resumed " + after("--resume"));
+const server = JSON.parse(after("--mcp-config")).mcpServers.pi;
+const mcp = spawn(server.command, server.args, { stdio: ["pipe", "pipe", "inherit"] });
+let held = "", next;
+mcp.stdout.on("data", (d) => { held += d; if (held.includes("\\n")) { const line = held.slice(0, held.indexOf("\\n")); held = held.slice(line.length + 1); next(JSON.parse(line).result); } });
+const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\\n"); });
+(async () => {
+	await rpc(1, "initialize", { protocolVersion: "2025-06-18" });
+	const { tools } = await rpc(2, "tools/list", {});
+	message({ type: "tool_use", id: "t1", name: "mcp__pi__read", input: {} }, { type: "input_json_delta", partial_json: '{"path":"a.txt"}' }, "tool_use");
+	const result = await rpc(3, "tools/call", { name: "read", arguments: { path: "a.txt" } });
+	mcp.stdin.end();
+	done(result.content[0].text.trim() + " via " + tools.filter((t) => t.name === "read").length);
+})();
+`,
+		});
+		chmodSync(join(at.home, "bin/claude"), 0o755);
+		plays();
+		const env = { PATH: join(at.home, "bin") + ":" + process.env.PATH };
+		const a = await run(at, ["-p", "--model", "claude-code/sonnet", "read a.txt"], { env });
+		assert.deepEqual([a.out, a.err, a.code], ["from the file via 1\n", "", 0]);
+		const b = await run(at, ["-p", "-c", "more"], { env });
+		assert.deepEqual([b.out, b.code], ["resumed s1\n", 0]);
+		assert.equal(seen.length, 0);
+		assert.ok(!(await run(at, ["--list-models"])).out.includes("claude-code"));
+	},
 	async "packages: install, list, load into a session and remove"() {
 		const at = setup({
 			"work/pack/package.json": { name: "pack", pi: { extensions: ["ext.js"], skills: ["skills"] } },
