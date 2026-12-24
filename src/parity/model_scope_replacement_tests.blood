@@ -1,0 +1,91 @@
+/// `model-scope-session-replacement.test.ts` and `rpc-replacement-diagnostics.test.ts`. Each test starts the test
+/// program again as `pi --mode rpc`, and reads what it wrote.
+namespace pi.parity.model_scope_replacement
+
+const WHO: str = "PI_SCOPE_HARNESS";
+
+fn harness() needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    if std.sys.Env.var(WHO).is_none() { return }
+    std.os.exit(pi.start(["--mode", "rpc", "--no-session"])?)
+}
+
+fn settings(dir: str, extra: str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("$dir/agent/settings.json", "{\"defaultProvider\":\"fake\",\"defaultModel\":\"fake-model\",\"enabledModels\":[\"fake/fake-model\"$extra]}")?
+}
+
+fn setup(dir: str, extra: str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/agent")?
+    std.sys.Fs.make_dir_all("$dir/project")?
+    std.sys.Fs.write_atomic("$dir/agent/models.json", "{\"providers\":{\"fake\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"api\":\"openai-completions\",\"apiKey\":\"test\",\"models\":[{\"id\":\"fake-model\"}]}}}")?
+    settings(dir, extra)?
+}
+
+fn start(dir: str) -> std.sys.IoChild needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
+    cmd.args = std.os.args()
+    cmd.cwd = "$dir/project"
+    let vars: Vec<str> = ["$WHO=1", "PI_BLOOD_DIR=$dir/agent", "PI_OFFLINE=1", "HOME=$dir"]
+    for (k, v) in std.sys.Env.vars() { if k != "HOME" && k != "PI_BLOOD_DIR" && k != "PI_OFFLINE" { vars.push("$k=$v") } }
+    cmd.env = .Some(move vars)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Sends `new_session` and waits for its response in `out`.
+fn renew(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, id: u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    child.write_all(std.bytes.of_str("{\"id\":\"$id\",\"type\":\"new_session\"}\n"))?
+    for _ in 0..6000 {
+        if std.text.from_utf8_lossy(out).split("\"command\":\"new_session\"").len() > id { return }
+        let _ = child.read_stdout_within(mut out, 10000000) ?? 0
+    }
+}
+
+/// Closes the input and returns what went to stderr.
+fn stderr_of(mut child: std.sys.IoChild) -> str needs { pi.World, std.tasks.Tasks } {
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let errors = std.bytes.Bytes.new()
+    for _ in 0..6000 {
+        let _ = child.read_stdout_within(mut out, 1000000) ?? 0
+        let _ = child.read_stderr_within(mut errors, 9000000) ?? 0
+        if (child.try_wait() ?? .None) is .Some(_) { break }
+    }
+    while (child.read_stderr_within(mut errors, 1000000) ?? 0) > 0 {}
+    std.text.from_utf8_lossy(errors)
+}
+
+const MISSING: str = "No models match pattern \"github-copilot/missing-model\"";
+
+fn times(text: str) -> u64 { text.split(MISSING).len() - 1 }
+
+test "reports unmatched enabledModels patterns once at startup, not again on new_session" {
+    provide { pi.World } {
+        harness()?
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        setup(tmp.path(), ",\"github-copilot/missing-model\"")?
+        let child = start(tmp.path())?
+        defer std.sys.IoChild.abort(move child)
+        let out = std.bytes.Bytes.new()
+        renew(mut child, mut out, 1)?
+        assert std.text.from_utf8_lossy(out).contains("\"command\":\"new_session\",\"success\":true")
+        assert times(stderr_of(mut child)) == 1
+    }
+}
+
+test "writes a diagnostic that first appears on new_session to stderr once" {
+    provide { pi.World } {
+        harness()?
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        setup(tmp.path(), "")?
+        let child = start(tmp.path())?
+        defer std.sys.IoChild.abort(move child)
+        let out = std.bytes.Bytes.new()
+        renew(mut child, mut out, 1)?
+        settings(tmp.path(), ",\"github-copilot/missing-model\"")?
+        renew(mut child, mut out, 2)?
+        renew(mut child, mut out, 3)?
+        assert times(stderr_of(mut child)) == 1
+        assert !std.text.from_utf8_lossy(out).contains("No models match pattern")
+    }
+}

@@ -1,0 +1,143 @@
+/// The exit status of a shutdown. Each test starts the test program again as the harness: the child runs the real
+/// print or RPC server, and the parent closes its input, signals it and reads how it ended.
+namespace pi.parity.shutdown_exit
+
+const WHO: str = "PI_SHUTDOWN_HARNESS";
+
+/// An extension whose `session_shutdown` waits for the file `go`.
+fn slow(dir: str) -> str {
+    "export default function (pi) { pi.on(\"input\", () => ({ action: \"handled\" })); pi.on(\"session_shutdown\", async () => { await pi.exec(\"echo x >> $dir/started; while [ -d $dir ] && [ ! -f $dir/go ]; do sleep 0.02; done\"); }); }"
+}
+
+/// In the child: serves as `mode` says and ends the process with the status of the server.
+fn harness() needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let mode = std.sys.Env.var(WHO) ?? return
+    let dir = std.sys.Env.var("PI_SHUTDOWN_DIR") ?? return
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    std.sys.Fs.write_atomic("$dir/extensions/slow.js", slow(dir))?
+    let model = pi.model.Model { provider: "anthropic", id: "claude-test", name: "claude-test", api: "anthropic-messages", base: "http://127.0.0.1:1", flags: "r" }
+    let agent = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), model, "off", pi.session.Session.new("", dir, "", ""))
+    defer agent.close()
+    agent.ui_mode = mode.clone()
+    agent.defer_start = mode == "rpc"
+    agent.reload()
+    let status = if mode == "rpc" { pi.rpc.serve(mut agent)? } else {
+        let done = pi.print_mode.watched(mut agent, ["Say done"], [], false, pi.agent.Out.None)
+        done.signal.to_u8()
+    }
+    // A process that a second signal ends does not come here.
+    std.sys.Fs.write_atomic("$dir/returned", "x")?
+    std.os.exit(status)
+}
+
+fn start(mode: str, dir: str) -> std.sys.IoChild needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? "")
+    cmd.args = std.os.args()
+    let vars: Vec<str> = ["$WHO=$mode", "PI_SHUTDOWN_DIR=$dir"]
+    for (k, v) in std.sys.Env.vars() { vars.push("$k=$v") }
+    cmd.env = .Some(move vars)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+fn there(path: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    for _ in 0..6000 {
+        if (std.sys.Fs.read_text(path) ?? "") != "" { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+/// How the child ended within a minute.
+fn ended(mut child: std.sys.IoChild) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..6000 {
+        let _ = child.read_stdout_within(mut out, 1000000) ?? 0
+        if child.try_wait()? is .Some(.Code { code }) { return code }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    255
+}
+
+fn signal(child: std.sys.IoChild) needs { pi.World } {
+    let _ = pi.tools.Posix.kill(child.pid().to_i32(), 15)
+}
+
+/// Time for the child to take a signal. The tests pass without it; it only gives a wrong status time to show.
+fn settle() needs { pi.World } { std.sys.Clock.sleep(std.time.millis(300)) }
+
+fn release(dir: str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { std.sys.Fs.write_atomic("$dir/go", "x")? }
+
+fn started(dir: str) -> u64 needs { pi.World, std.tasks.Tasks } { (std.sys.Fs.read_text("$dir/started") ?? "").len() / 2 }
+
+fn returned(dir: str) -> bool needs { pi.World, std.tasks.Tasks } { (std.sys.Fs.read_text("$dir/returned") ?? "") == "x" }
+
+test "lets a shutdown started by stdin EOF finish when one SIGTERM follows" {
+    provide { pi.World } {
+        harness()?
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let child = start("rpc", tmp.path())?
+        defer std.sys.IoChild.abort(move child)
+        child.close_stdin()
+        assert there("${tmp.path()}/started")
+        signal(child)
+        settle()
+        assert child.try_wait()?.is_none()
+        release(tmp.path())?
+        assert ended(mut child)? == 0
+        assert returned(tmp.path()) && started(tmp.path()) == 1
+    }
+}
+
+test "lets a shutdown started by SIGTERM finish when stdin EOF follows" {
+    provide { pi.World } {
+        harness()?
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let child = start("rpc", tmp.path())?
+        defer std.sys.IoChild.abort(move child)
+        // The server answers once the signals are watched.
+        child.write_all(std.bytes.of_str("{\"type\":\"get_state\"}\n"))?
+        let out = std.bytes.Bytes.new()
+        assert child.read_stdout_some(mut out)? > 0
+        signal(child)
+        assert there("${tmp.path()}/started")
+        child.close_stdin()
+        settle()
+        assert child.try_wait()?.is_none()
+        release(tmp.path())?
+        assert ended(mut child)? == 143
+        assert returned(tmp.path()) && started(tmp.path()) == 1
+    }
+}
+
+fn twice(mode: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    harness()?
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let child = start(mode, tmp.path())?
+    defer std.sys.IoChild.abort(move child)
+    child.close_stdin()
+    assert there("${tmp.path()}/started")
+    signal(child)
+    settle()
+    assert child.try_wait()?.is_none()
+    let got: u8 = 255
+    // The first signal may not be taken yet, so the second one is sent until it counts.
+    for _ in 0..300 {
+        if child.try_wait()? is .Some(.Code { code }) { got = code; break }
+        signal(child)
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    assert got == 143
+    assert !returned(tmp.path()) && started(tmp.path()) == 1
+    release(tmp.path())?
+}
+
+test "exits at once on a repeated signal during shutdown" {
+    provide { pi.World } { twice("rpc")? }
+}
+
+test "waits for the final disposal when SIGTERM arrives during it, and exits on a repeated SIGTERM" {
+    provide { pi.World } { twice("print")? }
+}

@@ -209,6 +209,19 @@ fn announce(mut a: pi.agent.Agent, trusted: bool) needs { pi.World, std.tasks.Ta
     }
 }
 
+const NO_MODEL: str = "no API key found. Set ANTHROPIC_API_KEY (or another provider's), or run: pi auth login <provider>";
+
+/// Whether requests to `m` are sure to be refused for want of a key.
+fn keyless(models: pi.model.Registry, m: pi.model.Model) -> bool needs { pi.World, std.tasks.Tasks } {
+    !m.is_none() && models.key(m).is_empty() && !m.base.starts_with("http://") && m.api != pi.virtual_models.API
+}
+
+fn no_key(dir: str, provider: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let damaged = pi.login.broken(dir)
+    if !damaged.is_empty() { return damaged }
+    "no API key for $provider. Set ${pi.model.key_name(provider)}, or run: pi auth login $provider"
+}
+
 pub fn start(args: Vec<str>) -> u8 needs { World, std.tasks.Tasks } fails { std.sys.IoError } {
     let orders = std.sync.Channel.new<pi.mcp.Order>(0)
     let listener = orders.sink()
@@ -281,7 +294,9 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     let all = models.all()
     let ready = models.usable(all)
     let cli = pi.resolve.cli(a.provider, a.model, a.thinking, !a.api_key.is_empty(), all, ready)
-    if !cli.error.is_empty() { return refuse(cli.error) }
+    // An extension may register the provider asked for, so with extensions the model is judged once they are loaded.
+    let late = !a.no_extensions && (a.extensions.len() > 0 || (std.sys.Fs.exists("$dir/extensions") ?? false) || (std.sys.Fs.exists("$work/.pi-blood/extensions") ?? false) || !set.value(["extensions"]).is_null() || !set.value(["packages"]).is_null())
+    if !cli.error.is_empty() && !late { return refuse(cli.error) }
     if !cli.warning.is_empty() { std.sys.Stdio.eprintln("Warning: ${cli.warning}") }
     let available = all.clone()
     available.retain({ m => ready.contains(m.provider) })
@@ -302,15 +317,11 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     let model = match picked {
         .Some(m) => m,
         // The terminal session starts, so that /login can choose one.
-        .None if ui || a.help || a.list_models is .Some => pi.model.none(),
-        .None => return refuse("no API key found. Set ANTHROPIC_API_KEY (or another provider's), or run: pi auth login <provider>"),
+        .None if ui || late || a.help || a.list_models is .Some => pi.model.none(),
+        .None => return refuse(NO_MODEL),
     }
     models.override_provider = model.provider.clone()
-    if !a.help && a.list_models is .None && !model.is_none() && models.key(model).is_empty() && !model.base.starts_with("http://") && model.api != pi.virtual_models.API {
-        let damaged = pi.login.broken(dir)
-        if !damaged.is_empty() { return refuse(damaged) }
-        return refuse("no API key for ${model.provider}. Set ${pi.model.key_name(model.provider)}, or run: pi auth login ${model.provider}")
-    }
+    if !late && !a.help && a.list_models is .None && keyless(models, model) { return refuse(no_key(dir, model.provider)) }
     let level = if !a.thinking.is_empty() { a.thinking.clone() } else if !cli.level.is_empty() { cli.level.clone() } else if past.thought { past.thinking.clone() } else { "" }
     if level.is_empty() { level = if cli.model is .None { first_choice.level.clone() } else { set.thinking_for(model.provider, model.id) } }
     if level.is_empty() { level = "medium" }
@@ -331,7 +342,9 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     let appended: Vec<str> = []
     for text in a.append { appended.push(text_or_file(text)) }
     agent.pinned = cli.model.is_some()
+    agent.scope_saved = a.models.is_none()
     agent.scope = a.models ?? set.enabled_models()
+    for w in scope.warnings { agent.scope_told.push(w.message.clone()) }
     agent.appended = std.text.join(appended, "\n\n")
     agent.mcp = !a.no_mcp
     agent.extensions = !a.no_extensions
@@ -342,8 +355,30 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     agent.ui_mode = if mode == "rpc" { "rpc" } else if ui { "tui" } else if mode == "json" { "json" } else { "print" }
     agent.defer_start = ui || mode == "rpc" || mode == "json"
     agent.reload()
+    if late { agent.extension_actions() }
     if a.help { std.sys.Stdio.eprintln(HELP.trim_end()); return 0 }
     if a.list_models is .Some(search) { show_models(agent.models, search)?; return 0 }
+    if late {
+        let all = agent.models.all()
+        let ready = agent.models.usable(all)
+        let asked = pi.resolve.cli(a.provider, a.model, a.thinking, !a.api_key.is_empty(), all, ready)
+        if !asked.error.is_empty() { return refuse(asked.error) }
+        if agent.models.registered.len() > 0 && (asked.model is .Some(_) || first_choice.defaulted) {
+            let usable = all.clone()
+            usable.retain({ m => ready.contains(m.provider) })
+            let recommended = agent.extension_recommendations()
+            let found = if asked.model is .Some(m) { Option<pi.model.Model>.Some(m.clone()) } else { pi.resolve.initial(pi.resolve.Start { recommended, per_model: set.model_levels() }, all, usable).model }
+            if found is .Some(m) {
+                model = m.clone()
+                agent.pinned = asked.model is .Some(_)
+                agent.models.override_provider = model.provider.clone()
+                agent.thinking = model.clamp(level.clone())
+                agent.model = model.clone()
+            }
+        }
+        if model.is_none() && !ui { return refuse(NO_MODEL) }
+        if keyless(agent.models, model) { return refuse(no_key(dir, model.provider)) }
+    }
     if !model.is_none() && (past.model != model.id || past.provider != model.provider) { agent.set_model(model) }
     if !past.thought || past.thinking != agent.thinking { let l = agent.thinking.clone(); agent.set_thinking(l) }
     for w in warnings { agent.host.notes.push("Warning: $w") }
@@ -376,28 +411,8 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>) -> u8 needs { W
     for n in agent.host.notes { if !warned.contains(n) { std.sys.Stdio.eprintln("pi: $n") } }
     if prompts.len() == 0 || (prompts[0].trim().is_empty() && images.len() == 0) { return refuse("no prompt given") }
 
-    let stop = std.tasks.CancelSource.new()
-    defer std.tasks.CancelSource.close(move stop)
-    let steer = std.sync.Channel.new<str>(0)
-    defer std.sync.Channel.release(move steer)
-    let io = pi.agent.Io.new(if mode == "json" { pi.agent.Out.Stdout } else { pi.agent.Out.None }, stop)
-    defer io.close()
-    let over = std.sync.Atomic.new(false)
-    let ready = std.sync.Atomic.new(false)
-    let heard = agent.ending.share()
-    let cancelled = agent.ending.share()
-    let done = scope {
-        let watcher = fork { pi.shutdown.watch(heard, over, true, ready) }
-        let canceller = fork { pi.shutdown.cancel_on(cancelled, over, stop) }
-        let got = pi.print_mode.run(mut agent, prompts, images, mode == "json", io, steer)
-        over.store(true, std.sync.Ordering.Release)
-        std.tasks.Task.join_ok(move watcher)
-        std.tasks.Task.join_ok(move canceller)
-        got
-    }
-    std.sync.Shared.release_atomic(move heard)
-    std.sync.Shared.release_atomic(move cancelled)
-    if agent.signalled() != 0 { return agent.signalled().to_u8() }
+    let done = pi.print_mode.watched(mut agent, prompts, images, mode == "json", if mode == "json" { pi.agent.Out.Stdout } else { pi.agent.Out.None })
+    if done.signal != 0 { return done.signal.to_u8() }
     if !done.out.is_empty() { std.sys.Stdio.write_out(done.out)? }
     if !done.error.is_empty() { return refuse(done.error) }
     pi.radius.keep_fresh(dir)
