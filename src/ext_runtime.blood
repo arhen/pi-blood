@@ -23,15 +23,84 @@ const RUNTIME: str = r#"(function (send, info) {
 	const describe = (error) => error instanceof Error ? error.name + ": " + error.message + "\n" + (error.stack ?? "") : String(error);
 	const need = (ok, text) => { if (!ok) throw new TypeError(text); };
 	const textOf = (content) => typeof content === "string" ? content : (content ?? []).filter((c) => c?.type === "text").map((c) => c.text).join("\n");
-	const state = { model: undefined, models: [], thinking: "off", sessionId: "", sessionFile: undefined, sessionName: undefined, systemPrompt: "", mode: "print", hasUI: false, trusted: false, scopedModels: [], idle: true, pending: false, aborted: false, contextUsage: undefined, entries: [], leaf: null, tools: [], mcpServers: [] };
+	const state = { model: undefined, models: [], thinking: "off", sessionId: "", sessionFile: undefined, sessionName: undefined, systemPrompt: "", mode: "print", hasUI: false, trusted: false, scopedModels: [], idle: true, pending: false, aborted: false, contextUsage: undefined, entries: [], leaf: null, tools: [], mcpServers: [], columns: 0 };
 	const keys = info.keys ?? {};
 	const keyText = (name) => (keys[name] ?? "").split(" ").filter(Boolean).join("/");
 	const keyHint = (name, description) => keyText(name) + " " + description;
 
+	// Asks the screen. `signal` takes the question back.
+	const opened = (request, signal, sink) => {
+		const id = next;
+		const answer = host("ui", request, sink);
+		const abort = () => post("host", id, "ui_close", "null");
+		signal?.addEventListener?.("abort", abort);
+		return { id, answer: answer.finally(() => signal?.removeEventListener?.("abort", abort)) };
+	};
 	const ask = async (method, request, options) => {
 		if (!state.hasUI || options?.signal?.aborted) return undefined;
-		const answer = await host("ui", { method, ...request, blockedKind: options?.blockedKind, timeout: options?.timeout });
+		const answer = await opened({ method, ...request, blockedKind: options?.blockedKind, timeout: options?.timeout }, options?.signal).answer;
 		return answer?.cancelled ? undefined : answer;
+	};
+	if (!globalThis.AbortController) {
+		globalThis.AbortController = class {
+			constructor() {
+				const listeners = new Set();
+				this.signal = {
+					aborted: false, reason: undefined,
+					addEventListener: (type, listener) => { if (type === "abort") listeners.add(listener); },
+					removeEventListener: (type, listener) => { if (type === "abort") listeners.delete(listener); },
+				};
+				this.abort = (reason) => {
+					if (this.signal.aborted) return;
+					this.signal.aborted = true;
+					this.signal.reason = reason;
+					for (const listener of [...listeners]) listener();
+				};
+			}
+		};
+	}
+	// The key the component is handling, as `keybindings.matches` needs its name.
+	let typed = { data: "", name: "" };
+	const keybindings = Object.freeze({
+		getKeys: (id) => (keys[id] ?? "").split(" ").filter(Boolean),
+		matches: (data, id) => data === typed.data && keybindings.getKeys(id).includes(typed.name),
+	});
+	// A component of the extension, drawn in the place of the editor until it calls `done`.
+	const custom = async (factory, options = {}) => {
+		if (!state.hasUI || state.mode !== "tui") return undefined;
+		let component, shown, finished = false, hidden = false, result, failure;
+		const width = () => state.columns || 80;
+		const draw = () => ({ method: "custom", lines: component.render(width()).map(String), hidden });
+		const paint = () => { if (shown !== undefined && !finished) post("host", shown, "ui_paint", JSON.stringify(draw())); };
+		const done = (value) => {
+			if (finished) return;
+			finished = true;
+			result = value;
+			if (shown !== undefined) post("host", shown, "ui_close", "null");
+		};
+		const tui = Object.freeze({ requestRender: paint, get columns() { return width(); } });
+		component = await factory(tui, theme, keybindings, done);
+		if (!finished) {
+			const key = (line) => {
+				const got = JSON.parse(line);
+				typed = { data: got.key, name: got.name };
+				state.columns = got.width;
+				try { component.handleInput?.(got.key, got.name); paint(); }
+				catch (error) { failure = error; done(); }
+			};
+			const { id, answer } = opened({ ...draw(), overlay: !!options.overlay, blocked: options.blocked }, options.signal, { key });
+			shown = id;
+			options.onHandle?.(Object.freeze({
+				setHidden: (value) => { hidden = !!value; paint(); },
+				isHidden: () => hidden,
+				hide: () => done(),
+			}));
+			await answer;
+			finished = true;
+		}
+		try { component?.dispose?.(); } catch {}
+		if (failure) throw failure;
+		return result;
 	};
 	const show = (method, request) => { if (state.hasUI) action("ui", { method, ...request }); };
 	const sgr = (open, close) => (text) => "\x1b[" + open + "m" + text + "\x1b[" + close + "m";
@@ -49,6 +118,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		confirm: async (title, message, opts) => (await ask("confirm", { title, message: message ?? "" }, opts))?.confirmed === true,
 		input: async (title, placeholder, opts) => (await ask("input", { title, placeholder }, opts))?.value,
 		editor: async (title, prefill) => (await ask("editor", { title, prefill }))?.value,
+		custom,
 		setStatus: (key, text) => show("setStatus", { statusKey: key, statusText: text }),
 		setWidget: (key, lines) => show("setWidget", { widgetKey: key, widgetLines: lines }),
 		setTitle: (title) => show("setTitle", { title }),
