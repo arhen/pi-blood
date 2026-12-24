@@ -1,0 +1,80 @@
+/// coding-agent/test/suite/regressions/11692 and runtime-credentials.test.ts: a renewed sign-in is
+/// on disk before the program that renews it ends.
+namespace pi.parity.refresh_saved
+
+const EXPIRED: str = "{\"type\":\"oauth\",\"access\":\"old-access\",\"refresh\":\"old-refresh\",\"expires\":0}"
+
+fn saved(dir: str) -> (str, str) needs { pi.World, std.tasks.Tasks } {
+    (pi.parity.login.credential(dir, "radius", "access"), pi.parity.login.credential(dir, "radius", "refresh"))
+}
+
+fn appears(path: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10000000000
+    while !(std.sys.Fs.exists(path) ?? false) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(10)) }
+    std.sys.Fs.exists(path) ?? false
+}
+
+// The list refresh is a process of its own: the one that starts it does not wait for it and cannot cut it off.
+test "dispose waits until the rotated token from a background catalog refresh is saved" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let program = "$dir/refresher"
+        {
+            let f = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(program), std.sys.OpenHow.CreateNew, 0o700)?
+            defer std.sys.Fs.close_quiet(move f)
+            std.sys.Fs.write_all(f, "#!/bin/sh\nwhile [ ! -e \"$$PI_BLOOD_DIR/answer\" ]; do sleep 0.01; done\necho \"$$*\" > \"$$PI_BLOOD_DIR/saved\"\n")?
+        }
+        provide { std.sys.Env.Test } {
+            pi.remote_catalog.in_background(program, dir)
+            assert !(std.sys.Fs.exists("$dir/saved") ?? true)
+            std.sys.Fs.write("$dir/answer", std.bytes.of_str(""))?
+            assert appears("$dir/saved")
+        }
+    }
+}
+
+test "settled waits until pending modifications are written" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "radius", EXPIRED) == ""
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("new-access", "new-refresh"))]) }
+                assert pi.login.token(dir, "radius", "") == .Ok("new-access")
+                // Nothing is queued: the file holds the rotation as soon as the call is over.
+                assert saved(dir) == ("new-access", "new-refresh")
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+        }
+    }
+}
+
+test "settled resolves after a pending modification fails" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "radius", EXPIRED) == ""
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(400u16, "{\"error\":\"invalid_grant\"}")]) }
+                let got = pi.login.token(dir, "radius", "")
+                assert got is .Err(_)
+                let _ = std.tasks.Task.join_ok(move server)
+            }
+            assert saved(dir) == ("old-access", "old-refresh")
+            // The lock is free again.
+            assert pi.login.save_key(dir, "openai", "k") == ""
+        }
+    }
+}
