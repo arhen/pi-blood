@@ -1,0 +1,196 @@
+/// Upstream: coding-agent/test/interactive-mode-extension-dialogs.test.ts, and `ctx.ui.custom` through the VM.
+namespace pi.parity.interactive_mode_extension_dialogs
+
+/// Gives the screen one request and returns what the terminal is then told, as `source kind message`.
+fn take(mut s: pi.ext_ui.Screen, id: str, request: str) -> Vec<str> {
+    let _ = s.take(std.json.Value.parse("{\"type\":\"extension_ui_request\",\"id\":\"$id\",$request}") ?? std.json.Value.Null)
+    told(mut s)
+}
+
+fn told(mut s: pi.ext_ui.Screen) -> Vec<str> {
+    let out: Vec<str> = []
+    for (source, status) in s.statuses_due() {
+        if status is .Some(d) { out.push("$source ${d.1.kind} ${d.1.message}") } else { out.push("$source -") }
+    }
+    out
+}
+
+fn visible(s: pi.ext_ui.Screen) -> str {
+    let .Some(d) = s.top() else { return "" }
+    pi.ansi.clean(std.text.join(d.lines(80).0, "\n"))
+}
+
+fn confirm(title: str) -> str { "\"method\":\"confirm\",\"title\":\"$title\",\"message\":\"dialog\"" }
+
+fn drawn(text: str, more: str = "") -> str { "\"method\":\"custom\",\"lines\":[\"$text\"]$more" }
+
+const GONE: str = "\"method\":\"cancel\""
+
+test "shows the earlier confirm again after the later one is answered" {
+    let s = pi.ext_ui.Screen {}
+    let _ = take(mut s, "ui-1", confirm("First"))
+    assert take(mut s, "ui-2", confirm("Second")) == ["extension-dialog permission Second"]
+    assert visible(s).contains("Second")
+    assert (s.press(pi.keys.Key.Esc) ?? "").contains("\"id\":\"ui-2\",\"cancelled\":true")
+    assert told(mut s) == ["extension-dialog permission First"]
+    assert visible(s).contains("First")
+    assert (s.press(pi.keys.Key.Enter) ?? "").contains("\"id\":\"ui-1\",\"confirmed\":true")
+    assert told(mut s) == ["extension-dialog -"]
+    assert s.top().is_none()
+}
+
+/// What the screen showed on top and told the terminal after each request of a run.
+fn replay(r: pi.parity.ext_kit.Run) -> (Vec<str>, Vec<str>) {
+    let s = pi.ext_ui.Screen {}
+    let seen: Vec<str> = []
+    let statuses: Vec<str> = []
+    for line in r.screen {
+        let v = std.json.Value.parse(line) ?? continue
+        let _ = s.take(v)
+        seen.push(visible(s).split("\n")[0].clone())
+        for said in told(mut s) { statuses.push(said.clone()) }
+    }
+    (seen, statuses)
+}
+
+fn run(body: str, picks: Vec<str>, mode: str = "tui") -> pi.parity.ext_kit.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let ext = "export default function (pi) { const text = (line) => ({ render: () => [line] }); pi.registerCommand(\"go\", { handler: async (_args, ctx) => { $body } }); }"
+    pi.parity.ext_kit.play([ext], [], ["/go"], mode, [], "", false, "", .Some(picks.clone()))?
+}
+
+fn key(name: str) -> str { "\"key\":\"$name\",\"name\":\"$name\",\"width\":80" }
+
+test "removes a hidden dialog when its signal aborts" {
+    provide { pi.World } {
+        let r = run(r#"
+            const controller = new AbortController();
+            const first = ctx.ui.confirm("First", "first dialog", { signal: controller.signal });
+            const second = ctx.ui.confirm("Second", "second dialog");
+            controller.abort();
+            pi.notify("first " + await first);
+            pi.notify("second " + await second);
+        "#, ["\"confirmed\":true", "\"confirmed\":true"])?
+        assert pi.parity.ext_kit.notices(r) == "first false\nsecond true"
+        assert replay(r).0 == ["First", "Second", "Second"]
+    }
+}
+
+test "stacks concurrent inline custom components" {
+    provide { pi.World } {
+        let r = run(r#"
+            const open = (label) => ctx.ui.custom((tui, theme, keybindings, done) => ({ render: () => [label], handleInput: (data) => done(label + " " + data) }));
+            pi.notify((await Promise.all([open("custom one"), open("custom two")])).join(", "));
+        "#, [key("a"), key("b")])?
+        assert pi.parity.ext_kit.notices(r) == "custom one a, custom two b"
+        // Both are open at once, the later one on top.
+        assert replay(r).0[0..2] == ["custom one", "custom two"]
+        let s = pi.ext_ui.Screen {}
+        let _ = take(mut s, "ui-1", drawn("custom one"))
+        let _ = take(mut s, "ui-2", drawn("custom two"))
+        assert visible(s) == "custom two"
+        let _ = take(mut s, "ui-2", GONE)
+        assert visible(s) == "custom one"
+        let _ = take(mut s, "ui-1", GONE)
+        assert s.top().is_none()
+    }
+}
+
+test "shows a confirm opened from an inline custom component and then restores the component" {
+    provide { pi.World } {
+        let r = run(r#"
+            const got = await ctx.ui.custom((tui, theme, keybindings, done) => ({
+                render: () => ["custom form"],
+                handleInput: (data) => {
+                    if (data === "x") ctx.ui.confirm("Discard?", "discard changes").then((yes) => pi.notify("confirmed " + yes));
+                    else done("kept");
+                },
+            }));
+            pi.notify(got);
+        "#, [key("x"), "\"cancelled\":true", key("y")])?
+        assert pi.parity.ext_kit.notices(r) == "confirmed false\nkept"
+        let s = pi.ext_ui.Screen {}
+        let _ = take(mut s, "ui-1", drawn("custom form"))
+        let _ = take(mut s, "ui-2", confirm("Discard?"))
+        assert visible(s).contains("Discard?")
+        assert (s.input("\x1b", pi.keybindings.Bindings.new()) ?? "").contains("\"cancelled\":true")
+        assert visible(s) == "custom form"
+        // The component gets every key, escape too, with its name.
+        assert (s.input("\x1b", pi.keybindings.Bindings.new(), 41) ?? "") == "{\"type\":\"extension_ui_response\",\"id\":\"ui-1\",\"key\":\"\\u001b\",\"name\":\"escape\",\"width\":41}"
+    }
+}
+
+const APPROVE: str = ",\"blocked\":{\"kind\":\"permission\",\"message\":\"Approve?\"}"
+
+test "reports blocked status for an inline custom component that opts in" {
+    let s = pi.ext_ui.Screen {}
+    assert take(mut s, "ui-1", drawn("approval", APPROVE)) == ["extension-dialog permission Approve?"]
+    assert take(mut s, "ui-2", drawn("loading")) == ["extension-dialog -"]
+    assert take(mut s, "ui-2", GONE) == ["extension-dialog permission Approve?"]
+    assert take(mut s, "ui-1", GONE) == ["extension-dialog -"]
+    provide { pi.World } {
+        let r = run(r#"await ctx.ui.custom(() => text("approval"), { blocked: { kind: "permission", message: "Approve?" } });"#, [])?
+        assert replay(r).1 == ["extension-dialog permission Approve?"]
+    }
+}
+
+fn overlay(text: str, question: str = "", hidden: bool = false) -> str {
+    let blocked = if question.is_empty() { "" } else { ",\"blocked\":{\"kind\":\"question\",\"message\":\"$question\"}" }
+    drawn(text, ",\"overlay\":true,\"hidden\":$hidden$blocked")
+}
+
+test "reports blocked status for each opted-in overlay until it is done, also while hidden" {
+    let s = pi.ext_ui.Screen {}
+    assert take(mut s, "ui-1", overlay("first", "First?")) == ["extension-overlay:0 question First?"]
+    assert take(mut s, "ui-2", overlay("second", "Second?")) == ["extension-overlay:1 question Second?"]
+    assert take(mut s, "ui-3", overlay("loading")).is_empty()
+    assert take(mut s, "ui-3", GONE).is_empty()
+    assert take(mut s, "ui-1", overlay("first", "", true)).is_empty()
+    assert take(mut s, "ui-2", GONE) == ["extension-overlay:1 -"]
+    // A hidden one is not shown and takes no keys.
+    assert s.top().is_none() && s.input("x", pi.keybindings.Bindings.new()).is_none()
+    assert take(mut s, "ui-1", GONE) == ["extension-overlay:0 -"]
+    provide { pi.World } {
+        let r = run(r#"await ctx.ui.custom(() => text("question"), { overlay: true, onHandle: (handle) => handle.setHidden(true), blocked: { kind: "question", message: "Question?" } });"#, [])?
+        assert replay(r).0[0..2] == ["question", ""]
+        assert replay(r).1 == ["extension-overlay:0 question Question?"]
+    }
+}
+
+test "clears overlay blocked status when the extension UI is reset" {
+    let s = pi.ext_ui.Screen {}
+    let _ = take(mut s, "ui-1", overlay("question", "Question?"))
+    s.reset()
+    assert told(mut s) == ["extension-overlay:0 -"]
+    assert s.top().is_none()
+}
+
+test "a custom component draws with the keys of the user and returns what done got" {
+    provide { pi.World } {
+        let r = run(r#"
+            let disposed = false, at = 0;
+            const got = await ctx.ui.custom((tui, theme, keybindings, done) => ({
+                render: (width) => ["row " + at + " of " + width],
+                handleInput: (data, name) => {
+                    if (keybindings.matches(data, "tui.select.down")) at++;
+                    else if (name === "enter") done(at);
+                },
+                dispose: () => { disposed = true; },
+            }));
+            pi.notify(got + " " + disposed);
+        "#, [key("down"), key("down"), key("enter")])?
+        assert pi.parity.ext_kit.notices(r) == "2 true"
+        assert replay(r).0[0..3] == ["row 0 of 80", "row 1 of 80", "row 2 of 80"]
+    }
+}
+
+test "custom returns undefined without a terminal, and a failing component rejects" {
+    provide { pi.World } {
+        let r = run(r#"pi.notify("got " + await ctx.ui.custom(() => text("never")));"#, [], "rpc")?
+        assert pi.parity.ext_kit.notices(r) == "got undefined"
+        assert r.screen.len() == 0
+        let failed = run(r#"
+            await ctx.ui.custom(() => ({ render: () => ["x"], handleInput: () => { throw new Error("broken key"); } })).catch((error) => pi.notify(error.message));
+        "#, [key("x")])?
+        assert pi.parity.ext_kit.notices(failed) == "broken key"
+    }
+}
