@@ -2014,16 +2014,100 @@ fn Ui.llama_menu(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller) -> str nee
     match choice { 0 => "/llama load ${m.id} --unload-others", 1 => "/llama load ${m.id}", _ => "" }
 }
 
-fn Ui.llama_download(mut u: Ui, mut p: std.sys.Poller) -> str needs { pi.World, std.tasks.Tasks } {
-    let query = u.typed_line(mut p, "Model name or owner/repository[:quant]") ?? return ""
-    let (repository, quantization) = pi.llama.model_ref(query.trim())
-    if !repository.contains("/") || repository.contains(" ") {
-        let found = match pi.llama.search(query.trim()) { .Ok(x) => x.clone(), .Err(why) => { u.note(why, "error"); return "" } }
-        let rows: Vec<pi.selector.Row> = []
-        for (id, downloads) in found { rows.push(pi.selector.Row { label: pi.ansi.clean(id), detail: "$downloads downloads" }) }
-        let k = u.choose(mut p, "Download model", move rows) ?? return ""
-        repository = found[k].0.clone()
+/// Searches Hugging Face while the user types. Returns the model chosen, or "".
+fn Ui.llama_search(mut u: Ui, mut p: std.sys.Poller) -> str needs { pi.World, std.tasks.Tasks } {
+    let (hub, key) = pi.llama.search_from()
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let token = stop.token()
+    let answers = std.sync.Channel.new<(str, str)>(0)
+    let asks = std.sync.Channel.new<str>(0)
+    let seen: Map<str, str> = Map.new<str, str>()
+    let title = "Model name or owner/repository[:quant]"
+    u.sel = .Some(pi.selector.Selector { title: title.clone(), rows: [], page: 10, details: "Type at least 2 characters", remote: .Some(pi.selector.Remote {}) })
+    let asked = ""
+    let due: u64 = 0
+    let chosen = scope {
+        let searcher = fork {
+            loop {
+                let .Ok(q) = try asks.recv() else { break }
+                let got = pi.llama.search_apart(hub, key, q, token)
+                let _ = answers.try_send((q, packed(got)))
+            }
+        }
+        let chosen = ""
+        loop {
+            u.dirty = true
+            u.draw()
+            match u.step(mut p, 100) {
+                .Picked { what } => { if what is .Submit { text } { chosen = text.clone() }; break }
+                .Quit => break,
+                _ => (),
+            }
+            let s = u.sel.take() ?? break
+            let query = s.filter.trim().clone()
+            if query != asked {
+                asked = query.clone()
+                due = pi.now_ms() + 500
+                s.details = if query.len() < 2 { "Type at least 2 characters" } else { "Searching Hugging Face…" }
+                if seen.lookup(std.text.lower(query)) is .Some(json) { due = 0; show(mut s, json) }
+            }
+            if due != 0 && asked.len() >= 2 && pi.now_ms() >= due {
+                due = 0
+                let _ = asks.try_send(asked.clone())
+            }
+            while answers.try_recv() is .Ok((q, json)) {
+                if !json.starts_with("!") { seen.insert(std.text.lower(q), json.clone()) }
+                if q == asked { show(mut s, json) }
+            }
+            u.sel = .Some(move s)
+        }
+        asks.close()
+        stop.cancel()
+        std.tasks.Task.join_ok(move searcher)
+        chosen
     }
+    std.sync.Channel.release(move asks)
+    std.sync.Channel.release(move answers)
+    u.sel = .None
+    u.dirty = true
+    chosen
+}
+
+/// A search's answer as it crosses the channel: the results as JSON, or `!` and what went wrong.
+fn packed(got: Result<Vec<(str, u64)>, str>) -> str {
+    match got {
+        .Ok(found) => {
+            let out: Vec<str> = []
+            for (id, downloads) in found { out.push("[${pi.tool.quoted(id)},$downloads]") }
+            "[${std.text.join(out, ",")}]"
+        }
+        .Err(why) => "!$why"
+    }
+}
+
+fn show(mut s: pi.selector.Selector, json: str) {
+    let found: Vec<(str, u64)> = []
+    if json.starts_with("!") { s.details = json[1..json.len()].clone() }
+    else {
+        let v = std.json.Value.parse(json) ?? std.json.Value.Null
+        for i in 0..v.len() {
+            let x = v.at_view(i) ?? break
+            let pair = x.to_owned()
+            let id = if pair.at_view(0) is .Some(a) { a.to_owned().as_str() ?? "" } else { "" }
+            let n = if pair.at_view(1) is .Some(b) { b.to_owned().as_u64() ?? 0 } else { 0 }
+            found.push((id.clone(), n))
+        }
+        s.details = if found.len() == 0 { "No GGUF models found" } else { "" }
+    }
+    s.found(move found)
+}
+
+fn Ui.llama_download(mut u: Ui, mut p: std.sys.Poller) -> str needs { pi.World, std.tasks.Tasks } {
+    let query = u.llama_search(mut p)
+    if query.is_empty() { return "" }
+    let (repository, quantization) = pi.llama.model_ref(query)
+    if !repository.contains("/") || repository.contains(" ") { return "" }
     let details = match pi.llama.details(repository) { .Ok(x) => x.clone(), .Err(why) => { u.note(why, "error"); return "" } }
     if !details.gated.is_empty() {
         let approval = if details.gated == "manual" { "Manual approval is required" } else { "Accept the access terms" }

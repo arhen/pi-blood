@@ -602,6 +602,26 @@ export default function (pi) {
 		assert.match(s, /got Bo/);
 		assert.match(s, /--- exited 0/);
 	},
+	async "terminal: /llama searches Hugging Face while the user types"() {
+		const asked = [];
+		const hub = createServer((req, res) => {
+			if (req.url.startsWith("/api/models?")) asked.push(new URL(req.url, "http://x").searchParams.get("search"));
+			res.setHeader("content-type", "application/json");
+			res.end(req.url.startsWith("/api/models?") ? '[{"id":"qwen/found-GGUF","downloads":7}]' : '{"data":[]}');
+		});
+		await new Promise((ok) => hub.listen(0, "127.0.0.1", ok));
+		const url = `http://127.0.0.1:${hub.address().port}`;
+		const at = setup();
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/llama\\r", "@1.0", "?", "\\r", "@0.5", "qwen", "@2.0", "?", "\\x1b", "@0.3", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi, LLAMA_BASE_URL: url, PI_HUGGING_FACE_URL: url } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		hub.close();
+		assert.match(s, /qwen\/found-GGUF/);
+		assert.deepEqual(asked, ["qwen"]);
+		assert.match(s, /--- exited 0/);
+	},
 	async "terminal: an extension transforms the Markdown that is shown"() {
 		const at = setup({ ".pi-blood/extensions/md.js": `export default (pi) => pi.registerMarkdownTransformer((text) => text.replaceAll("plain", "SHOWN"));` });
 		plays({ text: "a plain **answer**" });
