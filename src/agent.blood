@@ -94,6 +94,8 @@ pub fn queued_event(q: std.sync.Shared<std.sync.Mutex<Queues>>) -> str {
 }
 
 pub linear struct Agent {
+    /// The exit status SIGTERM or SIGHUP asked for, see [[pi.shutdown]].
+    ending: std.sync.Shared<std.sync.Atomic<u64>>,
     host: pi.host.Host,
     models: pi.model.Registry,
     model: pi.model.Model,
@@ -152,7 +154,7 @@ pub linear struct Agent {
 
 pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.model.Model, thinking: str, session: pi.session.Session) -> Agent {
     Agent {
-        host: move host, models: models.clone(), model: model.clone(), thinking: thinking.clone(), res: pi.context.Resources {},
+        ending: std.sync.Shared.new_atomic<u64>(0), host: move host, models: models.clone(), model: model.clone(), thinking: thinking.clone(), res: pi.context.Resources {},
         wanted: pi.context.Wanted {}, session: session.clone(), messages: [], ids: [], usage: pi.message.Usage {}, name: "", custom: "",
         appended: "", sockets: pi.codex_ws.Pool.new(), auto_compact: true, mcp: true, extensions: true, sessions: "", all_sessions: "",
         retry: pi.retry.Policy {}, steering_mode: "one-at-a-time", follow_up_mode: "one-at-a-time",
@@ -210,7 +212,8 @@ pub fn Agent.configure(mut a: Agent, set: pi.settings.Settings) {
 }
 
 pub fn Agent.close(move a: Agent) needs { pi.World, std.tasks.Tasks } {
-    let Agent { host, sockets, queues, .. } = move a
+    let Agent { host, sockets, queues, ending, .. } = move a
+    std.sync.Shared.release_atomic(move ending)
     sockets.close()
     host.close()
     std.sync.Shared.release_mutex(move queues)
@@ -473,7 +476,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         pi.message.put_field(mut tail, "toolName", c.name)
         tail.push_str(",\"result\":")
         put_result(mut tail, o)
-        let shown = a.host.draw("result", c.name, "{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}],\"isError\":${if o.failed { "true" } else { "false" }}${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}}")
+        let shown = a.host.draw("result", c.name, "{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}],\"isError\":${if o.failed { "true" } else { "false" }}${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}${if o.details.is_empty() { "" } else { ",\"details\":${o.details}" }}}")
         if !shown.is_empty() { pi.message.put_field(mut tail, "shown", shown) }
         tail.push_str(",\"isError\":${if o.failed { "true" } else { "false" }},\"durationMs\":${o.ms}}")
         a.tell(io, tail.to_str() ?? "{}")
@@ -499,23 +502,26 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     a.host.session = a.session.id.clone()
     std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, move io.stop.share()))
     let from = a.messages.len()
+    // A message of `pi.sendMessage` that starts a run comes marked with a NUL.
+    let custom = if prompt.starts_with("\x00") { prompt[1..].clone() } else { "" }
     // `offered`: the caller already expanded the prompt and showed it to the `input` handlers.
-    let text = if offered { prompt.clone() } else { a.res.expand(prompt) }
-    if !offered && !a.input(mut text, mut images, "") { a.flush(io); return }
+    let text = if !custom.is_empty() { custom_text(custom) } else if offered { prompt.clone() } else { a.res.expand(prompt) }
+    if custom.is_empty() && !offered && !a.input(mut text, mut images, "") { a.flush(io); return }
     a.models.run_commands(a.model)
     a.host.connect(true)
     let change = a.host.loadout_change(a.session.context().loadout)
     if !change.is_empty() { let _ = a.session.add_custom("tool-loadout", change) }
     a.running = true
-    let aborted = a.answer(from, move text, move images, io, steer)
+    let aborted = a.answer(from, move text, move images, io, steer, custom)
     // What a handler queued at the end of the run is part of it: the run settles once.
     while !aborted && a.host.ext.say.len() > 0 {
         let next = a.host.ext.say.remove(0) ?? break
-        let said = a.res.expand(next)
+        let marked = if next.starts_with("\x00") { next[1..].clone() } else { "" }
+        let said = if marked.is_empty() { a.res.expand(next) } else { custom_text(marked) }
         let none: Vec<pi.tool.Image> = []
-        if !a.input(mut said, mut none, "followUp") { a.flush(io); continue }
+        if marked.is_empty() && !a.input(mut said, mut none, "followUp") { a.flush(io); continue }
         let at = a.messages.len()
-        aborted = a.answer(at, move said, move none, io, steer)
+        aborted = a.answer(at, move said, move none, io, steer, marked)
     }
     a.running = false
     a.tell(io, "{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
@@ -530,11 +536,11 @@ fn Agent.record_thinking(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
 }
 
 /// Answers one user message, from `agent_start` to `agent_end`. Returns whether it was aborted.
-fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>) -> bool needs { pi.World, std.tasks.Tasks } {
+fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>, custom: str) -> bool needs { pi.World, std.tasks.Tasks } {
     a.record_thinking()
     let system = pi.context.system(a.res, a.host, a.custom, a.appended, a.model)
     a.system = system.clone()
-    let added = a.before_start(text, images, mut system)
+    let added = a.before_start(text, images, mut system, if custom.is_empty() { "user" } else { "custom" })
     // What the handlers asked for holds for this run already.
     a.apply(io)
     // What a handler wrote stays for the whole run; our own prompt follows the tools.
@@ -543,7 +549,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
     a.system = system.clone()
     if a.auto_compact && pi.compact.due(a.messages, a.limits_model().context, a.compaction, a.limits_model()) { let _ = pi.compact.run(mut a, "threshold", "", io) }
     a.drain(steer, io)
-    let next: Vec<Queued> = [Queued { text, images }]
+    let next: Vec<Queued> = [Queued { text, images, custom: custom.clone() }]
     for s in a.take(true, io) { next.push(s.clone()) }
     added.append_cloned(a.next_turn)
     a.next_turn.clear()
@@ -591,7 +597,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             turn.push_str("]}")
             let done = turn.to_str() ?? "{}"
             io.emit(done)
-            let _ = a.host.emit("turn_end", done)
+            let _ = a.ask_extensions("turn_end", done)
             a.flush(io)
             aborted = io.stop.is_cancelled() || stop == pi.message.Stop.Aborted
             // Cancelled while tools ran: the turn that would follow ends at once, so the run reads as aborted.
@@ -652,7 +658,10 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
         a.drain(steer, io)
         let queued = a.take(true, io)
         if queued.is_empty() { queued = a.take(false, io) }
-        if queued.is_empty() { break }
+        if queued.is_empty() {
+            if a.before_settle(if last.stop == pi.message.Stop.Error { "error" } else { "completed" }, io) { continue }
+            break
+        }
         reason = "user"
         for s in queued { next.push(s.clone()) }
     }
@@ -707,7 +716,7 @@ fn Agent.ended(mut a: Agent, from: u64, will_retry: bool, io: Io) needs { pi.Wor
     out.push_str("],\"willRetry\":${if will_retry { "true" } else { "false" }}}")
     let end = out.to_str() ?? "{}"
     io.emit(end)
-    let _ = a.host.emit("agent_end", end)
+    let _ = a.ask_extensions("agent_end", end)
     a.flush(io)
 }
 

@@ -1,0 +1,429 @@
+/// The subagent example, run for real. Its children are a shell script that answers like upstream's fixture.
+namespace pi.parity.subagent_extension
+
+const CHILD: str = r##"#!/bin/sh
+task=success; model=fixture-model; prev=
+for a in "$@"; do
+  case "$a" in "Task: "*) task=${a#Task: } ;; esac
+  [ "$prev" = --model ] && model=$a
+  prev=$a
+done
+say() {
+  printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"%s"}%s],"model":"%s","usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0,"cost":{"total":0}},"stopReason":"%s"%s}}\n' "$1" "$2" "$model" "$3" "$4"
+}
+call=',{"type":"toolCall","id":"call-1","name":"read","arguments":{"path":"README.md"}}'
+case "$task" in
+  record-argv:*) printf '%s\n' "$@" > "${task#record-argv:}"; say done "" stop ;;
+  record-invocation:*) { pwd -P; printf '%s\n' "$@"; } > "${task#record-invocation:}"; say done "" stop ;;
+  tool-then-final) say working "$call" toolUse; sleep 0.15; say finished "" stop ;;
+  tool-wait:*) say working "$call" toolUse; while [ ! -e "${task#tool-wait:}" ]; do sleep 0.01; done; say finished "" stop ;;
+  signal) kill -TERM $$ ;;
+  error|model-error) echo "stderr evidence" >&2; say "assistant evidence" "" error ',"errorMessage":"provider evidence"'; [ "$task" = model-error ] || exit 1 ;;
+  large*) say "$(awk 'BEGIN { s = "x"; while (length(s) < 61440) s = s s; printf "%s", substr(s, 1, 61440); for (i = 0; i < 2100; i++) printf "\\nline" }')" "" stop ;;
+  ignore-sigterm:*) trap '' TERM; say partial "" toolUse; echo $$ > "${task#ignore-sigterm:}"; while :; do sleep 0.1; done ;;
+  hold:*) echo $$ >> "${task#hold:}"; exec sleep 100 ;;
+  *) echo "Unknown fixture task: $task" >&2; exit 2 ;;
+esac
+"##;
+
+struct Ran {
+    out: pi.tool.Outcome,
+    /// The partial results `onUpdate` was given.
+    updates: Vec<str>,
+    /// What was asked on the screen.
+    screen: Vec<str>,
+}
+
+/// What happens beside the call: nothing, stop the run once `path` has `lines` lines, or write `path` after that
+/// many updates.
+struct Meanwhile { path: str = "", lines: u64 = 0, release_after: u64 = 0, confirm: bool = false, trusted: bool = false, stopped: bool = false }
+
+/// A project agent `worker`, as upstream's `createProjectAgent`.
+fn agent(cwd: str, model: str = "") needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$cwd/.pi-blood/agents")?
+    let line = if model.is_empty() { "" } else { "model: $model\n" }
+    std.sys.Fs.write_atomic("$cwd/.pi-blood/agents/worker.md", "---\nname: worker\ndescription: worker test agent\n$line---\n")?
+}
+
+fn setup(root: str, cwd: str = "") -> pi.host.Host needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    agent(root)?
+    std.sys.Fs.write_atomic("$root/child.sh", CHILD)?
+    let _ = shell("chmod 755 child.sh", root)
+    let h = pi.host.Host.new(if cwd.is_empty() { root.clone() } else { cwd.clone() }, "$root/home", "$root/dir")
+    h.exe = "$root/child.sh"
+    pi.parity.extensions_input_event.load(mut h, root, [pi.parity.examples.source("subagent/index.js")])
+    h
+}
+
+fn lines_of(path: str) -> u64 needs { pi.Crew, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? return 0
+    text.split("\n").len() - 1
+}
+
+/// Reads updates while the call runs, and does what `m` says about them.
+fn follow(events: std.sync.Channel<str>, stop: std.tasks.CancelSource, m: Meanwhile, done: std.sync.Atomic<bool>) -> Vec<str> needs { pi.Crew, std.sys.Fs } {
+    let got: Vec<str> = []
+    loop {
+        let ended = done.load(std.sync.Ordering.Acquire)
+        while events.try_recv() is .Ok(line) {
+            got.push(line.clone())
+            if m.release_after > 0 && got.len() == m.release_after { let _ = try std.sys.Fs.write_atomic(m.path, "go") }
+        }
+        if ended { break }
+        if m.lines > 0 && lines_of(m.path) >= m.lines { stop.cancel() }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+    got
+}
+
+/// Calls the tool as the agent does, so that the extension's `tool_result` hook applies.
+fn run(mut h: pi.host.Host, args: str, m: Meanwhile = Meanwhile {}) -> Ran needs { pi.World, std.tasks.Tasks } {
+    let events = std.sync.Channel.new<str>(10000)
+    defer std.sync.Channel.release(move events)
+    let shown = std.sync.Channel.new<str>(100)
+    defer std.sync.Channel.release(move shown)
+    let done = std.sync.Atomic.new(false)
+    let talk = std.sync.Atomic.new(false)
+    std.tasks.CancelSource.close(move std.mem.replace(mut h.stop, std.tasks.CancelSource.new()))
+    if m.stopped { h.stop.cancel() }
+    h.trusted = m.trusted
+    h.watch(pi.agent.Io.queued(events, h.stop))
+    if m.confirm { h.screen.push_linear(move pi.agent.Io.queued(shown, h.stop)) }
+    let stop = h.stop.share()
+    let answers = h.post.share()
+    let got = scope {
+        let screen = fork { pi.parity.ext_kit.watch(shown, answers, ["\"confirmed\":true", "\"confirmed\":true", "\"confirmed\":true"], talk) }
+        let following = fork { follow(events, stop, m, done) }
+        // The agent does not run a call of an aborted turn, so the signal that is already set is put to the tool itself.
+        let out: Vec<pi.tool.Outcome> = if m.stopped { [h.call_extension("subagent", args)] } else { h.batch([pi.tool.Call { id: "test", name: "subagent", args: args.clone() }], false, 0) }
+        done.store(true, std.sync.Ordering.Release)
+        talk.store(true, std.sync.Ordering.Release)
+        Ran { out: out[0].clone(), updates: std.tasks.Task.join_ok(move following), screen: std.tasks.Task.join_ok(move screen) }
+    }
+    std.sync.Sink.release(move answers)
+    std.tasks.CancelSource.close(move stop)
+    h.unwatch()
+    while h.screen.len() > 0 { let s = h.screen.pop_linear() ?? break; s.close() }
+    got
+}
+
+fn one(task: str, more: str = "") -> str { "{\"agent\":\"worker\",\"task\":${pi.tool.quoted(task)},\"agentScope\":\"project\",\"confirmProjectAgents\":false$more}" }
+
+fn repeated(task: str, times: u64) -> str {
+    let items: Vec<str> = []
+    for _ in 0..times { items.push("{\"agent\":\"worker\",\"task\":${pi.tool.quoted(task)}}") }
+    "{\"tasks\":[${std.text.join(items, ",")}],\"agentScope\":\"project\",\"confirmProjectAgents\":false}"
+}
+
+fn chain(task: str) -> str { "{\"chain\":[{\"agent\":\"worker\",\"task\":${pi.tool.quoted(task)}}],\"agentScope\":\"project\",\"confirmProjectAgents\":false}" }
+
+/// The `results` of a tool's details.
+fn results(details: str) -> std.json.Value {
+    let v = std.json.Value.parse(details) ?? std.json.Value.Null
+    let got = v.get_view("results") ?? return std.json.Value.Null
+    got.to_owned()
+}
+
+fn child(details: str, i: u64 = 0) -> std.json.Value {
+    let list = results(details)
+    let got = list.at_view(i) ?? return std.json.Value.Null
+    got.to_owned()
+}
+
+fn field(details: str, name: str, i: u64 = 0) -> str { pi.tool.text_at(child(details, i), name) }
+
+fn statuses(details: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..results(details).len() { out.push(field(details, "status", i)) }
+    out
+}
+
+fn count(list: Vec<str>, wanted: str) -> u64 {
+    let n: u64 = 0
+    for s in list { if s == wanted { n += 1 } }
+    n
+}
+
+fn partial_of(update: str) -> str {
+    let v = std.json.Value.parse(update) ?? std.json.Value.Null
+    pi.tool.raw_at(v, "partialResult")
+}
+
+fn drawn(mut h: pi.host.Host, details: str, expanded: bool = false) -> str needs { pi.World, std.tasks.Tasks } {
+    h.draw("result", "subagent", "{\"content\":[],\"details\":$details}", expanded)
+}
+
+fn shown_messages(screen: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in screen {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "method") == "confirm" { out.push("${pi.tool.text_at(v, "title")}\n${pi.tool.text_at(v, "message")}") }
+    }
+    out
+}
+
+/// The value after `--model` in a list of arguments, one per line.
+fn model_in(path: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let args = (std.sys.Fs.read_text(path) ?? "").split("\n")
+    for i in 0..args.len() { if args[i] == "--model" && i + 1 < args.len() { return args[i + 1].clone() } }
+    ""
+}
+
+fn alive(pid: str) -> bool needs { pi.World, std.tasks.Tasks } { shell("kill -0 $pid", "/") == 0 }
+
+fn shell(command: str, cwd: str) -> u64 needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    pi.tools.exec("/bin/sh", ["-c", command.clone()], cwd.clone(), stop).code
+}
+
+test "keeps a child running across a tool-calling message until process close" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let r = run(mut h, one("tool-then-final"))
+        // The first update comes before the child says anything, the second with its tool call.
+        let streaming = partial_of(r.updates[1])
+        let details = pi.tool.raw_at(std.json.Value.parse(streaming)?, "details")
+        assert field(details, "status") == "running"
+        assert drawn(mut h, details).contains("running")
+        assert field(r.out.details, "status") == "completed"
+    }
+}
+
+test "distinguishes pending tasks from four active workers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let release = "${tmp.path()}/release"
+        // Each of the four workers announces itself and then its tool call.
+        let r = run(mut h, repeated("tool-wait:$release", 5), Meanwhile { path: release.clone(), release_after: 8 })
+        let at = pi.tool.raw_at(std.json.Value.parse(partial_of(r.updates[7]))?, "details")
+        assert count(statuses(at), "running") == 4
+        assert count(statuses(at), "pending") == 1
+    }
+}
+
+test "treats signal termination as a failed child with a diagnostic" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let r = run(mut h, one("signal"))
+        assert field(r.out.details, "status") == "failed"
+        assert field(r.out.details, "terminationSignal") == "SIGTERM"
+        assert r.out.text.contains("SIGTERM")
+    }
+}
+
+test "preserves spawn errors for a nonexistent working directory" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let r = run(mut h, one("spawn-error", ",\"cwd\":\"${tmp.path()}/missing-working-directory\""))
+        assert field(r.out.details, "status") == "failed"
+        assert r.out.text.contains("ENOENT") || r.out.text.contains("no such file or directory")
+    }
+}
+
+test "escalates SIGTERM to SIGKILL based on close state and preserves partial details" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let pid_file = "${tmp.path()}/pid"
+        let r = run(mut h, one("ignore-sigterm:$pid_file"), Meanwhile { path: pid_file.clone(), lines: 1 })
+        assert !alive(std.sys.Fs.read_text(pid_file)?.trim())
+        assert field(r.out.details, "status") == "aborted"
+        assert (child(r.out.details).get_view("messages") ?? std.json.Value.Null).len() == 1
+    }
+}
+
+test "returns aborted task details when the signal is already aborted" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let r = run(mut h, repeated("tool-then-final", 5), Meanwhile { stopped: true })
+        assert results(r.out.details).len() == 5
+        assert count(statuses(r.out.details), "aborted") == 5
+        for i in 0..5 { assert (child(r.out.details, i).get_view("messages") ?? std.json.Value.Null).len() == 0 }
+        assert r.out.text.contains("aborted")
+    }
+}
+
+test "does not start queued work after aborting active workers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let starts = "${tmp.path()}/started"
+        let r = run(mut h, repeated("hold:$starts", 5), Meanwhile { path: starts.clone(), lines: 4 })
+        assert lines_of(starts) == 4
+        assert results(r.out.details).len() == 5
+        assert count(statuses(r.out.details), "aborted") == 5
+    }
+}
+
+test "marks a failed subagent invocation as an error tool result while preserving details" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let r = run(mut h, one("error"))
+        assert r.out.failed
+        assert field(r.out.details, "errorMessage") == "provider evidence"
+    }
+}
+
+test "marks invalid mode combinations as error tool results" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let r = run(mut h, "{\"agent\":\"worker\",\"task\":\"single\",\"tasks\":[{\"agent\":\"worker\",\"task\":\"parallel\"}]}")
+        assert r.out.failed
+    }
+}
+
+test "resolves a relative task cwd against the session cwd for discovery and execution" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let session = "${tmp.path()}/session-project"
+        std.sys.Fs.make_dir_all("$session/child")?
+        let h = setup(tmp.path(), session)?
+        defer h.close()
+        agent("$session/child", "session-model")?
+        let invocation = "${tmp.path()}/invocation"
+        let _ = run(mut h, one("record-invocation:$invocation", ",\"cwd\":\"child\""))
+        let cwd = (std.sys.Fs.read_text(invocation) ?? "").split("\n")[0].clone()
+        assert cwd.ends_with("/session-project/child")
+        assert model_in(invocation) == "session-model"
+    }
+}
+
+test "uses and confirms the project agent from the child task cwd" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let other = "${tmp.path()}/confirmed-project"
+        agent(tmp.path(), "root-model")?
+        agent(other, "child-model")?
+        let argv = "${tmp.path()}/argv"
+        let r = run(mut h, "{\"agent\":\"worker\",\"task\":\"record-argv:$argv\",\"agentScope\":\"project\",\"cwd\":\"$other\",\"confirmProjectAgents\":true}", Meanwhile { confirm: true })
+        assert model_in(argv) == "child-model"
+        let asked = shown_messages(r.screen)
+        assert asked.len() == 1 && asked[0].starts_with("Run project-local agents?\n") && asked[0].contains("$other/.pi-blood/agents")
+    }
+}
+
+test "confirms an external task cwd agent even when the session trust context reports trusted" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let session = "${tmp.path()}/projects/session-project"
+        let external = "${tmp.path()}/projects/external-project"
+        std.sys.Fs.make_dir_all(session)?
+        let h = setup(tmp.path(), session)?
+        defer h.close()
+        agent(session, "session-model")?
+        agent(external, "external-model")?
+        let argv = "${tmp.path()}/argv"
+        let r = run(mut h, "{\"agent\":\"worker\",\"task\":\"record-argv:$argv\",\"agentScope\":\"project\",\"cwd\":\"$external\",\"confirmProjectAgents\":true}", Meanwhile { confirm: true, trusted: true })
+        assert model_in(argv) == "external-model"
+        let asked = shown_messages(r.screen)
+        assert asked.len() == 1 && asked[0].starts_with("Run project-local agents?\n")
+        assert asked[0].contains("$external/.pi-blood/agents") && !asked[0].contains("$session/.pi-blood/agents")
+    }
+}
+
+test "resolves and confirms each project-agent source for parallel task cwd values" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let a = "${tmp.path()}/parallel-a"
+        let b = "${tmp.path()}/parallel-b"
+        agent(a, "model-a")?
+        agent(b, "model-b")?
+        let at = tmp.path().clone()
+        let tasks = "[{\"agent\":\"worker\",\"task\":\"record-argv:$at/a1\",\"cwd\":\"$a\"},{\"agent\":\"worker\",\"task\":\"record-argv:$at/a2\",\"cwd\":\"$a\"},{\"agent\":\"worker\",\"task\":\"record-argv:$at/b\",\"cwd\":\"$b\"}]"
+        let r = run(mut h, "{\"tasks\":$tasks,\"agentScope\":\"project\",\"confirmProjectAgents\":true}", Meanwhile { confirm: true })
+        assert model_in("$at/a1") == "model-a" && model_in("$at/a2") == "model-a" && model_in("$at/b") == "model-b"
+        let text = std.text.join(shown_messages(r.screen), "\n")
+        assert text.split("$a/.pi-blood/agents").len() == 2
+        assert text.split("$b/.pi-blood/agents").len() == 2
+    }
+}
+
+test "limits single and chain output while retaining complete details" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        for args in [one("large-single"), chain("large-chain")] {
+            let r = run(mut h, args)
+            assert r.out.text.len() <= 51200
+            assert r.out.text.split("\n").len() <= 2000
+            assert r.out.text.contains("truncat")
+            let messages = child(r.out.details).get_view("messages") ?? std.json.Value.Null
+            let full = pi.parity.ext_kit.text(messages.at_view(0) ?? std.json.Value.Null)
+            assert full.len() > 51200 && full.split("\n").len() > 2000
+        }
+    }
+}
+
+test "shows failure diagnostics in collapsed results" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let r = run(mut h, chain("signal"))
+        assert drawn(mut h, r.out.details).contains("SIGTERM")
+    }
+}
+
+test "preserves provider errors, stderr, and assistant output as distinct evidence" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let r = run(mut h, chain("error"))
+        assert field(r.out.details, "errorMessage") == "provider evidence"
+        assert field(r.out.details, "stderr").contains("stderr evidence")
+        let messages = child(r.out.details).get_view("messages") ?? std.json.Value.Null
+        assert pi.parity.ext_kit.text(messages.at_view(0) ?? std.json.Value.Null).contains("assistant evidence")
+        let expanded = drawn(mut h, r.out.details, true)
+        assert expanded.contains("provider evidence") && expanded.contains("stderr evidence") && expanded.contains("assistant evidence")
+    }
+}
+
+test "renders zero-exit model errors as failed chain steps" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = setup(tmp.path())?
+        defer h.close()
+        let r = run(mut h, chain("model-error"))
+        assert drawn(mut h, r.out.details).contains("0/1 steps")
+    }
+}

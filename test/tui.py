@@ -1,5 +1,5 @@
 """Drives ./pi in a pseudo-terminal and prints the screen after each step. Usage: tui.py <base-url or - for no key> <home> <step>...
-A step is text to type (escapes like \\r allowed), @seconds to wait, or ? to print the screen now."""
+A step is text to type (escapes like \\r allowed), @seconds to wait, kill:TERM to signal pi, lose to take the terminal away, or ? to print the screen now."""
 import os, pty, select, signal, sys, time, struct, fcntl, termios
 base, home, steps = sys.argv[1], sys.argv[2], sys.argv[3:]
 ROWS, COLS = 30, 90
@@ -89,9 +89,19 @@ pump(0.6)
 for s in steps:
     if s.startswith("@"): pump(float(s[1:])); continue
     if s == "?": print(screen()); continue
+    if s == "lose":
+        os.close(fd)
+        for _ in range(300):
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done: break
+            time.sleep(0.01)
+        if not done: os.kill(pid, 9); os.waitpid(pid, 0)
+        print("--- left %d" % os.waitstatus_to_exitcode(status) if done else "--- orphan"); sys.exit(0)
+    if s.startswith("kill:"): os.kill(pid, getattr(__import__("signal"), "SIG" + s[5:])); pump(1.0); continue
     os.write(fd, s.encode().decode("unicode_escape").encode("latin1") if "\\" in s else s.encode())
     pump(0.15)
 print(screen())
 if os.environ.get("JOB"): print("--- stopped in a cooked terminal" if b"[stopped cooked=1]" in raw else "--- never stopped")
 alive = pump(1.0)
+if alive: os.kill(pid, 9); os.waitpid(pid, 0)
 print("--- alive" if alive else "--- exited %d" % os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
