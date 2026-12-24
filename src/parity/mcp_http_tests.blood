@@ -378,3 +378,126 @@ test "classifies an expired established session" {
         assert initialized == 2
     }
 }
+
+// ---- sign-in recovery, and calls side by side ----
+
+const OK_CALL: str = r#""tools/call":[{"result":{"content":[{"type":"text","text":"hello"}]}}]"#;
+
+/// Another process refreshes: it saves `access` and lets go of the lock after `ms`.
+fn refreshed_elsewhere(d: str, url: str, access: str, lock: str, ms: i64) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    std.sys.Clock.sleep(std.time.millis(ms))
+    let _ = try std.sys.Fs.write("$d/mcp-auth.json", std.bytes.of_str("{\"mcp__test|$url\":{\"serverUrl\":\"$url\",\"tokens\":{\"access_token\":\"$access\",\"refresh_token\":\"r\"}}}"))
+    let _ = try std.sys.Fs.remove_tree(lock)
+}
+
+fn save(d: str, url: str, access: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = pi.oauth.save(d, "test", pi.oauth.State { server_url: url.clone(), tokens: "{\"access_token\":\"$access\",\"refresh_token\":\"r\"}" })
+}
+
+fn connected(d: str, url: str, bearer: str) -> pi.mcp.Server needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", d)
+    s.bearer = bearer.clone()
+    assert pi.parity.mcp_fake.connect(mut s) == ""
+    s
+}
+
+fn answer_of(mut s: pi.mcp.Server, id: u64) -> str needs { pi.World, std.tasks.Tasks } {
+    let reply = try { pi.mcp.call_result(s.wait(id)?)?.encode() }
+    match reply { .Ok(t) => t.clone(), .Err(e) => e.text.clone() }
+}
+
+/// The tools the server ran.
+fn executed(d: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for line in pi.parity.mcp_fake.received(d) {
+        let auth = pi.parity.mcp_fake.at(line, "headers authorization")
+        if pi.parity.mcp_fake.at(line, "message method") == "\"tools/call\"" && auth != "\"Bearer old\"" { out.push(pi.parity.mcp_fake.at(line, "message params name")) }
+    }
+    std.text.join(out, " ")
+}
+
+test "hands 401 and insufficient-scope 403 responses to the auth provider with the rejected token" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let deny = r#""deny":[{"auth":"Bearer old","status":401,"headers":{"www-authenticate":"Bearer"}},{"auth":"Bearer new","method":"tools/call","status":403,"headers":{"www-authenticate":"Bearer error=\"insufficient_scope\", scope=\"admin\""}}]"#
+        let (child, url) = pi.parity.mcp_fake.serve(d, "$deny,\"on\":{$OK_CALL}")?
+        defer std.sys.IoChild.abort(move child)
+        save(d, url, "old")
+        let cl = pi.oauth.client_of(d, pi.parity.mcp_fake.http_config(url))
+        // The 401: the provider is told which token was rejected and only replaces that one.
+        let other = std.sys.Fs.read_text("$d/mcp-auth.json") ?? ""
+        assert other.contains("old")
+        let lock = pi.oauth.lock_path(cl)
+        let _ = try pi.write_private(lock, std.bytes.of_str("${pi.now_ms()}"))
+        scope {
+            let elsewhere = fork { refreshed_elsewhere(d, url, "new", lock, 300) }
+            let s = connected(d, url, "old")
+            assert s.bearer == "new"
+            // The 403: more scope needs the user, so the built-in provider asks for a sign-in.
+            assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == "MCP server \"test\" requires sign-in. Run /mcp to sign in."
+            assert pi.oauth.challenge_of(s.challenge).scope == "admin"
+            s.bearer = "admin"
+            assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == HELLO
+            s.close()
+            std.tasks.Task.join_ok(move elsewhere)
+        }
+    }
+}
+
+test "does not retry requests that were cancelled while authorization was recovering" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let deny = r#""deny":[{"auth":"Bearer old","method":"tools/call","status":401,"headers":{"www-authenticate":"Bearer"}}]"#
+        let (child, url) = pi.parity.mcp_fake.serve(d, "$deny,\"on\":{$OK_CALL}")?
+        defer std.sys.IoChild.abort(move child)
+        save(d, url, "old")
+        let cl = pi.oauth.client_of(d, pi.parity.mcp_fake.http_config(url))
+        let s = connected(d, url, "old")
+        let lock = pi.oauth.lock_path(cl)
+        let _ = try pi.write_private(lock, std.bytes.of_str("${pi.now_ms()}"))
+        // One per call: only the first is cancelled.
+        let stops = Vec.new_linear<std.tasks.CancelSource>()
+        for _ in 0..3 { stops.push_linear(std.tasks.CancelSource.new()) }
+        let got: Vec<Result<u64, pi.mcp.Failure>> = []
+        scope {
+            let elsewhere = fork { refreshed_elsewhere(d, url, "new", lock, 900) }
+            let cancel = fork { give_up(stops[0]) }
+            let calls: Vec<pi.mcp.Outgoing> = [
+                pi.mcp.Outgoing { params: pi.mcp.call_params("aborted", "{}"), limit_ms: 5000 },
+                pi.mcp.Outgoing { params: pi.mcp.call_params("timed", "{}"), limit_ms: 400 },
+                pi.mcp.Outgoing { params: pi.mcp.call_params("normal", "{}"), limit_ms: 5000 },
+            ]
+            got = s.send_all(calls, stops)
+            std.tasks.Task.join_ok(move cancel)
+            std.tasks.Task.join_ok(move elsewhere)
+        }
+        stops.drain_with { move c => std.tasks.CancelSource.close(move c) }
+        let why: Vec<str> = []
+        for r in got { why.push(match r.clone() { .Ok(id) => answer_of(mut s, id), .Err(e) => e.text.clone() }) }
+        assert why[0] == "MCP request aborted"
+        assert why[1] == "MCP request timed out after 400ms"
+        assert why[2] == HELLO
+        assert executed(d) == "\"normal\""
+        s.close()
+    }
+}
+
+test "runs the calls to one HTTP server at once" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let slow = r#""tools/call":[{"delay":600,"result":{"content":[{"type":"text","text":"hello"}]}}]"#
+        let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{$slow}")?
+        defer std.sys.IoChild.abort(move child)
+        let s = connected(d, url, "")
+        let calls: Vec<pi.mcp.Outgoing> = []
+        for name in ["a", "b", "c"] { calls.push(pi.mcp.Outgoing { params: pi.mcp.call_params(name, "{}"), limit_ms: 5000 }) }
+        let stops = Vec.new_linear<std.tasks.CancelSource>()
+        stops.push_linear(std.tasks.CancelSource.new())
+        let began = std.sys.Clock.now()
+        let got = s.send_all(calls, stops)
+        stops.drain_with { move c => std.tasks.CancelSource.close(move c) }
+        assert std.sys.Clock.now() - began < 1500000000
+        for r in got { assert (match r.clone() { .Ok(id) => answer_of(mut s, id), .Err(e) => e.text.clone() }) == HELLO }
+        s.close()
+    }
+}

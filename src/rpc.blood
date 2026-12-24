@@ -266,6 +266,21 @@ fn finish(held: std.bytes.Bytes, out: std.sync.Channel<str>) {
 /// Reads complete lines from stdin into `out` until end of file, then closes it.
 fn feed(out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew } {
     let held = std.bytes.Bytes.new()
+    // A file or a device such as /dev/null never becomes "readable" to the poller, and never blocks: read it to the end.
+    if polled_stdin() { return polled(mut held, out, over) }
+    while (std.sys.Stdio.read_in(mut held) ?? 0) > 0 { if !lines(mut held, out) { return } }
+    finish(held, out)
+}
+
+/// Whether standard input is what a poller can watch: a pipe, a socket or a terminal.
+fn polled_stdin() -> bool needs { pi.Crew } {
+    if std.sys.Stdio.is_tty(0) { return true }
+    let .Some(s) = std.sys.Stdio.stdin_stat() else { return true }
+    let kind = s.mode.to_u64() & 0o170000
+    kind == 0o010000 || kind == 0o140000
+}
+
+fn polled(mut held: std.bytes.Bytes, out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew } {
     let p = pi.tui.poller() ?? return
     defer { let _ = try std.sys.Poll.close(mut p) }
     loop {
@@ -284,12 +299,6 @@ fn feed(out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew
 /// What can be told about the agent while it is busy: what was true when the work began.
 struct Calm { state: str, messages: str, last: str, commands: Vec<str>, hears_input: bool, bash: bool = false }
 
-/// What the signal watcher sends to whoever reads the input.
-const SIGNALLED: str = "{\"type\":\"signalled\"}";
-
-/// Why a run ends without a signal: its input did.
-const INPUT_ENDED: u64 = 1;
-
 /// Left among the held lines by an `abort_bash`: the `bash` commands before it have not run yet.
 const ABORTED_BASH: str = "{\"type\":\"aborted_bash\"}";
 
@@ -301,23 +310,29 @@ fn during(a: pi.agent.Agent, kind: str) -> Calm {
 }
 
 /// Answers commands that arrive while the agent works. Anything that changes the session goes to `later`.
-fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, out: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, code: std.sync.Atomic<u64>, calm: Calm, move queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, starting: bool = false, early: Vec<str> = []) needs { pi.Crew, std.tasks.Tasks } {
+/// How long work goes on after the input ended.
+const EOF_GRACE_NS: u64 = 2000000000;
+
+fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, out: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: Calm, move queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, ending: std.sync.Shared<std.sync.Atomic<u64>>, starting: bool = false, early: Vec<str> = []) needs { pi.Crew, std.tasks.Tasks } {
     defer std.sync.Shared.release_mutex(move queues)
+    let ended: u64 = 0
     // Lines that arrived before this work began are answered as if they arrived during it.
     let ahead = early.clone()
     while busy.load(std.sync.Ordering.Acquire) || !ahead.is_empty() {
+        if pi.shutdown.signalled(ending) != 0 { stop.cancel() }
         let line = if ahead.is_empty() {
             let next = input.try_recv()
-            if next is .Ok(l) { l.clone() }
-            else {
-                // The end of the input ends the run, and the work in it.
-                if next is .Err(.Closed) && code.compare_exchange(0, INPUT_ENDED, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire).1 { stop.cancel() }
+            if next is .Ok(l) { l.clone() } else {
+                // Nothing more can arrive: open questions are over, and what runs has a moment left.
+                if next is .Err(.Closed) {
+                    if ended == 0 { ended = std.sys.Clock.now(); let _ = answers.try_send(pi.ext.GONE.clone()) }
+                    else if std.sys.Clock.now() - ended >= EOF_GRACE_NS { stop.cancel() }
+                }
                 std.sys.Clock.sleep(std.time.millis(5))
                 continue
             }
         } else { ahead.remove(0) ?? continue }
         if line.is_empty() { continue }
-        if line == SIGNALLED { stop.cancel(); continue }
         let v = std.json.Value.parse(line) ?? { let _ = out.try_send(no("", "parse", "Failed to parse command")); continue }
         let kind = pi.tool.text_at(v, "type")
         let id = pi.tool.raw_at(v, "id")
@@ -332,7 +347,7 @@ fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.t
             else if kind == "abort_retry" { let _ = steer.try_send(pi.agent.abort_retry()); yes(id, kind, "") }
             else if (kind == "steer" || kind == "follow_up") && calm.commands.contains(command_name(text)) { no(id, kind, unqueueable(text)) }
             else if kind == "steer" || kind == "follow_up" { take(calm, steer, queues, out, kind == "follow_up", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
-            else if kind == "prompt" && calm.state.contains("\"isCompacting\":true") { no(id, kind, "Cannot prompt while compaction is in progress. Wait for it to finish or abort it.") }
+            else if kind == "prompt" && calm.state.contains("\"isCompacting\":true") { no(id, kind, "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.") }
             else if kind == "prompt" && !text.starts_with("/") {
                 if behavior == "steer" || behavior == "followUp" { take(calm, steer, queues, out, behavior == "followUp", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
                 else { no(id, kind, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.") }
@@ -449,21 +464,7 @@ fn images_of(v: std.json.Value) -> Vec<pi.tool.Image> {
 
 /// Takes commands from `input` until it closes, and writes answers and events to `out`. A prompt, a
 /// compaction or a command runs while another task keeps reading, so aborts, steering and state reads work.
-/// Serves until the input ends, an extension asks to quit, or SIGTERM or SIGHUP arrives. The exit status.
-pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Channel<str>) -> u8 needs { pi.World, std.tasks.Tasks } {
-    let code = std.sync.Atomic.new(0)
-    let over = std.sync.Atomic.new(false)
-    scope {
-        let watcher = fork { pi.signals.watch(over, code, { () -> () => let _ = input.try_send(SIGNALLED.clone()) }, { (c: u8) -> () => std.os.exit(c) }) }
-        commands_loop(mut a, input, out, code)
-        over.store(true, std.sync.Ordering.Release)
-        std.tasks.Task.join_ok(move watcher)
-    }
-    let ended = code.load(std.sync.Ordering.Acquire)
-    if ended > INPUT_ENDED { ended.to_u8() } else { 0 }
-}
-
-fn commands_loop(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Channel<str>, code: std.sync.Atomic<u64>) needs { pi.World, std.tasks.Tasks } {
+pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
     let idle = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move idle)
     let io = pi.agent.Io.queued(out, idle)
@@ -477,22 +478,26 @@ fn commands_loop(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.s
     let none = std.sync.Channel.new<str>(0)
     let first = a.host.post.share()
     let waiting = a.queues()
+    let heard = a.ending.share()
     scope {
-        let watch = fork { attend(first, none, idle, input, later, out, starting, code, Calm { state: "{}", messages: "{}", last: "null", commands: [], hears_input: false }, waiting.share(), true) }
+        let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null", commands: [], hears_input: false }, waiting.share(), heard, true) }
         a.started_to(io)
         starting.store(false, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move watch)
     }
     std.sync.Shared.release_mutex(move waiting)
+    std.sync.Shared.release_atomic(move heard)
     std.sync.Sink.release(move first)
     std.sync.Channel.release(move none)
     // What a `session_start` handler said as the user is the first prompt.
     while a.host.ext.say.len() > 0 { held.push("{\"type\":\"prompt\",\"message\":${pi.tool.quoted(a.host.ext.say.remove(0) ?? break)}}") }
     while later.try_recv() is .Ok(s) { held.push(s) }
     loop {
-        if a.host.ext.quit || code.load(std.sync.Ordering.Acquire) > INPUT_ENDED { break }
-        let line = if held.len() > 0 { held.remove(0) ?? "" } else { input.recv() ?? break }
-        if line.is_empty() || line == ABORTED_BASH || line == SIGNALLED { continue }
+        if a.host.ext.quit || a.signalled() != 0 { break }
+        let line = if held.len() > 0 { held.remove(0) ?? "" } else {
+            match input.recv_timeout(20000000) { .Ok(got) => got.clone(), .Err(.Timeout) => continue, .Err(_) => { a.host.ext.closed = true; break } }
+        }
+        if line.is_empty() || line == ABORTED_BASH { continue }
         let v = std.json.Value.parse(line) ?? { io.emit(no("", "parse", "Failed to parse command")); continue }
         let kind = pi.tool.text_at(v, "type")
         let id = pi.tool.raw_at(v, "id")
@@ -509,14 +514,16 @@ fn commands_loop(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.s
         let queues = a.queues()
         let mine = a.host.post.share()
         let early = std.mem.replace(mut held, [])
+        let heard = a.ending.share()
         scope {
-            let watch = fork { attend(mine, steer, stop, input, later, out, busy, code, calm, queues.share(), false, early) }
+            let watch = fork { attend(mine, steer, stop, input, later, out, busy, calm, queues.share(), heard, false, early) }
             perform(mut a, id, kind, work, run_io, steer)
             busy.store(false, std.sync.Ordering.Release)
             std.tasks.Task.join_ok(move watch)
         }
         std.sync.Sink.release(move mine)
         std.sync.Shared.release_mutex(move queues)
+        std.sync.Shared.release_atomic(move heard)
         // What arrived too late for this run waits for the next.
         let later_queues = a.queues()
         while steer.try_recv() is .Ok(s) { keep(later_queues, s) }
@@ -540,15 +547,19 @@ pub fn serve(mut a: pi.agent.Agent) -> u8 needs { pi.World, std.tasks.Tasks } fa
     let out = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move out)
     let over = std.sync.Atomic.new(false)
-    let status = scope {
+    let ready = std.sync.Atomic.new(false)
+    let heard = a.ending.share()
+    scope {
+        let watcher = fork { pi.shutdown.watch(heard, over, true, ready) }
         let feeder = fork { feed(input, over) }
         let writer = fork { print(out) }
-        let status = run(mut a, input, out)
+        run(mut a, input, out)
         over.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move watcher)
         std.sync.Channel.close(out)
         std.tasks.Task.join_ok(move writer)
         std.tasks.Task.join_ok(move feeder)
-        status
     }
-    status
+    std.sync.Shared.release_atomic(move heard)
+    a.signalled().to_u8()
 }

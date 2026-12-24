@@ -12,6 +12,7 @@ struct Coming { at: u64, name: str, args: pi.stream_json.Arguments }
 /// One finished piece of the screen, kept so that it can be drawn again.
 enum Item {
     User { text: str },
+    Skill { call: pi.context.SkillCall },
     Reply { reply: pi.message.Reply },
     Tool { row: pi.tool_row.Row },
     Script { args: str, details: str, text: str, failed: bool, ms: u64 },
@@ -112,6 +113,8 @@ struct Ui {
     shortcuts: Vec<str> = [],
     cwd: str = "",
     report: pi.program.Reporter = pi.program.Reporter {},
+    /// The terminal stopped giving input.
+    gone: bool = false,
     dirty: bool = true,
     /// The sign-in address shown by the running job.
     sign_url: str = "",
@@ -169,6 +172,7 @@ fn Ui.status_line(mut u: Ui, text: str) {
 fn Ui.draws(u: Ui, item: Item) -> Vec<str> {
     match item {
         .User { text } => pi.view.user(text, u.style),
+        .Skill { call } => pi.view.skill(call.name, call.content, u.style),
         .Reply { reply } => pi.view.assistant(reply, u.style),
         .Tool { row } => pi.tool_row.lines(row, u.style),
         .Script { args, details, text, failed, ms } => pi.codemode_view.block(args, details, text, failed, ms, u.style),
@@ -187,6 +191,15 @@ fn Ui.picture(mut u: Ui, mime: str, data: str) needs { pi.Crew } {
         if pi.images.convert_png(d, mime) is .Some(png) { .Some(png.data.clone()) } else { .None }
     }
     for l in move drawn { u.add(Item.Line { text: l.clone() }) }
+}
+
+/// A prompt in the chat: the skill it invokes folds into one line, with what the user wrote under it.
+fn Ui.said_by_user(mut u: Ui, text: str) {
+    if pi.context.parse_skill(text) is .Some(call) {
+        u.add(Item.Skill { call: call.clone() })
+        if !call.said.trim().is_empty() { u.add(Item.User { text: call.said.trim() }) }
+    } else { u.add(Item.User { text: text.clone() }) }
+    u.say("")
 }
 
 fn Ui.add(mut u: Ui, move item: Item) {
@@ -254,6 +267,11 @@ fn Ui.finished(mut u: Ui, move row: pi.tool_row.Row) {
     u.add(Item.Tool { row })
 }
 
+fn Ui.waiting(mut u: Ui) needs { pi.Crew } {
+    let next = if u.ext.blocked() is .Some(dialog) { u.report.block(dialog) } else { u.report.unblock("extension-dialog") }
+    u.tell(next)
+}
+
 fn Ui.tell(mut u: Ui, sequence: Option<str>) needs { pi.Crew } {
     if sequence is .Some(s) { write(u.term.program.send(s)) }
 }
@@ -279,7 +297,8 @@ fn drain(mut p: std.sys.Poller) needs { pi.Crew } {
     let rest = std.bytes.Bytes.new()
     while std.sys.Clock.now() < until {
         let found: Vec<std.sys.PollEvent> = []
-        if (std.sys.Poll.wait(mut p, mut found, .Some(50000000)) ?? 0) == 0 || (std.sys.Stdio.read_in(mut rest) ?? 0) == 0 { return }
+        let n = std.sys.Poll.wait(mut p, mut found, .Some(50000000)) ?? 0
+        if n == 0 || !found.any({ e => e.token.raw == 0 }) || (std.sys.Stdio.read_in(mut rest) ?? 0) == 0 { return }
     }
 }
 
@@ -396,6 +415,21 @@ fn Ui.copy_sign_url(mut u: Ui) needs { pi.Crew } {
     if done.error.is_empty() { u.note("Copied URL to clipboard", "muted") } else { u.note(done.error, "error") }
 }
 
+/// The reply with its text and thinking as the extensions want them shown, `shown` being those in order.
+fn as_shown(reply: pi.message.Reply, shown: Vec<str>) -> pi.message.Reply {
+    let out = reply.clone()
+    let n: u64 = 0
+    for i in 0..out.blocks.len() {
+        if n >= shown.len() { break }
+        match out.blocks[i].clone() {
+            .Text { .. } => { out.blocks[i] = pi.message.Block.Text { text: shown[n].clone() }; n += 1 }
+            .Thinking { signature, .. } => { out.blocks[i] = pi.message.Block.Thinking { text: shown[n].clone(), signature: signature.clone() }; n += 1 }
+            _ => (),
+        }
+    }
+    out
+}
+
 /// Shows one agent event.
 fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     // These repeat whole messages that were already shown.
@@ -427,7 +461,8 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         }
         else if what == "thinking_delta" { u.thought.push(pi.tool.text_at(e, "delta")) }
         else if what == "thinking_end" {
-            if !u.thought.trim().is_empty() {
+            // A held reply is printed whole, once the extensions have had it.
+            if !u.held && !u.thought.trim().is_empty() {
                 let out: Vec<str> = []
                 if u.style.hide_thinking { if !u.style.thinking_label.is_empty() { out.push("${" ".repeat(u.style.pad)}${u.paint("thinkingText", u.style.thinking_label)}") } }
                 else { pi.view.thought(u.style, u.thought.trim(), mut out) }
@@ -442,7 +477,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         let .Some(m) = v.get_view("message") else { return }
         if pi.tool.text_at(m, "role") != "user" { return }
         let .Some(x) = pi.message.Message.read(m) else { return }
-        if x is .User { text, .. } { u.add(Item.User { text: text.clone() }); u.say("") }
+        if x is .User { text, .. } { u.said_by_user(text) }
         return
     }
     if kind == "message_end" {
@@ -452,15 +487,13 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         let .Some(x) = pi.message.Message.read(m) else { return }
         let shown = u.transformed.clone()
         u.transformed.clear()
-        if u.held && x is .Assistant { reply } { u.text = if shown.len() > 0 { std.text.join(shown, "") } else { reply.text() } }
+        if u.held && x is .Assistant { reply } { u.text = "" }
         u.settle(true)
         u.thought = ""
         if x is .Assistant { reply } {
-            let reply = reply.clone()
-            let n: u64 = 0
-            for i in 0..reply.blocks.len() { if reply.blocks[i] is .Text { .. } && n < shown.len() { reply.blocks[i] = pi.message.Block.Text { text: shown[n].clone() }; n += 1 } }
+            let reply = as_shown(reply, shown)
             let out: Vec<str> = []
-            pi.view.ending(reply, u.style, mut out)
+            if u.held { out = pi.view.assistant(reply, u.style); out.push("") } else { pi.view.ending(reply, u.style, mut out) }
             for l in move out { u.say(l) }
             u.say_dropped(reply)
             u.log.push(Item.Reply { reply: reply.clone() })
@@ -525,7 +558,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         if kind == "extension_notice" { u.notice(pi.tool.text_at(v, "text")) }
     if kind == "extension_ui_request" {
         let (text, escape) = u.ext.take(v)
-        u.blocked_on_extension()
+        u.waiting()
         if !text.is_empty() { u.editor.set_text(text) }
         if !escape.is_empty() { u.ready.push(escape) }
         u.facts.statuses.clear()
@@ -650,12 +683,12 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         return (out, at, col, true)
     }
     if u.ext.open is .Some(d) {
-        let (lines, row, col) = d.lines(u.cols)
+        let (lines, row, col) = d.lines(u.cols, std.text.join(u.keys.keys("tui.input.submit"), "/"))
         let at = out.len() + row
         for l in lines { out.push(l.clone()) }
         return (out, at, col, true)
     }
-    for (_, lines) in u.ext.widgets { for l in lines { out.push(pi.ansi.fit(pi.ansi.clean(l), u.cols - 1)) } }
+    for (_, lines) in u.ext.widgets { for l in lines { out.push(pi.ansi.fit(pi.ext_ui.styled(l), u.cols - 1)) } }
     let level = u.facts.thinking.clone()
     let bash = u.editor.text().trim_start().starts_with("!")
     let token = if bash { "bashMode" } else { "thinking${std.text.upper(level[0..1])}${level[1..]}" }
@@ -779,12 +812,9 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         return if what is .None { Act.None } else { Act.Picked { what } }
     }
     if u.ext.open.is_some() {
-        let typed = std.bytes.Bytes.new()
-        typed.push_str(data)
-        let k = pi.keys.next(mut typed, true) ?? return Act.None
-        let line = u.ext.press(k) ?? return Act.None
-        u.blocked_on_extension()
-        return Act.Answer { line: line.clone() }
+        let answer = u.ext.input(data, keys)
+        u.waiting()
+        return if answer is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
     }
     if u.device is .Some(d) && keys.matches(data, "tui.select.confirm") && u.editor.text().is_empty() {
         if !d.note.is_empty() { return Act.None }
@@ -1085,7 +1115,9 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
         let n = std.sys.Poll.wait(mut p, mut found, .Some(wait * 1000000)) ?? 0
         let later = std.sys.Clock.now() / 1000000
         if n > 0 {
-            if (std.sys.Stdio.read_in(mut u.raw) ?? 0) == 0 { return Act.Quit }
+            // Token 1 is [[pi.shutdown.ring]].
+            if found.any({ e => e.token.raw == 1 }) { return Act.Quit }
+            if (std.sys.Stdio.read_in(mut u.raw) ?? 0) == 0 { u.gone = true; return Act.Quit }
             let text = whole(mut u.raw)
             for x in move u.input.feed(text, later) { u.queue.push(x) }
         }
@@ -1156,13 +1188,20 @@ fn waits(text: str) -> bool {
     false
 }
 
-fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
+fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>, ending: std.sync.Shared<std.sync.Atomic<u64>>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
     let u = move ui
     let p = poller() ?? { while busy.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(20)) }; return u }
     loop {
         let on = busy.load(std.sync.Ordering.Acquire)
         while events.try_recv() is .Ok(line) { u.event(line) }
         if !on { break }
+        if pi.shutdown.signalled(ending) != 0 { quit.store(true, std.sync.Ordering.Release); stop.cancel() }
+        // Leaving, or the terminal is gone: questions are over, and a lost terminal must not be polled again and again.
+        if quit.load(std.sync.Ordering.Acquire) {
+            let _ = answers.try_send(pi.ext.GONE.clone())
+            std.sys.Clock.sleep(std.time.millis(20))
+            continue
+        }
         // Some terminals drop the indicator unless it is repeated.
         if u.progressed > 0 && std.sys.Clock.now() - u.progressed >= 1000000000 { u.show_progress(true) }
         u.draw()
@@ -1237,7 +1276,7 @@ fn Ui.hold_early(mut u: Ui) {
 }
 
 /// Work the agent does while the screen stays live.
-enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Navigate { to: str, summary: bool, focus: str }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Start, Stop }
+enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Navigate { to: str, summary: bool, focus: str }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Start }
 
 fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Channel<str>) -> str needs { pi.World, std.tasks.Tasks } {
     match job {
@@ -1249,7 +1288,6 @@ fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Cha
             if moved.aborted { "a" } else if moved.cancelled { "c" } else if !moved.error.is_empty() { "e${moved.error}" } else { "o${moved.editor}" }
         }
         .Start => { a.started(); a.flush(io); "" }
-        .Stop => { a.shutdown_event("quit"); a.flush(io); "" }
         .Shortcut { key } => { a.shortcut(key, io); "" }
         .Shell { command, keep } => {
             let o = a.user_bash(command, !keep, { (_: str) -> () => () }) ?? a.host.run_shell(command, 0, io.stop, { (_: str) -> () => () })
@@ -1295,12 +1333,14 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     let queues = a.queues()
     a.host.screen.push_linear(move pi.agent.Io.queued(events, stop))
     let starting = job is .Start
+    let ending = a.ending.share()
     scope {
-        let screen = fork { attend(hand.recv() ?? blank(), events, answers, steer, queues, stop, busy, quit) }
+        let screen = fork { attend(hand.recv() ?? blank(), events, answers, steer, queues, stop, busy, quit, ending) }
         answer = perform(mut a, job, io, steer)
         busy.store(false, std.sync.Ordering.Release)
         back.push(std.tasks.Task.join_ok(move screen))
     }
+    std.sync.Shared.release_atomic(move ending)
     std.sync.Sink.release(move answers)
     std.sync.Shared.release_mutex(move queues)
     io.close()
@@ -1309,6 +1349,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     if done.sel is .Some(s) { if s.status { done.sel = .None } }
     done.show_progress(false)
     done.ext.open = .None
+    done.waiting()
     done.busy = false
     done.sign_url = ""
     done.device = .None
@@ -1409,7 +1450,7 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
             .User { text, .. } => {
                 if at < a.ids.len() && u.shell_again(a.session, a.ids[at]) { continue }
                 if text.starts_with("The conversation history before this point was compacted") { u.add(Item.Summary { kind: "compaction", text: text.clone() }) }
-                else { u.editor.remember(text); u.add(Item.User { text: text.clone() }); u.say("") }
+                else { u.editor.remember(text); u.said_by_user(text) }
             }
             .Assistant { reply } => {
                 calls = reply.calls()
@@ -1428,12 +1469,6 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
 // ---- choosers ----
 
 /// Lets the user work with a chooser until something needs the caller. `.None` when input ends.
-/// Tells the terminal that a dialog of an extension waits for the user, or that it no longer does.
-fn Ui.blocked_on_extension(mut u: Ui) needs { pi.Crew } {
-    let status = if u.ext.open is .Some(d) { u.report.block(pi.program.blocked("extension", "question", d.title)) } else { u.report.unblock("extension") }
-    u.tell(status)
-}
-
 /// The question about trusting a folder asks for permission: it lets the folder's own code run.
 fn Ui.blocked_on_trust(mut u: Ui, open: bool) needs { pi.Crew } {
     let status = if open { u.report.block(pi.program.blocked("trust", "permission", "Trust project folder?")) } else { u.report.unblock("trust") }
@@ -2218,6 +2253,25 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     pi.screen.guard()
     let mode = std.sys.Tty.raw_mode(tty)?
     let p = poller()?
+    let over = std.sync.Atomic.new(false)
+    let ready = std.sync.Atomic.new(false)
+    let bell = std.sys.Poller.waker(mut p, std.sys.Token { raw: 1 })?
+    let heard = a.ending.share()
+    let got = scope {
+        let watcher = fork { pi.shutdown.watch(heard, over, false, ready) }
+        let ringer = fork { pi.shutdown.ring(heard, over, bell) }
+        let got = try live(mut a, prompts, images, resume, verbose, theme, tty, mode, move p)
+        over.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move watcher)
+        std.tasks.Task.join_ok(move ringer)
+        got
+    }
+    std.sync.Shared.release_atomic(move heard)
+    std.sys.Waker.release(move bell)
+    match got { .Ok(code) => code, .Err(e) => fail e }
+}
+
+fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool, verbose: bool, theme: str, tty: std.os.Fd, move mode: std.sys.TtyMode, move p: std.sys.Poller) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let u = blank()
     u.cwd = a.host.cwd.clone()
     u.chosen = theme.clone()
@@ -2289,7 +2343,7 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
     let waiting = prompts.clone()
     let first = images.clone()
     loop {
-        if a.host.ext.quit { break }
+        if a.host.ext.quit || a.signalled() != 0 { break }
         if u.recolor {
             u.recolor = false
             u.use_theme(a.themes, u.theme_selection(current_settings(a)))
@@ -2411,20 +2465,34 @@ pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>,
         a.host.notes.clear()
         if left { break }
     }
-    let (closed, _, _) = during(mut a, move u, Job.Stop, "Leaving")
-    u = move closed
-    u.ext = pi.ext_ui.Screen {}
-    u.facts.statuses.clear()
-    u.editor.set_text("")
-    u.dirty = true
-    u.draw()
-    let out = u.leave(current_settings(a).fullscreen_exit_output() == "resume-hint")
-    if u.watching { out.push("\x1b[?2031l") }
-    if !back.token.is_empty() { if back.clear(seconds()) is .Some(s) { out.push(s) } }
-    if pi.app.resume_command(resume_of(a), true) is .Some(command) { out.push("To resume this session: $command\r\n") }
-    std.sys.Stdio.write_out(out)?
-    drain(mut p)
-    std.sys.Tty.restore(tty, mode)?
+    if u.gone { pi.shutdown.lost(a.host.dir, a.ending, a.session.path, a.host.cwd) }
+    let signalled = a.signalled() != 0
+    for step in pi.shutdown.steps(signalled) {
+        match step {
+            .Dispose => {
+                let stop = std.tasks.CancelSource.new()
+                let quiet = pi.agent.Io.new(pi.agent.Out.None, stop)
+                a.shutdown_event("quit")
+                a.flush(quiet)
+                quiet.close()
+                std.tasks.CancelSource.close(move stop)
+            }
+            .Restore => {
+                u.ext = pi.ext_ui.Screen {}
+                u.facts.statuses.clear()
+                u.editor.set_text("")
+                u.dirty = true
+                u.draw()
+                let out = u.leave(current_settings(a).fullscreen_exit_output() == "resume-hint")
+                if u.watching { out.push("\x1b[?2031l") }
+                if !signalled && !back.token.is_empty() { if back.clear(seconds()) is .Some(s) { out.push(s) } }
+                let _ = try std.sys.Stdio.write_out(out)
+                drain(mut p)
+                let _ = try std.sys.Tty.restore(tty, mode)
+            }
+            .Hint => if pi.app.resume_command(resume_of(a), true) is .Some(command) { let _ = try std.sys.Stdio.write_out("To resume this session: $command\r\n") },
+        }
+    }
     pi.screen.release()
-    0
+    if u.gone { 129 } else { 0 }
 }
