@@ -1,0 +1,572 @@
+/// `pi-core-subagent`'s tool routes (`parity/routes.test.ts`), waits (`manager.test.ts`), restore and shutdown
+/// (`parity/state.test.ts`), the tool surface (`parity/surface.test.ts`) and which model a task runs on.
+namespace pi.parity.subagent_route
+
+fn host(dir: str) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let h = pi.host.Host.new(dir, dir, dir)
+    h.agents.push_linear(std.sync.Shared.new_mutex(pi.subagent.Board { served: true }))
+    h
+}
+
+fn put(h: pi.host.Host, run: pi.subagent.Run) {
+    std.sync.Shared.with_mutex(h.agents[0], { mut b => b.runs.push(run.clone()) })
+}
+
+fn runs(h: pi.host.Host) -> u64 { std.sync.Shared.with_mutex(h.agents[0], { mut b => b.runs.len() }) }
+
+fn call(mut h: pi.host.Host, name: str, args: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    pi.subagent.call(mut h, name, std.json.Value.parse(args) ?? std.json.Value.Null)
+}
+
+fn refused(out: pi.tool.Outcome, part: str) -> bool { out.failed && out.text.contains(part) }
+
+/// Upstream's completed run: a reviewer that did its work and a writer that was rate limited.
+fn seeded(dir: str) -> pi.subagent.Run needs { pi.World } {
+    let file = "$dir/child.jsonl"
+    let _ = try std.sys.Fs.write(file, std.bytes.of_str(""))
+    pi.subagent.Run {
+        id: "run_done", mode: "parallel", status: "completed", ended: true, tasks: [
+            pi.subagent.Task { id: "task_1", agent: "rev", task: "review", cwd: dir.clone(), status: "completed", wave: 1, settled: true, final_text: "parser looks correct", session_file: file.clone() },
+            pi.subagent.Task { id: "task_2", agent: "writer", task: "write", cwd: dir.clone(), status: "failed", wave: 1, settled: true, error: "429 rate limited", session_file: file.clone(), branch: "subagents/run_done/task_2", model: "cc/opus", provider: "9router" },
+        ],
+    }
+}
+
+test "the status, result, await, cancel and reply routes refuse what they do not know" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = host(tmp.path())
+        for name in ["subagent_status", "subagent_result", "await_subagent", "subagent_cancel"] {
+            assert refused(call(mut h, name, r#"{"runId":"run_nope"}"#), "Unknown runId: run_nope")
+        }
+        assert refused(call(mut h, "reply_subagent", r#"{"runId":"run_nope","taskId":"task_1","message":"hi"}"#), "No pending question for run_nope/task_1.")
+        put(h, seeded(tmp.path()))
+        assert refused(call(mut h, "reply_subagent", r#"{"runId":"run_done","taskId":"task_1","message":"hi"}"#), "No pending question for run_done/task_1.")
+        h.close()
+    }
+}
+
+test "a known run shows its tasks and session files, and reading it changes nothing" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = host(tmp.path())
+        put(h, seeded(tmp.path()))
+        let status = call(mut h, "subagent_status", r#"{"runId":"run_done"}"#)
+        assert !status.failed && status.text.contains("rev") && status.text.contains("writer")
+        assert status.text.contains("Live session files (tail -f to watch):") && status.text.contains("task_1 (rev): ${tmp.path()}/child.jsonl")
+        assert call(mut h, "subagent_result", r#"{"runId":"run_done"}"#).text.contains("parser looks correct")
+        assert call(mut h, "subagent_status", r#"{"runId":"run_done"}"#).text == status.text
+        h.close()
+    }
+}
+
+test "awaiting a run that is over returns its summary at once" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = host(tmp.path())
+        put(h, seeded(tmp.path()))
+        let out = call(mut h, "await_subagent", r#"{"runId":"run_done"}"#)
+        assert !out.failed && out.text.contains("Run run_done: Subagents parallel finished") && out.text.contains("1/2 succeeded, 1 failed")
+        h.close()
+    }
+}
+
+test "steering with no live child says so, and a named task of a known run is taken as said" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = host(tmp.path())
+        assert refused(call(mut h, "steer_subagent", r#"{"runId":"run_nope","message":"keep going"}"#), "No running task(s) for run_nope.")
+        put(h, seeded(tmp.path()))
+        assert refused(call(mut h, "steer_subagent", r#"{"runId":"run_done","message":"keep going"}"#), "No running task(s) for run_done.")
+        let named = call(mut h, "steer_subagent", r#"{"runId":"run_done","taskId":"task_1","message":"keep going"}"#)
+        assert !named.failed && named.text == "Steering message queued for run_done/task_1."
+        assert !call(mut h, "steer_subagent", r#"{"runId":"run_done","taskId":"task_9","message":"keep going"}"#).failed
+        h.close()
+    }
+}
+
+test "a failed task whose model is gone is revived and fails again at once" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let h = host(dir)
+        h.leader = pi.subagent.Leader { model: model("mine", "lead"), models: [registry(dir, [("mine", "lead")])] }
+        put(h, seeded(dir))
+        let out = call(mut h, "resume_subagent", r#"{"runId":"run_done","taskId":"task_2"}"#)
+        assert !out.failed && out.text.contains("Resumed run_done/task_2 (writer)") && out.text.contains("from $dir/child.jsonl")
+        assert out.text.contains("branch subagents/run_done/task_2") && out.text.contains("Next: subagent_status({ runId: \"run_done\" })")
+        let result = call(mut h, "subagent_result", r#"{"runId":"run_done","taskId":"task_2"}"#).text
+        assert result.contains("Model not found: 9router/cc/opus")
+        assert std.sync.Shared.with_mutex(h.agents[0], { mut b => b.runs[0].status == "failed" })
+        h.close()
+    }
+}
+
+test "canceling a run that is over stops nothing" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = host(tmp.path())
+        put(h, seeded(tmp.path()))
+        assert call(mut h, "subagent_cancel", r#"{"runId":"run_done"}"#).text == "Canceled 0 tasks in run run_done."
+        assert call(mut h, "subagent_result", r#"{"runId":"run_done"}"#).text.starts_with("Run run_done — completed")
+        h.close()
+    }
+}
+
+// ---- waits ----
+
+fn waiting_run() -> pi.subagent.Run {
+    pi.subagent.Run { id: "run_w", mode: "single", status: "running", tasks: [pi.subagent.Task { id: "task_1", agent: "a", task: "t1", cwd: "/tmp", status: "queued", wave: 1 }] }
+}
+
+/// What the supervisor does with a task stopped before it began.
+fn settle(h: pi.host.Host) {
+    std.sync.Shared.with_mutex(h.agents[0], { mut b => { let _ = b.next_starts(2); b.end_runs(2) } })
+}
+
+fn parked(h: pi.host.Host, n: u64) -> bool needs { pi.Crew } {
+    for _ in 0..2000 {
+        if std.sync.Shared.with_mutex(h.agents[0], { mut b => b.waiting.len() }) == n { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+fn status_of(w: Option<pi.subagent.Waited>) -> str { if w is .Some(got) { got.run.status.clone() } else { "gone" } }
+
+fn waited(board: std.sync.Shared<std.sync.Mutex<pi.subagent.Board>>, stop: std.tasks.CancelSource) -> Option<pi.subagent.Waited> needs { pi.Crew } {
+    pi.subagent.wait_on(board, stop, "run_w", 60000)
+}
+
+test "every parked wait ends when the run settles, and a settled run is not waited for" {
+    provide { pi.World } {
+        let h = host("/tmp")
+        put(h, waiting_run())
+        let ends: Vec<str> = []
+        let board = h.agents[0].share()
+        let stop = h.stop.share()
+        scope {
+            let a = fork { status_of(waited(board, stop)) }
+            let b = fork { status_of(waited(board, stop)) }
+            let c = fork { status_of(waited(board, stop)) }
+            assert parked(h, 3)
+            std.sync.Shared.with_mutex(h.agents[0], { mut b => { let _ = b.cancel_run("run_w", 1) } })
+            settle(h)
+            for t in [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)] { ends.push(t.clone()) }
+        }
+        assert std.text.join(ends, " ") == "aborted aborted aborted"
+        assert status_of(waited(board, stop)) == "aborted"
+        std.sync.Shared.release_mutex(move board)
+        std.tasks.CancelSource.close(move stop)
+        h.close()
+    }
+}
+
+test "stopping the last live task releases the wait" {
+    provide { pi.World } {
+        let h = host("/tmp")
+        put(h, waiting_run())
+        let board = h.agents[0].share()
+        let stop = h.stop.share()
+        scope {
+            let a = fork { status_of(waited(board, stop)) }
+            assert parked(h, 1)
+            assert std.sync.Shared.with_mutex(h.agents[0], { mut b => b.cancel_task("run_w", "task_1", "Canceled from peek", 1) })
+            settle(h)
+            assert std.tasks.Task.join_ok(move a) == "aborted"
+        }
+        std.sync.Shared.release_mutex(move board)
+        std.tasks.CancelSource.close(move stop)
+        h.close()
+    }
+}
+
+test "a session switch releases a parked wait instead of hanging it" {
+    provide { pi.World } {
+        let h = host("/tmp")
+        put(h, waiting_run())
+        let board = h.agents[0].share()
+        let stop = h.stop.share()
+        scope {
+            let a = fork { status_of(waited(board, stop)) }
+            assert parked(h, 1)
+            std.sync.Shared.with_mutex(h.agents[0], { mut b => { b.runs = []; b.waiting = [] } })
+            assert std.tasks.Task.join_ok(move a) == "gone"
+        }
+        std.sync.Shared.release_mutex(move board)
+        std.tasks.CancelSource.close(move stop)
+        h.close()
+    }
+}
+
+test "an abort ends a parked wait without saying the run stopped, and the result warns" {
+    provide { pi.World } {
+        let h = host("/tmp")
+        put(h, waiting_run())
+        let board = h.agents[0].share()
+        let stop = h.stop.share()
+        scope {
+            let a = fork { waited(board, stop) }
+            assert parked(h, 1)
+            h.stop.cancel()
+            let got = std.tasks.Task.join_ok(move a)
+            assert got is .Some(w) && w.interrupted && w.run.status == "running"
+        }
+        assert std.sync.Shared.with_mutex(h.agents[0], { mut b => b.waiting.len() }) == 0
+        // Already aborted: nothing is parked.
+        let again = waited(board, stop)
+        assert again is .Some(w) && w.interrupted && w.run.id == "run_w"
+        let out = call(mut h, "await_subagent", r#"{"runId":"run_w"}"#)
+        assert out.text.contains("WAIT INTERRUPTED — run run_w did NOT stop: 1 task(s) still running")
+        std.sync.Shared.release_mutex(move board)
+        std.tasks.CancelSource.close(move stop)
+        h.close()
+    }
+}
+
+// ---- which model ----
+
+fn model(provider: str, id: str) -> pi.model.Model { pi.model.Model { provider: provider.clone(), id: id.clone(), name: id.clone(), api: "openai-completions", base: "" } }
+
+/// The models `(provider, id)`, each provider with a key.
+fn registry(dir: str, models: Vec<(str, str)>) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } {
+    let providers: Vec<str> = []
+    for (p, _) in models { if !providers.contains(p) { providers.push(p.clone()) } }
+    let out: Vec<str> = []
+    for p in providers {
+        let ids: Vec<str> = []
+        for (q, id) in models { if q == p { ids.push("{\"id\":\"$id\"}") } }
+        out.push("\"$p\":{\"baseUrl\":\"http://127.0.0.1:1\",\"api\":\"openai-completions\",\"apiKey\":\"k\",\"models\":[${std.text.join(ids, ",")}]}")
+    }
+    let _ = try std.sys.Fs.write_atomic("$dir/models.json", std.bytes.of_str("{\"providers\":{${std.text.join(out, ",")}}}").view_of())
+    pi.model.Registry.offline(dir)
+}
+
+fn resolved(dir: str, session: (str, str), known: Vec<(str, str)>, asked: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let leader = pi.subagent.Leader { model: model(session.0, session.1), models: [registry(dir, known)] }
+    match pi.subagent.resolve_model(leader, asked) { .Ok(m) => "${m.provider} ${m.id}", .Err(why) => why.clone() }
+}
+
+test "a task's model: provider/id, a bare id, the leader's, and the leader's provider first" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let known: Vec<(str, str)> = [("router", "cc/opus-9"), ("other", "opus-9")]
+        let lead = ("parent", "inherited")
+        assert resolved(dir, lead, known, "router/cc/opus-9") == "router cc/opus-9"
+        assert resolved(dir, lead, known, "opus-9") == "other opus-9"
+        assert resolved(dir, lead, known, "") == "parent inherited"
+        assert resolved(dir, lead, known, "cc/nope") == "Model not found: cc/nope"
+        let shared: Vec<(str, str)> = [("first", "sonnet-9"), ("second", "sonnet-9")]
+        assert resolved(dir, ("second", "opus-9"), shared, "sonnet-9") == "second sonnet-9"
+        assert resolved(dir, ("router", "cc/other"), known, "opus-9") == "router cc/opus-9"
+        let colliding: Vec<(str, str)> = [("vend", "opus-9"), ("router", "vend/opus-9")]
+        assert resolved(dir, lead, colliding, "vend/opus-9") == "vend opus-9"
+        assert resolved(dir, lead, [("other", "kitchen/cc/haiku")], "kitchen/cc/haiku") == "other kitchen/cc/haiku"
+    }
+}
+
+fn leading(dir: str, known: Vec<(str, str)>) -> pi.host.Host needs { pi.World, std.tasks.Tasks } {
+    let h = host(dir)
+    h.leader = pi.subagent.Leader { model: model(known[0].0, known[0].1), models: [registry(dir, known)] }
+    h
+}
+
+test "a model that does not resolve refuses the whole spawn, naming the task, and no run is made" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = leading(tmp.path(), [("p", "good")])
+        assert refused(call(mut h, "subagent", r#"{"tasks":[{"agent":"a","task":"t","model":"nope/not-a-model"}]}"#), "Task task_1 (a): Model not found: nope/not-a-model")
+        assert refused(call(mut h, "subagent", r#"{"agent":"a","task":"t","model":"parity/ghost-model"}"#), "Model not found: parity/ghost-model")
+        assert refused(call(mut h, "subagent", r#"{"tasks":[{"id":"ok","agent":"a","task":"t1","model":"good"},{"id":"bad","agent":"b","task":"t2","model":"missing"}]}"#), "Task bad (b): Model not found: missing")
+        assert runs(h) == 0
+        h.close()
+    }
+}
+
+fn filed(h: pi.host.Host, file_model: str, inline: str) -> (str, str) needs { pi.World, std.tasks.Tasks } {
+    let line = if file_model.is_empty() { "" } else { "model: $file_model\n" }
+    let _ = try std.sys.Fs.make_dir_all("${h.cwd}/.agents/agents")
+    let _ = try std.sys.Fs.write_atomic("${h.cwd}/.agents/agents/a.md", std.bytes.of_str("---\ndescription: Reviews auth module changes\n$line---\nYou review.\n").view_of())
+    let spec = pi.subagent.Spec { agent: "reviewer", task: "Reviews auth module changes", model: inline.clone() }
+    match pi.subagent.make_run(h, pi.subagent.Call { mode: "single", specs: [spec], concurrency: 1, notify_per_task: true, auto_await: false }) {
+        .Ok(r) => (r.tasks[0].model.clone(), r.tasks[0].agent_file.clone()),
+        .Err(why) => (why.clone(), ""),
+    }
+}
+
+test "a matched agent file's model wins over the call's, and no or a blank one does not" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = leading(tmp.path(), [("p", "lead"), ("p", "from-file"), ("p", "inline")])
+        let won = filed(h, "p/from-file", "p/inline")
+        assert won.0 == "from-file" && won.1.ends_with("/a.md")
+        assert filed(h, " p/from-file ", "").0 == "from-file"
+        for none in ["", "   "] { assert filed(h, none, "p/inline").0 == "inline" }
+        assert filed(h, "", "").0 == "lead"
+        h.close()
+    }
+}
+
+test "a resumed task's thinking is fitted to the model the agent file gave it" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let h = host(dir)
+        let known = registry(dir, [("p", "lead"), ("p", "file-model")])
+        h.leader = pi.subagent.Leader { model: model("p", "lead"), models: [known] }
+        let run = seeded(dir)
+        run.tasks[1].model = "file-model"
+        run.tasks[1].provider = "p"
+        run.tasks[1].thinking = "xhigh"
+        put(h, run)
+        let out = call(mut h, "resume_subagent", r#"{"runId":"run_done","taskId":"task_2"}"#)
+        assert out.text.contains("Adjusted thinking xhigh → off (p/file-model does not accept xhigh).")
+        h.close()
+    }
+}
+
+// ---- subagent_models ----
+
+fn listed(mut h: pi.host.Host) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for l in call(mut h, "subagent_models", "{}").text.split("\n") {
+        if l.starts_with("- model: \"") { out.push(l[10..l.len() - 1].clone()) }
+    }
+    out
+}
+
+test "subagent_models lists the session's scope, or all with usable credentials, and each entry resolves" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = leading(tmp.path(), [("zz", "a"), ("zz", "b"), ("yy", "c")])
+        h.leader.scoped = ["yy/c", "zz/a"]
+        let scoped = call(mut h, "subagent_models", "{}")
+        assert !scoped.failed && scoped.text.contains("2 model(s) enabled for this session")
+        assert std.text.join(listed(mut h), " ") == "yy/c zz/a"
+        h.leader.scoped = ["zz/a", "zz/a"]
+        assert std.text.join(listed(mut h), " ") == "zz/a"
+        h.leader.scoped = []
+        let all = call(mut h, "subagent_models", "{}").text
+        assert all.contains("no model scoping") && all.contains("usable credentials")
+        for r in ["zz/a", "zz/b", "yy/c"] {
+            assert listed(mut h).contains(r)
+            assert pi.subagent.resolve_model(h.leader, r) is .Ok(m) && "${m.provider}/${m.id}" == r
+        }
+        h.close()
+    }
+}
+
+test "a slash in a model id cannot steal another provider's reference" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = leading(tmp.path(), [("router", "vend/claude-x"), ("vend", "claude-x")])
+        h.leader.scoped = ["router/vend/claude-x", "vend/claude-x"]
+        assert std.text.join(listed(mut h), " ") == "router/vend/claude-x vend/claude-x"
+        assert pi.subagent.resolve_model(h.leader, "vend/claude-x") is .Ok(m) && m.provider == "vend"
+        assert pi.subagent.resolve_model(h.leader, "router/vend/claude-x") is .Ok(m) && m.provider == "router"
+        h.close()
+    }
+}
+
+test "subagent_models without a model registry is an error that says so" {
+    provide { pi.World } {
+        let h = host("/tmp")
+        assert refused(call(mut h, "subagent_models", "{}"), "No models can be listed for subagent tasks: this context exposes no model registry.")
+        h.close()
+    }
+}
+
+// ---- the surface ----
+
+fn def(name: str) -> pi.tool.Def {
+    let all = pi.subagent.leader_tools()
+    all[all.find_index({ d => d.name == name }) ?? 0].clone()
+}
+
+fn takes(name: str, args: str) -> bool { pi.schema.accepts(def(name).schema, args) }
+
+test "the nine tools are registered in the namespace with a description and object parameters" {
+    let names: Vec<str> = []
+    for d in pi.subagent.leader_tools() {
+        names.push(d.name.clone())
+        assert !d.about.is_empty() && d.space == pi.subagent.NAMESPACE && d.schema.contains("\"type\":\"object\"")
+    }
+    names.sort()
+    assert std.text.join(names, " ") == "await_subagent reply_subagent resume_subagent steer_subagent subagent subagent_cancel subagent_models subagent_result subagent_status"
+}
+
+test "the guidance points at subagent_models and keeps the model optional" {
+    let guide = def("subagent").space_about
+    assert guide.contains("subagent_models") && guide.contains("omit it to inherit") && !guide.contains("must set a model")
+}
+
+test "route arguments: run ids, results, waits, replies, steers and resumes" {
+    for name in ["subagent_status", "subagent_cancel"] {
+        assert takes(name, r#"{"runId":"run_1"}"#) && !takes(name, "{}") && !takes(name, r#"{"runId":{}}"#)
+    }
+    assert takes("subagent_result", r#"{"runId":"r"}"#) && takes("subagent_result", r#"{"runId":"r","taskId":"t"}"#) && !takes("subagent_result", r#"{"taskId":"t"}"#)
+    assert takes("await_subagent", r#"{"runId":"r"}"#) && takes("await_subagent", r#"{"runId":"r","timeoutMs":250}"#) && !takes("await_subagent", r#"{"runId":"r","timeoutMs":"soon"}"#)
+    assert takes("reply_subagent", r#"{"runId":"r","taskId":"t","message":"m"}"#) && !takes("reply_subagent", r#"{"runId":"r","taskId":"t"}"#) && !takes("reply_subagent", r#"{"runId":"r","message":"m"}"#)
+    assert takes("steer_subagent", r#"{"runId":"r","message":"m"}"#) && takes("steer_subagent", r#"{"runId":"r","taskId":"t","message":"m"}"#) && !takes("steer_subagent", r#"{"runId":"r"}"#)
+    assert takes("resume_subagent", r#"{"runId":"r","taskId":"t"}"#) && takes("resume_subagent", r#"{"runId":"r","taskId":"t","message":"m","model":"p/m","thinking":"high"}"#)
+    assert !takes("resume_subagent", r#"{"runId":"r"}"#) && !takes("resume_subagent", r#"{"runId":"r","taskId":"t","thinking":"bogus"}"#)
+}
+
+test "subagent arguments: single, tasks and chain shapes validate" {
+    for good in ["{}", r#"{"agent":"a","task":"t"}"#, r#"{"tasks":[{"agent":"a","task":"t"}]}"#, r#"{"tasks":[{"agent":"a","task":"t","needs":["task_1"],"write":true,"thinking":"low"}]}"#, r#"{"chain":[{"agent":"a","task":"t"}]}"#, r#"{"tasks":[]}"#] {
+        assert takes("subagent", good)
+    }
+    for bad in [r#"{"tasks":[{"agent":"a"}]}"#, r#"{"tasks":[{"task":"t"}]}"#, r#"{"tasks":[{"agent":"","task":"t"}]}"#, r#"{"agent":"a","task":"t","thinking":"bogus"}"#, r#"{"agent":"a","task":"t","concurrency":"x"}"#, r#"{"agent":"a","task":"t","autoAwait":{}}"#] {
+        assert !takes("subagent", bad)
+    }
+}
+
+test "spawns that cannot run are refused and start nothing" {
+    provide { pi.World } {
+        let h = host("/tmp")
+        let many: Vec<str> = []
+        for i in 0..17 { many.push("{\"agent\":\"a$i\",\"task\":\"t$i\"}") }
+        for (args, why) in [
+            ("{}", "Provide one subagent mode"),
+            (r#"{"agent":"a"}"#, "agent+task (single)"),
+            (r#"{"task":"t"}"#, "agent+task (single)"),
+            (r#"{"tasks":[{"agent":"a","task":"t"}],"chain":[{"agent":"b","task":"t2"}]}"#, "not both"),
+            (r#"{"write":true,"tasks":[{"agent":"a","task":"t"}]}"#, "write describes a single agent"),
+            (r#"{"model":"p/m","chain":[{"agent":"a","task":"t"}]}"#, "model describes a single agent"),
+            (r#"{"tasks":[{"agent":"a","task":"t","id":"../evil"}]}"#, "Unsafe task id"),
+            (r#"{"tasks":[{"agent":"a","task":"t","id":"same"},{"agent":"b","task":"t2","id":"same"}]}"#, "Duplicate task id"),
+            (r#"{"tasks":[{"agent":"a","task":"t","id":"task_2"},{"agent":"b","task":"t2"}]}"#, "collides"),
+            (r#"{"tasks":[{"agent":"a","task":"t","needs":["ghost"]}]}"#, "unknown task id: ghost"),
+            (r#"{"tasks":[{"agent":"a","task":"t","needs":["task_1"]}]}"#, "cannot need itself"),
+            (r#"{"tasks":[{"id":"a","agent":"a","task":"t","needs":["b"]},{"id":"b","agent":"b","task":"t2","needs":["a"]}]}"#, "Cycle in subagent needs"),
+            ("{\"tasks\":[${std.text.join(many, ",")}]}", "Too many subagent tasks (17). Max is 16"),
+        ] {
+            assert refused(call(mut h, "subagent", args), why)
+        }
+        assert runs(h) == 0
+        h.close()
+    }
+}
+
+test "one agent makes a queued single run with a roster, and a chain fans the run-wide settings out" {
+    provide { pi.World } {
+        let h = host("/tmp")
+        let read: Vec<pi.subagent.Run> = []
+        for args in [r#"{"agent":"solo","task":"do it"}"#, r#"{"cwd":"/run/dir","maxRuntimeMs":5000,"chain":[{"agent":"a","task":"t1"},{"agent":"b","task":"t2","cwd":"/b"},{"agent":"c","task":"t3","maxRuntimeMs":123}]}"#] {
+            if pi.subagent.read_call(std.json.Value.parse(args) ?? std.json.Value.Null) is .Ok(call) {
+                if pi.subagent.make_run(h, call.clone()) is .Ok(r) { read.push(r.clone()) }
+            }
+        }
+        assert read.len() == 2
+        let solo = read[0].clone()
+        assert solo.mode == "single" && solo.status == "queued" && solo.tasks.len() == 1 && solo.tasks[0].id == "task_1" && solo.tasks[0].needs.is_empty()
+        let chain = read[1].clone()
+        let shape: Vec<str> = []
+        for t in chain.tasks { shape.push("${t.id} ${std.text.join(t.needs, ",")} ${t.cwd} ${t.max_runtime_ms}") }
+        assert chain.mode == "chain" && std.text.join(shape, "|") == "task_1  /run/dir 5000|task_2 task_1 /b 5000|task_3 task_2 /run/dir 123"
+        put(h, solo)
+        assert std.sync.Shared.with_mutex(h.agents[0], { mut b => b.busy() })
+        h.close()
+    }
+}
+
+// ---- restore and shutdown ----
+
+fn leader(dir: str, path: str) -> pi.agent.Agent needs { pi.World, std.tasks.Tasks } {
+    let log = pi.session.Session.new(dir, dir, "", "")
+    log.path = path.clone()
+    pi.agent.Agent.new(host(dir), registry(dir, [("p", "lead")]), model("p", "lead"), "off", log)
+}
+
+fn restored(mut a: pi.agent.Agent, dir: str, saved: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = try std.sys.Fs.write_atomic("$dir/s.subagents.json", std.bytes.of_str(saved).view_of())
+    pi.subagent.follow_session(mut a)
+}
+
+fn saved_run(id: str, created: u64, task: str, agent: str) -> pi.subagent.Run {
+    pi.subagent.Run { id: id.clone(), mode: "single", status: "completed", created_ms: created, ended: true, tasks: [pi.subagent.Task { id: task.clone(), agent: agent.clone(), task: "t", cwd: "/tmp", status: "completed", wave: 1, settled: true }] }
+}
+
+fn ids(a: pi.agent.Agent) -> str { std.sync.Shared.with_mutex(a.host.agents[0], { mut b =>
+    let out: Vec<str> = []
+    for r in b.runs { for t in r.tasks { out.push("${r.id}:${t.agent}:${r.created_ms}") } }
+    std.text.join(out, " ")
+}) }
+
+test "restoring sweeps a half-written sidecar and keeps the first of duplicate ids, once" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let a = leader(dir, "$dir/s.jsonl")
+        defer a.close()
+        let stale = "$dir/s.subagents.json.999.deadbe.1.tmp"
+        let _ = try std.sys.Fs.write(stale, std.bytes.of_str("partial write"))
+        let _ = try std.sys.Fs.write("$dir/other.tmp", std.bytes.of_str("keep me"))
+        restored(mut a, dir, pi.subagent.encode([saved_run("run_dup", 10, "task_1", "first"), saved_run("run_dup", 20, "task_2", "second")]))
+        assert !(std.sys.Fs.exists(stale) ?? true) && (std.sys.Fs.exists("$dir/other.tmp") ?? false)
+        assert ids(a) == "run_dup:first:10"
+        a.session.path = "$dir/elsewhere.jsonl"
+        pi.subagent.follow_session(mut a)
+        assert ids(a) == ""
+        assert refused(call(mut a.host, "subagent_status", r#"{"runId":"run_dup"}"#), "Unknown runId: run_dup")
+        assert refused(call(mut a.host, "subagent_result", r#"{"runId":"run_dup"}"#), "Unknown runId: run_dup")
+        a.session.path = "$dir/s.jsonl"
+        pi.subagent.follow_session(mut a)
+        pi.subagent.follow_session(mut a)
+        assert ids(a) == "run_dup:first:10"
+    }
+}
+
+test "a run still going when the session ends is saved, and reads as interrupted after a reload" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let child = "$dir/child.sh"
+        let _ = try std.sys.Fs.write(child, std.bytes.of_str("#!/bin/sh\nexec sleep 30\n"))
+        let c = std.sys.command("chmod")
+        c.args = ["755", child.clone()]
+        let _ = try std.sys.Process.run_status(c)
+        let a = leader(dir, "$dir/s.jsonl")
+        defer a.close()
+        a.host.exe = child.clone()
+        pi.subagent.lead(mut a)
+        let over = std.sync.WaitFlag.new()
+        let run = ""
+        let board = a.host.agents[0].share()
+        scope {
+            let supervisor = fork { pi.subagent.supervise(board.share(), over) }
+            let out = call(mut a.host, "subagent", r#"{"agent":"a","task":"t"}"#)
+            run = out.text[(out.text.find("run_") ?? 0)..(out.text.find(" (") ?? 0)].clone()
+            for _ in 0..3000 {
+                if std.sync.Shared.with_mutex(a.host.agents[0], { mut b => b.runs[0].tasks[0].status == "running" }) { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            std.sync.Shared.with_mutex(a.host.agents[0], { mut b => b.closed = true })
+            over.notify_all()
+            std.tasks.Task.join_ok(move supervisor)
+        }
+        std.sync.WaitFlag.close(move over)
+        std.sync.Shared.release_mutex(move board)
+        let b = leader(dir, "$dir/s.jsonl")
+        defer b.close()
+        pi.subagent.follow_session(mut b)
+        let result = call(mut b.host, "subagent_result", "{\"runId\":\"$run\"}")
+        let _ = try std.sys.Fs.write("/tmp/sa-shut.txt", std.bytes.of_str("$run\n${result.text}"))
+        assert !result.failed && result.text.starts_with("Run $run — aborted") && result.text.contains("Error: Interrupted by session reload")
+    }
+}
