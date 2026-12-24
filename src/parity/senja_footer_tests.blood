@@ -117,7 +117,7 @@ fn screen() -> pi.tui.Ui {
     u
 }
 
-fn labelled(u: pi.tui.Ui, ms: u64) -> str { pi.ansi.strip(pi.senja.working(u.senja, u.style.theme, ms)) }
+fn labelled(u: pi.tui.Ui, ms: u64) -> str { pi.ansi.strip(pi.senja.working(u.senja, ms)) }
 
 test "live duration, completion, next prompt, and session reset" {
     provide { pi.World } {
@@ -137,7 +137,7 @@ test "live duration, completion, next prompt, and session reset" {
         u.event("{\"type\":\"agent_start\"}")
         assert plain(facts(), u.senja, 400, u.senja.since ?? 0)[1].contains("working 0s")
         assert u.senja.took.is_none()
-        u.senja = pi.senja.State {}
+        u.forget()
         assert plain(facts(), u.senja, 400, 0).len() == 1
         u.event("{\"type\":\"agent_end\",\"messages\":[]}")
         assert u.senja.took.is_none()
@@ -153,28 +153,106 @@ test "hour-long durations; timer replacement and teardown-safe UI calls" {
     }
 }
 
-test "mode label and color survive timer updates" {
-    let s = pi.senja.State { mode: "review is working...", mode_color: "warning" }
-    let colored = theme().fg("warning", "review is working...")
-    assert pi.senja.working(s, theme(), 0) == "$colored 0s"
-    assert pi.senja.working(s, theme(), 65000) == "$colored 1m 5s"
-    let plain_mode = pi.senja.State { mode: "build is working..." }
-    assert pi.senja.working(plain_mode, theme(), 0) == "build is working... 0s"
-    assert pi.senja.working(pi.senja.State {}, theme(), 3000) == "Working… 3s"
+fn label_at(u: pi.tui.Ui, ms: u64) -> str { u.running_label(((u.senja.since ?? 0) + ms) * 1000000) }
+
+fn running() -> pi.tui.Ui needs { pi.World } {
+    let u = screen()
+    u.busy = true
+    u.status = "Working"
+    u.event("{\"type\":\"agent_start\"}")
+    u
 }
 
-test "enable state belongs to each screen, and the toggle restores the plain look without changing the theme" {
+test "mode label and color survive timer updates" {
+    provide { pi.World } {
+        // Active before the run starts, and activated while it runs.
+        for before in [true, false] {
+            let u = screen()
+            if before { u.mode = .Some(("review", "warning")) }
+            u.busy = true
+            u.status = "Working"
+            u.event("{\"type\":\"agent_start\"}")
+            if !before { u.mode = .Some(("review", "warning")) }
+            let colored = theme().fg("warning", "review is working...")
+            assert label_at(u, 0).contains("$colored 0s")
+            assert label_at(u, 65000).contains("$colored 1m 5s")
+            u.senja.since = .Some((u.senja.since ?? 0) - 65000)
+            u.event("{\"type\":\"agent_end\",\"messages\":[]}")
+            assert u.passing == "Worked for 1m 5s"
+            u.mode = .Some(("build", ""))
+            u.event("{\"type\":\"agent_start\"}")
+            assert pi.ansi.strip(label_at(u, 0)).contains("build is working... 0s")
+            u.mode = .None
+            assert pi.ansi.strip(label_at(u, 0)) == "Working… 0s"
+        }
+    }
+}
+
+test "mode updates refresh on the next tick, and clear empty labels" {
+    provide { pi.World } {
+        let u = running()
+        u.mode = .Some(("review", ""))
+        assert pi.ansi.strip(label_at(u, 1000)).contains("review is working... 1s")
+        assert pi.ansi.strip(label_at(u, 2000)).contains("review is working... 2s")
+        u.mode = .None
+        assert pi.ansi.strip(label_at(u, 3000)) == "Working… 3s"
+    }
+}
+
+test "branch changes reach the footer, and an unchanged branch stays" {
+    provide { pi.World } {
+        let dir = "/tmp/pi-senja-${pi.random_hex(8)}"
+        let _ = try std.sys.Fs.make_dir_all("$dir/.git")
+        let _ = try std.sys.Fs.write("$dir/.git/HEAD", std.bytes.of_str("ref: refs/heads/main\n"))
+        let w = pi.footer.Watch {}
+        let f = facts()
+        assert w.look(dir, 0)
+        f.branch = w.branch.clone()
+        assert plain(f, pi.senja.State {}, 400, 0)[0].contains("branch main")
+        let _ = try std.sys.Fs.write("$dir/.git/HEAD", std.bytes.of_str("ref: refs/heads/live\n"))
+        let _ = w.look(dir, 1)
+        assert w.look(dir, 600)
+        f.branch = w.branch.clone()
+        assert plain(f, pi.senja.State {}, 400, 0)[0].contains("branch live")
+        let _ = pi.resolve_value("!rm -rf '$dir'")
+    }
+}
+
+test "toggle restores components without changing theme; repeated starts honor off state" {
+    provide { pi.World } {
+        let u = screen()
+        u.add(pi.tui.Item.Brand { shown: true })
+        u.toggle_senja()
+        assert u.senja.off && u.passing == "Default UI restored"
+        assert u.style.theme.name == "senja"
+        // A new session.
+        u.forget()
+        assert u.senja.off
+        u.toggle_senja()
+        assert !u.senja.off && u.passing == "Senja enabled" && u.style.theme.name == "senja"
+    }
+}
+
+test "theme failure warns but preserves the UI" {
+    provide { pi.World } {
+        let u = screen()
+        u.add(pi.tui.Item.Brand { shown: true })
+        u.use_theme([], "no-such-theme")
+        let said = pi.ansi.strip(std.text.join(u.ready, "\n"))
+        assert said.contains("Theme not found: no-such-theme")
+        assert !u.senja.off && said.contains("control   esc interrupt")
+    }
+}
+
+test "enable state, render handles, and timers belong to each screen" {
     provide { pi.World } {
         let a = screen()
         let b = screen()
-        a.add(pi.tui.Item.Brand { shown: true })
-        assert pi.ansi.strip(std.text.join(a.ready, "\n")).contains("  control   esc interrupt")
-        a.senja.off = true
-        a.redraw()
-        assert pi.ansi.strip(std.text.join(a.ready, "\n")).contains("· /help shows commands and keys")
-        assert !b.senja.off && a.style.theme.name == "senja"
-        a.senja.off = false
-        a.redraw()
-        assert pi.ansi.strip(std.text.join(a.ready, "\n")).contains("  control   esc interrupt")
+        a.toggle_senja()
+        a.event("{\"type\":\"agent_start\"}")
+        assert b.senja.since.is_none() && !b.senja.off
+        b.event("{\"type\":\"agent_start\"}")
+        a.event("{\"type\":\"agent_end\",\"messages\":[]}")
+        assert a.senja.since.is_none() && b.senja.since.is_some()
     }
 }
