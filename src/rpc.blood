@@ -297,12 +297,16 @@ fn polled(mut held: std.bytes.Bytes, out: std.sync.Channel<str>, over: std.sync.
 }
 
 /// What can be told about the agent while it is busy: what was true when the work began.
-struct Calm { state: str, messages: str, last: str, commands: Vec<str>, hears_input: bool }
+struct Calm { state: str, messages: str, last: str, commands: Vec<str>, hears_input: bool, bash: bool = false }
 
-fn during(a: pi.agent.Agent, compacting: bool) -> Calm {
+/// Left among the held lines by an `abort_bash`: the `bash` commands before it have not run yet.
+const ABORTED_BASH: str = "{\"type\":\"aborted_bash\"}";
+
+fn during(a: pi.agent.Agent, kind: str) -> Calm {
+    let compacting = kind == "compact"
     let names: Vec<str> = []
     for (name, _) in a.host.ext.commands { names.push(name.clone()) }
-    Calm { state: state(a, !compacting, compacting, 0), messages: messages(a), last: last_text(a), commands: names, hears_input: a.host.ext.hears("input") }
+    Calm { state: state(a, !compacting, compacting, 0), messages: messages(a), last: last_text(a), commands: names, hears_input: a.host.ext.hears("input"), bash: kind == "bash" }
 }
 
 /// Answers commands that arrive while the agent works. Anything that changes the session goes to `later`.
@@ -335,7 +339,8 @@ fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.t
         let text = pi.tool.text_at(v, "message")
         let behavior = pi.tool.text_at(v, "streamingBehavior")
         let reply = if kind == "extension_ui_response" { let _ = answers.try_send(line.clone()); "" }
-            else if kind == "abort" || kind == "abort_bash" { stop.cancel(); yes(id, kind, "") }
+            else if kind == "abort" { if !calm.bash { stop.cancel() }; yes(id, kind, "") }
+            else if kind == "abort_bash" { if calm.bash { stop.cancel() }; let _ = later.try_send(ABORTED_BASH.clone()); yes(id, kind, "") }
             else if starting { let _ = later.try_send(line.clone()); "" }
             // The response settles before another session takes its place.
             else if "new_session switch_session fork clone".split(" ").contains(kind) { stop.cancel(); let _ = later.try_send(line.clone()); "" }
@@ -402,13 +407,13 @@ fn shell(mut a: pi.agent.Agent, id: str, command: str, excluded: bool, io: pi.ag
     let o = a.user_bash(command, excluded, { (d: str) -> () => io.emit(bash_update(id, d)) }) ?? a.host.run_shell(command, 0, io.stop, { (d: str) -> () => io.emit(bash_update(id, d)) })
     a.flush(io)
     // An aborted command is a result, not a failure to run one.
-    let aborted = o.text.ends_with("Command aborted")
-    if o.failed && o.structured.is_empty() && !aborted { return no(id, "bash", o.text) }
+    let cancelled = o.structured.is_empty() && o.text.ends_with("Command aborted")
+    if o.failed && o.structured.is_empty() && !cancelled { return no(id, "bash", o.text) }
     a.record_bash(command, o, excluded)
     let r = std.json.Value.parse(o.structured) ?? std.json.Value.Null
     let code = pi.tool.count_at(r, "exit_code", 0)
     let output = if o.text == "(no output)" { "" } else { pi.agent.without_abort_note(o.text) }
-    yes(id, "bash", "{\"output\":${pi.tool.quoted(output)},\"exitCode\":$code,\"cancelled\":${flag(o.text.ends_with("Command aborted"))},\"truncated\":false}")
+    yes(id, "bash", "{\"output\":${pi.tool.quoted(output)}${if cancelled { "" } else { ",\"exitCode\":$code" }},\"cancelled\":${flag(cancelled)},\"truncated\":false}")
 }
 
 /// Does `work` and returns the lines that answer it.
@@ -492,7 +497,7 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         let line = if held.len() > 0 { held.remove(0) ?? "" } else {
             match input.recv_timeout(20000000) { .Ok(got) => got.clone(), .Err(.Timeout) => continue, .Err(_) => { a.host.ext.closed = true; break } }
         }
-        if line.is_empty() { continue }
+        if line.is_empty() || line == ABORTED_BASH { continue }
         let v = std.json.Value.parse(line) ?? { io.emit(no("", "parse", "Failed to parse command")); continue }
         let kind = pi.tool.text_at(v, "type")
         let id = pi.tool.raw_at(v, "id")
@@ -500,9 +505,10 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
             else if kind == "compact" { Work.Compact { focus: pi.tool.text_at(v, "customInstructions") } }
             else if kind == "bash" { Work.Bash { command: pi.tool.text_at(v, "command"), excluded: pi.tool.flag_at(v, "excludeFromContext", false) } }
             else { io.emit(answer(mut a, v, io)); a.flush(io); continue }
-        let calm = during(a, kind == "compact")
+        let calm = during(a, kind)
         let busy = std.sync.Atomic.new(true)
         let stop = std.tasks.CancelSource.new()
+        if kind == "bash" && held.contains(ABORTED_BASH) { stop.cancel() }
         let steer = std.sync.Channel.new<str>(0)
         let run_io = pi.agent.Io.queued(out, stop)
         let queues = a.queues()
