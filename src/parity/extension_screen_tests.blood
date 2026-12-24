@@ -1,0 +1,162 @@
+/// What `ctx.ui` changes on the screen.
+namespace pi.parity.extension_screen
+
+fn request(mut s: pi.ext_ui.Screen, fields: str) {
+    let _ = s.take(std.json.Value.parse("{$fields}") ?? std.json.Value.Null)
+}
+
+fn live(mut u: pi.tui.Ui) -> str needs { pi.Crew } { pi.ansi.clean(pi.ansi.strip(std.text.join(u.live().0, "\n"))) }
+
+test "setWorkingMessage names the run and setWorkingVisible hides its line" {
+    provide { pi.World } {
+        let u = pi.tui.blank()
+        u.cols = 80
+        u.busy = true
+        u.status = "Working"
+        assert live(mut u).contains("Working ")
+        request(mut u.ext, "\"method\":\"setWorkingMessage\",\"message\":\"Reading\"")
+        assert live(mut u).contains("Reading ") && !live(mut u).contains("Working ")
+        request(mut u.ext, "\"method\":\"setWorkingVisible\",\"visible\":false")
+        assert !live(mut u).contains("Reading ")
+        request(mut u.ext, "\"method\":\"setWorkingVisible\",\"visible\":true")
+        assert live(mut u).contains("Reading ")
+    }
+}
+
+fn open(mut s: pi.ext_ui.Screen, id: str, text: str, overlay: bool) {
+    request(mut s, "\"id\":\"$id\",\"method\":\"custom\",\"lines\":[\"$text\"],\"overlay\":$overlay")
+}
+
+fn close(mut s: pi.ext_ui.Screen, id: str) { request(mut s, "\"id\":\"$id\",\"method\":\"cancel\"") }
+
+/// Which component a key reaches, "" when it is the editor's.
+fn typed(mut s: pi.ext_ui.Screen) -> str needs { pi.World } {
+    let answer = s.input("x", pi.keybindings.Bindings.parse("{}")) ?? return ""
+    pi.tool.text_at(std.json.Value.parse(answer) ?? std.json.Value.Null, "id")
+}
+
+test "overlay custom UI reclaims input after non-overlay custom UI closes" {
+    provide { pi.World } {
+        let s = pi.ext_ui.Screen {}
+        open(mut s, "overlay", "OVERLAY", true)
+        open(mut s, "replacement", "REPLACEMENT", false)
+        assert typed(mut s) == "replacement"
+        close(mut s, "replacement")
+        assert typed(mut s) == "overlay"
+    }
+}
+
+test "closing a lower overlay custom UI removes its own overlay, not the topmost one" {
+    provide { pi.World } {
+        let s = pi.ext_ui.Screen {}
+        open(mut s, "lower", "LOWER", true)
+        open(mut s, "upper", "UPPER", true)
+        close(mut s, "lower")
+        let shown = s.top() ?? pi.ext_ui.Dialog { id: "", kind: "", title: "" }
+        assert shown.drawn == ["UPPER"]
+        assert typed(mut s) == "upper"
+        close(mut s, "upper")
+        assert s.dialogs.is_empty() && typed(mut s) == ""
+    }
+}
+
+/// A wrapper that names itself in `calls` and, when the text ends in its character, answers itself.
+fn wrapper(name: str, trigger: str) -> str {
+    r#"ctx.ui.addAutocompleteProvider((current) => ({
+      triggerCharacters: ["TRIGGER"],
+      async getSuggestions(lines, line, col, options) {
+        if (lines[line].slice(0, col).endsWith("TRIGGER")) return { items: [{ value: "from-NAME", label: "from-NAME", description: calls.join(",") }], prefix: "TRIGGER" };
+        return current.getSuggestions(lines, line, col, options);
+      },
+      shouldTriggerFileCompletion(lines, line, col) { calls.push("NAME"); return current.shouldTriggerFileCompletion(lines, line, col); },
+    }));"#.replace("NAME", name).replace("TRIGGER", trigger)
+}
+
+fn wrapping() -> str {
+    "export default function (pi) { const calls = []; pi.on('session_start', (_e, ctx) => { ${wrapper("wrap1", "%")} ${wrapper("wrap2", "!")} }); }"
+}
+
+/// What completion makes of `text`, whose own suggestions are `own`, as `value:description` items.
+fn completed(mut a: pi.agent.Agent, text: str, own: str, force: bool = false) -> str needs { pi.World, std.tasks.Tasks } {
+    let found = pi.editor.Suggestions { items: [], prefix: "pre" }
+    if !own.is_empty() { found.items.push(pi.editor.Item { value: own.clone(), label: own.clone() }) }
+    let got = a.host.completions(pi.editor.Request { id: 1, lines: [text.clone()], line: 0, col: text.len(), force }, found)
+    std.text.join(got.items.map({ i => "${i.value}:${i.about}" }), " ")
+}
+
+fn wrapped(dir: str) -> pi.agent.Agent needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    std.sys.Fs.write_atomic("$dir/extensions/complete.js", wrapping())?
+    let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages"), "off", pi.session.Session.new("", dir, "", ""))
+    a.reload()
+    a
+}
+
+test "stacks wrapper factories over a fresh base provider" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = wrapped(tmp.path().clone())?
+        defer a.close()
+        assert completed(mut a, "foo", "file") == "file:"
+        assert completed(mut a, "é %", "") == "from-wrap1:"
+        // The last wrapper is asked first.
+        assert completed(mut a, "foo", "file", true) == "file:"
+        assert completed(mut a, "x !", "", true) == "from-wrap2:wrap2,wrap1,wrap2,wrap1"
+    }
+}
+
+test "merges triggerCharacters from wrapper factories" {
+    provide { pi.World } {
+        let r = pi.parity.ext_kit.play([wrapping()], [], [], "tui", [], "", false, "", .Some([]))?
+        let s = pi.ext_ui.Screen {}
+        for line in r.screen { let _ = s.take(std.json.Value.parse(line) ?? std.json.Value.Null) }
+        assert s.completes && s.triggers == "%!"
+    }
+}
+
+test "stores wrapper factories and rebuilds autocomplete immediately" {
+    provide { pi.World } {
+        let s = pi.ext_ui.Screen {}
+        request(mut s, "\"method\":\"completion\",\"triggers\":\"$$\"")
+        assert s.completes && s.triggers == "$$"
+        let u = pi.tui.blank()
+        u.ext = s
+        u.editor.triggers = u.ext.triggers.clone()
+        let _ = u.editor.input("$$")
+        assert u.editor.request().is_some()
+    }
+}
+
+/// The titles of the questions an extension's sign-in asked, each answered with the next of `answers`.
+fn asked(login: str, answers: Vec<str>) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let source = "export default function (pi) { pi.registerProvider('acme', { oauth: { name: 'Acme', async login(callbacks) { $login return { access: 'a', refresh: 'r', expires: 4102444800000 }; }, refreshToken: (c) => c, getApiKey: (c) => c.access } }); }"
+    let r = pi.parity.ext_kit.play([source], [], ["/login acme"], "tui", [], "", false, "", .Some(answers.map({ a => "\"value\":${pi.tool.quoted(a)}" })))?
+    let out: Vec<str> = []
+    for line in r.screen {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v.clone(), "method") == "input" { out.push(pi.tool.text_at(v, "title")) }
+    }
+    out
+}
+
+test "keeps previous prompt input stable when a later prompt is active" {
+    provide { pi.World } {
+        let titles = asked("await callbacks.onPrompt({ message: 'First prompt:' }); await callbacks.onPrompt({ message: 'Second prompt:' });", ["first-value", "second"])?
+        assert titles == ["First prompt:", "First prompt:\n> first-value\nSecond prompt:"]
+    }
+}
+
+test "preserves auth instructions when showing a prompt" {
+    provide { pi.World } {
+        let titles = asked("callbacks.onAuth({ url: 'https://example.invalid/login', instructions: 'Authorize the extension' }); await callbacks.onPrompt({ message: 'First prompt:' });", ["x"])?
+        assert titles == ["https://example.invalid/login\nAuthorize the extension\nFirst prompt:"]
+    }
+}
+
+test "keeps previous manual input stable when a later prompt is active" {
+    provide { pi.World } {
+        let titles = asked("await callbacks.onManualCodeInput(); await callbacks.onPrompt({ message: 'Second prompt:' });", ["callback-value", "second"])?
+        assert titles == ["Paste the redirect URL or code", "Paste the redirect URL or code\n> callback-value\nSecond prompt:"]
+    }
+}

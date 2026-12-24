@@ -1,0 +1,139 @@
+/// Upstream: `registerProvider` with a whole Provider object, from model-runtime-modify-models-compat.test.ts,
+/// model-runtime-images.test.ts and provider-composer-routing.test.ts.
+namespace pi.parity.native_provider
+
+/// An extension that registers `body` and has `/go` run `command`.
+fn extension(body: str, command: str = "") -> str {
+    "export default function (pi) { const model = (id, more) => ({ id, name: id, api: 'openai-completions', baseUrl: 'https://fallback.test/v1', reasoning: false, input: ['text'], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 1000, maxTokens: 100, ...more }); $body; pi.registerCommand('go', { handler: async (args, ctx) => { $command } }); }"
+}
+
+fn agent(dir: str, source: str, files: Vec<(str, str)> = []) -> pi.agent.Agent needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    std.sys.Fs.write_atomic("$dir/extensions/native.js", source)?
+    for (name, text) in files { std.sys.Fs.write_atomic("$dir/$name", text)? }
+    let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages"), "off", pi.session.Session.new("", dir, "", ""))
+    a.reload()
+    a
+}
+
+fn run(mut a: pi.agent.Agent, line: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let got = pi.commands.scripted(mut a, line, io)
+    if got is .Some(o) { o.text.clone() } else { "" }
+}
+
+fn found(a: pi.agent.Agent, provider: str, id: str) -> Option<pi.model.Model> needs { pi.World, std.tasks.Tasks } {
+    for m in a.models.all() { if m.provider == provider && m.id == id { return .Some(m.clone()) } }
+    .None
+}
+
+fn available(a: pi.agent.Agent) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    a.models.available().map({ m => "${m.provider}/${m.id}" })
+}
+
+const SETUP: str = "pi.registerProvider({ id: 'extension-native', name: 'Extension Native', auth: { apiKey: { name: 'Native setup', resolve: async ({ credential }) => credential?.key ? { auth: { apiKey: credential.key, baseUrl: 'https://resolved.test/v1' }, source: 'stored native key' } : undefined } }, getModels: () => [model('native', { provider: 'extension-native' })], streamSimple: () => { throw new Error('unused'); } })"
+
+const AUTH: str = "const got = await ctx.modelRegistry.getApiKeyAndHeaders({ provider: 'extension-native', id: 'native' }); return got.ok ? got.apiKey + ' ' + got.baseUrl : got.error"
+
+test "registers native pi-ai providers with their auth implementation" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let a = agent(tmp.path().clone(), extension(SETUP, AUTH))?
+        defer a.close()
+        assert found(a, "extension-native", "native").is_some()
+        assert run(mut a, "/go") == "Provider extension-native is not configured"
+        std.sys.Fs.write_atomic("${tmp.path()}/auth.json", "{\"extension-native\":{\"type\":\"api_key\",\"key\":\"secret\"}}")?
+        assert run(mut a, "/go") == "secret https://resolved.test/v1"
+        let gone = agent(tmp.path().clone(), extension("$SETUP; pi.unregisterProvider('extension-native')".replace("$SETUP", SETUP)))?
+        defer gone.close()
+        assert found(gone, "extension-native", "native").is_none()
+    }
+}
+
+test "marks a native provider with a stored credential as configured when it registers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let oauth = "pi.registerProvider({ id: 'extension-native', name: 'Extension Native', auth: { oauth: { name: 'Native OAuth', login: () => { throw new Error('unused'); }, refresh: async (c) => c, toAuth: async (c) => ({ apiKey: c.access }) } }, getModels: () => [model('native')], streamSimple: () => { throw new Error('unused'); } })"
+        let stored = "{\"extension-native\":{\"type\":\"oauth\",\"access\":\"access\",\"refresh\":\"refresh\",\"expires\":${pi.now_ms() + 3600000}}}"
+        let a = agent(tmp.path().clone(), extension(oauth), [("auth.json", stored)])?
+        defer a.close()
+        assert available(a).contains("extension-native/native")
+        assert pi.tool.text_at(pi.login.stored(tmp.path(), "extension-native") ?? std.json.Value.Null, "type") == "oauth"
+        let m = found(a, "extension-native", "native") ?? pi.parity.ai_mock.model("x", "x", "")
+        assert a.models.key(m) == "access"
+    }
+}
+
+test "applies models.json overrides above native providers" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let over = "{\"providers\":{\"extension-native\":{\"modelOverrides\":{\"native\":{\"contextWindow\":4242}}}}}"
+        let a = agent(tmp.path().clone(), extension(SETUP), [("models.json", over)])?
+        defer a.close()
+        assert (found(a, "extension-native", "native") ?? pi.parity.ai_mock.model("x", "x", "")).context == 4242
+    }
+}
+
+const PIXELS: str = "const calls = []; const impl = { generateImages: async (m, context, options) => { calls.push(options.apiKey); return { output: [{ type: 'image', data: 'aGk=', mimeType: 'image/png' }] }; } }; pi.registerProvider({ id: 'pixels', auth: { apiKey: { name: 'Pixels key', resolve: async ({ credential }) => credential?.key ? { auth: { apiKey: credential.key }, source: 'stored' } : undefined } }, getModels: () => [{ type: 'image', id: 'flux', api: 'test-images', baseUrl: 'https://pixels.test/v1', input: ['text'], output: ['image'] }], images: { 'test-images': impl } })"
+
+test "generates images through a native provider with runtime-resolved auth" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let go = "const model = ctx.modelRegistry.findOfType('image', 'pixels', 'flux'); const input = { input: [{ type: 'text', text: 'hi' }] }; const signal = args === 'cancel' ? { aborted: true } : undefined; const got = await ctx.modelRegistry.generateImages(model, input, { signal }); return got.stopReason + ' ' + (got.errorMessage ?? '') + calls.join(',')"
+        let a = agent(tmp.path().clone(), extension(PIXELS, go))?
+        defer a.close()
+        let unconfigured = run(mut a, "/go")
+        assert unconfigured.starts_with("error ") && unconfigured.contains("not configured")
+        assert run(mut a, "/go cancel") == "aborted Request was aborted"
+        std.sys.Fs.write_atomic("${tmp.path()}/auth.json", "{\"pixels\":{\"type\":\"api_key\",\"key\":\"sk-pixels\"}}")?
+        assert run(mut a, "/go") == "stop sk-pixels"
+    }
+}
+
+test "uses the base provider's classifier for an API it lists, even with no model on it yet" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let body = "const calls = []; pi.registerProvider({ id: 'native', auth: { apiKey: { name: 'Native key', resolve: async () => ({ auth: {} }) } }, getModels: () => [], classifiers: { 'typesafe-system-one': { classify: async (m) => { calls.push(m.id); return { answers: {} }; } } } })"
+        let go = "const model = ctx.modelRegistry.findOfType('classifier', 'native', 'jev'); const got = await ctx.modelRegistry.classify(model, { state: {}, questions: {} }); return (got.errorMessage ?? 'fine') + ' ' + calls.join(',')"
+        let listed = "{\"providers\":{\"native\":{\"baseUrl\":\"https://native.test/v1\",\"models\":[{\"type\":\"classifier\",\"id\":\"jev\",\"api\":\"typesafe-system-one\",\"contextWindow\":1000}]}}}"
+        let a = agent(tmp.path().clone(), extension(body, go), [("models.json", listed)])?
+        defer a.close()
+        assert run(mut a, "/go") == "fine jev"
+    }
+}
+
+const LOCAL: str = "{\"providers\":{\"native\":{\"baseUrl\":\"http://127.0.0.1:9/v1\",\"models\":[{\"id\":\"local\",\"api\":\"openai-completions\"}]}}}"
+
+/// Asks `native/local` once; gives the reply's text or error and the models the extension streamed.
+const ASK: str = "const got = await ctx.modelRegistry.completeSimple(ctx.modelRegistry.find('native', 'local'), { messages: [] }); return (got.errorMessage ? 'error ' + got.errorMessage : got.content[0].text) + ' [' + calls.join(',') + ']'"
+
+const RECORDING: str = "const calls = []; const answer = (m) => { calls.push(m.id); return { content: [{ type: 'text', text: 'from base' }], stopReason: 'stop' }; }; const auth = { apiKey: { name: 'Key', resolve: async () => ({ auth: {} }) } };"
+
+fn asked(registration: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let a = agent(tmp.path().clone(), extension("$RECORDING $registration".replace("$RECORDING", RECORDING), ASK), [("models.json", LOCAL)])?
+    defer a.close()
+    run(mut a, "/go")
+}
+
+test "uses the base provider for a chat api it lists, also before it has a model on it" {
+    provide { pi.World } {
+        assert asked("pi.registerProvider({ id: 'native', auth, getModels: () => [], api: { 'openai-completions': { streamSimple: answer } } })")? == "from base [local]"
+    }
+}
+
+test "routes as before for a base provider that lists no chat apis" {
+    provide { pi.World } {
+        assert asked("pi.registerProvider({ id: 'native', auth, getModels: () => [], streamSimple: answer })")?.starts_with("error ")
+        assert asked("pi.registerProvider({ id: 'native', auth, getModels: () => [], streamSimple: answer })")?.ends_with(" []")
+    }
+}
