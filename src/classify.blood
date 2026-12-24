@@ -60,7 +60,7 @@ fn row(c: Vec<str>) -> pi.model.Model {
     pi.model.Model {
         provider: c[1].clone(), id: c[2].clone(), name: c[3].clone(), api: c[4].clone(), base: c[5].clone(), flags: c[6].clone(),
         context: number(c[7]), input: number(c[8]), output: number(c[9]), cache_read: number(c[10]), cache_write: number(c[11]),
-        compat: c[12].clone(),
+        compat: c[12].clone(), limits: c[13].clone(), image_price: nano(std.json.Value.parse(c[12]) ?? std.json.Value.Null, "imageOutput") / 1000000,
     }
 }
 
@@ -69,7 +69,7 @@ pub fn models(kind: str, provider: str) -> Vec<pi.model.Model> {
     let out: Vec<pi.model.Model> = []
     for line in pi.media_catalog.ROWS.split("\n") {
         let c = line.split("\t")
-        if c.len() == 13 && c[0] == kind && (provider.is_empty() || c[1] == provider) { out.push(row(c)) }
+        if c.len() == 14 && c[0] == kind && (provider.is_empty() || c[1] == provider) { out.push(row(c)) }
     }
     out
 }
@@ -79,7 +79,7 @@ pub fn find(kind: str, provider: str, id: str) -> Option<pi.model.Model> {
     .None
 }
 
-const CLASSIFIER_APIS: str = "typesafe-system-one openai-decisions llama-cpp-classify pi-decision";
+const CLASSIFIER_APIS: str = "typesafe-system-one cloudflare-workers-ai-system-one openai-decisions llama-cpp-classify pi-decision";
 const IMAGE_APIS: str = "pi-image";
 
 /// What `models.json` adds or changes for the media models of `kind`: a provider's address, key and headers, and
@@ -136,6 +136,7 @@ fn set_fields(mut m: pi.model.Model, kind: str, x: std.json.Value) {
         m.output = nano(cost, "output") / 1000000
         m.cache_read = nano(cost, "cacheRead") / 1000000
         m.cache_write = nano(cost, "cacheWrite") / 1000000
+        m.image_price = nano(cost, "imageOutput") / 1000000
     }
     for (header, value) in members(field(x, "headers")) {
         m.headers.retain({ h => std.text.lower(h.0) != std.text.lower(header) })
@@ -231,7 +232,7 @@ pub fn authorized(r: pi.model.Registry, m: pi.model.Model, o: Options) -> Option
 
 // ---- classify ----
 
-const CHAT_APIS: str = "openai-completions openai-responses openai-codex-responses anthropic-messages google-generative-ai google-vertex pi-messages";
+const CHAT_APIS: str = "openai-completions openai-responses openai-codex-responses anthropic-messages google-generative-ai google-vertex pi-messages google-interactions";
 
 fn chat(m: pi.model.Model) -> bool { CHAT_APIS.split(" ").contains(m.api) }
 
@@ -261,6 +262,7 @@ pub fn prepare(r: pi.model.Registry, m: pi.model.Model, images: bool, context: s
         out.error = "Provider ${m.provider} has no classifier implementation for \"${m.api}\""
         return .Err(out)
     }
+    let m = r.with_env(m)
     let full = authorized(r, m, o)
     if images && full.api_key.is_empty() && !io.stop.is_cancelled() {
         let known = listed(r, "image", m.provider).len() > 0 || listed(r, "classifier", m.provider).len() > 0
@@ -273,6 +275,11 @@ pub fn prepare(r: pi.model.Registry, m: pi.model.Model, images: bool, context: s
 /// `m` with the values of its headers looked up.
 fn resolved(m: pi.model.Model) -> pi.model.Model needs { pi.World, std.tasks.Tasks } {
     let full = m.clone()
+    // Copilot has its classifier APIs under /v1, and its chat APIs without it.
+    if m.provider == "github-copilot" && !chat(m) {
+        while full.base.ends_with("/") { full.base = full.base[0..full.base.len() - 1].clone() }
+        full.base = "${full.base}/v1"
+    }
     let headers: Vec<(str, str)> = []
     for (name, raw) in m.headers { headers.push((name.clone(), pi.resolve_value(raw))) }
     full.headers = headers
@@ -297,7 +304,7 @@ fn decide(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.I
     let out = Outcome { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() }
     let done = match m.api {
         "pi-decision" => pi_decision(m, context, o, io, mut out)
-        "typesafe-system-one" => system_one(m, context, o, io, mut out)
+        "typesafe-system-one" | "cloudflare-workers-ai-system-one" => system_one(m, context, o, io, mut out)
         "openai-decisions" => openai_decisions(m, context, o, io, mut out)
         "llama-cpp-classify" => llama_cpp(m, context, o, io, mut out)
         _ => Result<str, str>.Err(if chat(m) { "${m.provider}/${m.id} is not a classifier model" } else { "Unsupported classifier API: ${m.api}" })
@@ -441,19 +448,38 @@ fn decision_answer(label: str, id: str, question: std.json.Value, a: std.json.Va
 
 // ---- TypeSafe System One ----
 
+/// The model's output within Cloudflare's envelope; a third-party model also has a run record around it.
+fn workers_output(label: str, body: std.json.Value) -> Result<std.json.Value, str> {
+    if field(body, "success").encode() == "false" {
+        let said: Vec<str> = []
+        for e in items(field(body, "errors")) { if field(e, "message").as_str() is .Some(m) { said.push(m.clone()) } }
+        return .Err(if said.len() > 0 { "$label error: ${std.text.join(said, "; ")}" } else { "$label request failed" })
+    }
+    let result = field(body, "result")
+    if !is_object(result) { return .Err("$label returned an unexpected response") }
+    if result.get_view("answers").is_some() { return .Ok(result) }
+    let state = field(result, "state").as_str() ?? "undefined"
+    if state != "Completed" { return .Err("$label run did not complete (state: $state)") }
+    let inner = field(result, "result")
+    if !is_object(inner) { return .Err("$label returned an unexpected response") }
+    .Ok(inner)
+}
+
+fn workers(m: pi.model.Model) -> bool { m.api == "cloudflare-workers-ai-system-one" }
+
 fn openrouter(m: pi.model.Model) -> bool { m.provider == "openrouter" || m.base.contains("openrouter.ai") }
 
 /// How the service takes images: "assets" (TypeSafe), "images" (Clef) or "state-image-urls" (OpenRouter).
 fn image_form(m: pi.model.Model) -> (str, bool) {
-    let form = if openrouter(m) { "state-image-urls" } else { "assets" }
-    let opt_in = !openrouter(m)
+    let form = if workers(m) { if m.id.starts_with("@cf/cloudflare/clef") { "images" } else { "assets" } } else if openrouter(m) { "state-image-urls" } else { "assets" }
+    let opt_in = !openrouter(m) && !workers(m)
     let compat = std.json.Value.parse(m.compat) ?? std.json.Value.Null
     let own = pi.tool.text_at(compat, "imageInput")
     (if own.is_empty() { form.clone() } else { own }, pi.tool.flag_at(compat, "sendImageOptInHeader", opt_in))
 }
 
 fn system_one(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.agent.Io, mut out: Outcome) -> Result<str, str> needs { pi.Crew, std.sys.Net, http.HostLookup, http.Tls, std.tasks.Tasks } {
-    let label = "System One API"
+    let label = if workers(m) { "Cloudflare Workers AI" } else { "System One API" }
     let questions: Vec<(str, str)> = []
     for (id, question) in members(field(context, "questions")) {
         let parts: Vec<(str, str)> = []
@@ -468,6 +494,9 @@ fn system_one(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.age
     let images = items(field(context, "images"))
     if images.len() > 0 {
         if !m.has("i") { return .Err("$label does not support image input for ${m.id}") }
+        let limits = field(std.json.Value.parse(m.limits) ?? std.json.Value.Null, "images")
+        let most = pi.tool.count_at(limits, "maxPerRequest", 0)
+        if most > 0 && images.len() > most { return .Err("$label accepts at most $most images for ${m.id}, got ${images.len()}") }
         let (form, opt_in) = image_form(m)
         if form == "images" {
             let list: Vec<str> = []
@@ -500,10 +529,13 @@ fn system_one(m: pi.model.Model, context: std.json.Value, o: Options, io: pi.age
             with.headers.push(("TypeSafe-Danger-Zone-Images", "true"))
         }
     }
-    let body: Vec<(str, str)> = [("model", q(m.id)), ("state", state), ("questions", object(questions))]
-    for (key, value) in extra { body.push((key.clone(), value.clone())) }
-    let v = post(label, url(m, "systemone"), m, object(body), with, io, 0, mut out)?
+    let request: Vec<(str, str)> = [("state", state), ("questions", object(questions))]
+    for (key, value) in extra { request.push((key.clone(), value.clone())) }
+    let body: Vec<(str, str)> = [("model", q(m.id))]
+    if workers(m) { body.push(("input", object(request))) } else { for (key, value) in request { body.push((key.clone(), value.clone())) } }
+    let v = post(label, url(m, if workers(m) { "run" } else { "systemone" }), m, object(body), with, io, 0, mut out)?
     if !is_object(v) { return .Err("$label returned an unexpected response") }
+    if workers(m) { v = workers_output(label, v)? }
     out.response_id = pi.tool.text_at(v, "id")
     // Set before reading the answers: a request with malformed answers was still billed.
     out.usage = token_usage(v, m)
@@ -709,7 +741,7 @@ fn pi_usage(body: std.json.Value, m: pi.model.Model, mut image_output: Option<u6
         u.cost_write = nano(cost, "cacheWrite")
         u.billed = .Some(nano(cost, "total"))
     } else {
-        m.price(mut u)
+        m.price_images(mut u, image_output)
     }
     .Some(u)
 }

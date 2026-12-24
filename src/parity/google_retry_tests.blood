@@ -1,0 +1,75 @@
+namespace pi.parity.google_retry
+
+/// Answers each request with the next whole response and counts them.
+fn serve(listener: std.os.Fd, responses: Vec<str>, done: std.sync.Atomic<bool>) -> u64 needs { pi.Crew, std.sys.Net } {
+    let served: u64 = 0
+    let deadline = std.sys.Clock.now() + 30000000000
+    while !done.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let _ = pi.parity.ai_mock.read_request(fd)
+        // The last one repeats, so that an unexpected request is counted.
+        let _ = try std.sys.Net.send(fd, responses[std.num.min<u64>(served, responses.len() - 1)])
+        served += 1
+    }
+    served
+}
+
+fn refused(status: u16) -> str { "HTTP/1.1 $status X\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{\"error\":{\"message\":\"got status: $status\"}}" }
+
+fn answered() -> str {
+    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n"
+}
+
+fn run(responses: Vec<str>, retries: u64) -> (pi.message.Reply, u64) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let m = pi.parity.ai_mock.model("google", "gemini-2.5-flash", "google-generative-ai")
+    m.base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let q = pi.parity.ai_mock.question([pi.parity.ai_mock.user("hi")])
+    q.max_retries = retries
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let done = std.sync.Atomic.new(false)
+    let got = scope {
+        let server = fork { serve(listener, responses, done) }
+        let (reply, _) = pi.provider.stream(m, q, "test-key", io)
+        done.store(true, std.sync.Ordering.Release)
+        (reply, std.tasks.Task.join_ok(move server))
+    }
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    got
+}
+
+test "retries a headers-less SDK error with a retryable status" {
+    provide { pi.World } {
+        let (reply, calls) = run([refused(429), answered()], 1)?
+        assert calls == 2 && reply.stop == pi.message.Stop.Stop
+    }
+}
+
+test "does not retry when maxRetries is unset" {
+    provide { pi.World } {
+        let (reply, calls) = run([refused(429), answered()], 0)?
+        assert calls == 1 && reply.stop == pi.message.Stop.Error && reply.error.contains("got status: 429")
+    }
+}
+
+test "does not retry a non-retryable status" {
+    provide { pi.World } {
+        let (reply, calls) = run([refused(400), answered()], 2)?
+        assert calls == 1 && reply.stop == pi.message.Stop.Error
+    }
+}
+
+test "reports the failed status to onResponse with empty headers" {
+    provide { pi.World } {
+        let (reply, _) = run([refused(429)], 0)?
+        assert reply.error.contains("got status: 429")
+        assert reply.responses.len() == 1 && reply.responses[0].0 == 429
+    }
+}

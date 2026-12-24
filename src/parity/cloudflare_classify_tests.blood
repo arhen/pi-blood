@@ -1,0 +1,248 @@
+namespace pi.parity.cloudflare_classify
+
+const CONTEXT: str = r#"{"state":{"message":"Help! My payouts have been failing for 3 days."},"questions":{"is_urgent":{"type":"bool","instructions":"Does this convey urgency?","criteria":{"true":"Explicitly time-sensitive","false":"No urgency expressed"}},"department":{"type":"choice","instructions":"Which team should handle this?","criteria":{"billing":"Payments","technical":"Bugs"}}}}"#;
+const STATE: str = r#"{"message":"Help! My payouts have been failing for 3 days."}"#;
+const JEV: str = r#"{"model":"jev-1.13.0","answers":{"is_urgent":{"type":"noul","noul":0.95},"department":{"type":"choice","choice":"billing","confidence":0.8,"probabilities":{"billing":0.87,"technical":0.13}}},"usage":{"input_tokens":426,"output_tokens":73}}"#;
+const CLEF: str = r#"{"model":"clef","answers":{"is_urgent":{"type":"noul","noul":0.9912},"department":{"type":"choice","choice":"technical","probabilities":{"billing":0.1632,"technical":0.8368},"confidence":0.4538}},"usage":{"input_tokens":222,"output_tokens":0}}"#;
+
+fn model(id: str) -> pi.model.Model {
+    pi.classify.find("classifier", "cloudflare-workers-ai", id) ?? pi.model.none()
+}
+
+/// The model as a configured account calls it.
+fn scoped(m: pi.model.Model) -> pi.model.Model needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } {
+    std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "account-id")
+    pi.model.Registry.load("/nonexistent").with_env(m)
+}
+
+fn options() -> pi.classify.Options { pi.classify.Options { api_key: "cf-key", max_retries: 0 } }
+
+fn envelope(state: str, result: str) -> str {
+    "{\"result\":{\"state\":\"$state\",\"result\":$result,\"gatewayMetadata\":{\"keySource\":\"Unified\"}},\"success\":true,\"errors\":[],\"messages\":[]}"
+}
+
+fn direct() -> str { "{\"result\":$CLEF,\"success\":true,\"errors\":[],\"messages\":[]}" }
+
+fn with_images(images: str) -> str { "${CONTEXT[0..CONTEXT.len() - 1]},\"images\":[$images]}" }
+
+fn png(count: u64) -> str {
+    let out: Vec<str> = []
+    for _ in 0..count { out.push(r#"{"type":"image","data":"cG5n","mimeType":"image/png"}"#) }
+    std.text.join(out, ",")
+}
+
+fn run(m: pi.model.Model, context: str, body: str) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError, std.json.Bad } {
+    pi.parity.media_mock.run(scoped(m), context, options(), [pi.parity.media_mock.Turn { body: body.clone() }], false)?
+}
+
+test "exposes Jev only through classifier catalog accessors" {
+    let m = model("typesafe/jev")
+    assert m.api == "cloudflare-workers-ai-system-one" && m.base == "https://api.cloudflare.com/client/v4/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai"
+    assert pi.model.builtin("cloudflare-workers-ai", "typesafe/jev").is_none()
+}
+
+test "runs Jev through the account-scoped /ai/run endpoint" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let r = run(model("typesafe/jev"), CONTEXT, envelope("Completed", JEV))?
+            assert r.seen.len() == 1 && r.seen[0].head.starts_with("POST /client/v4/accounts/account-id/ai/run ")
+            assert pi.parity.media_mock.head(r).contains("authorization: bearer cf-key")
+            let body = pi.parity.media_mock.body(r)
+            assert body.starts_with("{\"model\":\"typesafe/jev\",\"input\":{\"state\":$STATE,\"questions\":{")
+            assert body.contains(r#""is_urgent":{"type":"noul""#) && body.contains(r#""department":{"type":"choice""#)
+            assert r.out.stop == pi.message.Stop.Stop
+            assert r.out.answers.contains(r#""is_urgent":{"type":"bool","probability":0.95}"#)
+            assert r.out.answers.contains(r#""department":{"type":"choice","choice":"billing""#) && r.out.answers.contains(r#""confidence":0.8"#)
+            assert r.out.usage is .Some(u) && u.input == 426 && u.output == 73 && u.total() == 499
+        }
+    }
+}
+
+test "runs %s through /ai/run and parses its direct output" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            for (id, price) in [("@cf/cloudflare/clef-2", 240u64), ("@cf/cloudflare/clef", 240u64), ("@cf/cloudflare/clef-flash", 38u64), ("@cf/cloudflare/clef-omni", 150u64)] {
+                let r = run(model(id), CONTEXT, direct())?
+                assert r.seen.len() == 1 && r.seen[0].head.starts_with("POST /client/v4/accounts/account-id/ai/run ")
+                assert pi.parity.media_mock.body(r).starts_with("{\"model\":\"$id\",\"input\":{\"state\":$STATE,")
+                assert pi.parity.media_mock.body(r).contains(r#""is_urgent":{"type":"noul""#)
+                assert r.out.stop == pi.message.Stop.Stop
+                assert r.out.answers.contains(r#""is_urgent":{"type":"bool","probability":0.9912}"#)
+                assert r.out.answers.contains(r#""choice":"technical""#) && r.out.answers.contains(r#""confidence":0.4538"#)
+                assert r.out.usage is .Some(u) && u.input == 222 && u.output == 0 && u.total() == 222 && u.cost_input == 222 * price
+            }
+        }
+    }
+}
+
+test "sends images to Clef as data URLs" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let two = r#"{"type":"image","data":"cG5n","mimeType":"image/png"},{"type":"image","data":"d2VicA==","mimeType":"image/webp"}"#
+            let r = run(model("@cf/cloudflare/clef"), with_images(two), direct())?
+            assert r.out.stop == pi.message.Stop.Stop
+            let body = pi.parity.media_mock.body(r)
+            assert body.contains("\"input\":{\"state\":$STATE,\"questions\":{") && !body.contains("assets")
+            assert body.ends_with(r#","images":["data:image/png;base64,cG5n","data:image/webp;base64,d2VicA=="]}}"#)
+            assert !pi.parity.media_mock.head(r).contains("typesafe-danger-zone-images")
+        }
+    }
+}
+
+test "reads the image form from compat before the model ID" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let jev = model("typesafe/jev")
+            assert model("@cf/cloudflare/clef").compat == r#"{"imageInput":"images"}"# && jev.compat == r#"{"imageInput":"assets"}"#
+            let custom = jev.clone()
+            custom.id = "@cf/acme/clef-finetune"
+            custom.compat = r#"{"imageInput":"images"}"#
+            let r = run(custom, with_images(png(1)), direct())?
+            let body = pi.parity.media_mock.body(r)
+            assert body.contains(r#""images":["data:image/png;base64,cG5n"]"#) && !body.contains("assets")
+        }
+    }
+}
+
+test "rejects more images than %s takes before sending" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            for (id, most) in [("@cf/cloudflare/clef-2", 32u64), ("@cf/cloudflare/clef", 4u64), ("@cf/cloudflare/clef-flash", 4u64), ("@cf/cloudflare/clef-omni", 4u64)] {
+                let at = run(model(id), with_images(png(most)), direct())?
+                assert at.out.stop == pi.message.Stop.Stop && at.seen.len() == 1
+                let over = run(model(id), with_images(png(most + 1)), direct())?
+                assert over.seen.len() == 0 && over.out.stop == pi.message.Stop.Error
+                assert over.out.error == "Cloudflare Workers AI accepts at most $most images for $id, got ${most + 1}"
+            }
+        }
+    }
+}
+
+test "sends images to %s as System One assets" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            for id in ["typesafe/jev", "typesafe/jev-1.14.0"] {
+                let r = run(model(id), with_images(png(1)), envelope("Completed", JEV))?
+                assert r.out.stop == pi.message.Stop.Stop
+                let body = pi.parity.media_mock.body(r)
+                assert body.starts_with("{\"model\":\"$id\",\"input\":{\"state\":[\"<image-1>\",$STATE],")
+                assert body.contains(r#""assets":{"<image-1>":{"type":"image","format":"png","data_base64":"cG5n"}}"#)
+                assert !pi.parity.media_mock.head(r).contains("typesafe-danger-zone-images")
+            }
+        }
+    }
+}
+
+test "reports runs that did not complete" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let r = run(model("typesafe/jev"), CONTEXT, envelope("Queued", "null"))?
+            assert r.out.stop == pi.message.Stop.Error && r.out.error.contains("run did not complete (state: Queued)")
+        }
+    }
+}
+
+test "reports Cloudflare envelope errors" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let r = run(model("typesafe/jev"), CONTEXT, r#"{"success":false,"errors":[{"code":5007,"message":"No such model"}],"result":null}"#)?
+            assert r.out.stop == pi.message.Stop.Error && r.out.error.contains("Cloudflare Workers AI error: No such model")
+        }
+    }
+}
+
+test "materializes the model endpoint before dispatch" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            let m = pi.model.Model { provider: "cloudflare-ai-gateway", id: "model", name: "model", api: "openai-completions", base: "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/openai", context: 1000 }
+            std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "account")
+            std.sys.Env.Test.set("CLOUDFLARE_GATEWAY_ID", "gateway")
+            assert pi.model.Registry.load("/nonexistent").with_env(m).base == "https://gateway.ai.cloudflare.com/v1/account/gateway/openai"
+            assert pi.provider.base_of(m) == "https://gateway.ai.cloudflare.com/v1/account/gateway/openai"
+            // The account saved by the sign-in wins over the environment.
+            let tmp = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            assert pi.login.save_key_env(tmp.path(), "cloudflare-ai-gateway", "cf-key", [("CLOUDFLARE_ACCOUNT_ID", "saved"), ("CLOUDFLARE_GATEWAY_ID", "gate")]) == ""
+            assert pi.model.Registry.load(tmp.path()).with_env(m).base == "https://gateway.ai.cloudflare.com/v1/saved/gate/openai"
+        }
+    }
+}
+
+test "keeps placeholders when the provider env does not resolve them" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.unset("CLOUDFLARE_ACCOUNT_ID")
+            std.sys.Env.Test.unset("CLOUDFLARE_GATEWAY_ID")
+            let m = pi.model.Model { provider: "cloudflare-ai-gateway", id: "model", name: "model", api: "openai-completions", base: "https://gateway.ai.cloudflare.com/v1/{CLOUDFLARE_ACCOUNT_ID}/{CLOUDFLARE_GATEWAY_ID}/openai", context: 1000 }
+            assert pi.model.Registry.load("/nonexistent").with_env(m).base == m.base
+            assert pi.provider.base_of(m) == m.base
+        }
+    }
+}
+
+fn configured(provider: str) -> pi.model.Auth needs { pi.World, std.tasks.Tasks } {
+    let r = pi.model.Registry.load("/nonexistent")
+    let m = r.all().find({ x => x.provider == provider }) ?? pi.model.none()
+    pi.model.Auth { key: r.key(m), headers: pi.provider.headers(m, pi.provider.Ask { system: "", tools: [], messages: [], max_tokens: 100, thinking: "off" }, r.key(m), []) }
+}
+
+fn header(a: pi.model.Auth, name: str) -> str {
+    for (n, v) in a.headers { if std.text.lower(n) == name { return v.clone() } }
+    ""
+}
+
+test "requires Cloudflare Workers AI account config and returns scoped env" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.unset("CLOUDFLARE_ACCOUNT_ID")
+            std.sys.Env.Test.set("CLOUDFLARE_API_KEY", "cf-key")
+            assert configured("cloudflare-workers-ai").key == ""
+            assert !pi.model.Registry.load("/nonexistent").configured("cloudflare-workers-ai")
+            std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "account-id")
+            assert configured("cloudflare-workers-ai").key == "cf-key"
+            let r = pi.model.Registry.load("/nonexistent")
+            assert r.configured("cloudflare-workers-ai")
+            assert r.cloudflare_env("cloudflare-workers-ai") == [("CLOUDFLARE_ACCOUNT_ID", "account-id")]
+        }
+    }
+}
+
+test "requires Cloudflare AI Gateway account and gateway config and returns scoped env headers" {
+    provide { pi.World } {
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.unset("CLOUDFLARE_GATEWAY_ID")
+            std.sys.Env.Test.set("CLOUDFLARE_API_KEY", "cf-key")
+            std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "account-id")
+            assert configured("cloudflare-ai-gateway").key == ""
+            assert !pi.model.Registry.load("/nonexistent").configured("cloudflare-ai-gateway")
+            std.sys.Env.Test.set("CLOUDFLARE_GATEWAY_ID", "gateway-id")
+            let got = configured("cloudflare-ai-gateway")
+            assert header(got, "cf-aig-authorization") == "Bearer cf-key"
+            assert header(got, "authorization") == "" && header(got, "x-api-key") == ""
+            assert pi.model.Registry.load("/nonexistent").cloudflare_env("cloudflare-ai-gateway") == [("CLOUDFLARE_ACCOUNT_ID", "account-id"), ("CLOUDFLARE_GATEWAY_ID", "gateway-id")]
+        }
+    }
+}
+
+fn refusal(api: str, images: bool) -> str needs { pi.World, std.tasks.Tasks } {
+    let m = pi.model.Model { provider: "nobody", id: "m", name: "m", api: api.clone(), base: "http://127.0.0.1:1", context: 0 }
+    let context = std.json.Value.parse(r#"{"state":{},"questions":{},"input":[]}"#) ?? std.json.Value.Null
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    let out = if images { pi.classify.generate_images(m, context, pi.classify.Options { max_retries: 0 }, io) } else { pi.classify.classify(m, context, pi.classify.Options { max_retries: 0 }, io) }
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    out.error.clone()
+}
+
+test "registers every built-in classifier and image API in the compat registries" {
+    provide { pi.World } {
+        for api in ["typesafe-system-one", "cloudflare-workers-ai-system-one", "llama-cpp-classify", "openai-decisions", "pi-decision"] {
+            let why = refusal(api, false)
+            assert !why.contains("Unsupported classifier API") && !why.contains("not a classifier")
+        }
+        for api in ["openrouter-chat-images", "openrouter-images", "pi-image"] {
+            assert !refusal(api, true).contains("Unsupported image API")
+        }
+    }
+}
