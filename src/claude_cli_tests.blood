@@ -1,0 +1,309 @@
+/// The `claude-code` provider against a fake `claude` script. No test starts the real program.
+namespace pi.claude_cli_tests
+
+/// Each start records its arguments, environment and input, then runs `run<N>`.
+const FAKE: str = r#"#!/bin/sh
+PATH=/bin:/usr/bin
+d=$(dirname "$0")
+if [ "$1" = auth ]; then cat "$d/auth"; exit $(cat "$d/auth-code"); fi
+n=$(($(cat "$d/n" 2>/dev/null || echo 0) + 1)); echo $n > "$d/n"
+for a in "$@"; do printf '%s\n' "$a"; done > "$d/args$n"
+env > "$d/env$n"
+cat > "$d/stdin$n"
+. "$d/run$n"
+"#;
+
+fn write(path: str, text: str) needs { pi.World } {
+    std.sys.write_text(path, text) ?? std.sys.Stdio.eprintln(path)
+}
+
+fn fake(dir: str) needs { pi.World, std.tasks.Tasks } {
+    write("$dir/claude", FAKE)
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["+x", "$dir/claude"]
+    let _ = try std.sys.Process.run_status(cmd)
+}
+
+fn read(path: str) -> str needs { pi.World } { std.sys.Fs.read_text(path) ?? "" }
+
+fn event(json: str) -> str { "{\"type\":\"stream_event\",\"session_id\":\"s1\",\"parent_tool_use_id\":null,\"event\":$json}" }
+
+fn begin() -> Vec<str> {
+    ["{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\"}", event("{\"type\":\"message_start\",\"message\":{\"id\":\"m1\",\"model\":\"claude-x\",\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":3,\"output_tokens\":1}}}")]
+}
+
+fn block(i: u64, start: str, delta: str) -> Vec<str> {
+    [event("{\"type\":\"content_block_start\",\"index\":$i,\"content_block\":$start}"), event("{\"type\":\"content_block_delta\",\"index\":$i,\"delta\":$delta}"), event("{\"type\":\"content_block_stop\",\"index\":$i}")]
+}
+
+fn said(text: str) -> Vec<str> { block(0, "{\"type\":\"text\",\"text\":\"\"}", "{\"type\":\"text_delta\",\"text\":\"$text\"}") }
+
+fn closing(why: str) -> Vec<str> {
+    [event("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"$why\"},\"usage\":{\"output_tokens\":5}}"), event("{\"type\":\"message_stop\"}")]
+}
+
+const DONE: str = "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok\",\"session_id\":\"s1\"}";
+
+/// Shell text that prints `lines`.
+fn print(lines: Vec<str>) -> str { "cat <<'END'\n${std.text.join(lines, "\n")}\nEND\n" }
+
+fn reply(text: str) -> str {
+    let all = begin()
+    for l in said(text) { all.push(l.clone()) }
+    for l in closing("end_turn") { all.push(l.clone()) }
+    all.push(DONE.clone())
+    print(all)
+}
+
+fn user(text: str) -> pi.message.Message { pi.message.Message.User { text: text.clone(), images: [], at_ms: 0 } }
+
+fn answered(r: pi.message.Reply) -> pi.message.Message { pi.message.Message.Assistant { reply: r.clone() } }
+
+fn start_of(tools: Vec<pi.tool.Def>) -> pi.message.Message { pi.message.Message.System { change: pi.transcript.Change { text: "Be brief.", added: tools.clone() }, at_ms: 0 } }
+
+fn ask(mut pool: pi.codex_ws.Pool, tools: Vec<pi.tool.Def>, messages: Vec<pi.message.Message>, stop: std.tasks.CancelSource) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let m = pi.claude_cli.models()[1].clone()
+    let q = pi.provider.Ask { system: "", transcript: true, tools: tools.clone(), messages: messages.clone(), max_tokens: 100, session: "pi-session", thinking: "high" }
+    let (got, _) = pi.login.stream_kept(mut pool, pi.model.Registry.offline("/nonexistent"), m, q, io)
+    got
+}
+
+fn only(mut pool: pi.codex_ws.Pool, text: str) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    ask(mut pool, [], [start_of([]), user(text)], stop)
+}
+
+test "claude_cli: a reply streams text, thinking and usage, and the next turn resumes the session" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        fake(dir)
+        let first = begin()
+        for l in block(0, "{\"type\":\"thinking\",\"thinking\":\"\"}", "{\"type\":\"thinking_delta\",\"thinking\":\"hmm\"}") { first.push(l.clone()) }
+        for l in block(1, "{\"type\":\"text\",\"text\":\"\"}", "{\"type\":\"text_delta\",\"text\":\"hello\"}") { first.push(l.clone()) }
+        for l in closing("end_turn") { first.push(l.clone()) }
+        first.push(DONE.clone())
+        write("$dir/run1", print(first))
+        write("$dir/run2", reply("again"))
+        write("$dir/run3", reply("fresh"))
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", dir)
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "secret-key")
+            let pool = pi.codex_ws.Pool.new()
+            let one = only(mut pool, "hi")
+            assert one.stop == pi.message.Stop.Stop
+            assert one.blocks.len() == 2
+            if one.blocks[0] is .Thinking { text, .. } { assert text == "hmm" } else { assert false }
+            if one.blocks[1] is .Text { text } { assert text == "hello" } else { assert false }
+            assert one.usage.input == 7 && one.usage.cache_read == 3 && one.usage.output == 5
+            assert one.usage.cost() == 0
+            assert one.thread == "s1 1"
+            let args = read("$dir/args1")
+            for want in ["-p\n", "--include-partial-messages\n", "--model\nsonnet\n", "--tools\n\n", "--effort\nhigh\n", "--setting-sources\nuser\n", "--append-system-prompt\nBe brief.\n"] { assert args.contains(want) }
+            assert !args.contains("--resume") && !args.contains("--mcp-config") && !args.contains("--no-session-persistence")
+            assert !read("$dir/env1").contains("secret-key")
+            assert read("$dir/stdin1").contains("\"text\":\"hi\"")
+
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let history: Vec<pi.message.Message> = [start_of([]), user("hi"), answered(one), user("more")]
+            let two = ask(mut pool, [], history, stop)
+            assert two.thread == "s1 3"
+            assert read("$dir/args2").contains("--resume\ns1\n--fork-session\n")
+            let sent = read("$dir/stdin2")
+            assert sent.contains("\"text\":\"more\"") && !sent.contains("hello") && !sent.contains("\"text\":\"hi\"")
+
+            // Compaction moved the reply, so claude's own session no longer matches.
+            let _ = ask(mut pool, [], [start_of([]), user("summary of hi"), user("x"), answered(one), user("go on")], stop)
+            assert !read("$dir/args3").contains("--resume")
+            let whole = read("$dir/stdin3")
+            assert whole.contains("conversation_so_far") && whole.contains("Assistant: hello") && whole.contains("\"text\":\"go on\"")
+            pool.close()
+        }
+    }
+}
+
+test "claude_cli: a tool call ends the reply and its result goes back to the waiting claude" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        fake(dir)
+        let first = begin()
+        for l in block(0, "{\"type\":\"tool_use\",\"id\":\"t1\",\"name\":\"mcp__pi__read\",\"input\":{}}", "{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"a\\\"}\"}") { first.push(l.clone()) }
+        for l in closing("tool_use") { first.push(l.clone()) }
+        let second: Vec<str> = [event("{\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":9,\"output_tokens\":1}}}")]
+        for l in said("done") { second.push(l.clone()) }
+        for l in closing("end_turn") { second.push(l.clone()) }
+        second.push(DONE.clone())
+        let call = r#"box=$(grep claude-mcp "$d/args$n" | sed 's/.*"claude-mcp","\([^"]*\)".*/\1/')
+printf '%s' '{"name":"read","arguments":{"path":"a"}}' > "$box/call-1.tmp"; mv "$box/call-1.tmp" "$box/call-1"
+while [ ! -f "$box/answer-1" ]; do sleep 0.05; done
+cp "$box/answer-1" "$d/answer"; cp "$box/tools" "$d/tools"; echo "$box" > "$d/box"
+"#
+        write("$dir/run1", "${print(first)}$call${print(second)}")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", dir)
+            let tools: Vec<pi.tool.Def> = [pi.tool.Def { name: "read", about: "Read a file" }]
+            let pool = pi.codex_ws.Pool.new()
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let one = ask(mut pool, tools, [start_of(tools), user("read a")], stop)
+            assert one.stop == pi.message.Stop.ToolUse
+            let calls = one.calls()
+            assert calls.len() == 1 && calls[0].name == "read" && calls[0].args == "{\"path\":\"a\"}"
+            assert one.thread.is_empty()
+            let result = pi.message.Message.Result { call: "t1", tool: "read", text: "contents of a", images: [], failed: false, at_ms: 0 }
+            let two = ask(mut pool, tools, [start_of(tools), user("read a"), answered(one), result], stop)
+            assert two.stop == pi.message.Stop.Stop
+            if two.blocks[0] is .Text { text } { assert text == "done" } else { assert false }
+            assert two.thread == "s1 3"
+            assert read("$dir/n").trim() == "1"
+            assert read("$dir/answer") == "{\"content\":[{\"type\":\"text\",\"text\":\"contents of a\"}],\"isError\":false}"
+            assert read("$dir/tools").contains("\"name\":\"read\"")
+            assert read("$dir/args1").contains("--allowedTools\nmcp__pi\n")
+            assert !(std.sys.Fs.exists(read("$dir/box").trim()) ?? true)
+            pool.close()
+        }
+    }
+}
+
+test "claude_cli: not installed, not signed in and limit reached are told apart and not retried" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        fake(dir)
+        write("$dir/run1", print(["{\"type\":\"assistant\",\"error\":\"authentication_failed\",\"session_id\":\"s1\"}", "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"Not logged in · Please run /login\",\"session_id\":\"s1\"}"]))
+        write("$dir/run2", print(["{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"result\":\"You've hit your limit · resets 3pm\",\"session_id\":\"s1\"}"]))
+        write("$dir/run3", "echo 'error: unknown option' >&2; exit 1\n")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", dir)
+            let pool = pi.codex_ws.Pool.new()
+            let signed_out = only(mut pool, "hi")
+            assert signed_out.stop == pi.message.Stop.Error && signed_out.error.contains("claude auth login")
+            assert signed_out.thread.is_empty()
+            let limit = only(mut pool, "hi")
+            assert limit.error.starts_with("Claude subscription quota exceeded") && !pi.retry.retryable(limit.error)
+            let broken = only(mut pool, "hi")
+            assert broken.error.contains("unknown option")
+            std.sys.Env.Test.set("PATH", "/nonexistent")
+            let io_stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move io_stop)
+            let io = pi.agent.Io.new(pi.agent.Out.None, io_stop)
+            defer io.close()
+            let m = pi.model.Model { provider: "claude-code", id: "sonnet", name: "s", api: "claude-cli", base: "" }
+            let (gone, again) = pi.claude_cli.stream(mut pool.claude, m, pi.provider.Ask { system: "", tools: [], messages: [user("hi")], max_tokens: 1 }, io)
+            assert gone.error.contains("not on PATH") && !again
+            pool.close()
+        }
+    }
+}
+
+test "claude_cli: stopping ends claude and what it started" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        fake(dir)
+        let first = begin()
+        for l in said("partial") { first.push(l.clone()) }
+        write("$dir/run1", "${print(first)}sleep 30 &\necho $$! > \"$$d/child\"\nwait\n")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", dir)
+            let pool = pi.codex_ws.Pool.new()
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let began = pi.now_ms()
+            scope {
+                let esc = fork {
+                    while !(std.sys.Fs.exists("$dir/child") ?? false) && pi.now_ms() < began + 10000 { std.sys.Clock.sleep(std.time.millis(20)) }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    stop.cancel()
+                }
+                let got = ask(mut pool, [], [start_of([]), user("hi")], stop)
+                assert got.stop == pi.message.Stop.Aborted
+                if got.blocks[0] is .Text { text } { assert text == "partial" } else { assert false }
+                std.tasks.Task.join_ok(move esc)
+            }
+            let pid = (std.num.parse_u64(read("$dir/child").trim()) ?? 0).to_i32()
+            assert pid > 0
+            let tries: u64 = 0
+            while (pi.tools.Posix.kill(pid, 0) == 0i32) && tries < 100 { std.sys.Clock.sleep(std.time.millis(20)); tries += 1 }
+            assert pi.tools.Posix.kill(pid, 0) != 0i32
+            pool.close()
+        }
+    }
+}
+
+test "claude_cli: listed only with claude on PATH, and never chosen without being asked" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/nonexistent")
+            assert !pi.model.Registry.offline(dir).all().any({ m => m.provider == "claude-code" })
+            assert !pi.model.Registry.offline(dir).configured("claude-code")
+            fake(dir)
+            std.sys.Env.Test.set("PATH", dir)
+            let r = pi.model.Registry.offline(dir)
+            assert r.configured("claude-code") && pi.model.default_of("claude-code") == "sonnet"
+            assert r.available().any({ m => m.provider == "claude-code" && m.id == "sonnet" })
+            assert r.first().is_none() || (r.first() ?? pi.model.none()).provider != "claude-code"
+            std.sys.Env.Test.set("ANTHROPIC_API_KEY", "k")
+            let keyed = pi.model.Registry.offline(dir)
+            assert (keyed.find("sonnet", "") ?? pi.model.none()).provider == "anthropic"
+            assert (keyed.find("claude-code/sonnet", "") ?? pi.model.none()).provider == "claude-code"
+            assert (keyed.find("sonnet", "claude-code") ?? pi.model.none()).id == "sonnet"
+        }
+    }
+}
+
+test "claude_cli: /login says what is missing and runs no sign-in" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", "/nonexistent")
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let (missing, bad) = pi.login.slash(dir, "claude-code program", stop, { _ => () })
+            assert bad && missing.contains("not on PATH") && missing.contains("claude auth login")
+            fake(dir)
+            std.sys.Env.Test.set("PATH", dir)
+            write("$dir/auth", "{\"loggedIn\": false}")
+            write("$dir/auth-code", "1")
+            let (out, refused) = pi.login.slash(dir, "claude-code", stop, { _ => () })
+            assert refused && out.contains("Run in a terminal: claude auth login")
+            write("$dir/auth", "{\"loggedIn\": true}")
+            write("$dir/auth-code", "0")
+            assert !pi.claude_cli.login_text().1
+            // Nothing but `auth status` ran.
+            assert !(std.sys.Fs.exists("$dir/n") ?? true)
+        }
+        assert pi.login.LABELS.split("|")[5] == "Claude subscription (uses your installed claude program)"
+        assert pi.login.choices("anthropic")[0].1 == "api_key"
+    }
+}
+
+test "claude_cli: the MCP server lists the tools and hands each call to pi" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        write("$dir/tools", "[{\"name\":\"read\"}]")
+        let hello = pi.claude_cli.answer(dir, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", { p => "{\"got\":$p}" }) ?? ""
+        assert hello.contains("\"protocolVersion\":\"2025-03-26\"") && hello.contains("\"tools\":{}")
+        assert pi.claude_cli.answer(dir, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}", { p => "{\"got\":$p}" }).is_none()
+        assert pi.claude_cli.answer(dir, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", { p => "{\"got\":$p}" }) == .Some("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"read\"}]}}")
+        assert pi.claude_cli.answer(dir, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"read\"}}", { p => "{\"got\":$p}" }) == .Some("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"got\":{\"name\":\"read\"}}}")
+        // A pi that is gone must not leave claude waiting.
+        assert pi.claude_cli.ask(dir, 999999999, 1, "{}").contains("\"isError\":true")
+    }
+}
