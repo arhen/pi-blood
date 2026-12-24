@@ -1,0 +1,135 @@
+/// Upstream's bedrock-stream-state, -raw-stop-reason, -response-headers, -cache-write-1h-cost and -custom-headers.
+namespace pi.parity.bedrock_stream
+
+fn model() -> pi.model.Model { pi.parity.bedrock_kit.catalog("us.anthropic.claude-opus-4-8") }
+
+fn run(q: pi.provider.Ask, turn: pi.parity.bedrock_kit.Turn) -> pi.parity.bedrock_kit.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.bedrock_kit.run(model(), q, "token", 1, [turn.clone()])?
+}
+
+fn streamed(items: Vec<(str, str, str)>) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    run(pi.parity.bedrock_kit.hello(), pi.parity.bedrock_kit.events(items))?.replies[0].clone()
+}
+
+test "keeps stream state off partial blocks and finishes the tool call with its exact arguments" {
+    provide { pi.World } {
+        let content = ""
+        for line in 0..120 { content.push("const line$line = \"value $line\"; // \\ done\n") }
+        let args = "{\"path\":\"/src/file.ts\",\"content\":${pi.tool.quoted(content)}}"
+        let items: Vec<(str, str, str)> = [
+            pi.parity.bedrock_kit.start(),
+            pi.parity.bedrock_kit.delta(0, r#"{"reasoningContent":{"redactedContent":"AQI="}}"#),
+            pi.parity.bedrock_kit.delta(0, r#"{"reasoningContent":{"redactedContent":"Aw=="}}"#),
+            pi.parity.bedrock_kit.stopped(0),
+            pi.parity.bedrock_kit.item("contentBlockStart", r#"{"contentBlockIndex":1,"start":{"toolUse":{"toolUseId":"tool_1","name":"write"}}}"#),
+        ]
+        let at: u64 = 0
+        while at < args.len() {
+            let end = args.floor_char_boundary(std.num.min<u64>(args.len(), at + 32))
+            items.push(pi.parity.bedrock_kit.delta(1, "{\"toolUse\":{\"input\":${pi.tool.quoted(args[at..end].clone())}}}"))
+            at = end
+        }
+        items.push(pi.parity.bedrock_kit.stopped(1))
+        items.push(pi.parity.bedrock_kit.done("tool_use"))
+        let r = streamed(items)?
+        assert r.stop == pi.message.Stop.ToolUse && r.blocks.len() == 2
+        assert r.blocks[0] is .Thinking { text, signature } && text == "[Reasoning redacted]" && signature == "${pi.message.REDACTED}AQID"
+        assert r.blocks[1] is .Call { id, name, args: got } && id == "tool_1" && name == "write" && got == args
+    }
+}
+
+test "forwards SDK stream items in order before normalizing them" {
+    provide { pi.World } {
+        let q = pi.parity.bedrock_kit.hello()
+        q.observe = true
+        let r = run(q, pi.parity.bedrock_kit.events([
+            pi.parity.bedrock_kit.start(),
+            pi.parity.bedrock_kit.delta(0, r#"{"text":"hello"}"#),
+            pi.parity.bedrock_kit.item("messageStop", r#"{"stopReason":"end_turn","additionalModelResponseFields":{"source":"test"}}"#),
+            pi.parity.bedrock_kit.item("metadata", r#"{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}"#),
+        ]))?.replies[0].clone()
+        assert std.text.join(r.raw, " ") == r#"{"messageStart":{"role":"assistant"}} {"contentBlockDelta":{"contentBlockIndex":0,"delta":{"text":"hello"}}} {"messageStop":{"stopReason":"end_turn","additionalModelResponseFields":{"source":"test"}}} {"metadata":{"usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}}"#
+        assert r.stop == pi.message.Stop.Stop && r.blocks[0] is .Text { text } && text == "hello"
+    }
+}
+
+test "forwards SDK error items before reporting them" {
+    provide { pi.World } {
+        let q = pi.parity.bedrock_kit.hello()
+        q.observe = true
+        let r = run(q, pi.parity.bedrock_kit.events([pi.parity.bedrock_kit.start(), pi.parity.bedrock_kit.thrown("internalServerException", r#"{"message":"bedrock stream failed"}"#)]))?.replies[0].clone()
+        assert r.raw.len() == 2 && r.raw[1] == r#"{"internalServerException":{"message":"bedrock stream failed"}}"#
+        // pi-blood names the kind, as upstream's prefix table does for an SDK exception, so retry can read it.
+        assert r.stop == pi.message.Stop.Error && r.error == "Internal server error: bedrock stream failed"
+    }
+}
+
+test "preserves raw Bedrock stop reasons for successful stops" {
+    provide { pi.World } {
+        let r = streamed([pi.parity.bedrock_kit.start(), pi.parity.bedrock_kit.done("end_turn")])?
+        assert r.stop == pi.message.Stop.Stop && r.raw_stop == "end_turn" && r.error == ""
+    }
+}
+
+test "preserves raw Bedrock stop reasons for provider error stops" {
+    provide { pi.World } {
+        let r = streamed([pi.parity.bedrock_kit.start(), pi.parity.bedrock_kit.done("guardrail_intervened")])?
+        assert r.stop == pi.message.Stop.Error && r.raw_stop == "guardrail_intervened" && r.error == "Provider stopped with: guardrail_intervened"
+    }
+}
+
+test "forwards raw Smithy response headers to onResponse" {
+    provide { pi.World } {
+        let turn = pi.parity.bedrock_kit.Turn { headers: "x-bifrost-provider: bedrock\r\nx-bifrost-resolved-model: us.anthropic.claude-haiku-4-5-20251001-v1:0\r\nx-amzn-requestid: req-123\r\n" }
+        let r = run(pi.parity.bedrock_kit.hello(), turn)?.replies[0].clone()
+        assert r.stop == pi.message.Stop.Error && r.responses.len() == 1 && r.responses[0].0 == 200u16
+        let got = r.responses[0].1.clone()
+        for (name, value) in [("x-amzn-requestid", "req-123"), ("x-bifrost-provider", "bedrock"), ("x-bifrost-resolved-model", "us.anthropic.claude-haiku-4-5-20251001-v1:0")] {
+            assert got.any({ h => std.text.lower(h.0) == name && h.1 == value })
+        }
+    }
+}
+
+test "prices the 1h cache details at 2x while preserving the total cache write" {
+    provide { pi.World } {
+        let r = streamed([
+            pi.parity.bedrock_kit.start(), pi.parity.bedrock_kit.done("end_turn"),
+            pi.parity.bedrock_kit.item("metadata", r#"{"usage":{"inputTokens":10,"outputTokens":5,"totalTokens":1000015,"cacheWriteInputTokens":1000000,"cacheDetails":[{"ttl":"1h","inputTokens":400000},{"ttl":"5m","inputTokens":600000}]}}"#),
+        ])?
+        let m = model()
+        assert r.usage.cache_write == 1000000 && r.usage.cache_write_1h == 400000
+        assert r.usage.cost_write == 600000 * m.cache_write + 400000 * m.input * 2
+    }
+}
+
+fn sent(headers: Vec<(str, str)>) -> pi.parity.ai_mock.Seen needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let q = pi.parity.bedrock_kit.hello()
+    q.headers = headers.clone()
+    run(q, pi.parity.bedrock_kit.saying("ok"))?.seen[0].clone()
+}
+
+fn value(seen: pi.parity.ai_mock.Seen, name: str) -> str { pi.parity.bedrock_kit.header(seen, name) }
+
+test "registers a build-step middleware that injects the caller header into Bedrock requests" {
+    provide { pi.World } {
+        assert value(sent([("x-custom", "v")])?, "x-custom") == "v"
+    }
+}
+
+test "skips reserved headers case-insensitively while applying allowed ones" {
+    provide { pi.World } {
+        let seen = sent([("authorization", "evil"), ("x-amz-date", "evil"), ("x-allowed", "ok"), ("Authorization", "evil2"), ("X-Amz-Date", "evil2"), ("HOST", "evil3")])?
+        assert value(seen, "authorization") == "Bearer token" && value(seen, "x-allowed") == "ok"
+        assert !std.text.lower(seen.head).contains("evil")
+    }
+}
+
+test "streamSimpleBedrock forwards headers end-to-end through provider.stream" {
+    provide { pi.World } {
+        let q = pi.parity.bedrock_kit.hello()
+        q.headers = [("x-custom", "v")]
+        q.max_tokens = 100
+        q.thinking = "high"
+        assert value(run(q, pi.parity.bedrock_kit.saying("ok"))?.seen[0], "x-custom") == "v"
+    }
+}
