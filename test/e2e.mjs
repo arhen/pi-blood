@@ -967,6 +967,36 @@ export default function (pi) {
 			assert.equal(out.includes('"command":"get_state","success":true'), answered, out);
 		}
 	},
+	async "senja: the screen and its subagents require codemode titles, print mode does not"() {
+		const at = setup();
+		const tui = async (...steps) => {
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
+			child.stdout.resume();
+			child.stderr.resume();
+			await new Promise((ok) => child.on("close", ok));
+		};
+		const declared = () => seen[0].body.tools.find((t) => t.name === "codemode");
+		const refusal = /Put \/\/ @title: <short plan> before the script/;
+		plays({ text: "plain" });
+		let r = await run(at, ["-p", ...M, "go"]);
+		assert.equal(r.code, 0, r.err);
+		const plain = declared();
+		assert.ok(!JSON.stringify(plain).includes("@title"));
+		plays(script_of("return 1"), { text: "done" });
+		r = await run(at, ["-p", ...M, "go"]);
+		assert.doesNotMatch(leaderResult(), refusal);
+		plays(script_of("return 1"), { text: "done" });
+		await tui("go\\r", "@2");
+		assert.match(JSON.stringify(declared()), /@title/);
+		assert.match(leaderResult(), refusal);
+		plays({ text: "ok" });
+		await tui("/senja\\r", "@0.3", "go\\r", "@2");
+		assert.deepEqual(declared(), plain);
+		team([script_of('// @title: Ask a helper\nreturn await tools.subagent({ agent: "a", task: "TASK-A", autoAwait: true })'), { text: "done" }], (sent) => sent.messages.length > 2 ? { text: "answer" } : script_of("return 2"));
+		await tui("go\\r", "@6");
+		const child = seen.filter((q) => isChild(q.body));
+		assert.match(JSON.stringify(child.at(-1).body.messages), refusal);
+	},
 	async "subagent: two tasks run in their own processes and their answers come back"() {
 		const at = setup();
 		team([script_of('return await tools.subagent({ tasks: [{ agent: "a", task: "TASK-A" }, { agent: "b", task: "TASK-B" }], autoAwait: true })'), { text: "done" }], (sent) => ({ text: texts(sent).includes("TASK-A") ? "answer A" : "answer B" }));
@@ -1104,7 +1134,7 @@ export default function (pi) {
 	},
 	async "subagent: the screen shows the widget, the pane and a session that can be typed into"() {
 		const at = setup();
-		team([script_of('return await tools.subagent({ agent: "digger", task: "DIG" })'), { text: "waiting" }, { text: "noted" }], (sent) => (texts(sent).includes("look deeper") ? { text: "deeper it is" } : { calls: [["bash", { command: "sleep 4" }]] }));
+		team([script_of('// @title: Start a digger\nreturn await tools.subagent({ agent: "digger", task: "DIG" })'), { text: "waiting" }, { text: "noted" }], (sent) => (texts(sent).includes("look deeper") ? { text: "deeper it is" } : { calls: [["bash", { command: "sleep 4" }]] }));
 		const steps = ["?", "go\\r", "@1.5", "?", "/subagents peek\\r", "@0.5", "?", "\\r", "@0.6", "?", "look deeper\\r", "@0.5", "?", "\\x1b", "@0.5", "\\x1b[97;6u", "@0.5", "?", "\\x1b", "@6", "?", "\\x03", "\\x03", "@0.3"];
 		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
 		running.add(child);

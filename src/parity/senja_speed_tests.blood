@@ -1,0 +1,300 @@
+namespace pi.parity.senja_speed
+
+// pi-senja's `test/speed-tier.test.ts`. The account's model list is a server on this machine.
+
+const OPENAI: str = "https://api.openai.com/v1";
+
+fn model(id: str = "gpt-6.2-sol", provider: str = "openai", base: str = OPENAI) -> pi.model.Model {
+    pi.model.Model { provider: provider.clone(), id: id.clone(), name: id.clone(), api: "openai-responses", base: base.clone() }
+}
+
+fn scratch() -> str needs { pi.World, std.tasks.Tasks } {
+    let d = "/tmp/pi-speed-${pi.random_hex(8)}"
+    let _ = try std.sys.Fs.make_dir_all(d)
+    d
+}
+
+fn who(dir: str, m: pi.model.Model, signed_in: bool = false) -> pi.senja_speed.Who { pi.senja_speed.Who { dir: dir.clone(), model: m.clone(), signed_in, token: if signed_in { "test-only" } else { "" } } }
+
+fn set(mut s: pi.senja_speed.Speed, w: pi.senja_speed.Who, tier: str, arg: str) -> (str, str) needs { pi.World, std.tasks.Tasks } { s.command(w, tier, arg) }
+
+fn made(dir: str) -> bool needs { pi.World, std.tasks.Tasks } { std.sys.Fs.exists("$dir/fast-mode") ?? false }
+
+fn clean(dir: str) needs { pi.World, std.tasks.Tasks } { let _ = pi.resolve_value("!rm -rf '$dir'") }
+
+/// The request body the provider gets with what is selected.
+fn sent(s: pi.senja_speed.Speed, m: pi.model.Model) -> str needs { pi.World, std.tasks.Tasks } {
+    let q = pi.provider.Ask { system: "", tools: [], messages: [pi.message.Message.User { text: "hi", images: [], at_ms: 0 }], max_tokens: 100, thinking: "off", session: "s", service_tier: s.wanted(m) }
+    let got = try pi.parity.ai_mock.ask(m, q, pi.parity.ai_mock.Turn { status: 400, body: "{}" })
+    match got { .Ok(pair) => pair.1.body.clone(), .Err(_) => "no request" }
+}
+
+test "off by default: state file absent, payloads untouched, no footer chip" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        assert s.restore(who(d, model()), false) == "" && s.wanted(model()) == "" && !made(d)
+        assert !sent(s, model()).contains("service_tier")
+        clean(d)
+    }
+}
+
+test "/fast on injects service_tier priority, persists, and shows a footer chip" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        assert set(mut s, who(d, model()), "fast", "on").0 == "fast" && made(d)
+        assert sent(s, model()).contains("\"service_tier\":\"priority\"")
+        let f = pi.footer.Facts { cwd: "/x", provider: "openai", model: "gpt-6.2-sol", tier: s.selected(model()) }
+        let t = pi.theme.builtin("senja", true) ?? pi.theme.system(pi.theme.Terminal {}, 1.0, "", true)
+        assert pi.ansi.strip(pi.senja.footer(f, pi.senja.State {}, t, 400, 0)[0]).ends_with("▪ fast")
+        clean(d)
+    }
+}
+
+test "/ultrafast on replaces fast; /fast off leaves ultrafast active" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        let _ = set(mut s, who(d, model()), "fast", "on")
+        let _ = set(mut s, who(d, model()), "ultrafast", "on")
+        assert s.wanted(model()) == "ultrafast" && s.selected(model()) == "ultrafast"
+        let _ = set(mut s, who(d, model()), "fast", "off")
+        assert s.selected(model()) == "ultrafast"
+        clean(d)
+    }
+}
+
+test "/ultrafast off clears the tier and stops injecting" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        let _ = set(mut s, who(d, model()), "ultrafast", "on")
+        assert set(mut s, who(d, model()), "ultrafast", "off").0 == "ultrafast mode off"
+        assert s.wanted(model()) == "" && s.selected(model()) == ""
+        clean(d)
+    }
+}
+
+test "injection is gated: other providers, model mismatch, and explicit service_tier are untouched" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        let _ = set(mut s, who(d, model()), "fast", "on")
+        let other = model("claude-test", "anthropic", "https://api.anthropic.com")
+        let _ = set(mut s, who(d, other), "fast", "on")
+        assert s.wanted(other) == ""
+        assert s.wanted(model("gpt-5.6-luna")) == ""
+        let preset = model()
+        preset.sampling = r#"{"service_tier":"flex"}"#
+        assert s.wanted(preset) == ""
+        clean(d)
+    }
+}
+
+test "switching models restores each badge and request tier without inheriting the old global setting" {
+    provide { pi.World } {
+        let d = scratch()
+        let _ = try std.sys.Fs.write("$d/fast-mode.json", std.bytes.of_str(r#"{"tier":"fast"}"#))
+        let s = pi.senja_speed.Speed {}
+        let astra = model("gpt-6.2-astra")
+        let codex = model("gpt-6.2-sol", "openai-codex", "https://chatgpt.com/backend-api")
+        for (m, tier) in [(model(), ""), (astra.clone(), "")] {
+            let _ = s.restore(who(d, m.clone()), true)
+            assert s.selected(m) == tier.clone()
+        }
+        let _ = set(mut s, who(d, model()), "fast", "on")
+        let _ = set(mut s, who(d, astra.clone()), "ultrafast", "on")
+        for (m, tier) in [(codex, ""), (model("claude-opus-5", "claude-code"), ""), (model(), "fast"), (astra.clone(), "ultrafast")] {
+            let _ = s.restore(who(d, m.clone()), true)
+            assert s.selected(m.clone()) == tier.clone()
+            assert set(mut s, who(d, m), "fast", "").0 == if tier.is_empty() { "Fast and Ultrafast are off" } else { tier.clone() }
+        }
+        let _ = set(mut s, who(d, model()), "fast", "off")
+        assert s.wanted(model()) == "" && s.wanted(astra) == "ultrafast"
+        clean(d)
+    }
+}
+
+test "persisted tier loads into a fresh instance and injects without toggling" {
+    provide { pi.World } {
+        let d = scratch()
+        let first = pi.senja_speed.Speed {}
+        let _ = set(mut first, who(d, model()), "ultrafast", "on")
+        let second = pi.senja_speed.Speed {}
+        assert second.restore(who(d, model()), false) == "" && second.wanted(model()) == "ultrafast"
+        clean(d)
+    }
+}
+
+test "setting on a known model reports info; the tier is sent" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        assert set(mut s, who(d, model()), "fast", "on") == ("fast", "muted")
+        assert set(mut s, who(d, model()), "ultrafast", "on") == ("ultrafast", "muted")
+        assert sent(s, model()).contains("\"service_tier\":\"ultrafast\"")
+        clean(d)
+    }
+}
+
+test "setting on a non-OpenAI model warns that the tier only affects OpenAI requests" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        let m = model("claude-test", "anthropic", "https://api.anthropic.com")
+        assert set(mut s, who(d, m.clone()), "fast", "on") == ("Speed tiers require an OpenAI model", "warning")
+        assert s.selected(m) == "" && !made(d)
+        clean(d)
+    }
+}
+
+test "setting on an OpenAI model outside the known list warns" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        assert set(mut s, who(d, model("gpt-4o")), "fast", "on") == ("fast: not supported for openai/gpt-4o", "warning")
+        assert !made(d) && s.wanted(model("gpt-4o")) == ""
+        clean(d)
+    }
+}
+
+test "ultrafast on a fast-only model warns" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        assert set(mut s, who(d, model("gpt-5.6-sol")), "ultrafast", "on") == ("ultrafast: not supported for openai/gpt-5.6-sol", "warning")
+        assert !made(d) && s.wanted(model("gpt-5.6-sol")) == ""
+        clean(d)
+    }
+}
+
+test "public Responses with ChatGPT sign-in uses model support and skips the Codex account catalog" {
+    provide { pi.World } {
+        let d = scratch()
+        // Nothing listens here, so a lookup would fail.
+        let s = pi.senja_speed.Speed { codex: "http://127.0.0.1:1" }
+        for (tier, wire) in [("fast", "priority"), ("ultrafast", "ultrafast")] {
+            assert set(mut s, who(d, model(), true), tier, "on").0 == tier.clone()
+            assert s.wanted(model()) == wire.clone()
+        }
+        clean(d)
+    }
+}
+
+test "bare /fast reports state without changing it" {
+    provide { pi.World } {
+        let d = scratch()
+        let s = pi.senja_speed.Speed {}
+        assert set(mut s, who(d, model()), "fast", "").0 == "Fast and Ultrafast are off" && !made(d)
+        let _ = set(mut s, who(d, model()), "ultrafast", "on")
+        assert set(mut s, who(d, model()), "fast", "").0 == "ultrafast"
+        clean(d)
+    }
+}
+
+/// A model list that answers one request for each of `bodies`; an empty body is a server error.
+fn answers(listener: std.os.Fd, bodies: Vec<str>) -> Vec<str> needs { pi.Crew, std.sys.Net } {
+    let heads: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 20000000000
+    while heads.len() < bodies.len() && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let seen = pi.parity.ai_mock.read_request(fd)
+        let body = bodies[heads.len()].clone()
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str("HTTP/1.1 ${if body.is_empty() { 500u64 } else { 200u64 }} X\r\nconnection: close\r\n\r\n$body").view_of())
+        heads.push(seen.head.clone())
+    }
+    heads
+}
+
+fn catalog(tiers: str) -> str { "{\"models\":[{\"slug\":\"gpt-6.2-sol\",\"service_tiers\":[$tiers]}]}" }
+
+fn codex(base: str) -> pi.model.Model { model("gpt-6.2-sol", "openai-codex", base) }
+
+fn account_only_fast(d: str, base: str) needs { pi.World, std.tasks.Tasks } {
+    let s = pi.senja_speed.Speed { codex: base.clone() }
+    let w = who(d, codex(base), true)
+    let _ = set(mut s, w.clone(), "fast", "on")
+    assert set(mut s, w.clone(), "ultrafast", "on") == ("ultrafast: not supported for openai-codex/gpt-6.2-sol", "warning")
+    assert s.selected(codex(base)) == "fast" && s.wanted(codex(base)) == "priority"
+    assert set(mut s, w.clone(), "ultrafast", "on") == ("Cannot verify ultrafast for openai-codex/gpt-6.2-sol; not enabled.", "warning")
+    assert s.selected(codex(base)) == "fast"
+    s.enter("next")
+    assert s.restore(w.clone(), false) == "Cannot verify fast for openai-codex/gpt-6.2-sol; not enabled."
+    assert s.selected(codex(base)) == "" && s.wanted(codex(base)) == ""
+    s.enter("third")
+    assert s.restore(w, false) == "fast: not supported for openai-codex/gpt-6.2-sol"
+    assert s.wanted(codex(base)) == ""
+}
+
+fn retried(d: str, base: str) needs { pi.World, std.tasks.Tasks } {
+    let s = pi.senja_speed.Speed { codex: base.clone() }
+    let w = who(d, codex(base), true)
+    let _ = set(mut s, w.clone(), "ultrafast", "on")
+    s.enter("next")
+    let _ = s.restore(w.clone(), false)
+    // `/fast off` leaves the saved tier, and a request does not ask again.
+    let _ = set(mut s, w.clone(), "fast", "off")
+    assert s.restore(w.clone(), false) == "" && s.wanted(codex(base)) == ""
+    assert s.restore(w.clone(), true) == "" && s.wanted(codex(base)) == "ultrafast"
+    s.enter("third")
+    let _ = s.restore(w.clone(), true)
+    assert s.wanted(codex(base)) == "ultrafast"
+    s.enter("fourth")
+    let _ = set(mut s, w.clone(), "ultrafast", "off")
+    let _ = s.restore(w, true)
+    assert s.wanted(codex(base)) == "" && s.selected(codex(base)) == ""
+}
+
+/// Runs one of the two account scenarios against a list that answers with `bodies`.
+fn served(bodies: Vec<str>, only_fast: bool) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let d = scratch()
+    scope {
+        let server = fork { answers(listener, bodies.clone()) }
+        if only_fast { account_only_fast(d, base) } else { retried(d, base) }
+        let heads = std.tasks.Task.join_ok(move server)
+        clean(d)
+        heads
+    }
+}
+
+test "account lists only Fast: reject Ultrafast without replacing Fast; fail closed on lookup errors" {
+    provide { pi.World } {
+        let fast = catalog(r#"{"id":"priority"}"#)
+        let heads = served([fast.clone(), fast, "", "", catalog("")], true)?
+        assert heads.len() == 5 && heads[0].starts_with("GET /codex/models?client_version=0.166.0 ")
+        assert std.text.lower(heads[0]).contains("authorization: bearer test-only")
+    }
+}
+
+test "a saved Codex tier retries after a temporary failure without retrying each provider call" {
+    provide { pi.World } {
+        let ok = catalog(r#"{"id":"ultrafast"}"#)
+        let heads = served([ok.clone(), "", ok.clone(), ok], false)?
+        assert heads.len() == 4
+    }
+}
+
+test "%s stays selected without response-tier notifications" {
+    provide { pi.World } {
+        for (tier, wire) in [("fast", "priority"), ("ultrafast", "ultrafast")] {
+            let d = scratch()
+            let s = pi.senja_speed.Speed {}
+            let _ = set(mut s, who(d, model()), tier, "on")
+            for _ in 0..3 { assert sent(s, model()).contains("\"service_tier\":\"$wire\"") && s.selected(model()) == tier.clone() }
+            clean(d)
+        }
+    }
+}
+
+test "factory only registers; terminal startup installs Senja header/footer/theme" {
+    for name in ["senja", "fast", "ultrafast"] { assert pi.commands.LIST.contains("\n$name=") }
+    assert pi.theme.DEFAULT == "senja" && !pi.senja.State {}.off
+}
