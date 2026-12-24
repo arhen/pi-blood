@@ -45,6 +45,26 @@ Sign-in stays compact: `pi auth login` and `/login` without an argument list the
 an API key sits behind one "Other provider (API key)" entry. One module, `src/login.blood`, holds sign-in, storage and
 refresh for all of them, on the callback server and PKCE code that `src/oauth.blood` already has for MCP.
 
+## First-party features (user decision, 24 December)
+
+Four of the user's own pi extensions become part of pi-blood itself, written in Blood, not run as extensions:
+
+| Feature | Source under `~/Code/personal/pi-extensions/packages` (read-only) | Blood files | Ledger |
+|---|---|---|---|
+| subagents | `core/pi-core-subagent` | `src/subagent*.blood` | `parity/own/subagent.tsv` |
+| goal | `core/pi-core-goal` | `src/goal*.blood` | `parity/own/goal.tsv` |
+| modes | `add/pi-add-mode` | `src/mode*.blood` | `parity/own/mode.tsv` |
+| senja | `add/pi-senja` | `src/senja*.blood`, theme data | `parity/own/senja.tsv` |
+
+- Their own tests are ported like upstream's, one ledger row per case, in `parity/own/`, which is not part of upstream's
+  totals. Same columns and statuses.
+- **Subagents have one way in: codemode.** Scripts call `tools.subagent(...)` and the other eight tools in the namespace
+  `subagents`; none is declared to the model directly. The `direct` and `auto` routing, `/subagents mode` and its saved
+  preference do not exist here; their cases are `na`, `user-dropped: codemode is the only subagent mode`.
+- Files live under `~/.pi-blood/` and `.pi-blood/` (`modes.json`, `subagents-config.json`), never under `~/.pi`.
+- `senja` is the default theme and look. `dark`, `light` and `/senja` to turn the look off stay.
+- They work without any package installed, in the screen, RPC, JSON and print modes as far as each makes sense there.
+
 ## Statuses
 
 - `ported`: a Blood test asserts the same behavior. Column 4 is its exact name. Several upstream cases may share one
