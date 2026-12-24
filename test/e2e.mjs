@@ -669,7 +669,7 @@ export default function (pi) {
 		let s = await tui(at, "hi @no", "\\t", "\\r", "@0.4", "also this", "\\r", "@2.8");
 		assert.match(s, / hi @notes\.txt/);
 		assert.match(s, /Hello there\n/);
-		assert.match(s, /✓ bash \$ sleep 2\.5; echo ran.*\n ran/);
+		assert.match(s, /• Ran bash sleep 2\.5; echo ran ▸/);
 		assert.match(s, / also this\n[\s\S]*steered/);
 		assert.match(s, /~\/work +anthropic ▪ claude-opus-5-5 ▪ medium/);
 		assert.match(s, /can explain its own features[\s\S]*Worked for \d+s/);
