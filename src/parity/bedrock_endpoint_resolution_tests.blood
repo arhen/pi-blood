@@ -1,0 +1,129 @@
+/// Upstream's bedrock-endpoint-resolution and bedrock-credentials: what the client is set up with.
+namespace pi.parity.bedrock_endpoint_resolution
+
+fn catalog(id: str) -> pi.model.Model { pi.parity.bedrock_kit.catalog(id) }
+
+fn opus() -> pi.model.Model { catalog("us.anthropic.claude-opus-4-8") }
+
+fn eu() -> pi.model.Model { catalog("eu.anthropic.claude-sonnet-4-5-20250929-v1:0") }
+
+const EU: str = "https://bedrock-runtime.eu-central-1.amazonaws.com";
+
+fn config(m: pi.model.Model, ambient: Vec<(str, str)>, profile: str, scoped: Vec<(str, str)>, key: str) -> pi.bedrock.Config {
+    provide { std.sys.Env.Test } {
+        for (name, value) in ambient { std.sys.Env.Test.set(name, value) }
+        let q = pi.parity.bedrock_kit.hello()
+        q.profile = profile.clone()
+        pi.bedrock.config(m, q, key, scoped)
+    }
+}
+
+fn under(m: pi.model.Model, ambient: Vec<(str, str)>) -> pi.bedrock.Config { config(m, ambient, "", [], pi.aws.AMBIENT) }
+
+test "assigns eu-central-1 runtime URLs to built-in EU inference profiles" { assert eu().base == EU }
+
+test "does not pin standard AWS endpoints when AWS_REGION is configured" {
+    let c = under(opus(), [("AWS_REGION", "us-east-2")])
+    assert c.area == "us-east-2" && c.endpoint == ""
+}
+
+test "derives region from a built-in EU endpoint when no region or profile is configured" {
+    let c = under(eu(), [])
+    assert c.endpoint == EU && c.area == "eu-central-1"
+}
+
+test "handles missing regions for explicit, scoped, and ambient profiles" {
+    let c = config(eu(), [], "bedrock-profile", [], pi.aws.AMBIENT)
+    assert c.profile == "bedrock-profile" && c.endpoint == EU && c.area == "eu-central-1"
+    let scoped = config(eu(), [], "", [("AWS_PROFILE", "scoped-bedrock-profile")], pi.aws.AMBIENT)
+    assert scoped.profile == "scoped-bedrock-profile" && scoped.endpoint == EU && scoped.area == "eu-central-1"
+    let outer = under(eu(), [("AWS_PROFILE", "ambient-bedrock-profile")])
+    assert outer.profile == "ambient-bedrock-profile" && outer.endpoint == "" && outer.area == ""
+}
+
+test "still passes custom Bedrock endpoints through to the SDK client" {
+    let m = opus()
+    m.base = "https://bedrock-vpc.example.com"
+    let c = under(m, [("AWS_REGION", "us-west-2")])
+    assert c.endpoint == "https://bedrock-vpc.example.com" && c.area == "us-west-2"
+}
+
+fn arn(id: str) -> str {
+    let m = opus()
+    m.id = id.clone()
+    under(m, [("AWS_REGION", "us-east-1")]).area
+}
+
+test "extracts region from inference profile ARN regardless of AWS_REGION" {
+    assert arn("arn:aws:bedrock:us-west-2:123456789012:application-inference-profile/abc123") == "us-west-2"
+}
+
+test "extracts region from GovCloud inference profile ARN" {
+    assert arn("arn:aws-us-gov:bedrock:us-gov-west-1:123456789012:application-inference-profile/abc123") == "us-gov-west-1"
+}
+
+test "preserves ambient AWS auth for custom model IDs through compat dispatch" {
+    let m = opus()
+    m.id = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/example"
+    let c = under(m, [("AWS_PROFILE", "bedrock-profile")])
+    assert c.profile == "bedrock-profile" && c.bearer == ""
+}
+
+test "uses the generic API key option as a Bedrock bearer token" {
+    provide { pi.World } {
+        let run = pi.parity.bedrock_kit.run(opus(), pi.parity.bedrock_kit.hello(), "bedrock-api-key", 1, [pi.parity.bedrock_kit.saying("ok")])?
+        assert pi.parity.bedrock_kit.header(run.seen[0], "authorization") == "Bearer bedrock-api-key"
+    }
+}
+
+const ENV_KEYS: [(str, str); 2] = [("AWS_ACCESS_KEY_ID", "AKIAEXAMPLE"), ("AWS_SECRET_ACCESS_KEY", "secretexample")];
+
+fn keyed(extra: Vec<(str, str)>, profile: str, scoped: Vec<(str, str)>) -> pi.bedrock.Config {
+    let ambient: Vec<(str, str)> = []
+    for (n, v) in ENV_KEYS { ambient.push((n.clone(), v.clone())) }
+    for x in extra { ambient.push(x.clone()) }
+    config(opus(), ambient, profile, scoped, pi.aws.AMBIENT)
+}
+
+fn static_keys(c: pi.bedrock.Config) -> bool {
+    let k = c.keys ?? return false
+    k.access_key == "AKIAEXAMPLE" && k.secret_key == "secretexample" && k.session_token == ""
+}
+
+test "prefers explicit and scoped profiles over ambient AWS access keys" {
+    let c = keyed([], "explicit-profile", [])
+    assert c.profile == "explicit-profile" && c.keys.is_none()
+    let scoped = keyed([], "", [("AWS_PROFILE", "scoped-profile")])
+    assert scoped.profile == "scoped-profile" && scoped.keys.is_none()
+}
+
+test "uses ambient AWS access keys when no profile is configured" {
+    let c = keyed([], "", [])
+    assert c.profile == "" && static_keys(c)
+}
+
+test "uses ambient AWS access keys when only an ambient profile is set" {
+    let c = keyed([("AWS_PROFILE", "ambient-profile")], "", [])
+    assert c.profile == "ambient-profile" && static_keys(c)
+}
+
+test "should get all available Bedrock models" { assert pi.catalog.ROWS.split("\n").any({ l => l.starts_with("amazon-bedrock\t") }) }
+
+test "exposes Claude Opus 5 through an inference profile only" {
+    assert pi.model.builtin("amazon-bedrock", "global.anthropic.claude-opus-5").is_some()
+    assert pi.model.builtin("amazon-bedrock", "anthropic.claude-opus-5").is_none()
+}
+
+test "reports bedrock as configured from ambient AWS credentials without an api key" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("HOME", tmp.path())
+            let r = pi.model.Registry.offline(tmp.path())
+            assert !r.status("amazon-bedrock").configured && r.key(pi.parity.bedrock_kit.sonnet()) == ""
+            std.sys.Env.Test.set("AWS_PROFILE", "dev")
+            assert r.status("amazon-bedrock").configured && r.key(pi.parity.bedrock_kit.sonnet()) == pi.aws.AMBIENT
+        }
+    }
+}
