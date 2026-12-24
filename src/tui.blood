@@ -195,6 +195,32 @@ fn Ui.forget(mut u: Ui) {
     u.flips.clear()
 }
 
+/// Another session took over during a job that started at item `from` of the log: the startup listing
+/// stays, then comes what the session holds, then what was said about the switch.
+fn Ui.replaced(mut u: Ui, a: pi.agent.Agent, from: u64) needs { pi.World, std.tasks.Tasks } {
+    let old = std.mem.replace(mut u.log, [])
+    u.forget()
+    let listed = old.find_index({ i => i is .Resources { .. } })
+    let top: u64 = if listed is .Some(k) { k + 1 } else { 0 }
+    let after: Vec<Item> = []
+    let i: u64 = 0
+    for item in move old {
+        if i < top { u.log.push(move item) } else if i >= from && item is .Note { .. } { after.push(move item) }
+        i += 1
+    }
+    u.redraw()
+    u.replay(a)
+    for item in move after { u.add(move item) }
+}
+
+/// The settings that change how the chat is drawn, read again after a reload.
+fn Ui.restyle(mut u: Ui, set: pi.settings.Settings) {
+    u.style.pad = set.output_pad()
+    u.style.hide_thinking = set.hide_thinking()
+    u.style.mermaid = set.mermaid()
+    u.double_escape = set.value(["doubleEscapeAction"]).as_str() ?? "tree"
+}
+
 /// A click on a row of the conversation: a run of thinking, or an item that folds, turns the other way.
 fn Ui.toggle_at(mut u: Ui, row: u64) {
     let i = u.ends.find_index({ end => end > row }) ?? return
@@ -880,6 +906,7 @@ fn Ui.take(mut u: Ui, out: pi.terminal.Out) -> Act needs { pi.Crew } {
 
 fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if u.reply_of_terminal(data) || pi.keys.is_release(data) { return Act.None }
+    if u.busy && u.status == RELOADING && u.sel.is_none() && u.ext.top().is_none() { return Act.None }
     u.dirty = true
     let keys = u.keys.clone()
     if u.resume.is_some() {
@@ -1438,6 +1465,8 @@ fn Ui.hold_early(mut u: Ui) {
 }
 
 const WARMING: str = "Warming cache";
+/// While a reload runs, the editor takes nothing.
+const RELOADING: str = "Reloading";
 
 /// Work the agent does while the screen stays live.
 enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Navigate { to: str, summary: bool, focus: str }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Warm, Start }
@@ -1485,6 +1514,8 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     u.status = status.clone()
     u.began = std.sys.Clock.now()
     u.tree_settings(a)
+    let session = a.session.id.clone()
+    let mark = u.log.len()
     u.session_file = a.session.path.clone()
     let saved: Vec<str> = [a.session.header.clone()]
     for e in a.session.entries { saved.push(e.raw.clone()) }
@@ -1535,6 +1566,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     std.sync.Channel.release(move steer)
     std.sync.Channel.release(move hand)
     std.tasks.CancelSource.close(move stop)
+    if a.session.id != session { done.replaced(a, mark) }
     (done, answer, left)
 }
 
@@ -2592,12 +2624,14 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
     if !broken.is_empty() { u.note(broken, "warning") }
     for w in pi.ext.bound(a.host.ext.shortcuts, a.host.ext.keys).1 { u.note(w, "warning") }
     u.say("")
+    let moved = pi.session.missing_cwd(a.session, a.host.cwd) is .Some(_)
+    if !resume && !moved && a.messages.len() > 0 { u.replay(a) }
     let (greeted, _, _) = during(mut a, move u, Job.Start, "Starting")
     u = move greeted
     let back = pi.program.Resume { token: take_resume_token(), pid: std.sys.Process.pid().to_u64() }
     let flags = pi.app.resume_flags(std.os.args())
-    if pi.session.missing_cwd(a.session, a.host.cwd) is .Some(_) { let path = a.session.path.clone(); u.open_session(mut a, mut p, path) }
-    if resume { u.resume_menu(mut a, mut p, true) } else if a.messages.len() > 0 { u.replay(a) }
+    if moved { let path = a.session.path.clone(); u.open_session(mut a, mut p, path) }
+    if resume { u.resume_menu(mut a, mut p, true) }
     let waiting = prompts.clone()
     let first = images.clone()
     loop {
@@ -2689,7 +2723,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         }
         if line.is_empty() || u.menu_command(mut a, mut p, line) { continue }
         let job = Job.Command { line: line.clone() }
-        let status = "Working"
+        let status = if line == "/reload" { RELOADING } else { "Working" }
         if line.starts_with("/mcp login ") && !a.host.mcp_replaced() { u.sel = .Some(pi.mcp_menu.sign_in_screen(line[11..].trim())) }
         if line == "/mcp" && !a.host.mcp_replaced() {
             let (after, left) = manage_mcp(mut a, move u, mut p)
@@ -2718,12 +2752,15 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         if job is .Shell { .. } { u.shell_done(a.session, answer) } else if !answer.is_empty() { u.note(answer, "muted") }
         if job is .Command { .. } { u.account(a) }
         if line.starts_with("/login radius ") && answer.starts_with("Signed in") && u.offer_radius_mcp(mut p, a.models.dir) {
-            let (reloaded, said, _) = during(mut a, move u, Job.Command { line: "/reload" }, "Reloading")
+            let (reloaded, said, _) = during(mut a, move u, Job.Command { line: "/reload" }, RELOADING)
             u = move reloaded
             u.note(said, "muted")
             u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose))
         }
-        if line == "/reload" { u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose)) }
+        if line == "/reload" {
+            u.restyle(current_settings(a))
+            u.relist(a, pi.listing.of(a, current_settings(a).quiet_startup(), verbose))
+        }
         if job is .Prompt { .. } && a.messages.len() > 0 {
             if a.messages[a.messages.len() - 1] is .Assistant { reply } { if pi.bug.suggests(reply.stop, reply.error) { u.note(pi.bug.HINT, "muted") } }
         }
