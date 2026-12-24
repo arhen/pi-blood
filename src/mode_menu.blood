@@ -1,0 +1,258 @@
+namespace pi.tui
+
+// The screen's side of modes: the panel, the editor of a mode and the cycle key.
+
+fn Ui.refresh_mode(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    u.mode = if a.mode.active is .Some(m) { .Some((m.name.clone(), m.color.clone())) } else { .None }
+    u.mode_names.clear()
+    for m in a.mode_store().list() { u.mode_names.push(m.name.clone()) }
+    for n in ["default", "list", "new", "edit", "off"] { u.mode_names.push(n.clone()) }
+}
+
+/// The working line of a run in a mode: `<mode> is working...` in the mode's color.
+fn Ui.mode_working(mut u: Ui, spin: str) needs { pi.Crew } {
+    let look = u.mode.clone()
+    let found = look ?? return
+    if u.retry.is_some() { return }
+    if !pi.mode.color_code(u.style.theme, found.1).is_empty() { u.editor.spinner = pi.mode.paint(u.style.theme, found.1, spin) }
+    if u.status != "Working" || !u.compacting.is_empty() || !u.ext.working.is_empty() { return }
+    let key = std.text.join(u.keys.keys("app.interrupt"), "/")
+    let spent = (std.sys.Clock.now() - u.began) / 1000000000
+    u.editor.status = "${pi.mode.paint(u.style.theme, found.1, pi.mode.working_message(found.0))} ${u.paint("muted", "${spent}s · $key stops")}"
+}
+
+fn Ui.use_mode(mut u: Ui, mut a: pi.agent.Agent, name: str) needs { pi.World, std.tasks.Tasks } {
+    let (said, token) = a.switch_mode(name)
+    u.account(a)
+    u.refresh(a)
+    u.note(said, token)
+}
+
+fn Ui.cycle_mode(mut u: Ui, mut a: pi.agent.Agent, back: bool) needs { pi.World, std.tasks.Tasks } {
+    let list = pi.mode.cycle_list(a.mode_store().list())
+    u.use_mode(mut a, pi.mode.next_in_cycle(list, a.mode.name(), back))
+}
+
+fn Ui.mode_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, arg: str) needs { pi.World, std.tasks.Tasks } {
+    if arg.is_empty() { u.mode_panel(mut a, mut p) }
+    else if arg == "new" { u.create_mode(mut a, mut p) }
+    else if arg == "edit" {
+        let names: Vec<str> = []
+        for m in a.mode_store().list() { names.push(m.name.clone()) }
+        if names.is_empty() { u.note("No modes to edit; /mode new creates one", "muted"); return }
+        let i: u64 = 0
+        if names.len() > 1 { i = u.choose(mut p, "Edit which mode?", plain_rows(names.clone())) ?? return }
+        u.edit_mode(mut a, mut p, names[i].clone())
+    } else if arg == "list" { u.note(a.mode_command("list").text, "muted") }
+    else { u.use_mode(mut a, if arg == "off" { "default" } else { arg.clone() }) }
+}
+
+fn pair(model: str, level: str) -> str { if level.is_empty() { model.clone() } else { "$model:$level" } }
+
+fn mark(on: bool) -> str { if on { "● " } else { "  " } }
+
+fn or_else(s: str, other: str) -> str { if s.is_empty() { other.clone() } else { s.clone() } }
+
+fn mode_summary(m: pi.mode.Mode) -> str {
+    let parts: Vec<str> = [if m.enabled { "enabled" } else { "disabled" }, "tools: ${pi.mode.describe_tools(m)}"]
+    parts.push(if m.model.is_empty() { "default model" } else { pair(m.model, m.thinking) })
+    if !m.subagent_model.is_empty() { parts.push("sub: ${pair(m.subagent_model, m.subagent_thinking)}${if m.leader_override { " (leader may override)" } else { " (fixed)" }}") }
+    if !m.advisor_model.is_empty() { parts.push("advisor: ${pair(m.advisor_model, m.advisor_thinking)}") }
+    if !m.instructions.is_empty() { parts.push("+instructions") }
+    std.text.join(parts, " · ")
+}
+
+fn Ui.save_modes(mut u: Ui, s: pi.mode.Store) -> bool needs { pi.World, std.tasks.Tasks } {
+    let wrong = s.save()
+    if !wrong.is_empty() { u.note(wrong, "error") }
+    wrong.is_empty()
+}
+
+fn Ui.mode_panel(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    let at: u64 = 0
+    loop {
+        let store = a.mode_store()
+        let modes = store.list()
+        let now = a.mode.name()
+        let rows: Vec<pi.selector.Row> = [pi.selector.Row { label: "${mark(now.is_empty())}default", detail: "built-in · vanilla pi" }]
+        for m in modes { rows.push(pi.selector.Row { label: "${mark(m.name == now)}${m.name}", detail: mode_summary(m) }) }
+        let s = pi.selector.Selector { title: "Modes", rows: move rows, at: std.num.min<u64>(at, modes.len()), hot: " end", hint: "↑↓ move • enter activate • e edit • space enable/disable • n new • d delete • esc close" }
+        let (what, _) = u.ask(mut p, move s)
+        match what {
+            .Chosen { at: i } => { u.use_mode(mut a, if i == 0 { "default" } else { modes[i - 1].name.clone() }); return }
+            .Hot { key, at: i } => {
+                at = i
+                if key == "n" { u.create_mode(mut a, mut p); continue }
+                if i == 0 { continue }
+                let m = modes[i - 1].clone()
+                if key == "e" { u.edit_mode(mut a, mut p, m.name); continue }
+                if key == " " {
+                    m.enabled = !m.enabled
+                    store.upsert(m)
+                    let _ = u.save_modes(store)
+                    continue
+                }
+                if (u.choose(mut p, "Delete mode \"${m.name}\"?", plain_rows(["Yes", "No"])) ?? 1) != 0 { continue }
+                store.remove(m.name)
+                if u.save_modes(store) && m.name == a.mode.name() { u.use_mode(mut a, "default") }
+            }
+            _ => return,
+        }
+    }
+}
+
+fn Ui.create_mode(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) needs { pi.World, std.tasks.Tasks } {
+    let typed = u.typed(mut p, "New mode name (e.g. review)", "input")
+    let name = (typed ?? return).trim().clone()
+    let store = a.mode_store()
+    if name.is_empty() { u.note("Mode name is required", "error"); return }
+    if pi.mode.is_default(name) { u.note("\"$name\" is reserved for the built-in default mode", "error"); return }
+    if store.get(name).is_some() { u.note("Mode \"$name\" already exists", "error"); return }
+    store.upsert(pi.mode.Mode { name: name.clone() })
+    if !u.save_modes(store) { return }
+    u.note("Mode \"$name\" created", "muted")
+    u.edit_mode(mut a, mut p, name)
+}
+
+/// One of `labels`, with a tick on `current`.
+fn Ui.pick(mut u: Ui, mut p: std.sys.Poller, title: str, labels: Vec<str>, current: u64) -> Option<u64> needs { pi.Crew } {
+    let rows: Vec<pi.selector.Row> = []
+    for i in 0..labels.len() { rows.push(pi.selector.Row { label: labels[i].clone(), current: i == current }) }
+    u.choose(mut p, title, move rows)
+}
+
+/// "" for the default, else a `provider/model-id`.
+fn Ui.pick_mode_model(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller, title: str, current: str, none: str) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    let refs: Vec<str> = [""]
+    let rows: Vec<pi.selector.Row> = [pi.selector.Row { label: none.clone(), current: current.is_empty() }]
+    for m in a.models.available() {
+        let ref = "${m.provider}/${m.id}"
+        rows.push(pi.selector.Row { label: m.id.clone(), detail: m.provider.clone(), search: ref.clone(), current: ref == current })
+        refs.push(ref)
+    }
+    if !current.is_empty() && !refs.contains(current) {
+        rows.push(pi.selector.Row { label: current.clone(), detail: "current selection (unavailable)", current: true })
+        refs.push(current.clone())
+    }
+    let i = u.choose(mut p, title, move rows) ?? return .None
+    .Some(refs[i].clone())
+}
+
+/// "" for the default, else a level the model `ref` has.
+fn Ui.pick_level(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller, title: str, current: str, ref: str) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    let parts = pi.mode.split_ref(ref) ?? (a.model.provider.clone(), a.model.id.clone())
+    let found = pi.claude_cli.find(a.models.all(), parts.0, parts.1)
+    let levels = pi.mode.levels_for(found)
+    let labels: Vec<str> = ["(default)"]
+    for l in levels { labels.push(l.clone()) }
+    let i = u.pick(mut p, title, labels.clone(), labels.find_index({ l => l == current }) ?? 0) ?? return .None
+    .Some(if i == 0 { "" } else { labels[i].clone() })
+}
+
+fn Ui.pick_override(mut u: Ui, mut p: std.sys.Poller, name: str, current: bool) -> Option<bool> needs { pi.Crew } {
+    let i = u.pick(mut p, "Leader override for \"$name\"", ["No — always use this subagent model and effort", "Yes — the leader may pick another model or effort per task"], if current { 1 } else { 0 }) ?? return .None
+    .Some(i == 1)
+}
+
+/// Changes field `at` of the editor's list; false when the user backs out.
+fn Ui.change_mode(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller, mut m: pi.mode.Mode, at: u64) -> bool needs { pi.World, std.tasks.Tasks } {
+    let name = m.name.clone()
+    if at == 0 { m.enabled = !m.enabled }
+    else if at == 1 {
+        let labels: Vec<str> = ["(none)"]
+        let values: Vec<str> = [""]
+        for entry in pi.mode.PALETTE.split("|") {
+            let cut = entry.find("=") ?? continue
+            let value = entry[cut + 1..].clone()
+            labels.push("${entry[..cut]}  ${pi.mode.paint(u.style.theme, value, "██")}")
+            values.push(value)
+        }
+        let rows: Vec<pi.selector.Row> = []
+        for i in 0..labels.len() { rows.push(pi.selector.Row { label: labels[i].clone(), current: values[i] == m.color }) }
+        m.color = values[u.choose(mut p, "Colour", move rows) ?? return false].clone()
+    } else if at == 2 {
+        let labels: Vec<str> = ["default", "plan", "build", "custom… (${if m.named.is_empty() { "none" } else { std.text.join(m.named, ", ") }})"]
+        let i = u.pick(mut p, "Tool set", labels.clone(), if m.named.is_empty() { labels.find_index({ l => l == m.tools }) ?? 0 } else { 3 }) ?? return false
+        if i < 3 { m.tools = labels[i].clone(); m.named = [] }
+        else {
+            let text = u.typed(mut p, "Tool names (comma or space separated)", "editor", std.text.join(m.named, ", ")) ?? return false
+            m.named = pi.mode.parse_tool_list(text)
+            m.tools = "default"
+        }
+    } else if at == 3 {
+        let model = u.pick_mode_model(a, mut p, "Model for \"$name\"", m.model, "(default)") ?? return false
+        let level = if model.is_empty() { "" } else { u.pick_level(a, mut p, "Effort for \"$name\" ($model)", m.thinking, model) ?? return false }
+        m.model = model
+        m.thinking = level
+    } else if at == 4 {
+        m.thinking = u.pick_level(a, mut p, "Thinking for \"$name\"", m.thinking, m.model) ?? return false
+    } else if at == 5 {
+        let model = u.pick_mode_model(a, mut p, "Subagent model for \"$name\"", m.subagent_model, "(default)") ?? return false
+        if model.is_empty() { m.subagent_model = ""; m.subagent_thinking = ""; return true }
+        let level = u.pick_level(a, mut p, "Subagent effort for \"$name\" ($model)", m.subagent_thinking, model) ?? return false
+        m.leader_override = u.pick_override(mut p, name, m.leader_override) ?? return false
+        m.subagent_model = model
+        m.subagent_thinking = level
+    } else if at == 6 {
+        m.subagent_thinking = u.pick_level(a, mut p, "Subagent thinking for \"$name\"", m.subagent_thinking, m.subagent_model) ?? return false
+    } else if at == 7 {
+        let model = u.pick_mode_model(a, mut p, "Advisor model for \"$name\"", m.advisor_model, "(none)") ?? return false
+        let level = if model.is_empty() { "" } else { u.pick_level(a, mut p, "Advisor effort for \"$name\" ($model)", m.advisor_thinking, model) ?? return false }
+        m.advisor_model = model
+        m.advisor_thinking = level
+    } else if at == 8 {
+        if m.advisor_model.is_empty() { u.note("Set an advisor model first.", "warning"); return false }
+        m.advisor_thinking = u.pick_level(a, mut p, "Advisor effort for \"$name\"", m.advisor_thinking, m.advisor_model) ?? return false
+    } else if at == 9 { m.leader_override = !m.leader_override }
+    else if at == 10 {
+        let text = u.typed(mut p, "Instructions for mode \"$name\"", "editor", m.instructions) ?? return false
+        m.instructions = if text.trim().is_empty() { "" } else { text }
+    } else {
+        m.description = (u.typed(mut p, "Mode description (optional)", "input", m.description) ?? return false).trim().clone()
+    }
+    true
+}
+
+fn Ui.edit_mode(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, initial: str) needs { pi.World, std.tasks.Tasks } {
+    let name = initial.clone()
+    let at: u64 = 0
+    loop {
+        let store = a.mode_store()
+        let m = store.get(name) ?? return
+        let options: Vec<str> = [
+            "Enabled: ${if m.enabled { "yes" } else { "no" }}",
+            "Colour: ${pi.mode.color_label(m.color)}",
+            "Tools: ${pi.mode.describe_tools(m)}",
+            "Model: ${or_else(m.model, "(default)")}",
+            "Thinking: ${or_else(m.thinking, "(default)")}",
+            "Subagent model: ${or_else(m.subagent_model, "(default)")}",
+            "Subagent thinking: ${or_else(m.subagent_thinking, "(default)")}",
+            "Advisor model: ${or_else(m.advisor_model, "(none)")}",
+            "Advisor effort: ${or_else(m.advisor_thinking, "(default)")}",
+            "Leader override: ${if m.leader_override { "yes (leader may pick another subagent model/effort)" } else { "no (subagent model/effort always applied)" }}",
+            "Instructions: ${if m.instructions.is_empty() { "(none)" } else { "${m.instructions.lines().len()} line(s)" }}",
+            "Description: ${or_else(m.description, "(none)")}",
+            "Rename…",
+            "Done",
+        ]
+        let s = pi.selector.Selector.new("Edit mode \"$name\"", plain_rows(options))
+        s.at = at
+        let (what, back) = u.ask(mut p, move s)
+        let .Chosen { at: i } = what else { return }
+        at = back.at
+        if i == 13 { return }
+        if i == 12 {
+            let next = (u.typed(mut p, "Rename mode \"$name\"", "input", name) ?? continue).trim().clone()
+            if next.is_empty() || next == name { continue }
+            if pi.mode.is_default(next) || store.get(next).is_some() { u.note("Mode \"$next\" already exists", "error"); continue }
+            store.rename(name, next)
+            if !u.save_modes(store) { continue }
+            if a.mode.name() == name { let _ = a.activate_mode(next); u.refresh(a) }
+            name = next
+            continue
+        }
+        if !u.change_mode(a, mut p, mut m, i) { continue }
+        store.upsert(m)
+        if u.save_modes(store) && a.mode.name() == name { a.reapply_mode(); u.account(a); u.refresh(a) }
+    }
+}
