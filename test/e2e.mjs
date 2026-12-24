@@ -578,9 +578,13 @@ export default function (pi) {
 		assert.match(s, /Hello there\n/);
 		assert.match(s, /✓ bash \$ sleep 2\.5; echo ran.*\n ran/);
 		assert.match(s, / also this\n[\s\S]*steered/);
-		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium/);
+		assert.match(s, /~\/work +anthropic ▪ claude-opus-5-5 ▪ medium/);
+		assert.match(s, /can explain its own features[\s\S]*Worked for \d+s/);
 		assert.equal(said(seen[0].body.messages[0]), "hi @notes.txt");
 		assert.equal(said(seen[1].body.messages.at(-1)), "also this");
+		s = await tui(at, "/senja\\r", "@0.3");
+		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium[\s\S]*/);
+		assert.match(s, /Default UI restored/);
 		s = await tui(at, "/wa", "@0.1");
 		assert.match(s, /→ wave +Waves/);
 		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.3");
