@@ -6,6 +6,15 @@
 /// files in a private directory: `call-N` asks, `answer-N` replies. The child stays alive between the reply that
 /// asks for tools and the request that carries their results.
 ///
+/// claude decides whether it makes a call: its settings, hooks or argument check may refuse it. So a call enters
+/// pi's reply, and can run, only when claude has sent `tools/call` for it, with the arguments claude sent. A call
+/// that claude answers itself, in a `tool_result` of its stream, enters with that text as its error and does not
+/// run. A call that is neither does not run. One reply of claude can so become several replies of pi.
+///
+/// Assumed of the real program, and not checked against it: the shape of those `tool_result` lines, that claude
+/// prints a refusal before it asks for a later call, and `_meta."claudecode/toolUseId"` in `tools/call`. Without
+/// that id a call is found by name and arguments, so two equal calls can trade their records.
+///
 /// Conversation: a finished reply records claude's session id and its place in the history. The next request
 /// resumes that session with `--fork-session`, so a branch or a retry starts from exactly that reply. When the
 /// history before it changed (compaction, another provider), a new claude session gets the history as text.
@@ -46,6 +55,9 @@ pub fn login_text() -> (str, bool) needs { pi.Crew, std.sys.Env } {
     ("claude is installed and signed in. Choose a model with /model $ID/sonnet", false)
 }
 
+/// A call of claude's message that pi has not got yet. `said` is claude's own result for it.
+struct Want { slot: u64, id: str, name: str, args: str = "", said: Option<str> = Option.None }
+
 /// A running `claude`, with what is needed to go on after its tool calls.
 pub linear struct Live {
     kids: Vec<std.sys.IoChild>,
@@ -61,8 +73,12 @@ pub linear struct Live {
     /// Where in the history the reply being read stands, and the calls it made.
     at: u64 = 0,
     calls: Vec<pi.tool.Call> = [],
-    /// Results not yet asked for, as (name, arguments, MCP result).
-    answers: Vec<(str, str, str)> = [],
+    held: Vec<Want> = [],
+    /// The message that made the held calls has ended.
+    whole: bool = false,
+    /// The call of `calls` that claude waits for, and those it must not get from pi, as (id, text).
+    asked: str = "",
+    refused: Vec<(str, str)> = [],
     next: u64 = 1,
 }
 
@@ -120,27 +136,104 @@ fn result_json(text: str, images: Vec<pi.tool.Image>, failed: bool) -> str {
 
 fn compact_json(text: str) -> str { (std.json.Value.parse(text) ?? std.json.Value.Null).encode() }
 
-fn take_results(mut live: Live, past: Vec<pi.message.Message>) {
+fn reply_to_call(mut live: Live, result: str) needs { pi.Crew } {
+    let _ = try std.sys.Fs.write_atomic("${live.dir}/answer-${live.next}", std.bytes.of_str(result).view_of())
+    live.next += 1
+}
+
+fn take_results(mut live: Live, past: Vec<pi.message.Message>) needs { pi.Crew } {
     for i in (live.at + 1)..past.len() {
         if past[i] is .Result { call, text, images, failed, .. } {
-            for c in live.calls { if c.id == call { live.answers.push((c.name.clone(), compact_json(c.args), result_json(text, images, failed))) } }
+            if call == live.asked {
+                live.asked = ""
+                reply_to_call(mut live, result_json(text, images, failed))
+            }
         }
     }
     live.calls = []
 }
 
-/// Answers the MCP server's calls that have arrived.
-fn serve_calls(mut live: Live) needs { pi.Crew } {
-    while !live.answers.is_empty() {
-        let path = "${live.dir}/call-${live.next}"
-        if !(std.sys.Fs.exists(path) ?? false) { return }
-        let asked = std.json.Value.parse(std.sys.Fs.read_text(path) ?? return) ?? std.json.Value.Null
-        let name = pi.tool.text_at(asked, "name")
-        let args = if asked.get_view("arguments") is .Some(a) { a.encode() } else { "{}" }
-        let at = live.answers.find_index({ a => a.0 == name && a.1 == args }) ?? live.answers.find_index({ a => a.0 == name }) ?? return
-        let found = live.answers.remove(at) ?? return
-        let _ = try std.sys.Fs.write_atomic("${live.dir}/answer-${live.next}", std.bytes.of_str(found.2).view_of())
-        live.next += 1
+/// The text claude gave as the result of a call that pi must not run.
+pub fn refused(kept: Vec<Live>, call: str) -> Option<str> {
+    if kept.len_linear() > 0 { for (id, text) in kept[0].refused { if id == call { return .Some(text.clone()) } } }
+    .None
+}
+
+/// Which held call a `tools/call` is for, and the arguments claude sends it with.
+fn choose(live: Live, asked: std.json.Value) -> Option<(u64, str)> {
+    let name = pi.tool.text_at(asked, "name")
+    let args = if asked.get_view("arguments") is .Some(a) { a.encode() } else { "{}" }
+    let id = if asked.get_view("_meta") is .Some(meta) { pi.tool.text_at(meta, "claudecode/toolUseId") } else { "" }
+    let named: Option<u64> = .None
+    for i in 0..live.held.len() {
+        if live.held[i].name != name || live.held[i].said.is_some() { continue }
+        if !id.is_empty() { if live.held[i].id == id { return .Some((i, args)) } }
+        else if compact_json(live.held[i].args) == args { return .Some((i, args)) }
+        else if named.is_none() { named = .Some(i) }
+    }
+    if named is .Some(i) { return .Some((i, args)) }
+    .None
+}
+
+/// Puts into the reply the call claude asked for, if any, and those that will not run. Without one, that is all.
+fn release(mut live: Live, mut f: pi.stream.Fold, chosen: Option<(u64, str)>) {
+    let held = std.mem.replace(mut live.held, [])
+    live.refused = []
+    for i in 0..held.len() {
+        let w = held[i].clone()
+        let args = if chosen is .Some(c) && c.0 == i { c.1.clone() } else { "" }
+        if !args.is_empty() { live.asked = w.id.clone() }
+        else if chosen.is_some() && w.said.is_none() { live.held.push(w); continue }
+        else {
+            args = pi.json_repair.tool_arguments(w.args).0
+            live.refused.push((w.id.clone(), w.said ?? "claude did not make this call."))
+        }
+        let at = f.add_call(w.id, w.name)
+        f.extend_call(at, "", "", args)
+        f.end_of(at)
+    }
+    f.r.stop = pi.message.Stop.ToolUse
+}
+
+/// Keeps claude's tool calls out of `f`. False for every other event.
+fn hold(mut live: Live, mut f: pi.stream.Fold, event: std.json.Value) -> bool {
+    let step = pi.tool.text_at(event, "type")
+    let slot = pi.tool.count_at(event, "index", 0)
+    if step == "content_block_start" {
+        let b = event.get_view("content_block") ?? return false
+        if pi.tool.text_at(b, "type") != "tool_use" { return false }
+        f.shut()
+        let name = pi.tool.text_at(b, "name")
+        live.held.push(Want { slot, id: pi.tool.text_at(b, "id"), name: if name.starts_with(PREFIX) { name[PREFIX.len()..].clone() } else { name } })
+        return true
+    }
+    for i in 0..live.held.len() {
+        if live.held[i].slot != slot { continue }
+        if step == "content_block_delta" {
+            if event.get_view("delta") is .Some(d) { live.held[i].args.push(pi.tool.text_at(d, "partial_json")) }
+            return true
+        }
+        return step == "content_block_stop"
+    }
+    false
+}
+
+/// Notes the results claude reports for held calls: it did not ask pi for those.
+fn note_results(mut live: Live, v: std.json.Value) {
+    let message = v.get_view("message") ?? return
+    let content = message.get_view("content") ?? return
+    for i in 0..content.len() {
+        let b = content.at_view(i) ?? continue
+        if pi.tool.text_at(b, "type") != "tool_result" { continue }
+        let id = pi.tool.text_at(b, "tool_use_id")
+        let text = pi.tool.text_at(b, "content")
+        if text.is_empty() && b.get_view("content") is .Some(c) {
+            let texts: Vec<str> = []
+            for j in 0..c.len() { if c.at_view(j) is .Some(t) { texts.push(pi.tool.text_at(t, "text")) } }
+            text = std.text.join(texts, "\n")
+        }
+        if text.is_empty() { text = "claude did not make this call." }
+        for i in 0..live.held.len() { if live.held[i].id == id { live.held[i].said = .Some(text.clone()) } }
     }
 }
 
@@ -275,16 +368,25 @@ fn line(mut live: Live, mut f: pi.stream.Fold, mut kind: str, text: str) -> bool
     let what = pi.tool.text_at(v, "type")
     let session = pi.tool.text_at(v, "session_id")
     if !session.is_empty() { live.session = session }
-    if !(v.get_view("parent_tool_use_id").map({ move p => p.as_str().is_some() }) ?? false) && what == "stream_event" {
-        let event = v.get_view("event") ?? return false
-        let data = event.encode()
-        let step = pi.tool.text_at(event.to_owned(), "type")
-        if step == "content_block_start" { data = std.text.replace(data, "\"name\":\"$PREFIX", "\"name\":\"") }
-        // Claude has all it asked for; a result it never asked for must not answer a later call.
-        if step == "message_start" { live.answers = [] }
-        if step == "error" { return false }
-        if (try pi.anthropic.fold(mut f, data)) is .Err(_) { f.refuse("claude sent malformed JSON."); return true }
-        return step == "message_stop" && f.r.stop == pi.message.Stop.ToolUse
+    let inner = v.get_view("parent_tool_use_id").map({ move p => p.as_str().is_some() }) ?? false
+    let event = if !inner && what == "stream_event" { v.get_view("event").map({ move e => e.to_owned() }) ?? std.json.Value.Null } else { std.json.Value.Null }
+    let step = pi.tool.text_at(event, "type")
+    // claude goes on: what it has not asked for by now, it will not. This line is for the next reply.
+    if live.whole && !live.held.is_empty() && (step == "message_start" || what == "result") {
+        let back = std.bytes.Bytes.new()
+        back.push_str("$text\n")
+        back.push_bytes(live.buf.view_of())
+        live.buf = back
+        release(mut live, mut f, .None)
+        return true
+    }
+    if !inner && what == "user" { note_results(mut live, v) }
+    if !inner && what == "stream_event" {
+        if step == "message_start" { live.held = []; live.whole = false }
+        if step == "message_stop" { live.whole = true }
+        if step == "error" || hold(mut live, mut f, event) { return false }
+        if (try pi.anthropic.fold(mut f, event.encode())) is .Err(_) { f.refuse("claude sent malformed JSON."); return true }
+        return false
     }
     if what == "assistant" { let said = pi.tool.text_at(v, "error"); if !said.is_empty() { kind = said } }
     if what != "result" { return false }
@@ -329,15 +431,23 @@ fn pump(mut live: Live, mut f: pi.stream.Fold, io: pi.agent.Io) needs { pi.World
     let ended = false
     loop {
         if io.stop.is_cancelled() { return }
-        serve_calls(mut live)
         if take_line(mut live.buf) is .Some(one) {
             let done = line(mut live, mut f, mut kind, one)
             emit(mut f, io)
             if done { return }
             continue
         }
+        let waits = live.whole && !live.held.is_empty()
+        if waits && live.held.all({ w => w.said.is_some() }) {
+            release(mut live, mut f, .None)
+            emit(mut f, io)
+            return
+        }
         if ended { break }
-        let got = try { live.kids[0].read_stdout_within(mut chunk, POLL_NS)? } catch {
+        // Looked at before the read, so that what claude printed before it asked is read first.
+        let call = "${live.dir}/call-${live.next}"
+        let asking = waits && (std.sys.Fs.exists(call) ?? false)
+        let got = try { live.kids[0].read_stdout_within(mut chunk, if asking { 0 } else { POLL_NS })? } catch {
             std.sys.IoError { kind: .TimedOut, .. } => 18446744073709551615,
             _ => 0,
         }
@@ -346,6 +456,15 @@ fn pump(mut live: Live, mut f: pi.stream.Fold, io: pi.agent.Io) needs { pi.World
         let err = std.bytes.Bytes.new()
         let _ = live.kids[0].read_stderr_within(mut err, 0) ?? 0
         if err.len() > 0 && live.errors.len() < 4000 { live.errors.push(std.text.from_utf8_lossy(err)) }
+        if asking && got == 18446744073709551615 {
+            let asked = std.json.Value.parse(std.sys.Fs.read_text(call) ?? "") ?? std.json.Value.Null
+            if choose(live, asked) is .Some(c) {
+                release(mut live, mut f, .Some(c))
+                emit(mut f, io)
+                return
+            }
+            reply_to_call(mut live, result_json("pi does not know this call, so it did not run", [], true))
+        }
     }
     let err = std.bytes.Bytes.new()
     let _ = live.kids[0].read_stderr_within(mut err, 1000000000) ?? 0
