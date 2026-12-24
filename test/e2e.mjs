@@ -169,6 +169,9 @@ function team(leader, child) {
 	script = (sent) => (isChild(sent) ? child(sent) : leader.shift() ?? { text: "(leader done)" });
 }
 const git = (cwd, ...args) => execFileSync("git", ["-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", ...args], { encoding: "utf8", env: { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" } }).trim();
+const NINE = ["subagent", "subagent_models", "subagent_status", "subagent_result", "await_subagent", "reply_subagent", "steer_subagent", "resume_subagent", "subagent_cancel"];
+// Calls each of them; an unknown run is a refusal by the tool itself, so the call reached it.
+const EVERY = `const out = []; for (const name of ${JSON.stringify(NINE)}) { try { await tools[name]({ runId: "x", taskId: "y", message: "m" }); out.push(name + ": ran") } catch (e) { out.push(name + ": refused " + e.message) } } return out.join("; ")`;
 const leaderResult = () => lastResult(seen.map((q, i) => [q, i]).filter(([q]) => !isChild(q.body)).at(-1)[1]).join("\n");
 
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
@@ -966,6 +969,47 @@ export default function (pi) {
 		await until(() => existsSync(join(again.cwd, "started")) && readFileSync(join(again.cwd, "started"), "utf8").endsWith("\n"), () => "no child");
 		child.kill("SIGKILL");
 		await until(() => !alive(Number(readFileSync(join(again.cwd, "started"), "utf8"))), () => "the child's command outlived the leader");
+	},
+	async "subagent: the nine tools are never declared, and scripts reach all of them"() {
+		const extension = `export default (pi) => { pi.on("before_agent_start", () => pi.setActiveTools(["read", "codemode", ${NINE.map((n) => `"${n}"`)}])) }`;
+		const cases = {
+			"default settings": {},
+			"after tool_search": { files: { ".pi-blood/settings.json": { defaultTools: ["read", "bash", "codemode", "tool_search"] } }, first: [{ calls: [["tool_search", { query: "subagent", limit: 20 }]] }] },
+			"named in setActiveTools": { files: { ".pi-blood/extensions/on.js": extension } },
+			"--tools and defaultTools": { files: { ".pi-blood/settings.json": { defaultTools: ["read", "codemode", ...NINE] } }, args: ["--tools", ["read", "codemode", ...NINE].join(",")] },
+			"a resumed session": { before: true, args: ["-c"] },
+		};
+		for (const [name, c] of Object.entries(cases)) {
+			const at = setup(c.files);
+			if (c.before) {
+				team([script_of(EVERY), { text: "done" }], () => ({ text: "unused" }));
+				assert.equal((await run(at, ["-p", ...M, "first"])).code, 0, name);
+			}
+			team([...(c.first ?? []), script_of(EVERY), { text: "done" }], () => ({ text: "unused" }));
+			const r = await run(at, ["-p", ...M, ...(c.args ?? []), "go"]);
+			assert.equal(r.code, 0, name + r.err);
+			for (const q of seen) assert.deepEqual((q.body.tools ?? []).map((t) => t.name).filter((t) => NINE.includes(t)), [], name);
+			const declared = seen.at(-1).body.tools.map((t) => t.name);
+			if (name === "after tool_search") assert.ok(declared.includes("tool_search"), declared.join());
+			// The extension's choice took: it left out what is on by default.
+			if (name === "named in setActiveTools") assert.ok(!declared.includes("bash"), declared.join());
+			const got = leaderResult();
+			for (const tool of NINE) assert.match(got, new RegExp(`${tool}: (ran|refused)`), name + ": " + got);
+			assert.doesNotMatch(got, /not found|not a function|not available/, name);
+		}
+	},
+	async "subagent: without codemode there are none, and /subagents says why"() {
+		const at = setup();
+		team([{ calls: [["subagent", { agent: "a", task: "t" }]] }, { text: "done" }], () => ({ text: "unused" }));
+		const r = await run(at, ["-p", ...M, "--exclude-tools", "codemode", "go"]);
+		assert.equal(r.code, 0, r.err);
+		for (const q of seen) {
+			assert.ok(!(q.body.tools ?? []).some((t) => NINE.includes(t.name)));
+			assert.doesNotMatch(JSON.stringify(q.body.system), /subagent/);
+		}
+		assert.match(leaderResult(), /not found/);
+		const rpc = await run(at, ["--mode", "rpc", ...M, "--exclude-tools", "codemode"], { input: '{"type":"prompt","message":"/subagents"}\n' });
+		assert.match(rpc.out, /reached from codemode scripts only, and codemode is off/);
 	},
 };
 

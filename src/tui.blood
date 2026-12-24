@@ -58,6 +58,7 @@ struct Ui {
     input: pi.keys.Buffer = pi.keys.Buffer {},
     queue: Vec<pi.keys.Input> = [],
     keys: pi.keybindings.Bindings = pi.keybindings.Bindings {},
+    subs: pi.subagent.View = pi.subagent.View {},
     editor: pi.editor.Editor = pi.editor.Editor {},
     clipboard: Option<pi.clipboard.Machine> = .None,
     /// Reply text that is not on the scrollback yet.
@@ -925,6 +926,12 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         for l in lines { out.push(l.clone()) }
         return (out, at, col, true)
     }
+    if u.subs.pane != 0 {
+        for l in u.subs.pane_lines(u.style.theme, u.cols - 1, u.rows, u.busy, pi.now_ms()) { out.push(l.clone()) }
+        let row = out.len() - 1
+        return (out, row, 0, true)
+    }
+    for l in u.subs.widget(u.style.theme, u.cols - 1, pi.now_ms()) { out.push(l.clone()) }
     for (_, lines) in u.ext.widgets { for l in lines { out.push(pi.ansi.fit(pi.ext_ui.styled(l), u.cols - 1)) } }
     let level = u.facts.thinking.clone()
     let bash = u.editor.text().trim_start().starts_with("!")
@@ -1062,6 +1069,15 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         u.device = .Some(Device { url: d.url.clone(), code: d.code.clone(), note: "Copying code..." })
         return Act.Command { line: "/confirm-device" }
     }
+    if u.subs.pane != 0 || u.subs.selected.is_some() {
+        if u.subs.key(data, keys.mode, u.editor.text().is_empty()) { return Act.None }
+    } else if pi.keys.matches(data, "ctrl+shift+a", keys.mode) {
+        u.subs.show_pane()
+        return Act.None
+    } else if pi.keys.matches(data, "alt+s", keys.mode) && u.subs.moving() {
+        u.subs.toggle()
+        return Act.None
+    } else if !u.editor.showing_menu() && u.subs.key(data, keys.mode, u.editor.text().is_empty()) { return Act.None }
     for k in u.shortcuts { if pi.keys.matches(data, k, keys.mode) { return Act.Shortcut { key: k.clone() } } }
     if pi.keys.matches(data, "alt+m", keys.mode) || pi.keys.matches(data, "ctrl+tab", keys.mode) { return Act.CycleMode { back: false } }
     if pi.keys.matches(data, "ctrl+shift+tab", keys.mode) { return Act.CycleMode { back: true } }
@@ -1476,10 +1492,18 @@ fn Ui.submit_busy(mut u: Ui, text: str, steer: std.sync.Channel<str>) -> bool {
     false
 }
 
-fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str>, aborts: std.sync.Atomic<u64>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>, ending: std.sync.Shared<std.sync.Atomic<u64>>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
+fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str>, aborts: std.sync.Atomic<u64>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>, ending: std.sync.Shared<std.sync.Atomic<u64>>, move board: std.sync.Shared<std.sync.Mutex<pi.subagent.Board>>, served: bool) -> Ui needs { pi.Crew, std.tasks.Tasks } {
     let u = move ui
-    let p = poller() ?? { while busy.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(20)) }; return u }
+    let looked: u64 = 0
+    let p = poller() ?? { while busy.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(20)) }; std.sync.Shared.release_mutex(move board); return u }
     loop {
+        // A few times a second is enough, and at once for what the user just asked of the view.
+        if served && (!u.subs.actions.is_empty() || std.sys.Clock.now() - looked >= 200000000) {
+            looked = std.sys.Clock.now()
+            let moved = u.subs.moving()
+            u.subs.sync(board)
+            if moved || u.subs.moving() { u.dirty = true }
+        }
         let on = busy.load(std.sync.Ordering.Acquire)
         while events.try_recv() is .Ok(line) { u.event(line) }
         if !on { break }
@@ -1523,6 +1547,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str
         }
     }
     let _ = try std.sys.Poll.close(mut p)
+    std.sync.Shared.release_mutex(move board)
     u.arrive()
     u
 }
@@ -1740,8 +1765,10 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     // A timer is not work the user waits for.
     let starting = job is .Start || job is .Tick
     let ending = a.ending.share()
+    let served = pi.subagent.available(a.host)
+    let board = if served { a.host.agents[0].share() } else { std.sync.Shared.new_mutex(pi.subagent.Board {}) }
     scope {
-        let screen = fork { attend(hand.recv() ?? blank(), events, side, aborts, answers, steer, queues, stop, busy, quit, ending) }
+        let screen = fork { attend(hand.recv() ?? blank(), events, side, aborts, answers, steer, queues, stop, busy, quit, ending, board.share(), served) }
         let beside = fork { pi.rpc.runner(side, aborts, events, ran, inherited) }
         answer = perform(mut a, job, io, steer)
         std.sync.Channel.close(side)
@@ -1750,6 +1777,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
         busy.store(false, std.sync.Ordering.Release)
         back.push(std.tasks.Task.join_ok(move screen))
     }
+    std.sync.Shared.release_mutex(move board)
     std.sync.Shared.release_atomic(move ending)
     std.sync.Sink.release(move answers)
     std.sync.Shared.release_mutex(move queues)
@@ -3008,8 +3036,15 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
                 if left { break }
                 continue
             }
+            pi.subagent.follow_session(mut a)
+            if pi.subagent.available(a.host) {
+                u.subs.load(a.host.dir)
+                let moved = u.subs.moving()
+                u.subs.sync(a.host.agents[0])
+                if moved || u.subs.moving() { u.dirty = true }
+            }
             let due = a.host.ext.due()
-            if due == .Some(0) {
+            if due == .Some(0) || pi.subagent.waiting(a) {
                 let (after, _, left) = during(mut a, move u, Job.Tick, "")
                 u = move after
                 if left { break }
@@ -3083,6 +3118,8 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
             let k = u.choose(mut p, "Sign out of", plain_rows(names)) ?? continue
             line = "/logout ${names[k]}"
         }
+        if line == "/subagents peek" { u.subs.show_pane(); continue }
+        if line == "/subagents toggle" && pi.subagent.available(a.host) { u.subs.toggle(); continue }
         if line.is_empty() || u.menu_command(mut a, mut p, line) { continue }
         let job = Job.Command { line: line.clone() }
         let status = if line == "/reload" { RELOADING } else { "Working" }
