@@ -143,11 +143,18 @@ const RUNTIME: str = r#"(function (send, info) {
 		getLeafId: () => state.leaf,
 		getCwd: () => info.cwd,
 	});
-	const modelAuth = (model) => host("model_auth", { provider: model?.provider, id: model?.id });
+	const modelAuth = async (model) => {
+		let own;
+		try { own = await resolved(model); }
+		catch (error) { return { ok: false, error: error.message }; }
+		if (own) return { ok: true, apiKey: own.apiKey ?? "", headers: own.headers ?? {}, baseUrl: own.baseUrl };
+		return host("model_auth", { provider: model?.provider, id: model?.id });
+	};
 	// One request outside the conversation. An extension's own `streamSimple` serves its provider.
 	const complete = async (model, context, options = {}) => {
 		const { signal, ...rest } = options;
-		const own = providers.get(model?.provider)?.streamSimple;
+		const config = providers.get(model?.provider);
+		const own = config?.apis && !config.apis.includes(model.api) ? undefined : config?.streamSimple;
 		if (!own) return host("complete", { provider: model?.provider, id: model?.id, context, options: rest });
 		const auth = await modelAuth(model);
 		need(auth.ok, auth.error);
@@ -181,15 +188,42 @@ const RUNTIME: str = r#"(function (send, info) {
 			return host("builtin", { name, args: { ...args, command: spawn.command }, cwd: spawn.cwd, env: spawn.env });
 		},
 	});
+	// A whole Provider object, as upstream's `registerProvider(provider)` takes it, in the terms of a config.
+	const native = ({ id, auth = {}, getModels, stream, streamSimple, api, images, classifiers, refreshModels }) => {
+		need(id && typeof getModels === "function", "A provider needs an id and getModels");
+		const models = getModels().map(({ provider, ...model }) => model);
+		const own = (model) => api?.[model.api] ?? (streamSimple || stream ? { streamSimple: streamSimple ?? stream } : undefined);
+		const signIn = auth.oauth;
+		return {
+			models: models.length ? models : undefined,
+			api: models[0]?.api,
+			apis: api ? Object.keys(api) : streamSimple || stream ? [...new Set(models.map((m) => m.api))] : [],
+			streamSimple: api || streamSimple || stream ? (model, context, options) => own(model).streamSimple(model, context, options) : undefined,
+			resolveAuth: auth.apiKey?.resolve,
+			oauth: signIn && { name: signIn.name, login: signIn.login, refreshToken: signIn.refresh, getApiKey: async (credential) => (await signIn.toAuth(credential)).apiKey },
+			images, classifiers,
+			refreshModels: refreshModels && (async (context) => { await refreshModels(context); return getModels().map(({ provider, ...model }) => model); }),
+		};
+	};
+	// What the provider's own `resolve` makes of the stored credential, for a request of `model`.
+	const resolved = async (model) => {
+		const resolve = providers.get(model?.provider)?.resolveAuth;
+		if (!resolve) return undefined;
+		const credential = await host("credential", { provider: model.provider });
+		const got = await resolve({ model, credential: credential ?? undefined, ctx: { env: (name) => host("env", { name }) } });
+		need(got, "Provider " + model.provider + " is not configured");
+		return got.auth;
+	};
 	// Classifier and image models: an extension's implementation, else pi-blood's. Neither call rejects.
 	const run_media = (op, method, map) => async (model, context, options) => {
 		const { signal, ...rest } = options ?? {};
 		const own = providers.get(model?.provider)?.[map]?.[model?.api];
 		if (!own) return host(op, { model: { provider: model?.provider, id: model?.id }, context, options: rest });
 		try {
+			if (signal?.aborted) return { api: model.api, provider: model.provider, model: model.id, stopReason: "aborted", errorMessage: "Request was aborted" };
 			const auth = await modelAuth(model);
 			need(auth.ok, auth.error);
-			return { stopReason: "stop", ...await own[method](model, context, { ...options, apiKey: auth.apiKey, headers: auth.headers }) };
+			return { stopReason: "stop", ...await own[method](auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model, context, { ...options, apiKey: auth.apiKey, headers: auth.headers }) };
 		} catch (error) { return { api: model.api, provider: model.provider, model: model.id, stopReason: "error", errorMessage: error.message }; }
 	};
 	const ofType = (type, provider) => (type === "chat" ? state.models : state.media.filter((m) => m.type === type)).filter((m) => !provider || m.provider === provider);
@@ -440,16 +474,17 @@ const RUNTIME: str = r#"(function (send, info) {
 		// A model that does not reason has only "off"; the rest of the clamping shows once the run applies it.
 		setThinkingLevel: (level) => { state.thinking = state.model?.reasoning === false ? "off" : level; action("thinking", { level }); },
 		registerProvider: (name, config) => {
+			if (typeof name === "object" && name !== null) [name, config] = [name.id, native(name)];
 			need(typeof config === "object" && config !== null, "registerProvider needs a provider config");
-			const refused = config.streamSimple && !config.api ? "\"api\" is required when registering streamSimple." : "";
+			const refused = config.streamSimple && !config.api && !config.apis ? "\"api\" is required when registering streamSimple." : "";
 			if (refused) return void tell("notify", "Provider " + name + ": " + refused);
 			// Registering again changes what it names and keeps the rest.
 			const merged = { ...providers.get(name) };
 			for (const [key, value] of Object.entries(config)) if (value !== undefined) merged[key] = value;
 			providers.set(name, merged);
-			const { streamSimple, oauth, getDefaultModelId, images, classifiers, ...plain } = merged;
+			const { streamSimple, oauth, getDefaultModelId, images, classifiers, resolveAuth, apis, ...plain } = merged;
 			const implemented = (map, method) => Object.entries(map ?? {}).filter(([, impl]) => typeof impl?.[method] === "function").map(([api]) => api);
-			plain.hooks = { images: implemented(images, "generateImages"), classifiers: implemented(classifiers, "classify"), stream: typeof streamSimple === "function", recommend: typeof getDefaultModelId === "function", models: typeof merged.refreshModels === "function" || typeof oauth?.modifyModels === "function", oauth: oauth ? { name: String(oauth.name ?? name), isSubscription: oauth.isSubscription === true } : undefined };
+			plain.hooks = { apis, images: implemented(images, "generateImages"), classifiers: implemented(classifiers, "classify"), stream: typeof streamSimple === "function", recommend: typeof getDefaultModelId === "function", models: typeof merged.refreshModels === "function" || typeof oauth?.modifyModels === "function", oauth: oauth ? { name: String(oauth.name ?? name), isSubscription: oauth.isSubscription === true } : undefined };
 			action("provider", { name, config: plain });
 		},
 		unregisterProvider: (name) => { providers.delete(name); action("provider", { name }); },
@@ -765,6 +800,11 @@ const RUNTIME: str = r#"(function (send, info) {
 			const { oauth } = config;
 			// `type` is what auth.json calls the entry, not the extension's.
 			const signed = async ({ type, ...credential }) => ({ ...credential, apiKey: await oauth.getApiKey(credential) });
+			const own = ask.model ? await resolved(ask.model) : undefined;
+			if (own) {
+				if (own.baseUrl) ask.model.baseUrl = own.baseUrl;
+				ask.options = { ...ask.options, apiKey: own.apiKey ?? ask.options?.apiKey, headers: { ...ask.options?.headers, ...own.headers } };
+			}
 			if (ask.op === "images" || ask.op === "classify") {
 				const impl = ask.op === "images" ? config.images[ask.model.api] : config.classifiers[ask.model.api];
 				const got = await impl[ask.op === "images" ? "generateImages" : "classify"](ask.model, ask.context, { ...ask.options, signal: signalOf() });
