@@ -1404,6 +1404,7 @@ fn Ui.complete(mut u: Ui) needs { pi.Crew } {
             prefix = head[space + 1..].clone()
             let all: Vec<(str, str)> = []
             if name == "/thinking" { for l in u.levels { all.push((l.clone(), "")) } }
+            if name == "/goal" { all = [("clear", "clear the current goal"), ("edit", "edit the current goal objective"), ("pause", "pause the current goal"), ("resume", "resume the current goal")] }
             if name == "/fast" || name == "/ultrafast" { all = [("on", ""), ("off", "")] }
             if name == "/model" { model_arguments(u.models, prefix, mut items) }
             else if name == "/mode" { for n in u.mode_names { all.push((n.clone(), "")) }; matching(all, prefix, mut items) }
@@ -1888,7 +1889,7 @@ const WARMING: str = "Warming cache";
 const RELOADING: str = "Reloading";
 
 /// Work the agent does while the screen stays live.
-enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Navigate { to: str, summary: bool, focus: str }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Warm, Tick, Start }
+enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Navigate { to: str, summary: bool, focus: str }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Warm, Tick, Start, Goal, GoalAnswer { value: Option<str> } }
 
 fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Channel<str>) -> str needs { pi.World, std.tasks.Tasks } {
     match job {
@@ -1896,6 +1897,8 @@ fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Cha
         .Compact { focus } => pi.compact.run(mut a, "manual", focus, io),
         .Warm => pi.cache_warmer.tick(mut a, io.stop),
         .Tick => { a.tick(io); "" }
+        .Goal => { a.goal_tick(io, steer); "" }
+        .GoalAnswer { value } => { a.goal_answer(value.clone(), io); "" }
         .Navigate { to, summary, focus } => {
             let moved = pi.branch.navigate(mut a, to.clone(), summary, focus.clone(), false, "", io)
             a.flush(io)
@@ -1961,7 +1964,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     let queues = a.queues()
     a.host.screen.push_linear(move pi.agent.Io.queued(events, stop))
     // A timer is not work the user waits for.
-    let starting = job is .Start || job is .Tick
+    let starting = job is .Start || job is .Tick || job is .GoalAnswer { .. }
     let ending = a.ending.share()
     let served = pi.subagent.available(a.host)
     let board = if served { a.host.agents[0].share() } else { std.sync.Shared.new_mutex(pi.subagent.Board {}) }
@@ -2832,19 +2835,31 @@ fn Ui.thinking_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
 fn Ui.typed(mut u: Ui, mut p: std.sys.Poller, title: str, kind: str = "editor", prefill: str = "") -> Option<str> needs { pi.Crew } {
     let dialog = pi.ext_ui.Dialog { id: "own", kind: kind.clone(), title: title.clone() }
     dialog.field.set(prefill)
-    u.ext.dialogs.push(move dialog)
+    let v = u.dialog(mut p, move dialog) ?? return .None
+    v.get_view("value").map({ move x => x.as_str() ?? "" }).map({ move s => s.clone() })
+}
+
+/// Shows a dialog of pi's own and returns the answer to it.
+fn Ui.dialog(mut u: Ui, mut p: std.sys.Poller, move d: pi.ext_ui.Dialog) -> Option<std.json.Value> needs { pi.Crew } {
+    u.ext.dialogs.push(move d)
     u.dirty = true
     loop {
         u.draw()
         match u.step(mut p, 500) {
-            .Answer { line } => {
-                let v = std.json.Value.parse(line) ?? return .None
-                return v.get_view("value").map({ move x => x.as_str() ?? "" }).map({ move s => s.clone() })
-            }
+            .Answer { line } => { let v = std.json.Value.parse(line) ?? return .None; return .Some(v) }
             .Quit => { u.ext.reset(); return .None }
             _ => (),
         }
     }
+}
+
+/// What the goal asks: the new text of an edit, or "yes" or "no".
+fn Ui.ask_goal(mut u: Ui, mut p: std.sys.Poller, q: pi.goal.Question) -> Option<str> needs { pi.Crew } {
+    let edit = q.kind == "edit"
+    if edit { return u.typed(mut p, q.title, "editor", q.value) }
+    let d = pi.ext_ui.Dialog { id: "own", kind: "confirm", title: "${q.title}\n${q.message}", options: ["Yes", "No"] }
+    let v = u.dialog(mut p, move d) ?? return .None
+    .Some(if pi.tool.flag_at(v, "confirmed", false) { "yes" } else { "no" })
 }
 
 /// The `/tree` view. Going back to an entry asks about a summary of the branch left behind.
@@ -3219,6 +3234,13 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
     loop {
         if a.host.ext.quit || a.signalled() != 0 { break }
         if u.goto.take() is .Some(to) { u.navigate(mut a, mut p, to); continue }
+        if a.host.goal.asking is .Some(q) {
+            let value = u.ask_goal(mut p, q)
+            let (after, _, left) = during(mut a, move u, Job.GoalAnswer { value }, "")
+            u = move after
+            if left { break }
+            continue
+        }
         if a.host.ext.markdown > 0 && (u.stale || u.shown_at != u.shown_width()) { u.transform(mut a) }
         if u.recolor {
             u.recolor = false
@@ -3248,9 +3270,10 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
                 u.subs.sync(a.host.agents[0])
                 if moved || u.subs.moving() { u.dirty = true }
             }
-            let due = a.host.ext.due()
+            let due = a.due()
             if due == .Some(0) || pi.subagent.waiting(a) {
-                let (after, _, left) = during(mut a, move u, Job.Tick, "")
+                let goal = a.goal_due() == .Some(0)
+                let (after, _, left) = during(mut a, move u, if goal { Job.Goal } else { Job.Tick }, if goal { "Working" } else { "" })
                 u = move after
                 if left { break }
                 continue

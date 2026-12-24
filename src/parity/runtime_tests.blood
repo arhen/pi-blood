@@ -1,0 +1,148 @@
+namespace pi.parity.runtime
+
+// `test/runtime.test.ts` of pi-core-goal: a real agent against a scripted model, with the goal's clock moved on.
+
+struct Mind { calls: u64, status: str, attempt: str, waiting: bool }
+
+fn limit(error: str) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.failure(400, error) }
+
+fn complete() -> pi.parity.ai_mock.Turn { pi.parity.ext_kit.calls([("update_goal", r#"{"status":"complete"}"#)]) }
+
+fn done() -> pi.parity.ai_mock.Turn { pi.parity.ext_kit.reply("Goal completed") }
+
+fn status(a: pi.agent.Agent) -> str { if a.host.goal.goal is .Some(g) { g.status.clone() } else { "" } }
+
+fn attempt(a: pi.agent.Agent) -> u64 { if a.host.goal.goal is .Some(g) { if g.retry is .Some(r) { r.attempt } else { 0 } } else { 0 } }
+
+/// Moves the goal's clock to its next timer.
+fn fire(mut a: pi.agent.Agent, io: pi.agent.Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    let wait = a.goal_due() ?? 0
+    a.host.goal.skew += wait.to_i64() + 1
+    a.goal_tick(io, steer)
+}
+
+fn timers(a: pi.agent.Agent) -> u64 { (if a.host.goal.wake != 0 { 1 } else { 0 }) + (if a.host.goal.pending.is_some() { 1 } else { 0 }) }
+
+/// What the program does once a command or a prompt is over.
+fn settle(mut a: pi.agent.Agent, io: pi.agent.Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    while a.goal_due() == .Some(0) { a.goal_tick(io, steer) }
+}
+
+fn scripted(mut a: pi.agent.Agent, line: str, io: pi.agent.Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    let _ = pi.commands.scripted(mut a, line, io)
+    settle(mut a, io, steer)
+}
+
+/// Runs `scenario` with an agent whose model answers `turns` in order; returns how many requests it got.
+fn play(scenario: str, turns: Vec<pi.parity.ai_mock.Turn>) -> u64 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path().clone()
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener)?
+    let registry = pi.model.Registry.load(dir)
+    registry.override_key = "k"
+    registry.override_provider = "anthropic"
+    let model = pi.model.Model { provider: "anthropic", id: "claude-test", name: "claude-test", api: "anthropic-messages", base: "http://127.0.0.1:$port", flags: "ri" }
+    let done = std.sync.Atomic.new(false)
+    let steer = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move steer)
+    let stop = std.tasks.CancelSource.new()
+    let events = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move events)
+    let io = pi.agent.Io.queued(events, stop)
+    let count = scope {
+        let server = fork { pi.parity.ext_kit.serve(listener, turns, done) }
+        let watcher = fork { if scenario == "aborted" { abort(events, stop, done) } }
+        let agent = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), registry, model, "off", pi.session.Session.new("", dir, "", ""))
+        agent.mcp = false
+        agent.reload()
+        agent.retry.max_retries = 1
+        agent.retry.base_ms = 1
+        run(scenario, mut agent, io, steer)
+        agent.close()
+        done.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move watcher)
+        std.tasks.Task.join_ok(move server).len()
+    }
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    count
+}
+
+/// Stops the run while it waits for the agent's own retry.
+fn abort(events: std.sync.Channel<str>, stop: std.tasks.CancelSource, done: std.sync.Atomic<bool>) needs { pi.Crew } {
+    while !done.load(std.sync.Ordering.Acquire) {
+        if events.recv_timeout(5000000) is .Ok(line) { if line.starts_with("{\"type\":\"auto_retry_start\"") { stop.cancel() } }
+    }
+}
+
+fn run(scenario: str, mut a: pi.agent.Agent, io: pi.agent.Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    if scenario == "quota" {
+        scripted(mut a, "/goal ship it", io, steer)
+        assert status(a) == "usageLimited" && attempt(a) == 1 && timers(a) == 1
+        fire(mut a, io, steer)
+        settle(mut a, io, steer)
+        assert status(a) == "usageLimited" && attempt(a) == 2
+        fire(mut a, io, steer)
+        settle(mut a, io, steer)
+        assert status(a) == "complete" && timers(a) == 0 && attempt(a) == 0
+    } else if scenario == "rejected" {
+        // No model is chosen, so the turn cannot start.
+        let provider = std.mem.replace(mut a.model.provider, "unknown")
+        let api = std.mem.replace(mut a.model.api, "unknown")
+        scripted(mut a, "/goal ship it", io, steer)
+        assert status(a) == "active" && timers(a) == 1
+        fire(mut a, io, steer)
+        assert status(a) == "active" && timers(a) == 1
+        a.model.provider = provider
+        a.model.api = api
+        fire(mut a, io, steer)
+        settle(mut a, io, steer)
+        assert status(a) == "complete" && timers(a) == 0
+    } else if scenario == "aborted" {
+        a.retry.base_ms = 30000
+        scripted(mut a, "/goal ship it", io, steer)
+        assert status(a) == "paused" && timers(a) == 0
+    } else if scenario == "recovers" || scenario == "exhausted" {
+        scripted(mut a, "/goal ship it", io, steer)
+        if scenario == "recovers" { assert status(a) == "complete" && timers(a) == 0 && attempt(a) == 0; return }
+        assert status(a) == "usageLimited" && attempt(a) == 1 && timers(a) == 1
+        scripted(mut a, "/goal pause", io, steer)
+        assert status(a) == "paused" && timers(a) == 0
+    }
+}
+
+test "real Pi session retries quota failures until the goal completes without more user input" {
+    provide { pi.World } {
+        let limited = "GoUsageLimitError: Weekly usage limit reached"
+        assert play("quota", [limit(limited), limit(limited), complete(), done()])? == 4
+    }
+}
+
+test "real Pi native rate-limit recovery succeeds without scheduling a stale quota retry" {
+    provide { pi.World } {
+        assert play("recovers", [pi.parity.ai_mock.failure(429, "429 rate limit exceeded"), complete(), done()])? == 3
+    }
+}
+
+test "real Pi schedules one quota retry only after native rate-limit retries are exhausted" {
+    provide { pi.World } {
+        let limited = pi.parity.ai_mock.failure(429, "429 rate limit exceeded")
+        assert play("exhausted", [limited.clone(), limited.clone()])? == 2
+    }
+}
+
+test "real fire-and-forget API recovers repeated rejected continuation starts without user input" {
+    provide { pi.World } {
+        assert play("rejected", [complete(), done()])? == 2
+    }
+}
+
+test "real Pi abort during native retry backoff pauses instead of scheduling quota recovery" {
+    provide { pi.World } {
+        assert play("aborted", [pi.parity.ai_mock.failure(429, "429 rate limit exceeded")])? == 1
+    }
+}
