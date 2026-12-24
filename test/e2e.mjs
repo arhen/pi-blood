@@ -219,6 +219,16 @@ const tests = {
 		child.stdin.end();
 		await new Promise((ok) => child.on("close", ok));
 	},
+	async "goal: it pauses before the first turn when update_goal is off"() {
+		for (const flags of [["--tools", "read"], ["--no-builtin-tools"], ["--exclude-tools", "update_goal"]]) {
+			const at = setup();
+			plays({ text: "must not run" });
+			const r = await run(at, ["--mode", "json", ...M, ...flags, "/goal ship it"]);
+			assert.equal(seen.length, 0, flags.join(" "));
+			assert.match(r.out + r.err, /update_goal is off/);
+			assert.match(r.out, /"status":"paused"/);
+		}
+	},
 	async "goal: replacing and aborting ask first over RPC"() {
 		const child = start(setup(), ["--mode", "rpc", ...M]);
 		let out = "";
@@ -246,7 +256,7 @@ const tests = {
 		plays({ hang: true }, { calls: [["update_goal", { status: "complete" }]] }, { text: "REPLACED" });
 		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home,
 			"/goal first\\r", "@1.5", "\\x1b", "@1", "?", "\\r", "@1", "?",
-			"/goal edit\\r", "@0.3", "\\r", "@1", "?", " more\\r", "@1", "?",
+			"/goal edit\\r", "@0.3", "\\r", "@1", "?", " more\\r", "@1", "\x0f", "@0.5", "?", "\x0f", "@0.3",
 			"/goal second\\r", "@1", "?", "\\r", "@2.5", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
 		let s = "";
 		child.stdout.on("data", (d) => (s += d));
