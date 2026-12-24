@@ -3,9 +3,12 @@ import { spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { loadavg, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
+
+// Time limits tell an end from a hang; a busy machine gets more, but stays below the 30 s that the commands sleep.
+const SLOW = Math.min(5, Math.max(1, loadavg()[0] / 6));
 
 // Anthropic takes text content as a string or as blocks.
 const said = (message) => typeof message.content === "string" ? message.content : message.content.at(-1).text;
@@ -751,7 +754,7 @@ export default function (pi) {
 			const at = setup({ ".pi-blood/extensions/ask.js": ask });
 			const began = Date.now();
 			const got = await run(at, ["--mode", "rpc", ...M], { input: JSON.stringify({ id: 1, type: "prompt", message: prompt }) + "\n", env });
-			assert.ok(Date.now() - began < 3000, `took ${Date.now() - began} ms`);
+			assert.ok(Date.now() - began < 3000 * SLOW, `took ${Date.now() - began} ms`);
 			assert.equal(got.code, 0);
 			assert.equal(readFileSync(join(at.cwd, "said"), "utf8"), said);
 		}
@@ -760,7 +763,7 @@ export default function (pi) {
 		plays({ calls: [["bash", { command: "sleep 30" }]] });
 		const began = Date.now();
 		await run(at, ["--mode", "rpc", ...M], { input: '{"type":"prompt","message":"go"}\n' });
-		assert.ok(Date.now() - began < 5000, `took ${Date.now() - began} ms`);
+		assert.ok(Date.now() - began < 5000 * SLOW, `took ${Date.now() - began} ms`);
 	},
 	async "terminal: a lost terminal ends pi while a dialog is open"() {
 		const at = setup({ ".pi-blood/extensions/ask.js": `export default (pi) => pi.registerCommand("ask", { handler: async (a, ctx) => { await ctx.ui.confirm("Sure?"); await ctx.ui.confirm("Again?"); } });` });
@@ -779,7 +782,7 @@ export default function (pi) {
 			running.add(child);
 			let out = "";
 			child.stdout.on("data", (d) => (out += d));
-			const timer = setTimeout(() => child.kill("SIGKILL"), 3000);
+			const timer = setTimeout(() => child.kill("SIGKILL"), 3000 * SLOW);
 			assert.equal(await new Promise((ok) => child.on("close", ok)), 0, path);
 			clearTimeout(timer);
 			closeSync(input);
