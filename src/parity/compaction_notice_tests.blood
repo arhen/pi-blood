@@ -1,0 +1,86 @@
+/// The compaction cost notice of `interactive-mode-compaction.test.ts`, compaction without a key and tree
+/// navigation from `agent_settled`.
+namespace pi.parity.compaction_notice
+
+/// The notices a compaction by hand and a branch summary leave on screen.
+fn noticed(shown: bool) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = "/tmp/pi-notice-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.write_atomic("$dir/settings.json", "{\"notices\":{\"compactionCosts\":$shown}}")?
+    let m = pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages")
+    let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), m, "off", pi.session.Session.new("", dir, "", ""))
+    defer agent.close()
+    agent.ui_mode = "tui"
+    let events = std.sync.Channel.new<str>(0)
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.queued(events, stop)
+    let used = "{\"input\":10,\"output\":20,\"cacheRead\":30,\"cacheWrite\":40,\"totalTokens\":100,\"cost\":{\"input\":0.01,\"output\":0.02,\"cacheRead\":0.03,\"cacheWrite\":0.065,\"total\":0.125}}"
+    pi.cache_stats.tell_billed(agent, "Compaction", used, io)
+    pi.cache_stats.tell_billed(agent, "Branch summary", used, io)
+    io.close()
+    std.sync.Channel.close(events)
+    let out: Vec<str> = []
+    while (try events.recv()) is .Ok(line) { out.push(pi.tool.text_at(std.json.Value.parse(line) ?? std.json.Value.Null, "text")) }
+    std.sync.Channel.release(move events)
+    std.tasks.CancelSource.close(move stop)
+    out
+}
+
+test "uses the compaction cost notice setting for compaction and branch summary costs" {
+    provide { pi.World } {
+        assert noticed(true)? == ["Compaction: 100 tokens billed (~$$0.13)", "Branch summary: 100 tokens billed (~$$0.13)"]
+        assert noticed(false)?.len() == 0
+    }
+}
+
+test "throws when compacting without configured auth" {
+    provide { pi.World } {
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "message to compact"), pi.parity.session_kit.answer("a1", "u1", "assistant response to compact")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { session: past, keyless: true, settings: "{\"compaction\":{\"keepRecentTokens\":1},\"retry\":{\"enabled\":false}}", steps: [("", "{\"id\":\"c\",\"type\":\"compact\"}")], until: "\"id\":\"c\"" })?
+        assert pi.tool.text_at(pi.parity.rpc_kit.reply(h, "c"), "error").contains("No API key found for mock")
+    }
+}
+
+test "allows navigation from an extension agent_settled" {
+    provide { pi.World } {
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "first prompt"), pi.parity.session_kit.answer("a1", "u1", "first answer")])
+        let code = "export default (pi) => { pi.registerCommand(\"x\", { handler: () => {} }); let ctx0; pi.registerCommand(\"arm\", { handler: (args, ctx) => { ctx0 = ctx } }); pi.on(\"agent_settled\", () => ctx0.navigateTree(\"a1\")) }"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: code, session: past, prompts: ["/arm", "finish then rewind"], scripted: true, turns: [pi.parity.loop_kit.text("done")] })?
+        assert r.leaf == "a1"
+    }
+}
+
+fn system(id: str, parent: str, rest: str) -> str { pi.parity.session_kit.line("message", id, parent, "\"message\":{\"role\":\"system\",$rest,\"timestamp\":1}") }
+
+fn names(all: Vec<pi.tool.Def>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in all { out.push(d.name.clone()) }
+    out
+}
+
+test "checkpoints the replayed system state and folds summarized and retained system patches into it" {
+    provide { pi.World } {
+        let tool = "{\"name\":\"NAME\",\"description\":\"d\",\"parameters\":{\"type\":\"object\",\"properties\":{}}}"
+        let added = "[${tool.replace("NAME", "read")},${tool.replace("NAME", "bash")},${tool.replace("NAME", "edit")}]"
+        let s = pi.parity.session_kit.of([
+            system("s0", "", "\"content\":\"\",\"sections\":{\"preamble\":\"declared\"},\"toolsAdded\":$added"),
+            pi.parity.session_kit.user("u0", "s0", "declare the prompt"),
+            system("s1", "u0", "\"content\":\"summarized instruction\",\"sections\":{\"early\":\"<early>1</early>\"},\"toolsRemoved\":[{\"name\":\"bash\"}]"),
+            pi.parity.session_kit.user("u1", "s1", "kept before patch"),
+            system("s2", "u1", "\"content\":\"retained instruction\",\"sections\":{\"extra\":\"<extra>late</extra>\"},\"toolsRemoved\":[{\"name\":\"read\"}]"),
+            pi.parity.session_kit.user("u2", "s2", "kept after patch"),
+        ])
+        let _ = s.add_compaction("compacted", "u1", 100, "")
+        let c = s.context()
+        let roles: Vec<str> = []
+        for m in c.messages { roles.push(match m { .System { .. } => "system", .User { text, .. } => if text.contains("compacted") { "compactionSummary" } else { "user" }, _ => "other" }) }
+        // The retained patch stays in its place; upstream drops it from the roles it lists too.
+        assert roles[0] == "system" && roles[1] == "compactionSummary"
+        let head = pi.transcript.head(c.messages) ?? pi.transcript.Change {}
+        assert head.text == "summarized instruction\n\nretained instruction"
+        assert (head.sections.get("preamble") ?? "") == "declared" && (head.sections.get("early") ?? "") == "<early>1</early>" && (head.sections.get("extra") ?? "") == "<extra>late</extra>"
+        assert names(head.added) == ["edit"]
+        assert roles == ["system", "compactionSummary", "user", "user"]
+    }
+}

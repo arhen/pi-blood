@@ -1,0 +1,94 @@
+/// `coding-agent/test/interactive-mode-compaction.test.ts` and the boundary notification case of
+/// `agent-session-boundaries.test.ts`.
+namespace pi.parity.compaction_screen
+
+fn used(total: str, tokens: u64) -> str { "{\"input\":$tokens,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"totalTokens\":$tokens,\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0,\"total\":$total}}" }
+
+fn summed(id: str, parent: str, summary: str, first: str, before: u64, usage: str) -> str {
+    pi.parity.session_kit.line("compaction", id, parent, "\"summary\":\"$summary\",\"firstKeptEntryId\":\"$first\",\"tokensBefore\":$before${if usage.is_empty() { "" } else { ",\"usage\":$usage" }}")
+}
+
+/// The screen of a resumed session, with the text of its summaries shown.
+fn resumed(lines: Vec<str>) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = "/tmp/pi-screen-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all(dir)?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.write_atomic("$dir/settings.json", "{\"notices\":{\"compactionCosts\":true}}")?
+    let session = pi.session.Session.parse(pi.parity.session_kit.file(lines)) ?? pi.session.Session.new("", dir, "", "")
+    let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages"), "off", session)
+    defer agent.close()
+    agent.replay()
+    let u = pi.tui.blank()
+    u.cols = 220
+    u.style.width = 200
+    u.style.expanded = true
+    u.replay(agent)
+    pi.ansi.clean(pi.ansi.strip(std.text.join(u.ready, "\n")))
+}
+
+fn at(screen: str, part: str) -> u64 { screen.find(part) ?? 999999999 }
+
+fn u_(id: str, parent: str, t: str) -> str { pi.parity.session_kit.user(id, parent, t) }
+
+test "renders each compaction cost after its summary" {
+    provide { pi.World } {
+        let s = resumed([
+            u_("kept", "", "kept words"),
+            summed("previous", "kept", "previous summary", "kept", 100, used("0.01", 10)),
+            summed("current", "previous", "current summary", "kept", 200, used("0.1", 100)),
+        ])?
+        let first = at(s, "previous summary")
+        let first_cost = at(s, "Compaction: 10 tokens billed (~$$0.01)")
+        let second = at(s, "current summary")
+        let second_cost = at(s, "Compaction: 100 tokens billed (~$$0.10)")
+        assert first < first_cost && first_cost < second && second < second_cost && second_cost < 999999999
+    }
+}
+
+test "puts a notice above the kept messages only when some are drawn" {
+    provide { pi.World } {
+        let s = resumed([u_("kept", "", "kept words"), summed("c", "kept", "the summary", "kept", 987637, "")])?
+        assert s.contains("[earlier messages compacted]")
+        assert s.contains("Messages before this point (987,637 tokens) were compacted into the summary below. /tree shows the full history.")
+        assert at(s, "[earlier messages compacted]") < at(s, "kept words") && at(s, "kept words") < at(s, "[compaction]")
+        let none = resumed([u_("old", "", "old words"), summed("c", "old", "the summary", "c", 987637, "")])?
+        assert !none.contains("[earlier messages compacted]") && none.contains("the summary")
+    }
+}
+
+fn drawn(u: pi.tui.Ui) -> str { pi.ansi.clean(pi.ansi.strip(std.text.join(u.ready, "\n"))) }
+
+test "renders retained entries and appends the latest summary cost at the bottom" {
+    provide { pi.World } {
+        let u = pi.tui.blank()
+        u.cols = 120
+        u.style.width = 100
+        u.style.expanded = true
+        u.say("kept words")
+        for line in ["{\"type\":\"compaction_start\",\"reason\":\"manual\"}", "{\"type\":\"compaction_end\",\"reason\":\"manual\",\"aborted\":false,\"willRetry\":false,\"result\":{\"summary\":\"the summary\",\"tokensBefore\":123}}", "{\"type\":\"cache_miss_notice\",\"text\":\"Compaction: 100 tokens billed (~$$0.13)\"}"] { u.event(line) }
+        let s = drawn(u)
+        assert at(s, "kept words") < at(s, "the summary") && at(s, "the summary") < at(s, "Compaction: 100 tokens billed (~$$0.13)")
+    }
+}
+
+test "marks the top of the chat when a compaction entry is appended at a turn boundary" {
+    provide { pi.World } {
+        let u = pi.tui.blank()
+        u.cols = 120
+        u.style.width = 100
+        u.style.expanded = true
+        u.say("kept words")
+        u.event("{\"type\":\"entry_appended\",\"entry\":{\"type\":\"compaction\",\"id\":\"c\",\"parentId\":\"kept\",\"summary\":\"the boundary summary\",\"firstKeptEntryId\":\"kept\",\"tokensBefore\":456}}")
+        let s = drawn(u)
+        assert at(s, "kept words") < at(s, "[compaction]") && s.contains("the boundary summary")
+    }
+}
+
+test "refreshes canonical context before publishing boundary entry notifications" {
+    provide { pi.World } {
+        let code = "export default (pi) => { let done = false; pi.on(\"turn_end\", () => { if (done) return; done = true; return { entries: [{ type: \"custom\", customType: \"metadata\", data: true }, { type: \"custom_message\", customType: \"visible-context\", content: \"committed context\", display: true }] }; }); }"
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { extension: code, turns: [pi.parity.loop_kit.text("done")], steps: [("", "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"start\"}"), ("entry_appended", "{\"id\":\"m\",\"type\":\"get_messages\"}")], until: "\"id\":\"m\"" })?
+        assert pi.parity.rpc_kit.count(h, "entry_appended") == 2
+        assert pi.tool.raw_at(pi.parity.rpc_kit.data(h, "m"), "messages").contains("committed context")
+    }
+}

@@ -1,0 +1,157 @@
+/// Compaction and the model in use: `agent-session-compaction-model-overrides.test.ts`, the routing cases of
+/// `compaction-summary-reasoning.test.ts` and the failed-routing case of `agent-session-boundaries.test.ts`.
+namespace pi.parity.compaction_models
+
+/// Answers each connection with the next turn and keeps the whole requests.
+fn served(listener: std.os.Fd, turns: Vec<pi.parity.ai_mock.Turn>, done: std.sync.Atomic<bool>) -> Vec<pi.parity.ai_mock.Seen> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<pi.parity.ai_mock.Seen> = []
+    let deadline = std.sys.Clock.now() + 20000000000
+    while !done.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let n = seen.len()
+        seen.push(pi.parity.ai_mock.read_request(fd))
+        let turn = if n < turns.len() { turns[n].clone() } else { pi.parity.ai_mock.failure(400, "no reply was prepared") }
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 ${turn.status} X\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n${turn.body}")
+    }
+    seen
+}
+
+struct Case {
+    provider: str = "mock",
+    compat: str = "",
+    settings: str = "{\"compaction\":{\"keepRecentTokens\":1,\"reserveTokens\":0},\"retry\":{\"enabled\":false}}",
+    session: str = "",
+    extension: str = "",
+    turns: Vec<pi.parity.ai_mock.Turn> = [],
+    /// Each is a prompt, or "/compact", or "/big" which selects a second model of the same server.
+    steps: Vec<str> = [],
+}
+
+struct Ran { seen: Vec<pi.parity.ai_mock.Seen>, events: Vec<str>, entries: Vec<str> }
+
+fn play(c: Case) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener)?
+    let dir = "/tmp/pi-models-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    if !c.extension.is_empty() { std.sys.Fs.write_atomic("$dir/extensions/test.js", c.extension)? }
+    let m = pi.parity.ai_mock.model(c.provider, "mock-model", "anthropic-messages")
+    m.base = "http://127.0.0.1:$port"
+    m.context = 4000
+    m.max_output = 100
+    m.compat = c.compat.clone()
+    let models = pi.model.Registry.load(dir)
+    models.override_key = "test-key"
+    let session = pi.session.Session.parse(c.session) ?? pi.session.Session.new("", dir, "", "")
+    let big = m.clone()
+    big.id = "big"
+    big.context = 10000
+    let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), models, m, "off", session)
+    defer agent.close()
+    agent.host.reload(false, !c.extension.is_empty())
+    agent.replay()
+    agent.configure(pi.settings.Settings.memory(c.settings))
+    let stop = std.tasks.CancelSource.new()
+    let events = std.sync.Channel.new<str>(0)
+    let steer = std.sync.Channel.new<str>(0)
+    let io = pi.agent.Io.queued(events, stop)
+    let done = std.sync.Atomic.new(false)
+    let turns = c.turns.clone()
+    let steps = c.steps.clone()
+    let extended = !c.extension.is_empty()
+    let lines: Vec<str> = []
+    let seen = scope {
+        let server = fork { served(listener, turns, done) }
+        let reader = fork {
+            let all: Vec<str> = []
+            while (try events.recv()) is .Ok(line) { all.push(line.clone()) }
+            all
+        }
+        if extended { agent.started(); agent.flush(io) }
+        for step in steps {
+            if step == "/compact" { let _ = pi.compact.run(mut agent, "manual", "", io) }
+            else if step == "/big" { agent.set_model(big.clone()) }
+            else if step == "/virtual" { agent.set_model(agent.models.virtuals[0].clone()) }
+            else { agent.run(step.clone(), [], io, steer) }
+        }
+        done.store(true, std.sync.Ordering.Release)
+        io.close()
+        std.sync.Channel.close(events)
+        for l in std.tasks.Task.join_ok(move reader) { lines.push(l.clone()) }
+        std.tasks.Task.join_ok(move server)
+    }
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move steer)
+    std.tasks.CancelSource.close(move stop)
+    let entries: Vec<str> = []
+    for e in agent.session.entries { entries.push(e.raw.clone()) }
+    Ran { seen, events: lines, entries }
+}
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn history(chars: u64) -> str {
+    pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", std.text.repeat("u", chars)), pi.parity.session_kit.answer("a1", "u1", std.text.repeat("a", chars)), pi.parity.session_kit.user("u2", "a1", std.text.repeat("r", chars)), pi.parity.session_kit.answer("a2", "u2", std.text.repeat("s", chars))])
+}
+
+fn count(all: Vec<str>, part: str) -> u64 {
+    let n: u64 = 0
+    for line in all { if line.contains(part) { n += 1 } }
+    n
+}
+
+test "uses the newly selected model without changing ordinary settings" {
+    provide { pi.World } {
+        let settings = "{\"compaction\":{\"reserveTokens\":10,\"modelOverrides\":{\"mock/big\":{\"reserveTokens\":8000,\"keepRecentTokens\":150}}},\"retry\":{\"enabled\":false}}"
+        let small = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { text: "small response", input: 2500 })
+        let turns: Vec<pi.parity.ai_mock.Turn> = [small, text("big model summary"), text("big response"), text("more"), text("spare")]
+        let r = play(Case { session: history(1200), settings, turns, steps: ["continue on small", "/big", "continue on big"] })?
+        assert count(r.events, "\"type\":\"compaction_end\"") == 1
+        assert count(r.events, "big model summary") > 0
+        assert pi.compact.tokens("{\"reserveTokens\":10,\"modelOverrides\":{\"mock/big\":{\"reserveTokens\":8000}}}", pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages"), "reserveTokens") == 10
+    }
+}
+
+test "uses fresh routing sessions without prompt caching" {
+    provide { pi.World } {
+        let turns: Vec<pi.parity.ai_mock.Turn> = [text("first summary"), text("two"), text("second summary"), text("turn")]
+        let r = play(Case { provider: "opencode", session: history(100), turns, steps: ["/compact", "next", "/compact"] })?
+        let routed: Vec<str> = []
+        let summaries: u64 = 0
+        for q in r.seen {
+            if !q.body.contains("context summarization assistant") { continue }
+            summaries += 1
+            assert !q.body.contains("cache_control")
+            for line in std.text.lower(q.head).split("\r\n") { if line.starts_with("x-opencode-session:") { routed.push(line.clone()) } }
+        }
+        assert summaries >= 2 && routed.len() == summaries && routed[0] != routed[1]
+    }
+}
+
+const FALLBACKS: str = "{\"allowedFallbackModels\":[{\"provider\":\"anthropic\",\"model\":\"claude-opus-4-8\",\"cost\":{\"input\":5,\"output\":25,\"cacheRead\":0.5,\"cacheWrite\":6.25}}]}";
+
+test "leaves Anthropic refusal fallback handling to pi-ai model metadata" {
+    provide { pi.World } {
+        let r = play(Case { provider: "anthropic", compat: FALLBACKS, session: history(100), turns: [text("summary"), text("turn"), text("after")], steps: ["/compact", "next"] })?
+        assert r.seen.len() == 3
+        // The summary request treats fallbacks as any request of this model does.
+        assert r.seen[0].body.contains("\"fallbacks\"") == r.seen[2].body.contains("\"fallbacks\"")
+        assert r.seen[2].body.contains("\"fallbacks\"")
+    }
+}
+
+test "dispatches actionable turn_end for synthetic run failures" {
+    provide { pi.World } {
+        let code = "export default (pi) => { pi.registerVirtualModel({ provider: \"router\", id: \"auto\", name: \"Auto\", route: () => { throw new Error(\"request preparation failed\") } }); pi.on(\"turn_end\", (e) => { pi.appendEntry(\"outcome\", e.outcome); return { entries: [{ type: \"custom\", customType: \"failure-boundary\", data: true }] }; }); }"
+        let r = play(Case { extension: code, steps: ["/virtual", "start"] })?
+        assert r.seen.len() == 0
+        assert count(r.entries, "\"data\":\"error\"") == 1
+        assert count(r.entries, "\"customType\":\"failure-boundary\"") == 1
+    }
+}

@@ -120,43 +120,6 @@ pub fn Agent.input(mut a: Agent, mut text: str, mut images: Vec<pi.tool.Image>, 
     true
 }
 
-/// The last say before a run settles: handlers append entries and may ask for one more request. True when it is to be
-/// made.
-pub fn Agent.before_settle(mut a: Agent, outcome: str, io: Io) -> bool needs { pi.World, std.tasks.Tasks } {
-    if !a.host.ext.hears("agent_before_settle") { return false }
-    let v = a.ask_extensions("agent_before_settle", "{\"type\":\"agent_before_settle\",\"outcome\":\"$outcome\"}")
-    let edited = false
-    if v.get_view("entries") is .Some(list) {
-        for i in 0..list.len() {
-            let .Some(found) = list.at_view(i) else { break }
-            let e = found.to_owned()
-            let kind = pi.tool.text_at(e, "type")
-            if kind == "custom_message" { a.custom_message(e.encode(), io) }
-            else if kind == "custom" {
-                let data = pi.tool.raw_at(e, "data")
-                let _ = a.session.add("custom", "\"customType\":${pi.tool.quoted(pi.tool.text_at(e, "customType"))}${if data.is_empty() { "" } else { ",\"data\":$data" }}")
-            } else if kind == "context_edit" {
-                let replacement = pi.tool.raw_at(e, "replacement")
-                let _ = a.session.edit(pi.tool.text_at(e, "targetId"), if replacement == "null" { "" } else { replacement })
-                edited = true
-            } else if kind == "compaction" {
-                let _ = a.session.add_compaction(pi.tool.text_at(e, "summary"), pi.tool.text_at(e, "firstKeptEntryId"), pi.tool.count_at(e, "tokensBefore", 0), "")
-                edited = true
-            }
-        }
-    }
-    if edited { a.replay() }
-    a.flush(io)
-    if !pi.tool.flag_at(v, "continue", false) || outcome == "aborted" { return false }
-    let runnable = a.messages.len() > 0 && !(a.messages[a.messages.len() - 1] is .Assistant { .. })
-    if !runnable {
-        let why = "agent_before_settle requested continuation without runnable model context"
-        io.emit("{\"type\":\"extension_error\",\"extensionPath\":\"<boundary>\",\"event\":\"agent_before_settle\",\"error\":${pi.tool.quoted(why)}}")
-        notice(io, why)
-    }
-    runnable
-}
-
 /// Lets handlers change the system prompt of this run, and returns the messages they add to it.
 pub fn Agent.before_start(mut a: Agent, prompt: str, images: Vec<pi.tool.Image>, mut system: str, kind: str = "user") -> Vec<str> needs { pi.World, std.tasks.Tasks } {
     let added: Vec<str> = []
@@ -442,23 +405,29 @@ pub fn Agent.allowed(mut a: Agent, name: str, fields: str) -> bool needs { pi.Wo
     !pi.tool.flag_at(v, "cancel", false)
 }
 
-/// Whether a handler cancels this compaction, or the summary and first kept entry it gives instead of the model's.
-pub fn Agent.before_compact(mut a: Agent, reason: str, focus: str, first: str, before: u64, again: bool = false) -> (bool, str, str) needs { pi.World, std.tasks.Tasks } {
-    let v = a.ask_extensions("session_before_compact", "{\"type\":\"session_before_compact\",\"reason\":\"$reason\",\"willRetry\":${flag(again)},\"customInstructions\":${pi.tool.quoted(focus)},\"preparation\":{\"firstKeptEntryId\":${pi.tool.quoted(first)},\"tokensBefore\":$before}}")
-    if pi.tool.flag_at(v, "cancel", false) { return (true, "", "") }
-    let .Some(c) = v.get_view("compaction") else { return (false, "", "") }
-    let kept = pi.tool.text_at(c, "firstKeptEntryId")
-    (false, pi.tool.text_at(c, "summary"), if kept.is_empty() { first.clone() } else { kept })
+/// What a `session_before_compact` handler decided: to cancel, or what to store instead of the model's summary.
+pub struct Proposal { cancel: bool = false, summary: Option<str> = .None, raw: std.json.Value = std.json.Value.Null }
+
+/// Summary, first kept entry, tokens before, details and usage: what the handler left out comes from `p`.
+pub fn Proposal.given(x: Proposal, p: pi.compact.Prep) -> (str, str, u64, str, str) {
+    let kept = pi.tool.text_at(x.raw, "firstKeptEntryId")
+    ((x.summary ?? "").clone(), if kept.is_empty() { p.first_kept.clone() } else { kept }, pi.tool.count_at(x.raw, "tokensBefore", p.tokens_before), pi.tool.raw_at(x.raw, "details"), pi.tool.raw_at(x.raw, "usage"))
 }
 
-pub fn Agent.compacted(mut a: Agent, reason: str, id: str, from_extension: bool, again: bool = false) needs { pi.World, std.tasks.Tasks } {
+pub fn Agent.before_compact(mut a: Agent, reason: str, focus: str, again: bool, preparation: str) -> Proposal needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.hears("session_before_compact") { return Proposal {} }
+    let branch: Vec<str> = []
+    for i in a.session.path_to(a.session.leaf) { branch.push(a.session.entries[i].raw.clone()) }
+    let v = a.ask_extensions("session_before_compact", "{\"type\":\"session_before_compact\",\"reason\":\"$reason\",\"willRetry\":$again,\"customInstructions\":${pi.tool.quoted(focus)},\"preparation\":$preparation,\"branchEntries\":[${std.text.join(branch, ",")}]}")
+    if pi.tool.flag_at(v, "cancel", false) { return Proposal { cancel: true } }
+    let .Some(c) = v.get_view("compaction") else { return Proposal {} }
+    Proposal { summary: .Some(pi.tool.text_at(c, "summary")), raw: c.to_owned() }
+}
+
+pub fn Agent.compacted(mut a: Agent, reason: str, id: str, again: bool, from_extension: bool) needs { pi.World, std.tasks.Tasks } {
     if !a.host.ext.hears("session_compact") { return }
     let i = a.session.at(id) ?? return
-    let _ = a.ask_extensions("session_compact", "{\"type\":\"session_compact\",\"reason\":\"$reason\",\"willRetry\":${flag(again)},\"fromExtension\":${flag(from_extension)},\"compactionEntry\":${a.session.entries[i].raw}}")
-}
-
-pub fn Agent.moved_tree(mut a: Agent, old: str) needs { pi.World, std.tasks.Tasks } {
-    let _ = a.ask_extensions("session_tree", "{\"type\":\"session_tree\",\"newLeafId\":${pi.tool.quoted(a.session.leaf)},\"oldLeafId\":${pi.tool.quoted(old)}}")
+    let _ = a.ask_extensions("session_compact", "{\"type\":\"session_compact\",\"reason\":\"$reason\",\"willRetry\":$again,\"fromExtension\":${flag(from_extension)},\"compactionEntry\":${a.session.entries[i].raw}}")
 }
 
 fn Agent.model_selected(mut a: Agent, previous: pi.model.Model, source: str) needs { pi.World, std.tasks.Tasks } {

@@ -616,15 +616,23 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         u.compacting = ""
         u.status = "Working"
         let why = pi.tool.text_at(v, "errorMessage")
-        u.note(if why.is_empty() { "Older messages were summarized." } else { "Compaction failed: $why" }, if why.is_empty() { "muted" } else { "error" })
+        if !why.is_empty() { u.note("Compaction failed: $why", "error") }
+        else if v.get_view("result") is .Some(r) { u.add(Item.Summary { kind: "compaction", text: pi.tool.text_at(r.to_owned(), "summary") }) }
         return
     }
+    // A compaction an extension drafted at a turn boundary.
+    if kind == "entry_appended" {
+        let entry = v.get_view("entry").map({ move e => e.to_owned() }) ?? std.json.Value.Null
+        if pi.tool.text_at(entry.clone(), "type") == "compaction" { u.add(Item.Summary { kind: "compaction", text: pi.tool.text_at(entry, "summary") }) }
+        return
+    }
+    if kind == "extension_notice" { u.notice(pi.tool.text_at(v, "text")) }
+    if kind == "cache_miss_notice" { u.note(pi.tool.text_at(v, "text"), "warning") }
     if kind == "queue_update" {
         u.queued = pi.tool.strings_at(v, "steering")
         u.later = pi.tool.strings_at(v, "followUp")
         return
     }
-        if kind == "extension_notice" { u.notice(pi.tool.text_at(v, "text")) }
     if kind == "extension_ui_request" {
         let (text, escape) = u.ext.take(v)
         u.waiting()
@@ -1300,7 +1308,13 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
         if u.progressed > 0 && std.sys.Clock.now() - u.progressed >= 1000000000 { u.show_progress(true) }
         u.draw()
         match u.step(mut p, FRAME_MS) {
-            .Submit { text } => if u.submit_busy(text, steer) { stop.cancel() },
+            .Submit { text } => {
+                let warming = u.status == WARMING
+                // A cache refresh is not work a reload has to wait for.
+                if warming && text == "/reload" { u.follow.push(text.clone()) } else if u.submit_busy(text, steer) { stop.cancel() }
+                // A new prompt replaces the refresh under way.
+                if warming { stop.cancel() }
+            }
             .Picked { what } => match what {
                 .Cancel => { u.status = "Stopping"; stop.cancel() }
                 .Submit { text } => { let _ = steer.try_send(text.clone()) }
@@ -1367,13 +1381,16 @@ fn Ui.hold_early(mut u: Ui) {
     u.queued.clear()
 }
 
+const WARMING: str = "Warming cache";
+
 /// Work the agent does while the screen stays live.
-enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Navigate { to: str, summary: bool, focus: str }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Start }
+enum Job { Prompt { text: str, images: Vec<pi.tool.Image> }, Navigate { to: str, summary: bool, focus: str }, Compact { focus: str }, Shell { command: str, keep: bool }, Command { line: str }, Shortcut { key: str }, Warm, Start }
 
 fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Channel<str>) -> str needs { pi.World, std.tasks.Tasks } {
     match job {
         .Prompt { text, images } => { a.run(text.clone(), images.clone(), io, steer); "" }
         .Compact { focus } => pi.compact.run(mut a, "manual", focus, io),
+        .Warm => pi.cache_warmer.tick(mut a, io.stop),
         .Navigate { to, summary, focus } => {
             let moved = pi.branch.navigate(mut a, to.clone(), summary, focus.clone(), false, "", io)
             a.flush(io)
@@ -1449,8 +1466,9 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     done.compacting = ""
     done.dirty = true
     done.tools.clear()
-    if starting { done.hold_early() }
-    if !starting { done.left_over(steer, a.clear_queue(), stop.is_cancelled()) }
+    // What was typed during `/compact` is sent after it, as upstream does.
+    if starting || job is .Compact { .. } || job is .Warm { done.hold_early() }
+    else { done.left_over(steer, a.clear_queue(), stop.is_cancelled()) }
     let left = quit.load(std.sync.Ordering.Acquire)
     std.sync.Channel.release(move events)
     std.sync.Channel.release(move steer)
@@ -1558,15 +1576,34 @@ fn Ui.shell_done(mut u: Ui, session: pi.session.Session, answer: str) {
     if pi.tool.text_at(message, "role") == "bashExecution" { u.add(shell_item(message)) } else { u.add(Item.Shell { text: answer.clone(), status: [] }) }
 }
 
-fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
+fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    let costs = current_settings(a).notices().compaction_costs
+    let items = a.session.projection(a.session.leaf)
+    // The context starts with the latest compaction; on screen it follows the messages it kept.
+    let top: Option<u64> = .None
+    let kept: u64 = 0
+    for k in 0..items.len() {
+        let at = items[k].0
+        if a.session.entries[at].kind == "compaction" && items[k].1 is .Some(.User { .. }) && top.is_none() { top = .Some(at) }
+        else if top is .Some(c) { if at < c && items[k].1.is_some() { kept += 1 } }
+    }
+    if top is .Some(c) { if kept > 0 { u.compacted_above(pi.tool.count_at(a.session.value(c), "tokensBefore", 0)) } }
     let calls: Vec<pi.tool.Call> = []
-    for at in 0..a.messages.len() {
-        match a.messages[at] {
+    let waiting = top
+    for k in 0..items.len() {
+        let at = items[k].0
+        if waiting is .Some(c) { if at > c { u.summarized(a.session.value(c), costs); waiting = .None } }
+        if a.session.entries[at].kind == "compaction" {
+            // An older compaction among the kept entries gives the model nothing, but was on screen.
+            if !(top is .Some(c) && c == at) { u.summarized(a.session.value(at), costs) }
+            continue
+        }
+        let m = match items[k].1 { .Some(x) => x.clone(), .None => continue }
+        match m {
             .System { .. } => {}
             .User { text, .. } => {
-                if at < a.ids.len() && u.shell_again(a.session, a.ids[at]) { continue }
-                if text.starts_with("The conversation history before this point was compacted") { u.add(Item.Summary { kind: "compaction", text: text.clone() }) }
-                else { u.editor.remember(text); u.said_by_user(text) }
+                if u.shell_again(a.session, a.session.entries[at].id) { continue }
+                u.editor.remember(text); u.said_by_user(text)
             }
             .Assistant { reply } => {
                 calls = reply.calls()
@@ -1574,12 +1611,30 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
                 u.say("")
             }
             .Result { call, text, images, failed, details, ms, .. } => {
-                let k = calls.find_index({ c => c.id == call }) ?? continue
-                u.finished(pi.tool_row.Row { name: calls[k].name.clone(), args: calls[k].args.clone(), text: text.clone(), details: details.clone(), failed, ms })
+                let found = calls.find_index({ c => c.id == call }) ?? continue
+                u.finished(pi.tool_row.Row { name: calls[found].name.clone(), args: calls[found].args.clone(), text: text.clone(), details: details.clone(), failed, ms })
                 for p in images { u.picture(p.mime, p.data) }
             }
         }
     }
+    if waiting is .Some(c) { u.summarized(a.session.value(c), costs) }
+}
+
+/// A compaction's summary and, when the setting asks for it, what it billed.
+fn Ui.summarized(mut u: Ui, entry: std.json.Value, costs: bool) {
+    u.add(Item.Summary { kind: "compaction", text: pi.tool.text_at(entry.clone(), "summary") })
+    if !costs { return }
+    if entry.get_view("usage") is .Some(used) { u.note(pi.cache_stats.billed("Compaction", pi.message.Usage.read(used.to_owned())), "warning") }
+}
+
+fn grouped(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    "${grouped(n / 1000)},${"${1000 + n % 1000}"[1..4]}"
+}
+
+fn Ui.compacted_above(mut u: Ui, before: u64) {
+    u.note("[earlier messages compacted]", "warning")
+    u.note("Messages before this point (${grouped(before)} tokens) were compacted into the summary below. /tree shows the full history.", "muted")
 }
 
 // ---- choosers ----
@@ -2475,6 +2530,13 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         else if waiting.len() > 0 { line = waiting.remove(0) ?? "" }
         else if u.next_queued() is .Some(q) { line = q.clone() }
         else {
+            if a.warmer.due(pi.cache_warmer.now_ms()) {
+                let (after, warmed, left) = during(mut a, move u, Job.Warm, WARMING)
+                u = move after
+                if !warmed.is_empty() { u.note(warmed, "muted") }
+                if left { break }
+                continue
+            }
             u.draw()
             match u.step(mut p, 500) {
                 .Submit { text } => line = text.clone(),

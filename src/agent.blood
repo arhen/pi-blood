@@ -154,6 +154,7 @@ pub linear struct Agent {
     block_images: bool = false,
     /// Kept Codex connections.
     sockets: pi.codex_ws.Pool,
+    warmer: pi.cache_warmer.Warmer = pi.cache_warmer.Warmer {},
 }
 
 pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.model.Model, thinking: str, session: pi.session.Session) -> Agent {
@@ -424,6 +425,7 @@ fn Agent.ask(mut a: Agent, forced: str, io: Io) -> pi.message.Reply needs { pi.W
     let got = if !why.is_empty() { pi.message.Reply { api: using.api.clone(), provider: using.provider.clone(), model: using.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
         else if a.extension_stream(using, q, io) is .Some(own) { own.clone() }
         else { let (streamed, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, io); streamed.clone() }
+    pi.cache_warmer.began(mut a, q)
     if got.diagnostics.any({ d => d.contains("_strict_tools_fallback") }) { a.loose_session = a.session.id.clone() }
     a.provider_heard(got)
     got
@@ -530,23 +532,34 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     if custom.is_empty() && !offered && !a.input(mut text, mut images, "") { a.flush(io); return }
     a.models.run_commands(a.model)
     a.host.connect(true)
+    pi.branch.keep_thinking(mut a)
     let change = a.host.loadout_change(a.session.context().loadout)
     if !change.is_empty() { let _ = a.session.add_custom("tool-loadout", change) }
     a.running = true
     let aborted = a.answer(from, move text, move images, io, steer, custom)
-    // What a handler queued at the end of the run is part of it: the run settles once.
-    while !aborted && a.host.ext.say.len() > 0 {
-        let next = a.host.ext.say.remove(0) ?? break
-        let marked = if next.starts_with("\x00") { next[1..].clone() } else { "" }
-        let said = if marked.is_empty() { a.res.expand(next) } else { custom_text(marked) }
-        let none: Vec<pi.tool.Image> = []
-        if marked.is_empty() && !a.input(mut said, mut none, "followUp") { a.flush(io); continue }
-        let at = a.messages.len()
-        aborted = a.answer(at, move said, move none, io, steer, marked)
+    loop {
+        // What a handler queued at the end of the run is part of it: the run settles once.
+        while !aborted && a.host.ext.say.len() > 0 { aborted = a.follow(io, steer) }
+        a.running = false
+        pi.cache_warmer.settled(mut a)
+        a.tell(io, "{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
+        a.flush(io)
+        // A run that a settled handler asked for starts once every such handler is done.
+        if aborted || a.host.ext.say.len() == 0 { break }
+        a.running = true
+        aborted = a.follow(io, steer)
     }
-    a.running = false
-    a.tell(io, "{\"type\":\"agent_settled\",\"aborted\":${if aborted { "true" } else { "false" }}}")
-    a.flush(io)
+}
+
+/// Answers the next message a handler queued.
+fn Agent.follow(mut a: Agent, io: Io, steer: std.sync.Channel<str>) -> bool needs { pi.World, std.tasks.Tasks } {
+    let next = a.host.ext.say.remove(0) ?? return false
+    let marked = if next.starts_with("\x00") { next[1..].clone() } else { "" }
+    let said = if marked.is_empty() { a.res.expand(next) } else { custom_text(marked) }
+    let none: Vec<pi.tool.Image> = []
+    if marked.is_empty() && !a.input(mut said, mut none, "followUp") { a.flush(io); return false }
+    let at = a.messages.len()
+    a.answer(at, move said, move none, io, steer, marked)
 }
 
 /// Going back in the tree can leave the level in use on another branch; the branch then records it. A level that
@@ -568,7 +581,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
     let written = system != a.system
     if !written { system = pi.context.render(a.prompt_parts()) }
     a.system = system.clone()
-    if a.auto_compact && pi.compact.due(a.messages, a.limits_model().context, a.compaction, a.limits_model()) { let _ = pi.compact.run(mut a, "threshold", "", io) }
+    pi.compact.before_prompt(mut a, io)
     a.drain(steer, io)
     let next: Vec<Queued> = [Queued { text, images, custom: custom.clone() }]
     for s in a.take(true, io) { next.push(s.clone()) }
@@ -600,6 +613,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             let stop = reply.stop
             let answer = pi.message.Message.Assistant { reply: move reply }
             answer = a.message_end(io, move answer)
+            if answer is .Assistant { reply } { pi.cache_stats.tell(a, reply, io) }
             if answer is .Assistant { reply } { a.usage.add(reply.usage) }
             let failed = stop == pi.message.Stop.Error || stop == pi.message.Stop.Aborted
             if stop != pi.message.Stop.Error && stop != pi.message.Stop.Length { recovered = false }
@@ -618,7 +632,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             turn.push_str("]}")
             let done = turn.to_str() ?? "{}"
             io.emit(done)
-            let _ = a.ask_extensions("turn_end", done)
+            let more = pi.boundary.turn_end(mut a, done, stop, io)
             a.flush(io)
             aborted = io.stop.is_cancelled() || stop == pi.message.Stop.Aborted
             // Cancelled while tools ran: the turn that would follow ends at once, so the run reads as aborted.
@@ -628,8 +642,8 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             let queued = a.take(true, io)
             let answered = calls.len() == 0 || ended
             if answered && queued.is_empty() { queued = a.take(false, io) }
-            if answered && queued.is_empty() { break }
-            if a.auto_compact && pi.compact.due(a.messages, a.limits_model().context, a.compaction, a.limits_model()) {
+            if answered && queued.is_empty() && !more { break }
+            if a.auto_compact && pi.compact.before_next(a) {
                 let _ = pi.compact.run(mut a, "threshold", "", io)
                 // What arrived while the summary was written joins this request.
                 a.drain(steer, io)
@@ -668,7 +682,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
             io.emit("{\"type\":\"auto_retry_end\",\"success\":false,\"attempt\":$attempt,\"finalError\":${pi.tool.quoted(last.error)}}")
             attempt = 0
         }
-        if a.recover(last, mut recovered, io) {
+        if pi.compact.after(mut a, last, mut recovered, io) {
             reason = "retry"
             failure = .Some(last.clone())
             a.drain(steer, io)
@@ -680,8 +694,14 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
         let queued = a.take(true, io)
         if queued.is_empty() { queued = a.take(false, io) }
         if queued.is_empty() {
-            if a.before_settle(if last.stop == pi.message.Stop.Error { "error" } else { "completed" }, io) { continue }
-            break
+            let settle = pi.boundary.before_settle(mut a, if last.stop == pi.message.Stop.Error { "error" } else { "completed" }, io)
+            if io.stop.is_cancelled() { aborted = true; break }
+            if settle == pi.boundary.Settle.Again { continue }
+            if settle == pi.boundary.Settle.Stop { break }
+            a.drain(steer, io)
+            queued = a.take(true, io)
+            if queued.is_empty() { queued = a.take(false, io) }
+            if queued.is_empty() { break }
         }
         reason = "user"
         for s in queued { next.push(s.clone()) }
@@ -805,33 +825,4 @@ fn Agent.omit_last(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
         let _ = try a.messages.pop()
         if (try a.ids.pop()) is .Ok(id) { let _ = a.session.edit(id, "") }
     }
-}
-
-/// What the finished run calls for: a compaction after an overflow or a full context. True when the
-/// request is to be made again.
-fn Agent.recover(mut a: Agent, reply: pi.message.Reply, mut recovered: bool, io: Io) -> bool needs { pi.World, std.tasks.Tasks } {
-    if !a.auto_compact { return false }
-    let model = a.maker(reply)
-    let same = reply.provider == model.provider && reply.model == model.id
-    let over = same && pi.retry.overflowed(reply, model.context)
-    let short = same && pi.retry.recoverable_length(reply, model.max_output)
-    if !over && !short {
-        // What the provider counted decides; without a count, an estimate of the messages does.
-        let counted = if reply.stop == pi.message.Stop.Error { 0 } else { reply.usage.total() }
-        let full = if counted > 0 { pi.compact.full(counted, model.context, a.compaction, model) }
-            else { pi.compact.due(a.messages, model.context, a.compaction, model) }
-        if full { let _ = pi.compact.run(mut a, "threshold", "", io) }
-        return false
-    }
-    // A reply that succeeded has nothing to run again.
-    if reply.stop == pi.message.Stop.Stop { let _ = pi.compact.run(mut a, "overflow", "", io); return false }
-    if recovered {
-        let why = if over { "Context overflow recovery failed after one compact-and-retry attempt. Try reducing context or switching to a larger-context model." }
-            else { "Truncated response recovery failed after one compact-and-retry attempt." }
-        io.emit("{\"type\":\"compaction_end\",\"reason\":\"overflow\",\"aborted\":false,\"willRetry\":false,\"errorMessage\":${pi.tool.quoted(why)}}")
-        return false
-    }
-    recovered = true
-    a.omit_last()
-    pi.compact.retry(mut a, io).is_empty()
 }

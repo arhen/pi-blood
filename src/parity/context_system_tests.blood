@@ -1,0 +1,182 @@
+/// Regression 9789 (context handlers and system messages), the standalone summary request, clone at the current
+/// position, runs started by `agent_settled` and tree navigation by an extension command.
+namespace pi.parity.context_system
+
+const SMALL: str = "{\"compaction\":{\"keepRecentTokens\":1},\"retry\":{\"enabled\":false}}";
+
+const HOOK: str = "pi.on(\"session_before_compact\", (e) => ({ compaction: { summary: \"extension summary\", firstKeptEntryId: e.preparation.firstKeptEntryId, tokensBefore: e.preparation.tokensBefore, details: { source: \"test\" } } }));";
+
+/// Writes down the roles each handler saw.
+const SEEN: str = "const roles = (all) => all.map((m) => m.role).join(\",\");";
+
+fn ext(body: str) -> str { "export default (pi) => {\n$SEEN\n$body\n}" }
+
+fn text(t: str) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text(t) }
+
+fn parsed(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? std.json.Value.Null }
+
+fn seen(r: pi.parity.loop_kit.Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in r.entries {
+        let v = parsed(raw)
+        if pi.tool.text_at(v, "customType") == "seen" { out.push(pi.tool.text_at(v, "data")) }
+    }
+    out
+}
+
+fn member(v: std.json.Value, key: str) -> std.json.Value { v.get_view(key).map({ move x => x.to_owned() }) ?? std.json.Value.Null }
+
+fn size(v: std.json.Value, key: str) -> u64 { member(v, key).len() }
+
+/// Two turns, a compaction and one more prompt.
+fn compacted(extension: str) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(extension), turns: [text("one"), text("two"), text("after compaction")], prompts: ["first", "second"], compact: true, then: ["third"], settings: SMALL })?
+}
+
+fn request(r: pi.parity.loop_kit.Ran) -> std.json.Value { parsed(r.requests[r.requests.len() - 1]) }
+
+test "keeps the prompt and tools when a handler slices from the compaction summary" {
+    provide { pi.World } {
+        let r = compacted("$HOOK\npi.on(\"context\", (e) => { pi.appendEntry(\"seen\", roles(e.messages)); const at = e.messages.findIndex((m) => JSON.stringify(m.content).includes(\"extension summary\")); return { messages: e.messages.slice(Math.max(at, 0)) }; });")?
+        let all = seen(r)
+        assert !all[all.len() - 1].contains("system")
+        let q = request(r)
+        assert size(q, "tools") > 0 && size(q, "system") > 0
+        assert r.requests[r.requests.len() - 1].contains("extension summary")
+    }
+}
+
+test "applies in-place edits to event.messages without a return value" {
+    provide { pi.World } {
+        let code = "pi.on(\"context\", (e) => { e.messages.splice(0, 0, { role: \"user\", content: [{ type: \"text\", text: \"injected\" }], timestamp: 0 }); });"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(code), turns: [text("done")], prompts: ["hello"] })?
+        let q = request(r)
+        let said = member(q, "messages")
+        assert size(q, "tools") > 0 && size(q, "system") > 0
+        assert r.requests[0].contains("injected") && r.requests[0].contains("hello")
+        assert said.len() == 2
+    }
+}
+
+test "keeps system messages a handler adds after the replayed head" {
+    provide { pi.World } {
+        let code = "pi.on(\"context\", (e) => ({ messages: [{ role: \"system\", content: \"ephemeral reminder\", timestamp: 0 }, ...e.messages] }));"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(code), turns: [text("done")], prompts: ["hello"] })?
+        let q = request(r)
+        assert size(q, "tools") > 0
+        assert r.requests[0].contains("ephemeral reminder")
+        assert pi.transcript.current(r.messages).is_some()
+    }
+}
+
+test "runs after context handlers on the restored transcript and sends its output verbatim" {
+    provide { pi.World } {
+        let both = "$HOOK\npi.on(\"context_with_system\", (e) => { pi.appendEntry(\"seen\", roles(e.messages)); return { messages: e.messages.map((m) => m.role === \"system\" && m.toolsAdded ? { ...m, toolsAdded: m.toolsAdded.filter((t) => t.name !== \"bash\") } : m) }; }); pi.on(\"context\", (e) => { const at = e.messages.findIndex((m) => JSON.stringify(m.content).includes(\"extension summary\")); return { messages: e.messages.slice(Math.max(at, 0)) }; });"
+        let r = compacted(both)?
+        let all = seen(r)
+        assert all[all.len() - 1].starts_with("system,")
+        let tools = member(request(r), "tools")
+        let names: Vec<str> = []
+        for i in 0..tools.len() { names.push(pi.tool.text_at(tools.at_view(i) ?? break, "name")) }
+        assert names.len() > 0 && !names.contains("bash")
+    }
+}
+
+test "reports a handler that drops the leading system message but honors its output" {
+    provide { pi.World } {
+        let code = "pi.on(\"context_with_system\", (e) => ({ messages: e.messages.filter((m) => m.role !== \"system\") }));"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(code), turns: [text("done")], prompts: ["hello"] })?
+        assert size(request(r), "tools") == 0
+        let errors = pi.parity.loop_kit.of(r, "extension_error")
+        assert errors.len() == 1 && pi.tool.text_at(errors[0], "event") == "context_with_system"
+        assert pi.tool.text_at(errors[0], "error").starts_with("Handler removed the leading system message")
+    }
+}
+
+test "uses the standalone compaction request context" {
+    provide { pi.World } {
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "message to compact"), pi.parity.session_kit.answer("a1", "u1", "assistant response to compact")])
+        let code = ext("pi.on(\"context\", () => { pi.appendEntry(\"seen\", \"context\"); });")
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: code, session: past, prompts: [], compact: true, turns: [text("standalone summary")], settings: SMALL })?
+        assert r.problem == "" && r.requests.len() == 1
+        assert seen(r).len() == 0
+        assert r.requests[0].contains("context summarization assistant")
+        assert size(request(r), "tools") == 0
+        assert r.requests[0].contains("# Conversation\\n[User]: message to compact")
+        assert !r.requests[0].contains("cache_control")
+    }
+}
+
+test "defers runs started by agent_settled handlers until every settled handler completes" {
+    provide { pi.World } {
+        let code = "let triggered = false; pi.on(\"agent_start\", () => { pi.appendEntry(\"seen\", \"start\"); }); pi.on(\"agent_settled\", (e, ctx) => { pi.appendEntry(\"seen\", \"settled-first:\" + ctx.isIdle()); if (triggered) return; triggered = true; pi.sendMessage({ customType: \"settled-trigger\", content: \"start later\", display: false }, { triggerTurn: true }); }); pi.on(\"agent_settled\", (e, ctx) => { pi.appendEntry(\"seen\", \"settled-second:\" + ctx.isIdle()); });"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(code), turns: [text("first"), text("second")], prompts: ["start"] })?
+        assert seen(r) == ["start", "settled-first:true", "settled-second:true", "start", "settled-first:true", "settled-second:true"]
+    }
+}
+
+fn history() -> str {
+    pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "first prompt"), pi.parity.session_kit.answer("a1", "u1", "first answer"), pi.parity.session_kit.user("u2", "a1", "second prompt"), pi.parity.session_kit.answer("a2", "u2", "second answer")])
+}
+
+const REWIND: str = "pi.registerCommand(\"rewind\", { handler: async (args, ctx) => { await ctx.navigateTree(\"a1\"); } });";
+
+test "allows navigation from an extension command" {
+    provide { pi.World } {
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(REWIND), session: history(), prompts: ["/rewind"], scripted: true })?
+        assert r.leaf == "a1"
+    }
+}
+
+test "allows a prompt from session_tree after the selected context is installed" {
+    provide { pi.World } {
+        let code = "$REWIND\npi.on(\"session_tree\", () => { pi.sendUserMessage(\"continue on the selected branch\"); });"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: ext(code), session: history(), prompts: ["/rewind"], scripted: true, turns: [text("continued")] })?
+        let said = pi.parity.loop_kit.said(r)
+        assert said.len() == 4 && said[0] == "user:first prompt" && said[2] == "user:continue on the selected branch" && said[3] == "assistant:continued"
+        assert pi.parity.loop_kit.of(r, "extension_error").len() == 0
+    }
+}
+
+/// The roles and user texts `get_messages` answers.
+fn heard(h: pi.parity.rpc_kit.Heard, id: str) -> Vec<str> {
+    let all = member(pi.parity.rpc_kit.data(h, id), "messages")
+    let out: Vec<str> = []
+    for i in 0..all.len() {
+        let m = all.at_view(i) ?? break
+        let role = pi.tool.text_at(m, "role")
+        if role == "system" { continue }
+        out.push(if role == "user" { "$role:${pi.tool.raw_at(m, "content")}" } else { role.clone() })
+    }
+    out
+}
+
+fn cloned(saved: bool) -> pi.parity.rpc_kit.Heard needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let steps: Vec<(str, str)> = [
+        ("", "{\"id\":\"1\",\"type\":\"prompt\",\"message\":\"hello\"}"), ("agent_settled", "{\"id\":\"2\",\"type\":\"prompt\",\"message\":\"again\"}"),
+        ("agent_settled", "{\"id\":\"before\",\"type\":\"get_messages\"}"), ("\"id\":\"before\"", "{\"id\":\"was\",\"type\":\"get_state\"}"),
+        ("\"id\":\"was\"", "{\"id\":\"clone\",\"type\":\"clone\"}"), ("\"id\":\"clone\"", "{\"id\":\"after\",\"type\":\"get_messages\"}"),
+        ("\"id\":\"after\"", "{\"id\":\"now\",\"type\":\"get_state\"}"),
+    ]
+    pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { turns: [text("one"), text("two")], saved, steps, until: "\"id\":\"now\"" })?
+}
+
+fn file_of(h: pi.parity.rpc_kit.Heard, id: str) -> str { pi.tool.text_at(pi.parity.rpc_kit.data(h, id), "sessionFile") }
+
+test "duplicates the current active branch when forking at the current position" {
+    provide { pi.World } {
+        let h = cloned(true)?
+        assert pi.parity.rpc_kit.at(h, "clone", "cancelled") == "false" && pi.parity.rpc_kit.at(h, "clone", "text") == ""
+        assert !file_of(h, "now").is_empty() && file_of(h, "now") != file_of(h, "was")
+        assert heard(h, "before").len() == 4 && heard(h, "after") == heard(h, "before")
+    }
+}
+
+test "duplicates the current active branch in-memory when forking at the current position" {
+    provide { pi.World } {
+        let h = cloned(false)?
+        assert pi.parity.rpc_kit.at(h, "clone", "cancelled") == "false"
+        assert file_of(h, "now") == ""
+        assert heard(h, "before").len() == 4 && heard(h, "after") == heard(h, "before")
+    }
+}

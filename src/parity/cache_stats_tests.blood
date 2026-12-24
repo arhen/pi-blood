@@ -1,0 +1,145 @@
+/// `coding-agent/test/cache-stats.test.ts`. Costs are billionths of a dollar, prices per token.
+namespace pi.parity.cache_stats
+
+fn models() -> Vec<pi.model.Model> { [pi.model.Model { provider: "test", id: "test-model", name: "test-model", api: "anthropic-messages", base: "", cache_read: 300 }] }
+
+struct Turn {
+    input: u64 = 0,
+    read: u64 = 0,
+    write: u64 = 0,
+    cost_read: u64 = 0,
+    cost_write: u64 = 0,
+    model: str = "test-model",
+    served: str = "",
+    at: u64 = 0,
+}
+
+fn assistant(t: Turn) -> pi.message.Reply {
+    pi.message.Reply { api: "anthropic-messages", provider: "test", model: t.model.clone(), response_model: t.served.clone(), stop: pi.message.Stop.Stop, at_ms: t.at, usage: pi.message.Usage { input: t.input, output: 10, cache_read: t.read, cache_write: t.write, cost_read: t.cost_read, cost_write: t.cost_write } }
+}
+
+fn turn1() -> pi.message.Reply { assistant(Turn { write: 100000, cost_write: 375000000 }) }
+
+fn turn2() -> pi.message.Reply { assistant(Turn { read: 100000, write: 5000, cost_read: 30000000, cost_write: 19000000, at: 60000 }) }
+
+enum Entry { Said { reply: pi.message.Reply }, Reset, Spent { kind: str, at: str, model: str } }
+
+fn said(r: pi.message.Reply) -> Entry { Entry.Said { reply: r.clone() } }
+
+fn session(entries: Vec<Entry>) -> pi.session.Session needs { pi.World } {
+    let lines: Vec<str> = []
+    let parent = ""
+    for i in 0..entries.len() {
+        let id = "e$i"
+        lines.push(match entries[i] {
+            .Said { reply } => {
+                let out = std.bytes.Bytes.new()
+                reply.put(mut out)
+                pi.parity.session_kit.line("message", id, parent, "\"message\":${out.to_str() ?? "{}"}")
+            }
+            .Reset => pi.parity.session_kit.compaction(id, parent, "s", id),
+            .Spent { kind, at, model } => "{\"type\":\"usage\",\"id\":\"$id\",\"parentId\":\"$parent\",\"timestamp\":\"$at\",\"kind\":\"$kind\",\"provider\":\"test\",\"model\":\"$model\",\"usage\":{\"input\":0,\"output\":0,\"cacheRead\":100000,\"cacheWrite\":0}}",
+        })
+        parent = id
+    }
+    pi.parity.session_kit.of(lines)
+}
+
+fn totals(entries: Vec<Entry>) -> pi.cache_stats.Totals needs { pi.World } { pi.cache_stats.scan(session(entries), models()).totals }
+
+fn detect(entries: Vec<Entry>, reply: pi.message.Reply) -> Option<pi.cache_stats.Miss> needs { pi.World } {
+    pi.cache_stats.miss(pi.cache_stats.scan(session(entries), models()).prev, reply, models())
+}
+
+fn found(entries: Vec<Entry>, reply: pi.message.Reply) -> pi.cache_stats.Miss needs { pi.World } { detect(entries, reply) ?? pi.cache_stats.Miss { tokens: 0 } }
+
+test "accumulates missed tokens and cost across turns" {
+    provide { pi.World } {
+        let third = assistant(Turn { write: 110000, cost_write: 412500000, at: 120000 })
+        let t = totals([said(turn1()), said(turn2()), said(third)])
+        assert t.tokens == 105000 && t.cost == 362250000
+    }
+}
+
+test "counts nothing for healthy sessions" {
+    provide { pi.World } {
+        let t = totals([said(turn1()), said(turn2())])
+        assert t.tokens == 0 && t.cost == 0
+    }
+}
+
+test "skips the turn after a compaction reset" {
+    provide { pi.World } {
+        assert totals([said(turn1()), Entry.Reset, said(assistant(Turn { write: 20000, cost_write: 75000000 }))]).tokens == 0
+    }
+}
+
+test "counts misses caused by model switches" {
+    provide { pi.World } {
+        let t = totals([said(turn1()), said(assistant(Turn { write: 100000, cost_write: 375000000, model: "other-model" }))])
+        assert t.tokens == 100000 && t.count == 1
+    }
+}
+
+test "skips providers that report no cache activity" {
+    provide { pi.World } {
+        assert totals([said(assistant(Turn { input: 100000 })), said(assistant(Turn { input: 110000 }))]).tokens == 0
+    }
+}
+
+test "maps counted misses to their assistant messages by reference" {
+    provide { pi.World } {
+        let missed = assistant(Turn { write: 110000, cost_write: 412500000, at: 120000 })
+        let misses = pi.cache_stats.scan(session([said(turn1()), said(turn2()), said(missed)]), models()).misses
+        assert misses.len() == 1
+        assert (misses.get("e2") ?? pi.cache_stats.Miss { tokens: 0 }).tokens == 105000
+    }
+}
+
+test "detects a miss on a just-completed message with idle time" {
+    provide { pi.World } {
+        let m = found([said(turn1()), said(turn2())], assistant(Turn { write: 110000, cost_write: 412500000, at: 600000 }))
+        assert m.tokens == 105000 && m.cost == 362250000
+        assert m.idle_ms == 540000 && !m.model_changed
+    }
+}
+
+test "flags model switches on detected misses" {
+    provide { pi.World } {
+        let m = found([said(turn1()), said(turn2())], assistant(Turn { write: 110000, cost_write: 412500000, model: "other-model", at: 120000 }))
+        assert m.tokens == 105000 && m.model_changed
+    }
+}
+
+/// 1970-01-01T00:08:20Z is 500000 ms.
+fn warmed(kind: str, model: str) -> Entry { Entry.Spent { kind: kind.clone(), at: "1970-01-01T00:08:20Z", model: model.clone() } }
+
+test "uses only cache-warm usage entries as cache refreshes" {
+    provide { pi.World } {
+        let missed = assistant(Turn { write: 110000, cost_write: 412500000, at: 600000 })
+        assert found([said(turn1()), warmed("cache_warm", "test-model")], missed).idle_ms == 100000
+        assert found([said(turn1()), warmed("custom_operation", "test-model")], missed).idle_ms == 600000
+    }
+}
+
+test "does not flag a model switch after a cache warm recorded with the served model ID" {
+    provide { pi.World } {
+        let first = assistant(Turn { model: "claude-opus-5.5", served: "claude-opus-5-5", write: 100000, cost_write: 375000000 })
+        let missed = assistant(Turn { model: "claude-opus-5.5", served: "claude-opus-5-5", write: 110000, cost_write: 412500000, at: 600000 })
+        let m = found([said(first), warmed("cache_warm", "claude-opus-5-5")], missed)
+        assert m.tokens == 100000 && !m.model_changed
+    }
+}
+
+test "returns undefined for healthy turns" {
+    provide { pi.World } {
+        let healthy = assistant(Turn { read: 105000, write: 2000, cost_read: 31500000, cost_write: 7500000, at: 120000 })
+        assert detect([said(turn1()), said(turn2())], healthy).is_none()
+    }
+}
+
+test "returns undefined for the first turn of a session" {
+    provide { pi.World } {
+        assert detect([], turn1()).is_none()
+    }
+}
