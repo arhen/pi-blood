@@ -55,14 +55,20 @@ land() { # lanes; sets $in to those merged
 	for l in "${in[@]}"; do echo "landed in $(git log -1 --format=%h)" >$q/$l.result; done
 	echo "$(date +%T) landed ${in[*]} as $(git log -1 --format=%h)"
 }
+# Lands the lanes together; when that fails, each half on its own, down to the one that is to blame.
+settle() {
+	land "$@"; local r=$? l; local merged=("${in[@]}")
+	[ $r = 0 ] && return
+	if [ $r = 2 ]; then for l in "${merged[@]}"; do [ -e $q/$l.ask ] || mv $q/$l.now $q/$l.ask; done; return; fi
+	if [ ${#merged[@]} = 1 ]; then echo "$why" >$q/${merged[0]}.result; echo "$(date +%T) ${merged[0]} fails"; return; fi
+	local half=$(((${#merged[@]} + 1) / 2))
+	echo "$(date +%T) ${merged[*]} fail together"
+	settle "${merged[@]:0:half}"; settle "${merged[@]:half}"
+}
 while :; do
 	[ "$(du -sm .blood/store-main 2>/dev/null | cut -f1)" -gt 2500 ] 2>/dev/null && rm -rf .blood/store-main
 	"$HOME/.blood/bin/blood" cache prune --max-gb 5 >/dev/null 2>&1
 	lanes=(); for f in $q/*.ask; do [ -e "$f" ] || continue; l=$(basename "$f" .ask); mv "$f" $q/$l.now; lanes+=("$l"); done
 	[ ${#lanes[@]} -gt 0 ] || exit 0
-	land "${lanes[@]}"; r=$?
-	if [ $r = 1 ] && [ ${#in[@]} = 1 ]; then echo "$why" >$q/${in[0]}.result; echo "$(date +%T) ${in[0]} fails"
-	elif [ $r != 0 ]; then
-		for l in "${in[@]}"; do land "$l"; case $? in 1) echo "$why" >$q/$l.result; echo "$(date +%T) $l fails";; 2) mv $q/$l.now $q/$l.ask;; esac; done
-	fi
+	settle "${lanes[@]}"
 done
