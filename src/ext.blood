@@ -46,6 +46,11 @@ pub struct Extensions {
     /// The `extension_error` events of failed handlers, for programs that listen.
     errors: Vec<str>,
     next: u64,
+    /// Calls into the VM that ended and are not yet collected.
+    done: Vec<(u64, bool, str)>,
+    /// Some tool words the error of a call to a tool the model does not have, or changes the declarations.
+    direct: bool,
+    loadout: bool,
     /// Nested calls in progress. Extensions do not hear about work they start themselves.
     depth: u64,
 }
@@ -53,7 +58,7 @@ pub struct Extensions {
 pub fn Extensions.none() -> Extensions {
     Extensions {
         closed: false, vm: .None, files: [], hears: [], commands: [], shortcuts: [], flags: [], inactive: [], pending: [], draws: false, markdown: 0, keys: [], actions: [],
-        state: "", stale: false, reads_session: false, reason: "startup", quit: false, say: [], notices: [], errors: [], next: 1, depth: 0,
+        state: "", stale: false, reads_session: false, reason: "startup", quit: false, say: [], notices: [], errors: [], next: 1, done: [], direct: false, loadout: false, depth: 0,
     }
 }
 
@@ -153,17 +158,34 @@ fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World
         return (true, "{\"ok\":${if o.failed { "false" } else { "true" }},\"output\":${pi.tool.quoted(o.text)}}")
     }
     let call = pi.tool.Call { id: "ext", name: pi.tool.text_at(v, "name"), args: pi.tool.raw_at(v, "args") }
+    let caller = pi.tool.text_at(v, "caller")
+    if !caller.is_empty() {
+        // `ctx.executeTool`: handlers hear of the call, and the outcome goes back whole.
+        let depth = std.mem.replace(mut h.ext.depth, 0)
+        let got = h.nested_of(caller, call)
+        h.ext.depth = depth
+        let o = got[0].clone()
+        let extra = "${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}${if o.details.is_empty() { "" } else { ",\"details\":${o.details}" }}"
+        return (true, "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}]$extra},\"isError\":${if o.failed { "true" } else { "false" }}}")
+    }
     let got = h.nested([call], 0)
     if !got[0].structured.is_empty() { return (true, got[0].structured.clone()) }
     (!got[0].failed, if got[0].failed { got[0].text.clone() } else { pi.tool.quoted(got[0].text) })
 }
 
-/// Pumps the VM until call `id` finishes, serving what extensions ask for on the way.
-fn drive(mut h: pi.host.Host, vm: pi.js.Vm, id: u64) -> Done needs { pi.World, std.tasks.Tasks } {
+/// Pumps the VM until the calls `ids` finish, serving what extensions ask for on the way. One answer per id.
+fn drive(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>) -> Vec<Done> needs { pi.World, std.tasks.Tasks } {
     let procs: Vec<Proc> = Vec.new_linear<Proc>()
-    let d = pump(mut h, vm, id, mut procs)
+    let broke = pump(mut h, vm, ids.clone(), mut procs)
     procs.drain_with { move p => p.close() }
-    d
+    let out: Vec<Done> = []
+    for id in ids {
+        match h.ext.done.find_index({ d => d.0 == id }) {
+            .Some(k) => { let (_, ok, text) = h.ext.done.remove(k) ?? (id, false, ""); out.push(Done { ok, text }) },
+            .None => out.push(match broke.clone() { .Some(d) => d.clone(), .None => Done { ok: false, text: "The extension did not answer." } }),
+        }
+    }
+    out
 }
 
 fn settle(vm: pi.js.Vm, n: u64, ok: bool, value: str) -> Option<Done> needs { pi.js.Sys } {
@@ -205,7 +227,8 @@ fn attend(mut h: pi.host.Host, vm: pi.js.Vm, mut procs: Vec<Proc>) -> Option<Don
     failed
 }
 
-fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>) -> Done needs { pi.World, std.tasks.Tasks } {
+/// `.Some` when the VM cannot finish the calls that are left.
+fn pump(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>) -> Option<Done> needs { pi.World, std.tasks.Tasks } {
     let told = h.stop.is_cancelled()
     loop {
         if !told && h.stop.is_cancelled() {
@@ -214,7 +237,6 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>) -> Don
         }
         let any = false
         let asked: Vec<(u64, str, str)> = []
-        let done: Option<Done> = .None
         while vm.next() is .Some(raw) {
             any = true
             let v = std.json.Value.parse(raw) ?? continue
@@ -228,7 +250,7 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>) -> Don
                     sampling, grammar,
                     name: at(v, 1), about: at(v, 2), schema: at(v, 3), output: at(v, 4),
                     reach: pi.tool.Reach.parse(at(v, 5)) ?? pi.tool.Reach.Direct, runner: pi.tool.Runner.Extension,
-                    space: at(v, 6), space_about: at(v, 7), snippet: at(v, 8), guidelines: strings(at(v, 9)), annotations: at(v, 12), reaches: at(v, 13) == "reaches", sequential: at(v, 14) == "sequential",
+                    model_only: at(v, 5) == "model-only", space: at(v, 6), space_about: at(v, 7), snippet: at(v, 8), guidelines: strings(at(v, 9)), annotations: at(v, 12), reaches: at(v, 13) == "reaches", sequential: at(v, 14) == "sequential",
                 })
                 // Registered inactive: the settings or `--tools` turn it on by name.
                 if at(v, 11) == "off" && !h.turned_on(at(v, 1)) && !h.ext.inactive.contains(at(v, 1)) { h.ext.inactive.push(at(v, 1)) }
@@ -240,6 +262,8 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>) -> Don
             else if kind == "shortcut" { h.ext.shortcuts.push((at(v, 1), at(v, 2), at(v, 3))) }
             else if kind == "flag" { if !h.ext.flags.any({ f => f.0 == at(v, 1) }) { h.ext.flags.push((at(v, 1), at(v, 2), at(v, 3))) } }
             else if kind == "renders" { h.ext.draws = true }
+            else if kind == "direct" { h.ext.direct = true }
+            else if kind == "loadout" { h.ext.loadout = true }
             else if kind == "markdown" { h.ext.markdown += 1 }
             else if kind == "active" {
                 h.set_inactive(strings(at(v, 1)))
@@ -258,7 +282,7 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>) -> Don
             else if kind == "notify" { h.ext.notices.push(at(v, 1)) }
             else if kind == "update" && h.live.len_linear() > 0 {
                 let body = at(v, 2)
-                if body.len() > 2 { h.live[0].emit("{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(h.caller)},\"toolName\":${pi.tool.quoted(at(v, 1))},${body[1..]}") }
+                if body.len() > 2 { h.live[0].emit("{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(at(v, 3))},\"toolName\":${pi.tool.quoted(at(v, 1))},${body[1..]}") }
             }
             else if kind == "conflict" { h.notes.push(at(v, 1)) }
             else if kind == "error" {
@@ -266,24 +290,24 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>) -> Don
                 h.ext.errors.push("{\"type\":\"extension_error\",\"extensionPath\":${pi.tool.quoted(at(v, 1))},\"event\":${pi.tool.quoted(at(v, 2))},\"error\":${pi.tool.quoted(at(v, 3))}}")
             }
             else if kind == "say" { h.ext.say.push(at(v, 1)) }
-            else if kind == "result" && n == id {
+            else if kind == "result" {
                 let ok = false
                 if v.at_view(2) is .Some(x) { ok = x.as_bool() ?? false }
-                done = .Some(Done { ok, text: at(v, 3) })
+                h.ext.done.push((n, ok, at(v, 3)))
             }
         }
-        if move done is .Some(d) { return d }
-        if !any && procs.len_linear() == 0 { return Done { ok: false, text: "The extension is waiting on a promise that can never settle." } }
+        if ids.all({ id => h.ext.done.any({ d => d.0 == id }) }) { return .None }
+        if !any && procs.len_linear() == 0 { return .Some(Done { ok: false, text: "The extension is waiting on a promise that can never settle." }) }
         for (n, op, raw) in asked {
             if op == "spawn" {
-                if start(mut h, vm, n, raw, mut procs) is .Some(d) { return d }
+                if start(mut h, vm, n, raw, mut procs) is .Some(d) { return .Some(d) }
                 continue
             }
             let (ok, text) = serve(mut h, op, raw)
             if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
-            if settle(vm, n, ok, if ok { text } else { pi.tool.quoted(text) }) is .Some(d) { return d }
+            if settle(vm, n, ok, if ok { text } else { pi.tool.quoted(text) }) is .Some(d) { return .Some(d) }
         }
-        if attend(mut h, vm, mut procs) is .Some(d) { return d }
+        if attend(mut h, vm, mut procs) is .Some(d) { return .Some(d) }
     }
 }
 
@@ -339,7 +363,7 @@ fn pi.host.Host.dialog(mut h: pi.host.Host, raw: str, timeout_ms: u64) -> str ne
 /// Brings `ctx` up to date before extensions run.
 fn update(mut h: pi.host.Host, vm: pi.js.Vm) needs { pi.World, std.tasks.Tasks } {
     let tools: Vec<str> = []
-    for d in h.defs { tools.push("{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"active\":${d.reach == pi.tool.Reach.Direct && !h.ext.inactive.contains(d.name)}${if d.annotations.is_empty() { "" } else { ",\"annotations\":${d.annotations}" }}}") }
+    for d in h.defs { tools.push("{\"name\":${pi.tool.quoted(d.name)},\"callable\":${if h.may_call(d) { "true" } else { "false" }},\"description\":${pi.tool.quoted(d.about)},\"active\":${d.reach == pi.tool.Reach.Direct && !h.ext.inactive.contains(d.name)}${if d.annotations.is_empty() { "" } else { ",\"annotations\":${d.annotations}" }}}") }
     let servers: Vec<str> = []
     for i in 0..h.servers.len_linear() { servers.push("{\"name\":${pi.tool.quoted(h.servers[i].config.name)}}") }
     let mine = "\"stopped\":${h.stop.is_cancelled()},\"hasUI\":${if h.screen.len() > 0 { "true" } else { "false" }},\"tools\":[${std.text.join(tools, ",")}],\"mcpServers\":[${std.text.join(servers, ",")}],\"trusted\":${if h.trusted { "true" } else { "false" }}"
@@ -349,21 +373,35 @@ fn update(mut h: pi.host.Host, vm: pi.js.Vm) needs { pi.World, std.tasks.Tasks }
 }
 
 fn call(mut h: pi.host.Host, kind: str, name: str, payload: str) -> Done needs { pi.World, std.tasks.Tasks } {
-    let .Some(handle) = h.ext.vm else { return Done { ok: false, text: "No extensions are loaded" } }
+    let got = call_all(mut h, kind, [(name.clone(), payload.clone(), "")])
+    got[0].clone()
+}
+
+/// Starts every call `(name, payload, extra)` and waits for all, so their promises overlap.
+fn call_all(mut h: pi.host.Host, kind: str, calls: Vec<(str, str, str)>) -> Vec<Done> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<Done> = []
+    let .Some(handle) = h.ext.vm else {
+        for _ in calls { out.push(Done { ok: false, text: "No extensions are loaded" }) }
+        return out
+    }
     let vm = handle.vm
-    let id = h.ext.next
-    h.ext.next += 1
     h.ext.depth += 1
     vm.deadline(SLICE_MS)
     update(mut h, vm)
-    let sent = try vm.recv("[\"$kind\",$id,${pi.tool.quoted(name)},$payload]")
-    let d = match sent {
-        .Ok(()) => drive(mut h, vm, id),
-        .Err(e) => Done { ok: false, text: e.text.clone() },
+    let ids: Vec<u64> = []
+    let refused: Vec<(u64, str)> = []
+    for (name, payload, extra) in calls {
+        let id = h.ext.next
+        h.ext.next += 1
+        ids.push(id)
+        vm.deadline(SLICE_MS)
+        let more = if extra.is_empty() { "" } else { ",${pi.tool.quoted(extra)}" }
+        if (try vm.recv("[\"$kind\",$id,${pi.tool.quoted(name)},$payload$more]")) is .Err(e) { h.ext.done.push((id, false, e.text.clone())) }
     }
+    out = drive(mut h, vm, ids)
     h.ext.depth -= 1
     if h.ext.notices.len() > 200 { h.ext.notices.clear() }
-    d
+    out
 }
 
 /// Runs what an extension passed to `ctx.compact` for when it is done; `error` is "" after success.
@@ -481,7 +519,7 @@ pub fn pi.host.Host.load_extension_files(mut h: pi.host.Host, paths: Vec<str>) n
         update(mut h, vm)
         let ran = try vm.eval("__load($id, ${pi.tool.quoted(f)}, async (pi) => {${body_of(source)}\n})", f)
         let d = match ran {
-            .Ok(()) => drive(mut h, vm, id),
+            .Ok(()) => { let got = drive(mut h, vm, [id]); got[0].clone() }
             .Err(e) => Done { ok: false, text: e.text.clone() },
         }
         if d.ok { h.ext.files.push(f.clone()) } else { h.notes.push("Extension $f failed to load: ${d.text}") }
@@ -518,7 +556,35 @@ pub fn pi.host.Host.markdown(mut h: pi.host.Host, kind: str, text: str, width: u
 /// Runs an extension's tool. It may return text, `{ text, isError, images, structuredContent }`, upstream's
 /// `{ content: [...] }`, or any other JSON value.
 pub fn pi.host.Host.call_extension(mut h: pi.host.Host, name: str, args: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
-    let d = call(mut h, "tool", name, args)
+    let got = h.call_extensions([(name.clone(), args.clone(), h.caller.clone())])
+    got[0].clone()
+}
+
+/// Runs extension tools `(name, args, call id)` side by side.
+pub fn pi.host.Host.call_extensions(mut h: pi.host.Host, calls: Vec<(str, str, str)>) -> Vec<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+    let done = call_all(mut h, "tool", calls)
+    let out: Vec<pi.tool.Outcome> = []
+    for i in 0..calls.len() { out.push(said_by(calls[i].0, done[i])) }
+    out
+}
+
+/// What `name` answers a call of a tool the model does not have (`directCallError`).
+pub fn pi.host.Host.direct_error(mut h: pi.host.Host, name: str, callable: str) -> Option<str> needs { pi.World, std.tasks.Tasks } {
+    if !h.ext.direct { return .None }
+    let d = call(mut h, "direct", name, callable)
+    if !d.ok { return .None }
+    let v = std.json.Value.parse(d.text) ?? return .None
+    v.as_str().map({ move s => s.clone() })
+}
+
+/// What the tools' `prepareLoadout` hooks say of a request that declares `loadout`.
+pub fn pi.host.Host.prepared_loadout(mut h: pi.host.Host, loadout: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    let d = call(mut h, "loadout", "", loadout)
+    if !d.ok { return std.json.Value.Null }
+    std.json.Value.parse(d.text) ?? std.json.Value.Null
+}
+
+fn said_by(name: str, d: Done) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
     if !d.ok { return pi.tool.bad(d.text) }
     let v = std.json.Value.parse(d.text) ?? return pi.tool.ok("(no output)")
     if v.as_str() is .Some(s) { return pi.tool.ok(pi.truncate.middle(s, pi.truncate.MAX_BYTES)) }
