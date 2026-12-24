@@ -1053,9 +1053,9 @@ export default function (pi) {
 		const r = await run(at, ["-p", ...M, "go"]);
 		assert.equal(r.code, 0, r.err);
 		const got = leaderResult();
-		const branches = [...got.matchAll(/Branch: (subagents\/run_[^ ]+)/g)].map((m) => m[1]);
+		const branches = [...got.matchAll(/Branch: (pi-blood\/subagents\/run_[^ ]+)/g)].map((m) => m[1]);
 		assert.equal(branches.length, 2, got);
-		assert.match(got, /Stacked on subagents\//);
+		assert.match(got, /Stacked on pi-blood\/subagents\//);
 		assert.equal(git(at.cwd, "show", branches[1] + ":one.txt"), "1");
 		assert.equal(git(at.cwd, "show", branches[1] + ":two.txt"), "2");
 		assert.equal(git(at.cwd, "status", "--porcelain"), "");
