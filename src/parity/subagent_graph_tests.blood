@@ -1,0 +1,327 @@
+/// `pi-core-subagent`: `graph.test.ts`, `agentfile.test.ts`, `modelconfig.test.ts` and the listing cases.
+namespace pi.parity.subagent_graph
+
+fn spec(id: str, needs: Vec<str>) -> pi.subagent.Spec { pi.subagent.Spec { agent: "a", task: "t", id: id.clone(), needs: needs.clone() } }
+
+fn edges(specs: Vec<pi.subagent.Spec>, mode: str) -> str {
+    match pi.subagent.resolve_needs(specs, mode) {
+        .Ok(e) => {
+            let out: Vec<str> = []
+            for one in e { out.push(std.text.join(one, ",")) }
+            std.text.join(out, "|")
+        }
+        .Err(why) => why.clone(),
+    }
+}
+
+test "needs resolve: parallel, chain, default ids, duplicates and a diamond" {
+    assert edges([spec("a", []), spec("b", [])], "parallel") == "|"
+    assert edges([spec("a", []), spec("b", []), spec("c", [])], "chain") == "|a|b"
+    assert edges([spec("", []), spec("", ["task_1"])], "parallel") == "|task_1"
+    assert edges([spec("a", []), spec("b", ["a", "a"])], "parallel") == "|a"
+    assert edges([spec("a", []), spec("b", ["a"]), spec("c", ["a"]), spec("d", ["b", "c"])], "parallel") == "|a|a|b,c"
+}
+
+test "needs reject an unknown id, a self edge and a cycle" {
+    assert edges([spec("a", ["ghost"])], "parallel").contains("unknown task id: ghost")
+    assert edges([spec("a", ["a"])], "parallel").contains("cannot need itself")
+    assert edges([spec("a", ["b"]), spec("b", ["a"])], "parallel").contains("Cycle in subagent needs")
+}
+
+test "upstream output goes in front of the task" {
+    let none = Map.new<str, str>()
+    assert pi.subagent.apply_upstream("do it", [], none) == "do it"
+    let out = Map.new<str, str>()
+    let _ = out.insert("a", "the plan")
+    let got = pi.subagent.apply_upstream("write tests", ["a"], out)
+    assert got.contains("## Output of a") && got.contains("the plan") && got.ends_with("write tests")
+    let two = Map.new<str, str>()
+    let _ = two.insert("a", "A")
+    let _ = two.insert("b", "B")
+    let both = pi.subagent.apply_upstream("merge", ["a", "b"], two)
+    assert both.contains("## Output of a") && both.contains("## Output of b")
+    let step = Map.new<str, str>()
+    let _ = step.insert("a", "STEP1")
+    assert pi.subagent.apply_upstream("build on: {previous}", ["a"], step).contains("build on: STEP1")
+    let empty = pi.subagent.apply_upstream("build on: {previous}", [], none)
+    assert empty.split("\n")[0] == "build on: " && empty.contains("was empty")
+    let money = Map.new<str, str>()
+    let _ = money.insert("a", "$$& $$1 cost")
+    assert pi.subagent.apply_upstream("use {previous}", ["a"], money).contains("use $$& $$1 cost")
+}
+
+test "wave notation names the waves of a graph" {
+    assert pi.subagent.wave_notation([spec("a", []), spec("b", [])]) == ""
+    assert pi.subagent.wave_notation([spec("api", []), spec("db", []), spec("doc", ["api", "db"])]) == "wave1[api ∥ db] → gate → wave2[doc]"
+    assert pi.subagent.wave_notation([spec("audit", []), spec("sec", ["audit"]), spec("perf", ["audit"]), spec("doc", ["sec", "perf"])]) == "wave1[audit] → gate → wave2[sec ∥ perf] → gate → wave3[doc]"
+    assert pi.subagent.wave_notation([spec("api", []), spec("doc", ["db"])]) == "wave1[api] → gate → wave2[doc]"
+    let long: Vec<pi.subagent.Spec> = [spec("a-very-long-agent-id-one", []), spec("a-very-long-agent-id-two", []), spec("a-very-long-agent-id-three", []), spec("downstream-with-a-long-name", ["a-very-long-agent-id-one", "a-very-long-agent-id-two", "a-very-long-agent-id-three"])]
+    assert pi.subagent.wave_notation(long) == "wave1[3] → gate → wave2[1]"
+}
+
+// ---- the scheduler ----
+
+fn board(specs: Vec<(str, Vec<str>)>, concurrency: u64) -> pi.subagent.Board {
+    let ids: Vec<str> = []
+    let needs: Vec<Vec<str>> = []
+    for (id, n) in specs { ids.push(id.clone()); needs.push(n.clone()) }
+    let waves = pi.subagent.waves(ids, needs)
+    let tasks: Vec<pi.subagent.Task> = []
+    for i in 0..ids.len() { tasks.push(pi.subagent.Task { id: ids[i].clone(), agent: "a", task: "t", cwd: "/", needs: needs[i].clone(), wave: waves[i] }) }
+    pi.subagent.Board { runs: [pi.subagent.Run { id: "r", mode: "parallel", status: "running", concurrency, tasks }] }
+}
+
+fn finish(mut b: pi.subagent.Board, task: str, status: str) {
+    let .Some((i, j)) = b.find("r", task) else { return }
+    b.runs[i].tasks[j].status = status.clone()
+    b.task_settled(i, j)
+}
+
+fn started(mut b: pi.subagent.Board) -> str {
+    let out: Vec<str> = []
+    for (_, task) in b.next_starts(1) { out.push(task.clone()) }
+    std.text.join(out, ",")
+}
+
+test "independent tasks start together and a diamond runs as three waves" {
+    let b = board([("a", []), ("b", [])], 3)
+    assert started(mut b) == "a,b"
+    let d = board([("a", []), ("b", ["a"]), ("c", ["a"]), ("d", ["b", "c"])], 3)
+    assert started(mut d) == "a"
+    finish(mut d, "a", "completed")
+    assert started(mut d) == "b,c"
+    finish(mut d, "b", "completed")
+    assert started(mut d) == ""
+    finish(mut d, "c", "completed")
+    assert started(mut d) == "d"
+}
+
+test "a chain starts one task per wave and concurrency bounds the width" {
+    let c = board([("a", []), ("b", ["a"]), ("c", ["b"])], 3)
+    assert started(mut c) == "a"
+    finish(mut c, "a", "completed")
+    assert started(mut c) == "b"
+    let w = board([("a", []), ("b", []), ("c", []), ("d", [])], 2)
+    assert started(mut w) == "a,b"
+    assert started(mut w) == ""
+    finish(mut w, "a", "completed")
+    assert started(mut w) == "c"
+}
+
+test "a broken upstream skips its dependents, not the run" {
+    let b = board([("a", []), ("b", ["a"]), ("c", ["a"]), ("d", ["b", "c"])], 3)
+    assert started(mut b) == "a"
+    finish(mut b, "a", "failed")
+    assert started(mut b) == ""
+    assert started(mut b) == ""
+    for j in 1..4 { assert b.runs[0].tasks[j].status == "aborted" }
+    assert b.runs[0].tasks[1].error == "Skipped: upstream task(s) did not complete: a"
+}
+
+test "a canceled upstream skips its dependent without starting it" {
+    let b = board([("a", []), ("b", ["a"])], 3)
+    assert b.cancel_task("r", "a", "Canceled from peek", 2)
+    assert started(mut b) == ""
+    assert b.runs[0].tasks[1].status == "aborted" && b.runs[0].tasks[1].started_ms == 0
+}
+
+// ---- agent files ----
+
+const ARCHITECT: str = "---\nname: frndos-architect\ndescription: Cross-service integration reviewer teammate — reviews how services work together during Agent Teams parallel execution\nmodel: claude-opus-4-6\n---\nYou are the architect.";
+const ENGINEER: str = "---\nname: frndos-engineer\ndescription: Per-service engineer teammate — implements, self-reviews, creates PR for a single service during Agent Teams parallel execution\n---\nYou are the engineer.";
+const BRAINSTORM: str = "---\nname: frndos-brainstorm\ndescription: Multi-choice brainstorming grounded in latest service state — sharpens scope before PRD\n---\nYou are the brainstormer.";
+
+fn put(path: str, text: str) needs { std.sys.Fs } {
+    let dir = path[..path.rfind("/") ?? 0].clone()
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    let _ = try std.sys.Fs.write(path, std.bytes.of_str(text))
+}
+
+fn hit(name: str, task: str, cwd: str, home: str) -> str needs { pi.Crew } {
+    if pi.subagent.agent_file(name, task, cwd, home) is .Some(f) { f.body.clone() } else { "" }
+}
+
+test "agent files match by description, not by name" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = "${tmp.path()}/project"
+        let home = "${tmp.path()}/home"
+        put("$root/.claude/agents/frndos-architect.md", ARCHITECT)
+        put("$root/.claude/agents/frndos-engineer.md", ENGINEER)
+        put("$root/.claude/agents/frndos-brainstorm.md", BRAINSTORM)
+        let architect = pi.subagent.agent_file("some-invented-name", "review how the auth service and billing service work together", root, home)
+        let .Some(found) = architect else { assert false; return }
+        assert found.body == "You are the architect." && found.model == "claude-opus-4-6"
+        assert hit("implementer", "implement the payments service and create a PR", root, home) == "You are the engineer."
+        assert hit("planner", "brainstorm the scope of the new feature before the PRD", root, home) == "You are the brainstormer."
+        assert hit("auditor", "count lines of code in src", root, home) == ""
+
+        put("$root/.claude/agents/reader.md", "---\ndescription: reads files and greps for symbols\n---\nRead.")
+        assert hit("x", "grep for the symbol in the file", root, home) == "Read."
+        put("$root/.claude/agents/tooled.md", "---\ndescription: lints the shell scripts carefully\ntools: read, grep, find, ls\n---\nTooled.")
+        let .Some(tooled) = pi.subagent.agent_file("lint", "lint the shell scripts", root, home) else { assert false; return }
+        assert std.text.join(tooled.tools, ",") == "read,grep,find,ls"
+
+        put("$root/.agents/agents/frndos-architect.md", ARCHITECT)
+        assert hit("whatever", "review how services work together", root, home) == "You are the architect."
+        put("$root/.agents/agents/frndos-architect.md", std.text.replace(ARCHITECT, "claude-opus-4-6", "gemma"))
+        let .Some(single) = pi.subagent.agent_file("whatever", "review how services work together", root, home) else { assert false; return }
+        assert single.model == "gemma"
+    }
+}
+
+test "filler words do not bind unrelated goals to an agent file" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = "${tmp.path()}/project"
+        let home = "${tmp.path()}/home"
+        put("$root/.claude/agents/frndos-prd.md", "---\ndescription: Creates formal PRDs from Lark notes or user descriptions\nmodel: claude-opus-5\n---\nPRD writer.")
+        let goals: Vec<(str, str)> = [
+            ("web-editor", "Analyze web changes from 687ef3c7b to 09d7036f7. Find top end-user facing changes"),
+            ("release-audit", "Audit the release: verify version bumps and changelog entries"),
+            ("code-archaeologist", "Trace the history of this module and describe how it evolved"),
+            ("git-statistics", "Compute commit counts and churn per author"),
+        ]
+        for (name, task) in goals { assert hit(name, task, root, home) != "PRD writer." }
+        assert hit("writer", "write the formal PRD from the Lark notes", root, home) == "PRD writer."
+
+        put("$root/.claude/agents/svc.md", "---\ndescription: Audits services and their config files across packages\n---\nSvc.")
+        assert hit("a", "audit the service config file in this package", root, home) == "Svc."
+        put("$root/.claude/agents/detailed-reviewer.md", "---\ndescription: Reviews TypeScript pull requests for correctness, performance, security, style; checks test coverage, flags breaking API changes, suggests refactors across monorepo packages\n---\nDetailed.")
+        assert hit("reviewer", "review the pull request", root, home) == "Detailed."
+    }
+}
+
+test "the nearest agent file wins, the project before home, .agents before .claude" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = "${tmp.path()}/project"
+        let home = "${tmp.path()}/home"
+        put("$root/packages/core/.claude/agents/near.md", "---\ndescription: audits database migrations and rollback plans\n---\nNear.")
+        let _ = try std.sys.Fs.make_dir_all("$root/packages/core/sub")
+        assert hit("m", "audit the database migration rollback plan", "$root/packages/core/sub", home) == "Near."
+        put("$home/.agents/agents/global.md", "---\ndescription: audits npm publish credentials and token scopes\n---\nG-agents.")
+        put("$home/.claude/agents/global.md", "---\ndescription: audits npm publish credentials and token scopes\n---\nG-claude.")
+        assert hit("n", "audit the npm publish token scope", root, home) == "G-agents."
+        put("$root/.pi-blood/agents/local.md", "---\ndescription: audits npm publish credentials and token scopes\n---\nP.")
+        assert hit("n", "audit the npm publish token scope", root, home) == "P."
+    }
+}
+
+// ---- model preferences and the listing ----
+
+test "preference patterns match a whole reference, a provider or a star, in any case" {
+    assert pi.subagent.matches_pattern("openai-codex/gpt-5.6-luna", "openai-codex") && pi.subagent.matches_pattern("openai-codex", "openai-codex") && !pi.subagent.matches_pattern("openai/gpt-5", "openai-codex")
+    assert pi.subagent.matches_pattern("openai-codex/gpt-5.6-luna", "openai-codex/*") && !pi.subagent.matches_pattern("openai-codex/gpt-5.6-luna", "gpt-5.6-*")
+    assert pi.subagent.matches_pattern("OpenAI-Codex/GPT-5.6-Luna", "openai-codex/gpt-5.6-*")
+    assert pi.subagent.matches_pattern("p/m+1", "p/m+1") && !pi.subagent.matches_pattern("p/mm1", "p/m+1") && pi.subagent.matches_pattern("p/m.1", "p/m*")
+    assert !pi.subagent.matches_pattern("p/m", "  ")
+}
+
+test "preferences parse, and say what is wrong" {
+    let p = pi.subagent.parse_preferences(r#"{"prefer":["p/*"],"hide":["q"],"default":"p/m"}"#)
+    assert p.error == "" && p.prefer.len() == 1 && p.hide[0] == "q" && p.suggested == "p/m"
+    let bad = pi.subagent.parse_preferences("{ nope")
+    assert bad.error.contains("not valid JSON") && bad.prefer.is_empty()
+    assert pi.subagent.parse_preferences("[]").error == "must be a JSON object"
+    let unknown = pi.subagent.parse_preferences(r#"{"prefer":["p/*"],"hide":["*"],"default":"p/m","hidden":["q"]}"#)
+    assert unknown.error.contains("unknown key(s): hidden") && unknown.prefer.is_empty() && unknown.hide.is_empty() && unknown.suggested == ""
+    let typed = pi.subagent.parse_preferences(r#"{"prefer":"p/*","hide":[7,""],"default":42}"#)
+    assert typed.error.contains("prefer must be an array of strings") && typed.error.contains("hide contains a non-string entry")
+    assert typed.error.contains("default must be a non-empty string") && typed.prefer.is_empty()
+}
+
+test "preferences hide, then order, and report patterns that matched nothing" {
+    let entries: Vec<str> = ["p/a", "q/b", "p/c"]
+    let (shown, unused) = pi.subagent.apply_preferences(entries, pi.subagent.Preferences { hide: ["p/*"] })
+    assert std.text.join(shown, " ") == "q/b" && unused.is_empty()
+    assert std.text.join(pi.subagent.apply_preferences(entries, pi.subagent.Preferences { prefer: ["p/c", "q/*"] }).0, " ") == "p/c q/b p/a"
+    assert std.text.join(pi.subagent.apply_preferences(entries, pi.subagent.Preferences { prefer: ["nope/*"], hide: ["p/a", "gone"] }).1, " ") == "gone nope/*"
+    let _ = pi.subagent.apply_preferences(entries, pi.subagent.Preferences { hide: ["p/*", "q/*"] })
+    assert entries.len() == 3
+}
+
+fn model(provider: str, id: str, name: str, flags: str) -> pi.model.Model {
+    pi.model.Model { provider: provider.clone(), id: id.clone(), name: name.clone(), api: "openai-completions", base: "", flags: flags.clone(), context: 200000 }
+}
+
+fn listed(models: Vec<pi.model.Model>, scoped: bool, prefs: pi.subagent.Preferences) -> str {
+    match pi.subagent.render_models(models, scoped, prefs, "f.json") { .Ok(t) => t.clone(), .Err(why) => why.clone() }
+}
+
+test "the model listing names each reference once, with price and thinking levels" {
+    let free = model("p", "free", "", "")
+    free.context = 0
+    let paid = model("p", "paid", "Paid", "r")
+    paid.input = 3000
+    paid.output = 15000
+    paid.cache_read = 300
+    let text = listed([free, paid.clone(), paid.clone()], true, pi.subagent.Preferences {})
+    assert text.starts_with("2 model(s) enabled for this session.")
+    assert text.contains("- model: \"p/free\"\n    free; context window unreported\n    price: free\n    thinking: not supported — omit it or pass \"off\"")
+    assert text.contains("Paid; 200,000 context\n    price: in $$3.00, out $$15.00, cache-read $$0.30 per Mtok\n    thinking levels: off | minimal | low")
+    assert listed([paid], false, pi.subagent.Preferences {}).contains("this session has no model scoping")
+}
+
+test "a cache rate that is not free keeps a model from reading free" {
+    let cached = model("p", "c", "C", "")
+    cached.cache_read = 100
+    let text = listed([cached], true, pi.subagent.Preferences {})
+    assert text.contains("price: in free, out free, cache-read $$0.10 per Mtok")
+}
+
+test "the listing shows preferences and what they did not do" {
+    let models: Vec<pi.model.Model> = [model("p", "a", "A", ""), model("q", "b", "B", "")]
+    let wanted = pi.subagent.Preferences { suggested: "q/b" }
+    wanted.prefer.push("q/*")
+    wanted.hide.push("gone")
+    let text = listed(models, true, wanted)
+    assert (text.find("q/b") ?? 999999) < (text.find("p/a") ?? 0)
+    assert text.contains("suggests `model: \"q/b\"`") && text.contains("matched no listed model and did nothing: gone")
+    let hidden = listed(models, true, pi.subagent.Preferences { hide: ["p/*"], suggested: "p/a" })
+    assert hidden.contains("1 enabled model(s) are hidden") && hidden.contains("configured default `p/a` is not in the displayed catalog") && !hidden.contains("suggests `model:")
+    let broken = listed(models, true, pi.subagent.parse_preferences("{ nope"))
+    assert broken.contains("p/a") && broken.contains("q/b") && broken.contains("WARNING: the model preferences file could not be used") && !broken.contains("suggests `model:")
+    assert listed(models, true, pi.subagent.Preferences { hide: ["p/*", "q/*"] }).contains("every listed model is hidden")
+    assert listed([], false, pi.subagent.Preferences {}).contains("no model has usable credentials")
+}
+
+test "thinking levels of a model: null mappings out, mapped xhigh in, off only where it holds" {
+    let plain = model("p", "m", "M", "")
+    assert std.text.join(plain.thinking_levels(), " ") == "off"
+    let r = model("p", "m", "M", "r")
+    assert !r.thinking_levels().contains("xhigh") && !r.thinking_levels().contains("max")
+    r.compat = r#"{"thinkingLevelMap":{"low":null,"xhigh":"high"}}"#
+    assert !r.thinking_levels().contains("low") && r.thinking_levels().contains("xhigh")
+    let always = model("p", "m", "M", "rt")
+    assert !always.thinking_levels().contains("off")
+}
+
+test "a thinking level the model rejects is refused with what it takes" {
+    let r = model("p", "m", "M", "r")
+    r.compat = r#"{"thinkingLevelMap":{"low":null,"high":"high","max":"max"}}"#
+    let why = pi.subagent.thinking_problem(r, "low") ?? ""
+    assert why.contains("not supported") && why.contains("high | max")
+    assert pi.subagent.thinking_problem(r, "high") is .None
+    assert pi.subagent.thinking_problem(r, "max") is .None
+    assert pi.subagent.thinking_problem(r, "medium") is .None
+    assert pi.subagent.thinking_problem(r, "off") is .None
+    assert pi.subagent.thinking_problem(r, "") is .None
+    let plain = model("p", "m", "M", "")
+    assert pi.subagent.thinking_problem(plain, "off") is .None
+    assert (pi.subagent.thinking_problem(plain, "high") ?? "").contains("does not support thinking")
+    assert pi.subagent.thinking_problem(model("p", "m", "M", "r"), "high") is .None
+}
+
+test "the check request sends the level the child will use" {
+    let r = model("p", "m", "M", "r")
+    r.compat = r#"{"thinkingLevelMap":{"minimal":null,"medium":null}}"#
+    assert pi.subagent.probe_level(r, "medium") == "high"
+    assert pi.subagent.probe_level(r, "high") == "high"
+    assert pi.subagent.probe_level(r, "") == "low"
+    assert pi.subagent.probe_level(model("p", "m", "M", "rt"), "off") == "minimal"
+    assert pi.subagent.probe_level(model("p", "m", "M", ""), "high") == "off"
+}

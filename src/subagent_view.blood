@@ -1,0 +1,348 @@
+/// What the terminal shows of subagents: the widget above the editor, the pane (`ctrl+shift+a`) and the view of one
+/// session. Plain state with no board and no file: `sync` brings the data, and what the user asks for waits in
+/// `actions`.
+namespace pi.subagent
+
+/// Widget rows: the header and four tasks.
+const WIDGET_ROWS: u64 = 4;
+
+/// `kind` is cancel, send or save.
+pub struct Action { kind: str, run: str = "", task: str = "", text: str = "" }
+
+pub struct View {
+    /// Where the collapsed state is kept; "" until first read.
+    dir: str = "",
+    runs: Vec<Run> = [],
+    collapsed: bool = false,
+    show_all: bool = false,
+    /// The highlighted widget row, while the widget has the arrows.
+    selected: Option<u64> = Option.None,
+    /// 0 nothing, 1 the list, 2 one session.
+    pane: u64 = 0,
+    cursor: u64 = 0,
+    at_run: str = "",
+    at_task: str = "",
+    /// Lines the session view is scrolled back from its end.
+    back: u64 = 0,
+    confirm: bool = false,
+    field: pi.keys.Field = pi.keys.Field {},
+    buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The session file of the open task, as lines to draw.
+    transcript: Vec<str> = [],
+    said: str = "",
+    actions: Vec<Action> = [],
+}
+
+/// A row the keys can land on: the header, `+N more`, or a task.
+pub struct Row { kind: str, run: str = "", task: str = "" }
+
+fn live(runs: Vec<Run>) -> Vec<Run> {
+    let out: Vec<Run> = []
+    for r in runs { if !r.ended { out.push(r.clone()) } }
+    out
+}
+
+/// Live tasks first, so the row limit only hides finished work.
+fn ordered(runs: Vec<Run>) -> Vec<(str, Task)> {
+    let out: Vec<(str, Task)> = []
+    for done in [false, true] { for r in runs { for t in r.tasks { if t.done() == done { out.push((r.id.clone(), t.clone())) } } } }
+    out
+}
+
+pub fn View.rows(v: View) -> Vec<Row> {
+    let all = ordered(live(v.runs))
+    let out: Vec<Row> = []
+    if all.is_empty() { return out }
+    out.push(Row { kind: "head" })
+    if v.collapsed { return out }
+    let shown = if v.show_all { all.len() } else { std.num.min<u64>(all.len(), WIDGET_ROWS) }
+    for i in 0..shown { out.push(Row { kind: "task", run: all[i].0.clone(), task: all[i].1.id.clone() }) }
+    if all.len() > shown || (v.show_all && all.len() > WIDGET_ROWS) { out.push(Row { kind: "more" }) }
+    out
+}
+
+fn counted(all: Vec<(str, Task)>, status: str) -> u64 {
+    let n: u64 = 0
+    for (_, t) in all { if t.status == status { n += 1 } }
+    n
+}
+
+fn tally(mut parts: Vec<str>, theme: pi.theme.Theme, n: u64, token: str, label: str) { if n > 0 { parts.push(theme.fg(token, "$n $label")) } }
+
+/// The live runs, drawn above the editor.
+pub fn View.widget(v: View, theme: pi.theme.Theme, width: u64, now: u64) -> Vec<str> {
+    let runs = live(v.runs)
+    let all = ordered(runs)
+    let out: Vec<str> = []
+    if all.is_empty() { return out }
+    let done: u64 = 0
+    for (_, t) in all { if t.done() { done += 1 } }
+    let accent: str = if done < all.len() { "accent" } else { "dim" }
+    let title = "${theme.fg("dim", if v.collapsed { "▸" } else { "▾" })} ${theme.fg(accent, if done < all.len() { "●" } else { "○" })} ${theme.fg(accent, "Subagents ($done/${all.len()})")}"
+    if v.collapsed {
+        let parts: Vec<str> = [title]
+        tally(mut parts, theme, counted(all, "starting") + counted(all, "running"), "accent", "working")
+        tally(mut parts, theme, counted(all, "awaiting_parent"), "warning", "waiting")
+        tally(mut parts, theme, counted(all, "queued"), "muted", "idle")
+        tally(mut parts, theme, counted(all, "completed"), "success", "done")
+        tally(mut parts, theme, counted(all, "failed"), "error", "failed")
+        tally(mut parts, theme, counted(all, "aborted"), "dim", "cancelled")
+        let u = pi.message.Usage {}
+        for (_, t) in all { u.add(t.usage) }
+        if u.input > 0 || u.output > 0 { parts.push(theme.fg("dim", usage_line(u, 0))) }
+        if v.selected.is_none() { parts.push(theme.fg("dim", "alt+s")) }
+        out.push(std.text.join(parts, theme.fg("dim", " · ")))
+    } else {
+        out.push(title)
+        let shown = if v.show_all { all.len() } else { std.num.min<u64>(all.len(), WIDGET_ROWS) }
+        for i in 0..shown {
+            let t = all[i].1.clone()
+            let last = i + 1 == shown && all.len() == shown && !(v.show_all && all.len() > WIDGET_ROWS)
+            let tail = "${stats_line(t, now)}"
+            let body = if t.done() { theme.fg("dim", "${icon(t.status)} ${t.agent}${model_tag(t)} · $tail") } else {
+                let gate = if t.status == "queued" && !t.needs.is_empty() { "${theme.fg("muted", "↳ waits ${std.text.join(t.needs, ", ")}")} · " } else { "" }
+                let activity = if t.activity.is_empty() { "" } else { "${theme.fg("dim", "→ ${t.activity}")} · " }
+                "${icon(t.status)} ${t.agent}${theme.fg("dim", model_tag(t))} · $gate$activity${theme.fg("muted", tail)}"
+            }
+            out.push("${theme.fg("dim", if last { "└─" } else { "├─" })} $body")
+        }
+        if all.len() > shown { out.push("${theme.fg("dim", "└─")} ${theme.fg("dim", "+${all.len() - shown} more")}") }
+        else if v.show_all && all.len() > WIDGET_ROWS { out.push("${theme.fg("dim", "└─")} ${theme.fg("dim", "show less")}") }
+    }
+    if v.selected is .Some(selected) {
+        let rows = v.rows()
+        let at = std.num.min<u64>(selected, rows.len() - 1)
+        let what: str = if rows[at].kind == "head" { if v.collapsed { "expand" } else { "collapse" } }
+            else if rows[at].kind == "more" { if v.show_all { "show less" } else { "show all" } } else { "open" }
+        out[0] = "${out[0]}${theme.fg("dim", " · ↑↓ move · enter $what · esc back")}"
+        out[at] = theme.bg("selectedBg", pi.ansi.truncate(out[at], width, "…", true))
+    }
+    let fitted: Vec<str> = []
+    for l in out { fitted.push(pi.ansi.fit(l, width)) }
+    fitted
+}
+
+fn View.open(mut v: View, run: str, task: str) {
+    v.pane = 2
+    v.selected = .None
+    v.at_run = run.clone()
+    v.at_task = task.clone()
+    v.back = 0
+    v.said = ""
+    v.transcript = []
+    v.field.set("")
+}
+
+pub fn View.show_pane(mut v: View) {
+    v.pane = 1
+    v.selected = .None
+    v.confirm = false
+    v.cursor = 0
+}
+
+/// Every task of the session, the newest run first.
+fn View.all(v: View) -> Vec<(str, Task)> {
+    let out: Vec<(str, Task)> = []
+    let i = v.runs.len()
+    while i > 0 {
+        i -= 1
+        for t in v.runs[i].tasks { out.push((v.runs[i].id.clone(), t.clone())) }
+    }
+    out
+}
+
+pub fn View.toggle(mut v: View) {
+    v.collapsed = !v.collapsed
+    v.actions.push(Action { kind: "save" })
+}
+
+/// Takes a key while the pane or a session is open, or the widget has the arrows, or wants them. False to let the
+/// editor have it.
+pub fn View.key(mut v: View, data: str, mode: pi.keys.Mode, editor_empty: bool) -> bool {
+    if v.pane == 1 {
+        let all = v.all()
+        if v.confirm {
+            v.confirm = false
+            if pi.keys.matches(data, "y", mode) && v.cursor < all.len() { v.actions.push(Action { kind: "cancel", run: all[v.cursor].0.clone(), task: all[v.cursor].1.id.clone() }) }
+        } else if pi.keys.matches(data, "escape", mode) { v.pane = 0 }
+        else if pi.keys.matches(data, "up", mode) || pi.keys.matches(data, "shift+up", mode) || pi.keys.matches(data, "k", mode) { if v.cursor > 0 { v.cursor -= 1 } }
+        else if pi.keys.matches(data, "down", mode) || pi.keys.matches(data, "shift+down", mode) || pi.keys.matches(data, "j", mode) { if v.cursor + 1 < all.len() { v.cursor += 1 } }
+        else if pi.keys.matches(data, "x", mode) { if v.cursor < all.len() && !all[v.cursor].1.done() { v.confirm = true } }
+        else if pi.keys.matches(data, "enter", mode) { if v.cursor < all.len() { v.open(all[v.cursor].0, all[v.cursor].1.id) } }
+        return true
+    }
+    if v.pane == 2 {
+        if pi.keys.matches(data, "escape", mode) { v.pane = 0 }
+        else if pi.keys.matches(data, "tab", mode) || pi.keys.matches(data, "shift+tab", mode) {
+            let all = v.all()
+            if !all.is_empty() {
+                let at = all.find_index({ p => p.0 == v.at_run && p.1.id == v.at_task }) ?? 0
+                let next = all[(at + if pi.keys.matches(data, "tab", mode) { 1 } else { all.len() - 1 }) % all.len()].clone()
+                v.open(next.0, next.1.id)
+            }
+        }
+        else if pi.keys.matches(data, "pageup", mode) || (v.field.text.is_empty() && pi.keys.matches(data, "up", mode)) { v.back += if pi.keys.matches(data, "up", mode) { 1 } else { 10 } }
+        else if pi.keys.matches(data, "pagedown", mode) || (v.field.text.is_empty() && pi.keys.matches(data, "down", mode)) { let by = if pi.keys.matches(data, "down", mode) { 1 } else { 10 }; v.back = if v.back > by { v.back - by } else { 0 } }
+        else if v.field.text.is_empty() && pi.keys.matches(data, "end", mode) { v.back = 0 }
+        else if pi.keys.matches(data, "enter", mode) {
+            let text = v.field.text.trim().clone()
+            if !text.is_empty() {
+                v.actions.push(Action { kind: "send", run: v.at_run.clone(), task: v.at_task.clone(), text })
+                v.field.set("")
+                v.back = 0
+            }
+        } else {
+            v.buffer.clear()
+            v.buffer.push_str(data)
+            while pi.keys.next(mut v.buffer, true) is .Some(k) { let _ = v.field.edit(k) }
+        }
+        return true
+    }
+    let rows = v.rows()
+    let .Some(selected) = v.selected else {
+        if !editor_empty || rows.is_empty() || !pi.keys.matches(data, "down", mode) { return false }
+        // Land on the first subagent; up from there reaches the header.
+        v.selected = .Some(if rows.len() > 1 { 1 } else { 0 })
+        return true
+    }
+    if rows.is_empty() || pi.keys.matches(data, "escape", mode) { v.selected = .None; return true }
+    let at = std.num.min<u64>(selected, rows.len() - 1)
+    if pi.keys.matches(data, "down", mode) { v.selected = .Some(std.num.min<u64>(rows.len() - 1, at + 1)) }
+    else if pi.keys.matches(data, "up", mode) { v.selected = if at == 0 { .None } else { .Some(at - 1) } }
+    else if pi.keys.matches(data, "enter", mode) {
+        if rows[at].kind == "head" { v.toggle(); v.selected = .Some(0) }
+        else if rows[at].kind == "more" { v.show_all = !v.show_all }
+        else { v.open(rows[at].run, rows[at].task) }
+    } else { v.selected = .None; return false }
+    true
+}
+
+fn boxed(lines: Vec<str>, title: str, theme: pi.theme.Theme, width: u64) -> Vec<str> {
+    let inner = if width > 4 { width - 4 } else { 1 }
+    let top = " $title "
+    let out: Vec<str> = []
+    let fill = if inner + 2 > pi.ansi.width(top) { inner + 2 - pi.ansi.width(top) } else { 0 }
+    out.push("${theme.fg("border", "╭")}${theme.fg("accent", pi.ansi.fit(top, inner + 2))}${theme.fg("border", "${"─".repeat(fill)}╮")}")
+    for l in lines { out.push("${theme.fg("border", "│")} ${pi.ansi.truncate(l, inner, "…", true)} ${theme.fg("border", "│")}") }
+    out.push(theme.fg("border", "╰${"─".repeat(inner + 2)}╯"))
+    out
+}
+
+/// The pane or the session view, which take the place of the editor; `height` is the screen's.
+pub fn View.pane_lines(v: View, theme: pi.theme.Theme, width: u64, height: u64, busy: bool, now: u64) -> Vec<str> {
+    let all = v.all()
+    let room = if height > 8 { height - 6 } else { 2 }
+    if v.pane == 1 {
+        let lines: Vec<str> = []
+        if all.is_empty() { lines.push(theme.fg("muted", "No subagents in this session.")) }
+        let first = if v.cursor >= room { v.cursor + 1 - room } else { 0 }
+        for i in first..std.num.min<u64>(all.len(), first + room) {
+            let t = all[i].1.clone()
+            let line = task_line(t, now)
+            lines.push(if i == v.cursor { theme.bg("selectedBg", "› $line") } else { "  $line" })
+        }
+        lines.push(theme.fg("dim", if v.confirm { "abort this subagent? y to confirm" } else { "↑↓/jk move · enter open · x abort · esc close" }))
+        return boxed(lines, "Subagents", theme, width)
+    }
+    let found = all.find_index({ p => p.0 == v.at_run && p.1.id == v.at_task })
+    let t: Option<Task> = if found is .Some(i) { .Some(all[i].1.clone()) } else { .None }
+    let out: Vec<str> = []
+    out.push(pi.ansi.fit("${theme.fg("accent", "◀ Leader")} ${theme.fg("dim", if busy { "working" } else { "idle" })}", width))
+    let shown: Vec<str> = []
+    for l in v.transcript { for w in pi.ansi.wrap_text(l, width) { shown.push(w.clone()) } }
+    if shown.is_empty() { shown.push(theme.fg("muted", "(nothing to show yet)")) }
+    let body = if height > 10 { height - 7 } else { 3 }
+    let back = std.num.min<u64>(v.back, if shown.len() > body { shown.len() - body } else { 0 })
+    let end = shown.len() - back
+    for i in (if end > body { end - body } else { 0 })..end { out.push(shown[i].clone()) }
+    if back > 0 { out.push(theme.fg("warning", "↑ $back lines back · end returns to live")) }
+    let state: str = if t is .Some(x) { if x.done() { x.status.clone() } else { "${x.agent} is working…" } } else { "gone" }
+    let rule = "── $state "
+    out.push(theme.fg("border", pi.ansi.fit("$rule${"─".repeat(if width > pi.ansi.width(rule) { width - pi.ansi.width(rule) } else { 0 })}", width)))
+    out.push(pi.ansi.fit("> ${v.field.text}", width))
+    if t is .Some(x) { out.push(theme.fg("dim", pi.ansi.fit("${x.cwd}${model_tag(x)} · ${stats_line(x, now)}", width))) }
+    if !v.said.is_empty() { out.push(theme.fg("muted", pi.ansi.fit(v.said, width))) }
+    out.push(theme.fg("dim", pi.ansi.fit("enter send · tab next · pgup/pgdn scroll · esc back", width)))
+    out
+}
+
+/// A session file as lines: what was said, what was called, and what failed.
+pub fn transcript_lines(jsonl: str, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in jsonl.split("\n") {
+        let entry = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(entry, "type") != "message" { continue }
+        let .Some(m) = entry.get_view("message").map({ move x => x.to_owned() }) else { continue }
+        let role = pi.tool.text_at(m, "role")
+        let .Some(content) = m.get_view("content").map({ move x => x.to_owned() }) else { continue }
+        if role == "toolResult" {
+            if pi.tool.flag_at(m, "isError", false) {
+                let why = first_text(m).split("\n")[0].clone()
+                out.push("✗ ${pi.tool.text_at(m, "toolName")}: ${pi.ansi.clean(why)}")
+            }
+            continue
+        }
+        if role != "user" && role != "assistant" { continue }
+        if content.as_str() is .Some(text) { for l in text.split("\n") { out.push("› ${pi.ansi.clean(l)}") }; continue }
+        for i in 0..content.len() {
+            let .Some(part) = content.at_view(i).map({ move x => x.to_owned() }) else { continue }
+            let kind = pi.tool.text_at(part, "type")
+            if kind == "text" {
+                let text = pi.tool.text_at(part, "text").trim().clone()
+                if text.is_empty() { continue }
+                for l in text.split("\n") { out.push(if role == "user" { "› ${pi.ansi.clean(l)}" } else { pi.ansi.clean(l) }) }
+            } else if kind == "toolCall" {
+                let args = part.get_view("arguments").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+                out.push("→ ${describe_call(pi.tool.text_at(part, "name"), args, cwd)}")
+            }
+        }
+    }
+    out
+}
+
+/// Does what the user asked in the view, and takes a new copy of the runs.
+pub fn View.sync(mut v: View, board: std.sync.Shared<std.sync.Mutex<Board>>) needs { pi.Crew } {
+    let actions = std.mem.replace(mut v.actions, [])
+    let now = pi.now_ms()
+    let at_run = v.at_run.clone()
+    let at_task = v.at_task.clone()
+    let collapsed = v.collapsed
+    let got: (Vec<Run>, str, str, bool) = std.sync.Shared.with_mutex(board, { mut b =>
+        let said = ""
+        let save = false
+        for a in actions {
+            if a.kind == "cancel" { let _ = b.cancel_task(a.run, a.task, "Canceled from peek", now) }
+            else if a.kind == "send" { said = b.message(a.run, a.task, a.text) }
+            else if a.kind == "save" { save = true }
+        }
+        let file: str = if b.find(at_run, at_task) is .Some((i, j)) { b.runs[i].tasks[j].session_file.clone() } else { "" }
+        (b.runs.clone(), said, file, save)
+    })
+    if got.3 && !v.dir.is_empty() { write_config(v.dir, "widgetCollapsed", "$collapsed") }
+    v.runs = got.0.clone()
+    if !got.1.is_empty() { v.said = got.1.clone() }
+    if v.pane == 2 && !got.2.is_empty() {
+        let cwd: str = if v.all().find_index({ p => p.0 == v.at_run && p.1.id == v.at_task }) is .Some(i) { v.all()[i].1.cwd.clone() } else { "" }
+        let text = std.sys.Fs.read_text(got.2) ?? ""
+        if !text.is_empty() { v.transcript = transcript_lines(text, cwd) }
+    }
+}
+
+/// Reads the saved state once.
+pub fn View.load(mut v: View, dir: str) needs { pi.Crew } {
+    if !v.dir.is_empty() { return }
+    v.dir = dir.clone()
+    v.collapsed = pi.tool.flag_at(read_config(dir), "widgetCollapsed", false)
+}
+
+/// Whether the screen changes by itself: a run goes on, or a view is open.
+pub fn View.moving(v: View) -> bool { v.pane != 0 || v.runs.any({ r => !r.ended }) }
+
+/// The user typing into a subagent's view: answers its question, steers it, or resumes it.
+pub fn Board.message(mut b: Board, run: str, task: str, text: str) -> str {
+    if b.reply(run, task, text) { return "answered its question" }
+    if b.steer(run, task, text) { return "sent" }
+    // A user typing into a finished subagent asks for one more turn in that session.
+    let why = b.resume(run, task, text, true)
+    if why.is_empty() { "resumed with your message" } else { why }
+}

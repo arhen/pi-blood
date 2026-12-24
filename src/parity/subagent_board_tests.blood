@@ -1,0 +1,688 @@
+/// `pi-core-subagent`: what the leader is told (`delivery`, `notification-dedup`, `format`), the manager and its
+/// routes, the sidecar, the widget and the pane, and `smoke.test.ts`.
+namespace pi.parity.subagent_board
+
+fn task(id: str, agent: str) -> pi.subagent.Task {
+    pi.subagent.Task { id: id.clone(), agent: agent.clone(), task: "do it", cwd: "/tmp", status: "running", wave: 1, tool_calls: 1, started_ms: 1 }
+}
+
+fn run_of(move tasks: Vec<pi.subagent.Task>) -> pi.subagent.Run { pi.subagent.Run { id: "run_x", mode: "parallel", status: "running", tasks } }
+
+fn board(count: u64, per_task: bool = true) -> pi.subagent.Board {
+    let tasks: Vec<pi.subagent.Task> = []
+    for i in 0..count { tasks.push(task("task_${i + 1}", "worker-$i")) }
+    let run = run_of(tasks)
+    run.notify_per_task = per_task
+    pi.subagent.Board { runs: [run] }
+}
+
+fn end(mut b: pi.subagent.Board, j: u64, text: str, status: str = "completed") {
+    b.runs[0].tasks[j].status = status.clone()
+    b.runs[0].tasks[j].final_text = pi.subagent.cap(text)
+    b.task_settled(0, j)
+}
+
+fn drain(mut b: pi.subagent.Board) -> str { b.take_notices(false) }
+
+fn occurrences(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+test "a received final report suppresses task and run success notices" {
+    let b = board(2)
+    for i in 0..2 {
+        assert b.report("run_x", "task_${i + 1}", "RESULT_OK", "info", true)
+        end(mut b, i, "RESULT_OK")
+    }
+    let got = drain(mut b)
+    assert occurrences(got, "Final result: RESULT_OK") == 2
+    assert !got.contains("completed in run")
+    b.end_runs(9)
+    assert drain(mut b) == ""
+}
+
+test "notices released at one boundary reach the leader as one message" {
+    let b = board(3)
+    for i in 0..3 {
+        let _ = b.report("run_x", "task_${i + 1}", "RESULT_$i", "info", true)
+        end(mut b, i, "RESULT_$i")
+    }
+    let got = drain(mut b)
+    assert got.starts_with("3 subagent notices since your last turn:")
+    for i in 0..3 { assert got.contains("Final result: RESULT_$i") }
+}
+
+test "reading a finished task drops its held notices" {
+    let b = board(2)
+    let _ = b.report("run_x", "task_1", "RESULT_0", "info", true)
+    end(mut b, 0, "RESULT_0")
+    end(mut b, 1, "RESULT_1")
+    b.cover("run_x", pi.subagent.result(b.runs[0], "task_1").covered)
+    let got = drain(mut b)
+    assert got.contains("RESULT_1") && !got.contains("RESULT_0")
+}
+
+test "identical updates are sent once across both leader tools" {
+    let b = board(1)
+    let _ = b.report("run_x", "task_1", "same finding", "info", false)
+    let _ = b.report("run_x", "task_1", "same finding", "", false)
+    b.talk("run_x", "task_1", "i", "send_agent_message", json(r#"{"to":"leader","message":"same finding"}"#), 1)
+    assert occurrences(drain(mut b), "same finding") == 1
+    let _ = b.report("run_x", "task_1", "same finding", "info", false)
+    assert drain(mut b) == ""
+}
+
+fn json(text: str) -> std.json.Value { std.json.Value.parse(text) ?? std.json.Value.Null }
+
+test "different content, level, phase or task is not deduplicated" {
+    let b = board(2)
+    let _ = b.report("run_x", "task_1", "finding", "info", false)
+    let _ = b.report("run_x", "task_1", "finding 2", "info", false)
+    let _ = b.report("run_x", "task_1", "finding", "warning", false)
+    let _ = b.report("run_x", "task_1", "finding", "info", true)
+    let _ = b.report("run_x", "task_2", "finding", "info", false)
+    assert drain(mut b).starts_with("5 subagent notices")
+}
+
+test "a task that died steers, and its run notice does not repeat it" {
+    let b = board(1)
+    b.runs[0].tasks[0].error = "ONE_OUTCOME"
+    end(mut b, 0, "PARTIAL", "failed")
+    let got = b.take_notices(true)
+    assert got.contains("resume_subagent") && got.contains("ONE_OUTCOME")
+    b.end_runs(9)
+    assert drain(mut b) == ""
+}
+
+test "a never-started task steers too" {
+    let b = board(1)
+    b.runs[0].tasks[0].error = "Model not found: nope/x"
+    end(mut b, 0, "", "failed")
+    assert b.take_notices(true).contains("Never started")
+}
+
+test "completed and aborted notices wait until the leader would stop" {
+    for status in ["completed", "aborted"] {
+        let b = board(1)
+        end(mut b, 0, "done", status)
+        assert b.take_notices(true) == ""
+        assert drain(mut b).contains("Task worker-0 (task_1) $status")
+    }
+}
+
+test "ask_parent steers, marked urgent only when the child says so" {
+    for urgent in [false, true] {
+        let b = board(2)
+        b.ask("run_x", "task_2", "i", "which branch?", urgent, 1)
+        let got = b.take_notices(true)
+        assert got.contains(if urgent { "[URGENT]" } else { "[not urgent]" })
+        assert got.contains("worker-1 (task_2)") && got.contains("which branch?")
+        assert got.contains("reply_subagent({ runId: \"run_x\", taskId: \"task_2\"")
+        assert got.contains("Answer now") == urgent
+    }
+}
+
+test "a new failure after a delivered success report stays visible" {
+    let b = board(1)
+    let _ = b.report("run_x", "task_1", "RESULT_OK", "info", true)
+    end(mut b, 0, "RESULT_OK")
+    let _ = drain(mut b)
+    b.runs[0].tasks[0].error = "new problem"
+    end(mut b, 0, "RESULT_OK", "failed")
+    assert b.take_notices(true).contains("new problem")
+}
+
+test "an aborted run with a task notice sends no second aggregate" {
+    let b = board(1)
+    end(mut b, 0, "PARTIAL", "aborted")
+    assert drain(mut b) != ""
+    b.end_runs(9)
+    assert drain(mut b) == ""
+}
+
+test "committed changes after a report send a notice about the artifacts only" {
+    let same = board(1)
+    same.runs[0].tasks[0].isolation = "in-place"
+    let _ = same.report("run_x", "task_1", "RESULT_OK", "info", true)
+    end(mut same, 0, "RESULT_OK")
+    assert occurrences(drain(mut same), "RESULT_OK") == 1
+    assert drain(mut same) == ""
+
+    let b = board(1)
+    let _ = b.report("run_x", "task_1", "RESULT_OK", "info", true)
+    let _ = drain(mut b)
+    b.runs[0].tasks[0].branch = "subagents/test"
+    b.runs[0].tasks[0].changed = ["src/a.ts"]
+    b.runs[0].tasks[0].diff_stat = "1 file changed"
+    end(mut b, 0, "RESULT_OK")
+    let got = drain(mut b)
+    assert got.contains("subagents/test") && !got.contains("RESULT_OK")
+}
+
+test "a final answer above the output cap does not echo the report" {
+    let b = board(1)
+    let report = "X".repeat(24 * 1024 + 512)
+    let _ = b.report("run_x", "task_1", report, "info", true)
+    end(mut b, 0, report)
+    assert drain(mut b).starts_with("[Subagent worker-0")
+    assert drain(mut b) == ""
+}
+
+test "without task notices the run notice lists only what no report covered" {
+    let b = board(2, false)
+    let _ = b.report("run_x", "task_1", "RESULT_OK", "info", true)
+    end(mut b, 0, "RESULT_OK")
+    end(mut b, 1, "RESULT_1")
+    b.end_runs(9)
+    let got = drain(mut b)
+    assert got.contains("Background subagent run run_x completed: 2/2 succeeded.")
+    assert got.contains("- worker-1: completed") && !got.contains("- worker-0")
+}
+
+test "an await drops only the tasks its summary showed" {
+    let b = board(2)
+    for i in 0..2 {
+        let _ = b.report("run_x", "task_${i + 1}", "RESULT_$i", "info", true)
+        end(mut b, i, "RESULT_$i")
+    }
+    b.cover("run_x", ["task_1"])
+    let got = drain(mut b)
+    assert got.contains("RESULT_1") && !got.contains("RESULT_0")
+}
+
+// ---- the manager ----
+
+fn read(text: str) -> Result<pi.subagent.Call, str> { pi.subagent.read_call(json(text)) }
+
+fn why(text: str) -> str { match read(text) { .Ok(_) => "", .Err(e) => e.clone() } }
+
+test "a call is single, parallel or chain, and stray top-level agent and task lose to tasks" {
+    let .Ok(one) = read(r#"{"agent":"a","task":"t"}"#) else { assert false; return }
+    assert one.mode == "single" && one.specs.len() == 1 && one.concurrency == 3 && one.notify_per_task
+    let .Ok(many) = read(r#"{"agent":"a","task":"t","tasks":[{"agent":"b","task":"t2"}]}"#) else { assert false; return }
+    assert many.mode == "parallel" && many.specs.len() == 1 && many.specs[0].agent == "b"
+    assert why(r#"{"tasks":[{"agent":"a","task":"t"}],"chain":[{"agent":"b","task":"t2"}]}"#).contains("not both")
+    assert why(r#"{"agent":"a"}"#).contains("agent+task (single)")
+}
+
+test "fields of one agent are refused beside tasks, run-wide ones fan out" {
+    assert why(r#"{"write":true,"tasks":[{"agent":"b","task":"t"}]}"#).contains("write describes a single agent")
+    assert why(r#"{"prompt":"p","tools":["read"],"tasks":[{"agent":"b","task":"t"}]}"#).contains("prompt, tools describe a single agent")
+    let .Ok(c) = read(r#"{"cwd":"/run/wide","maxRuntimeMs":1234,"tasks":[{"agent":"a","task":"t1"},{"agent":"b","task":"t2","cwd":"/per/task","maxRuntimeMs":99}]}"#) else { assert false; return }
+    assert c.specs[0].cwd == "/run/wide" && c.specs[1].cwd == "/per/task"
+    assert c.specs[0].max_runtime_ms == 1234 && c.specs[1].max_runtime_ms == 99
+}
+
+test "duplicate, unsafe and colliding task ids are refused, and more than 16 tasks" {
+    assert why(r#"{"tasks":[{"id":"x","agent":"a","task":"t1"},{"id":"x","agent":"b","task":"t2"}]}"#).contains("Duplicate task id")
+    assert why(r#"{"tasks":[{"agent":"a","task":"t","id":"../evil"}]}"#).contains("Unsafe task id")
+    assert why(r#"{"tasks":[{"agent":"a","task":"t","id":"a/b"}]}"#).contains("Unsafe task id")
+    assert why(r#"{"tasks":[{"agent":"a","task":"t","id":"task_2"},{"agent":"b","task":"t2"}]}"#).contains("collides")
+    let items: Vec<str> = []
+    for _ in 0..17 { items.push(r#"{"agent":"a","task":"t"}"#) }
+    assert why("{\"tasks\":[${std.text.join(items, ",")}]}").contains("Too many subagent tasks (17). Max is 16.")
+}
+
+test "concurrency clamps to 1 through 8 and notifyPerTask can be turned off" {
+    for (given, got) in [("0", 1u64), ("99", 8u64), ("5", 5u64)] {
+        let .Ok(c) = read("{\"concurrency\":$given,\"tasks\":[{\"agent\":\"a\",\"task\":\"t\"}]}") else { assert false; return }
+        assert c.concurrency == got
+    }
+    let .Ok(c) = read(r#"{"agent":"a","task":"t","notifyPerTask":false}"#) else { assert false; return }
+    assert !c.notify_per_task
+}
+
+test "toolsets: read-only and write children get codemode, explicit tools stay, a file only narrows" {
+    let spec = pi.subagent.Spec { agent: "a", task: "t" }
+    assert std.text.join(pi.subagent.toolset(spec, []).0, ",") == "read,grep,find,ls,codemode"
+    let write = pi.subagent.Spec { agent: "a", task: "t", write: true }
+    let tools = pi.subagent.toolset(write, []).0
+    assert tools.contains("codemode") && tools.contains("bash")
+    let only = pi.subagent.Spec { agent: "a", task: "t", tools: ["read"] }
+    assert std.text.join(pi.subagent.toolset(only, []).0, ",") == "read"
+    assert std.text.join(pi.subagent.toolset(spec, ["grep", "bash"]).0, ",") == "grep"
+    let (kept, note) = pi.subagent.toolset(only, ["grep", "find"])
+    assert std.text.join(kept, ",") == "read" && note == "explicit tools overrode agent-file tools (grep, find)"
+    assert pi.subagent.can_write(["edit"]) && !pi.subagent.can_write(["read"])
+}
+
+test "a hard runtime ceiling exists and an explicit limit wins" {
+    assert pi.subagent.runtime_limit(0, false) == 21600000
+    assert pi.subagent.runtime_limit(0, true) == 3600000
+    assert pi.subagent.runtime_limit(5, true) == 5 && pi.subagent.runtime_limit(99999999, false) == 99999999
+}
+
+test "cancel stops a run's tasks once, and one task without its siblings" {
+    let b = board(2)
+    for j in 0..2 { b.runs[0].tasks[j].status = "queued" }
+    assert b.cancel_run("run_x", 2) == 2
+    assert b.runs[0].status == "aborted" && b.runs[0].tasks[0].error == "Canceled by subagent_cancel"
+    assert b.cancel_run("run_x", 3) == 0 && b.cancel_run("nope", 3) == 0
+    let one = board(2)
+    assert one.cancel_task("run_x", "task_1", "Canceled from peek", 2)
+    assert one.runs[0].tasks[0].status == "aborted" && one.runs[0].tasks[1].status == "running"
+    assert !one.cancel_task("run_x", "task_1", "Canceled from peek", 3)
+}
+
+test "a reply is consumed once, and a cancel drops the question" {
+    let b = board(1)
+    b.ask("run_x", "task_1", "i1", "which?", false, 1)
+    assert b.runs[0].tasks[0].status == "awaiting_parent"
+    assert b.reply("run_x", "task_1", "answer one")
+    assert b.runs[0].tasks[0].status == "running"
+    assert b.send[0].0 == "run_x:task_1" && b.send[0].1.contains("\"value\":\"answer one\"")
+    assert !b.reply("run_x", "task_1", "answer two")
+    b.ask("run_x", "task_1", "i2", "again?", false, 1)
+    assert b.cancel_run("run_x", 2) == 1
+    assert !b.reply("run_x", "task_1", "late answer")
+}
+
+test "an unanswered question times out after ten minutes" {
+    let b = board(1)
+    b.ask("run_x", "task_1", "i", "which?", false, 1000)
+    b.expire_asks(600999)
+    assert b.send.is_empty()
+    b.expire_asks(601000)
+    assert b.send[0].1.contains("best judgment")
+}
+
+test "steer reaches one task or every live one, and nothing in an unknown run" {
+    let b = board(3)
+    b.runs[0].tasks[2].status = "completed"
+    assert b.steer("run_x", "task_1", "look here")
+    assert b.send.len() == 1 && b.send[0].1.contains("\"type\":\"steer\"")
+    assert b.steer("run_x", "", "all")
+    assert b.send.len() == 3
+    assert !b.steer("nope", "", "x")
+    assert !b.steer("run_x", "task_3", "x")
+}
+
+test "messages heard while waiting are parked, capped at 24, and a question displaces another" {
+    let b = board(1)
+    b.waiting.push(pi.subagent.Waiter { run: "run_x" })
+    for i in 0..30 { let _ = b.report("run_x", "task_1", "m$i", "info", false) }
+    assert b.waiting[0].msgs.len() == 24
+    b.ask("run_x", "task_1", "i", "q", false, 1)
+    assert b.waiting[0].msgs.len() == 24 && b.waiting[0].msgs.any({ m => m.kind == "ask" })
+    // What no longer fits goes the usual way.
+    assert b.notices.len() == 6
+}
+
+test "resume needs a session file, a failed task and a settled run" {
+    let b = board(1)
+    b.runs[0].tasks[0].status = "failed"
+    b.runs[0].status = "failed"
+    b.runs[0].tasks[0].settled = true
+    assert b.resume("run_x", "task_1", "", false).contains("no session file")
+    b.runs[0].tasks[0].session_file = "/s.jsonl"
+    b.runs[0].tasks[0].status = "completed"
+    assert b.resume("run_x", "task_1", "", false).contains("completed — spawn a new task")
+    b.runs[0].tasks[0].status = "running"
+    assert b.resume("run_x", "task_1", "", false).contains("use steer_subagent")
+    assert b.resume("run_y", "task_1", "", false) == "Unknown run_y/task_1."
+    b.runs[0].tasks[0].status = "failed"
+    b.runs[0].status = "running"
+    assert b.resume("run_x", "task_1", "", false).contains("wait for it to settle")
+    b.runs[0].status = "failed"
+    b.runs[0].tasks[0].error = "usage limit"
+    assert b.resume("run_x", "task_1", "", false) == ""
+    assert b.runs[0].status == "running" && b.runs[0].tasks[0].status == "queued" && b.runs[0].tasks[0].error == ""
+    assert b.runs[0].tasks[0].resume.contains("usage limit")
+}
+
+test "a message typed into a view answers, steers or resumes" {
+    let b = board(1)
+    b.ask("run_x", "task_1", "i", "q", false, 1)
+    assert b.message("run_x", "task_1", "yes") == "answered its question"
+    assert b.message("run_x", "task_1", "more") == "sent"
+    b.runs[0].tasks[0].status = "completed"
+    b.runs[0].tasks[0].settled = true
+    b.runs[0].status = "completed"
+    b.runs[0].tasks[0].session_file = "/s.jsonl"
+    assert b.message("run_x", "task_1", "again") == "resumed with your message"
+}
+
+test "the mailbox routes between siblings, drains, and rejects strangers" {
+    let b = board(2)
+    assert b.mail_to("run_x", "task_1", "task_2", "hi there")
+    assert b.poll("run_x", "task_1") == "No messages."
+    assert b.poll("run_x", "task_2") == "from run_x:task_1: hi there" || b.poll("run_x", "task_2") == ""
+    assert b.poll("run_x", "task_2") == "No messages."
+    assert !b.mail_to("run_x", "task_1", "nope", "x")
+    assert !b.mail_to("run_y", "task_1", "task_2", "x")
+}
+
+test "a mailbox dump is capped at 4000 bytes on a character boundary" {
+    let b = board(2)
+    assert b.mail_to("run_x", "task_2", "task_1", "x".repeat(5000))
+    assert b.poll("run_x", "task_1").len() == 4000
+    assert b.mail_to("run_x", "task_2", "task_1", "a${"😀".repeat(2000)}")
+    let got = b.poll("run_x", "task_1")
+    assert got.len() <= 4000 && got.ends_with("😀")
+}
+
+fn answer(stop: str) -> str { "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"t\"}],\"stopReason\":\"$stop\"}}" }
+
+test "the answer of a child decides its failure, and a retry that succeeds clears it" {
+    let b = board(1)
+    for stop in ["max_tokens", "refusal", "length", "error"] {
+        let _ = b.heard("run_x", "task_1", answer(stop), 1)
+        assert !b.runs[0].tasks[0].failure.is_empty()
+    }
+    let _ = b.heard("run_x", "task_1", answer("aborted"), 1)
+    assert b.runs[0].tasks[0].failure == "Subagent was aborted."
+    let _ = b.heard("run_x", "task_1", answer("stop"), 1)
+    assert b.runs[0].tasks[0].failure == ""
+    assert b.heard("run_x", "task_1", "{\"type\":\"agent_settled\"}", 1)
+    assert b.runs[0].tasks[0].turns == 6
+}
+
+test "a tool call of a child reads as a line of activity" {
+    assert pi.subagent.describe_call("read", json(r#"{"path":"/repo/src/a.ts"}"#), "/repo") == "Read src/a.ts"
+    assert pi.subagent.describe_call("edit", json(r#"{"oldText":"blob","path":"x.ts"}"#), "") == "Edit x.ts"
+    assert pi.subagent.describe_call("grep", json(r#"{"pattern":"foo"}"#), "") == "Grep foo"
+    assert pi.subagent.describe_call("ls", json("{}"), "") == "Ls"
+}
+
+// ---- what is read ----
+
+fn done(id: str, agent: str = "a") -> pi.subagent.Task {
+    let t = task(id, agent)
+    t.status = "completed"
+    t.final_text = "done"
+    t.tool_calls = 0
+    t.turns = 1
+    t
+}
+
+fn summarized(tasks: Vec<pi.subagent.Task>) -> str {
+    let r = run_of(tasks.clone())
+    r.status = "completed"
+    pi.subagent.summary(r).text.clone()
+}
+
+fn branched(id: str, files: Vec<str>, stacked: str = "") -> pi.subagent.Task {
+    let t = done(id)
+    t.branch = "subagents/run_x/$id"
+    t.changed = files.clone()
+    t.stacked_on = stacked.clone()
+    t
+}
+
+test "an interrupted wait names what still runs and how to stop it" {
+    let running = task("task_1", "a")
+    let out = pi.subagent.interrupt_notice(run_of([running, done("task_2")]))
+    assert out.contains("WAIT INTERRUPTED") && out.contains("run_x did NOT stop") && out.contains("1 task(s) still running")
+    assert out.contains("subagent_cancel({ runId: \"run_x\" })") && out.contains("/subagents peek")
+    assert pi.subagent.interrupt_notice(run_of([done("task_1")])) == ""
+}
+
+test "sibling branches that touched one file raise a conflict risk, stacked ones do not" {
+    let out = summarized([branched("task_1", ["src/auth.ts", "src/a.ts"]), branched("task_2", ["src/auth.ts"])])
+    assert out.contains("CONFLICT RISK") && out.contains("src/auth.ts") && !out.contains("task_2:src/a.ts")
+    assert !summarized([branched("task_1", ["src/a.ts"]), branched("task_2", ["src/b.ts"])]).contains("CONFLICT RISK")
+    let stacked = summarized([branched("task_a", ["src/auth.ts"]), branched("task_b", ["src/auth.ts"], "subagents/run_x/task_a")])
+    assert stacked.contains("Stacked on subagents/run_x/task_a") && stacked.contains("merging this one brings both") && !stacked.contains("CONFLICT RISK")
+}
+
+test "work applied in place is always said with its reason" {
+    let t = done("task_1")
+    t.isolation = "in-place"
+    t.isolation_reason = "not a git repository"
+    let out = summarized([t])
+    assert out.contains("Applied IN PLACE (no branch)") && out.contains("not a git repository")
+}
+
+test "the model and effort ride after the agent name, and a swap stays visible" {
+    let t = done("task_1", "vendor-factchecker")
+    t.provider = "openai-codex"
+    t.model = "gpt-5.6-sol"
+    t.thinking = "xhigh"
+    assert pi.subagent.task_line(t, 9).starts_with("✓ vendor-factchecker [openai-codex/gpt-5.6-sol/xhigh] ·")
+    assert pi.subagent.task_line(done("task_1", "bare"), 9).starts_with("✓ bare ·")
+    let swapped = done("task_1")
+    swapped.model_note = "9router/cc/claude-sonnet-5-5 failed preflight (400); using session model 9router/cc/claude-opus-5-5"
+    let lines = pi.subagent.compact_lines(run_of([swapped]), 9)
+    assert lines[1].contains("↳ Model: 9router/cc/claude-sonnet-5-5 failed preflight")
+    assert pi.subagent.compact_lines(run_of([done("task_1")]), 9).len() == 1
+}
+
+test "a result reports status, output, errors, branch and model notes, or one task" {
+    let ok = branched("task_1", ["a"])
+    ok.diff_stat = "1 file changed"
+    ok.model_note = "swapped"
+    let bad = done("task_2", "b")
+    bad.status = "failed"
+    bad.error = "boom"
+    bad.worktree_error = "commit failed"
+    bad.isolation = "in-place"
+    let r = run_of([ok, bad])
+    r.status = "failed"
+    let all = pi.subagent.result(r, "").text.clone()
+    assert all.starts_with("Run run_x — failed") && all.contains("done") && all.contains("Error: boom")
+    assert all.contains("Branch: subagents/run_x/task_1\n1 file changed") && all.contains("Model: swapped")
+    assert all.contains("Applied IN PLACE") && all.contains("Worktree: commit failed")
+    let one = pi.subagent.result(r, "task_2").text.clone()
+    assert one.contains("## b") && !one.contains("## a ")
+    assert pi.subagent.result(r, "nope").text == "Run run_x — failed"
+}
+
+test "a result cut by the output cap covers only the tasks it shows whole" {
+    let big = done("task_1")
+    big.final_text = "y".repeat(30000)
+    let r = run_of([done("task_0"), big])
+    let got = pi.subagent.result(r, "")
+    assert got.text.contains("[Output truncated.") && got.covered.len() == 1 && got.covered[0] == "task_0"
+}
+
+// ---- the sidecar ----
+
+test "terminal runs survive a reload, interrupted tasks abort and keep their session and error" {
+    let t = done("task_1")
+    t.session_file = "/s.jsonl"
+    let live = task("task_2", "b")
+    live.session_file = "/t.jsonl"
+    live.error = "earlier"
+    let asking = task("task_3", "c")
+    asking.status = "awaiting_parent"
+    let first = run_of([t])
+    first.status = "completed"
+    let second = run_of([live, asking])
+    second.id = "run_y"
+    let back = pi.subagent.decode(pi.subagent.encode([first, second]), 50)
+    assert back[0].status == "completed" && back[0].tasks[0].final_text == "done" && back[0].tasks[0].session_file == "/s.jsonl"
+    assert back[1].status == "aborted" && back[1].tasks[0].status == "aborted"
+    assert back[1].tasks[0].error == "earlier" && back[1].tasks[0].session_file == "/t.jsonl"
+    assert back[1].tasks[1].error == "Interrupted by session reload"
+    let b = pi.subagent.Board { runs: back }
+    assert !b.reply("run_y", "task_3", "late")
+}
+
+test "a run status left open is recomputed, and a broken sidecar is ignored" {
+    let failed = done("task_1")
+    failed.status = "failed"
+    let r = run_of([failed, done("task_2")])
+    assert pi.subagent.decode(pi.subagent.encode([r]), 1)[0].status == "failed"
+    assert pi.subagent.decode("{ nope", 1).is_empty()
+    assert pi.subagent.decode("{\"a\":1}", 1).is_empty()
+    assert pi.subagent.sidecar("/d/s.jsonl") == "/d/s.subagents.json"
+}
+
+test "the listing is newest first and says when there is none" {
+    assert pi.subagent.runs_text([], 1) == "No subagent runs in this session."
+    let a = run_of([done("task_1", "older")])
+    let z = run_of([done("task_1", "newer")])
+    z.id = "run_z"
+    let b = pi.subagent.Board { runs: [a, z] }
+    let text = pi.subagent.runs_text(b.listed(), 9)
+    assert (text.find("newer") ?? 9999) < (text.find("older") ?? 0)
+}
+
+// ---- the widget and the pane ----
+
+fn theme() -> pi.theme.Theme needs { std.sys.Env } { pi.theme.system(pi.theme.Terminal {}, 1.0, "", true) }
+
+fn view(tasks: Vec<pi.subagent.Task>) -> pi.subagent.View {
+    let v = pi.subagent.View {}
+    v.runs = [run_of(tasks.clone())]
+    v
+}
+
+fn widget(v: pi.subagent.View, width: u64 = 200) -> str needs { std.sys.Env } { pi.ansi.clean(std.text.join(v.widget(theme(), width, 9), "\n")) }
+
+fn mode() -> pi.keys.Mode { pi.keys.Mode {} }
+
+test "live tasks survive the four-row budget, finished ones go behind +n more" {
+    provide { pi.World } {
+        let tasks: Vec<pi.subagent.Task> = []
+        for i in 0..12 { tasks.push(done("done_$i", "done-$i")) }
+        tasks.push(task("live_1", "running-1"))
+        tasks.push(task("live_2", "running-2"))
+        let out = widget(view(tasks))
+        assert out.contains("Subagents (12/14)") && out.contains("running-1") && out.contains("running-2")
+        assert out.contains("+10 more") && !out.contains("done-2")
+        assert out.split("\n").len() == 6
+    }
+}
+
+test "the collapsed widget is one line of tallies" {
+    provide { pi.World } {
+        let a = done("a", "done-a")
+        let b = task("b", "worker")
+        let c = task("c", "w2")
+        c.status = "starting"
+        let d = task("d", "q")
+        d.status = "queued"
+        let e = task("e", "ask")
+        e.status = "awaiting_parent"
+        let f = done("f", "x")
+        f.status = "aborted"
+        let v = view([a, b, c, d, e, f])
+        v.collapsed = true
+        let line = widget(v)
+        assert !line.contains("\n") && line.contains("▸")
+        assert line.contains("Subagents (2/6) · 2 working · 1 waiting · 1 idle · 1 done · 1 cancelled")
+        assert !line.contains("failed") && line.contains("alt+s")
+        for w in [1u64, 5u64, 20u64] { assert pi.ansi.width(v.widget(theme(), w, 9)[0]) <= w }
+    }
+}
+
+test "a settled run leaves the widget, a live sibling stays" {
+    provide { pi.World } {
+        let old = run_of([done("task_1", "old")])
+        old.ended = true
+        let live = run_of([task("task_1", "live")])
+        live.id = "run_y"
+        let v = pi.subagent.View {}
+        v.runs = [old.clone()]
+        assert v.widget(theme(), 80, 9).is_empty() && v.rows().is_empty()
+        v.runs = [old, live]
+        let out = widget(v)
+        assert out.contains("live") && !out.contains("old")
+    }
+}
+
+test "an empty editor's down enters the widget, enter opens, escape leaves" {
+    let v = view([task("task_1", "a"), task("task_2", "b")])
+    assert !v.key("\x1b[B", mode(), false)
+    assert v.selected is .None
+    assert v.key("\x1b[B", mode(), true)
+    assert (v.selected ?? 99) == 1
+    assert v.key("\x1b[A", mode(), true) && (v.selected ?? 99) == 0
+    assert v.key("\r", mode(), true) && v.collapsed
+    assert v.key("\r", mode(), true) && !v.collapsed
+    assert v.key("\x1b[A", mode(), true) && v.selected is .None
+    let _ = v.key("\x1b[B", mode(), true)
+    assert !v.key("a", mode(), true)
+    assert v.selected is .None
+    let _ = v.key("\x1b[B", mode(), true)
+    assert v.key("\x1b[B", mode(), true)
+    assert v.key("\r", mode(), true)
+    assert v.pane == 2 && v.at_task == "task_2"
+}
+
+test "the pane moves, opens, and aborts one task only after a yes" {
+    let v = view([task("task_1", "a"), task("task_2", "b")])
+    v.show_pane()
+    let _ = v.key("k", mode(), true)
+    assert v.cursor == 0
+    let _ = v.key("j", mode(), true)
+    let _ = v.key("j", mode(), true)
+    assert v.cursor == 1
+    let _ = v.key("x", mode(), true)
+    let _ = v.key("n", mode(), true)
+    assert v.actions.is_empty()
+    let _ = v.key("x", mode(), true)
+    let _ = v.key("y", mode(), true)
+    assert v.actions.len() == 1 && v.actions[0].kind == "cancel" && v.actions[0].task == "task_2"
+    let _ = v.key("\r", mode(), true)
+    assert v.pane == 2 && v.at_task == "task_2"
+    for c in ["h", "i"] { let _ = v.key(c, mode(), true) }
+    let _ = v.key("\r", mode(), true)
+    assert v.actions[1].kind == "send" && v.actions[1].text == "hi" && v.field.text == ""
+    let _ = v.key("\t", mode(), true)
+    assert v.at_task == "task_1"
+    let _ = v.key("\x1b", mode(), true)
+    assert v.pane == 0
+}
+
+test "the pane is a closed box with full-width rows, also when empty" {
+    provide { pi.World } {
+        for count in [1u64, 0u64] {
+            let tasks: Vec<pi.subagent.Task> = []
+            if count == 1 { tasks.push(task("task_1", "a")) }
+            let v = view(tasks)
+            v.show_pane()
+            let lines = v.pane_lines(theme(), 60, 30, false, 9)
+            assert pi.ansi.clean(lines[0]).starts_with("╭") && pi.ansi.clean(lines[lines.len() - 1]).starts_with("╰")
+            for l in lines { assert pi.ansi.width(l) == 60 }
+        }
+    }
+}
+
+fn shown(v: pi.subagent.View) -> str needs { std.sys.Env } { pi.ansi.clean(std.text.join(v.pane_lines(theme(), 60, 17, true, 9), "\n")) }
+
+test "the session view follows new output, keeps a scrolled place, and never closes itself" {
+    provide { pi.World } {
+        let v = view([task("task_1", "a")])
+        v.show_pane()
+        let _ = v.key("\r", mode(), true)
+        for i in 0..40 { v.transcript.push("line $i") }
+        assert shown(v).contains("line 39") && !shown(v).contains("lines back") && shown(v).contains("◀ Leader working")
+        let _ = v.key("\x1b[A", mode(), true)
+        assert !shown(v).contains("line 39") && shown(v).contains("1 lines back")
+        let _ = v.key("\x1b[F", mode(), true)
+        assert shown(v).contains("line 39")
+        v.runs[0].tasks[0].status = "completed"
+        assert v.pane == 2 && shown(v).contains("completed")
+    }
+}
+
+test "a session file reads as what was said, called and failed" {
+    let lines: Vec<str> = [
+        r#"{"type":"session","id":"x"}"#,
+        r#"{"type":"message","message":{"role":"user","content":"look"}}"#,
+        r#"{"type":"message","message":{"role":"assistant","content":[{"type":"text","text":""},{"type":"toolCall","name":"read","arguments":{"path":"/w/a"}},{"type":"toolCall","name":"ls","arguments":{}}]}}"#,
+        r#"{"type":"message","message":{"role":"toolResult","toolName":"read","isError":true,"content":[{"type":"text","text":"no such file\nmore"}]}}"#,
+        "not json",
+    ]
+    assert std.text.join(pi.subagent.transcript_lines(std.text.join(lines, "\n"), "/w"), "|") == "› look|→ Read a|→ Ls|✗ read: no such file"
+}
+
+// ---- the config file ----
+
+test "the config file merges keys, and a broken one reads as empty" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        assert pi.subagent.read_config(dir).encode() == "{}"
+        for broken in ["{ nope", "[1]", "3"] {
+            let _ = try std.sys.Fs.write(pi.subagent.config_path(dir), std.bytes.of_str(broken))
+            assert pi.subagent.read_config(dir).encode() == "{}"
+        }
+        pi.subagent.write_config(dir, "autoLimit", "true")
+        pi.subagent.write_config(dir, "widgetCollapsed", "true")
+        pi.subagent.write_config(dir, "autoLimit", "false")
+        let v = pi.subagent.read_config(dir)
+        assert pi.tool.flag_at(v, "widgetCollapsed", false) && !pi.tool.flag_at(v, "autoLimit", true)
+    }
+}
