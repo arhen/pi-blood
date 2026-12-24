@@ -4,7 +4,7 @@ namespace pi.ext
 const RUNTIME: str = r#"(function (send, info) {
 	"use strict";
 	const post = (...message) => send(JSON.stringify(message));
-	const routers = new Map();
+	const routers = new Map(), providers = new Map();
 	const tools = new Map(), handlers = new Map(), pending = new Map(), flags = new Map(), bus = new Map(), servers = new Map();
 	// Names that differ only in - and _ share a namespace.
 	const spaceOf = (name) => String(name).replace(/-/g, "_");
@@ -280,11 +280,17 @@ const RUNTIME: str = r#"(function (send, info) {
 		setThinkingLevel: (level) => { state.thinking = state.model?.reasoning === false ? "off" : level; action("thinking", { level }); },
 		registerProvider: (name, config) => {
 			need(typeof config === "object" && config !== null, "registerProvider needs a provider config");
-			const refused = config.streamSimple && !config.api ? "\"api\" is required when registering streamSimple." : config.streamSimple || config.oauth ? "streamSimple and oauth are not supported; use api, baseUrl and apiKey" : "";
+			const refused = config.streamSimple && !config.api ? "\"api\" is required when registering streamSimple." : config.images || config.classifiers ? "images and classifiers implementations are not supported; use an api pi-blood has" : "";
 			if (refused) return void tell("notify", "Provider " + name + ": " + refused);
-			action("provider", { name, config });
+			// Registering again changes what it names and keeps the rest.
+			const merged = { ...providers.get(name) };
+			for (const [key, value] of Object.entries(config)) if (value !== undefined) merged[key] = value;
+			providers.set(name, merged);
+			const { streamSimple, oauth, getDefaultModelId, ...plain } = merged;
+			plain.hooks = { stream: typeof streamSimple === "function", recommend: typeof getDefaultModelId === "function", oauth: oauth ? { name: String(oauth.name ?? name), isSubscription: oauth.isSubscription === true } : undefined };
+			action("provider", { name, config: plain });
 		},
-		unregisterProvider: (name) => action("provider", { name }),
+		unregisterProvider: (name) => { providers.delete(name); action("provider", { name }); },
 		registerVirtualModel: (model) => {
 			need(typeof model?.route === "function", "registerVirtualModel needs a route function");
 			const { route, provider, id, name, thinkingLevels, contextWindow, maxTokens, input } = model;
@@ -482,6 +488,36 @@ const RUNTIME: str = r#"(function (send, info) {
 		? toolRenderers[i].resolver(name, () => renderers(name, i + 1))
 		: tools.get(name)?.tool;
 
+	// Sign-in and streams outlive no request: a signal that never fires.
+	const signalOf = () => Object.freeze({ aborted: false, addEventListener() {}, removeEventListener() {}, throwIfAborted() {} });
+	const loginCallbacks = () => {
+		const { ui } = context();
+		const answer = async (value) => { const got = await value; need(got !== undefined, "Login cancelled"); return got; };
+		return {
+			signal: signalOf(),
+			onAuth: ({ url, instructions }) => ui.notify(instructions ? url + "\n" + instructions : url),
+			onDeviceCode: ({ userCode, verificationUri }) => ui.notify("Open " + verificationUri + " and enter code: " + userCode),
+			onProgress: (message) => ui.notify(message),
+			onPrompt: ({ message, placeholder }) => answer(ui.input(message, placeholder)),
+			onManualCodeInput: () => answer(ui.input("Paste the redirect URL or code")),
+			onSelect: async ({ message, options }) => { const label = await answer(ui.select(message, options.map((o) => o.label))); return options.find((o) => o.label === label)?.id; },
+		};
+	};
+	// What `streamSimple` gave: a finished message, or pi's assistant message events.
+	const streamed = async (got, model) => {
+		if (typeof got?.[Symbol.asyncIterator] !== "function") return got;
+		const blocks = [];
+		let last;
+		for await (const event of got) {
+			if (event.type === "done" || event.type === "error") return event.message ?? event.error;
+			last = event.partial ?? last;
+			const at = event.contentIndex ?? 0;
+			if (event.type === "text_delta") (blocks[at] ??= { type: "text", text: "" }).text += event.delta;
+			if (event.type === "thinking_delta") (blocks[at] ??= { type: "thinking", thinking: "" }).thinking += event.delta;
+			if (event.type === "toolcall_end") blocks[at] = event.toolCall;
+		}
+		return last ?? { content: blocks.filter(Boolean), stopReason: blocks.some((b) => b?.type === "toolCall") ? "toolUse" : "stop" };
+	};
 	const run = {
 		async markdown(messageType, { text, width }) {
 			const context = { messageType, isStreaming: false, availableWidth: width };
@@ -509,6 +545,17 @@ const RUNTIME: str = r#"(function (send, info) {
 			const waiting = callbacks.get(id);
 			callbacks.delete(id);
 			if (error) await waiting?.onError?.(new Error(error)); else await waiting?.onComplete?.();
+		},
+		async provider(name, ask) {
+			const config = providers.get(name);
+			need(config, "Provider " + name + " is not registered.");
+			const { oauth } = config;
+			// `type` is what auth.json calls the entry, not the extension's.
+			const signed = async ({ type, ...credential }) => ({ ...credential, apiKey: await oauth.getApiKey(credential) });
+			if (ask.op === "recommend") return config.getDefaultModelId();
+			if (ask.op === "refresh") return signed(await oauth.refreshToken(ask.credential, signalOf()));
+			if (ask.op === "login") return signed(await oauth.login(loginCallbacks()));
+			return streamed(await config.streamSimple(ask.model, ask.context, { ...ask.options, signal: signalOf(), onPayload: async () => undefined, onResponse: async () => {} }), ask.model);
 		},
 		async route(name, request) {
 			const route = routers.get(name);
