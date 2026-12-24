@@ -612,6 +612,16 @@ export default function (pi) {
 		assert.match(r.err, /model 9router\/cc\/claude-opus-5-6 not found/);
 		assert.equal(seen[0].body.model, "claude-opus-5-5");
 	},
+	async "modes: the advisor runs as a read-only subagent on its own model"() {
+		const at = setup({ ".pi-blood/modes.json": { advised: { advisorModel: "anthropic/claude-sonnet-5-6" } } });
+		plays({ calls: [["advisor", { question: "review the plan" }]] }, { text: "looks fine" }, { text: "done" });
+		const r = await run(at, ["-p", ...M, "--start-mode", "advised", "go"]);
+		assert.equal(r.code, 0, r.err);
+		assert.match(JSON.stringify(seen[0].body.system), /the advisor reads and searches the repo itself/);
+		assert.equal(seen[1].body.model, "claude-sonnet-5-6");
+		assert.ok(seen[1].body.tools.some((t) => t.name === "read") && !seen[1].body.tools.some((t) => t.name === "edit" || t.name === "bash"));
+		assert.equal(seen[2].body.messages.at(-1).content[0].content, '<advisor model="anthropic/claude-sonnet-5-6" via="subagent">\nlooks fine\n</advisor>');
+	},
 	async "terminal: alt+m cycles modes, and /mode lists and edits them"() {
 		const at = setup({ ".pi-blood/modes.json": { review: { instructions: "Review only." } } });
 		const tui = async (...steps) => {
