@@ -113,13 +113,13 @@ pub fn branch_diff(w: Worktree) -> Result<(str, Vec<str>), str> needs { pi.Crew 
 
 fn owner_file(path: str) -> str { "$path.owner" }
 
-/// When process `pid` began, as `ps` says it; "" for no such process, `.None` when `ps` cannot tell.
-fn began(pid: u64) -> Option<str> needs { pi.Crew } {
+/// Whether `ps` lists process `pid`, of any user; `.None` when it cannot tell.
+fn listed(pid: u64) -> Option<bool> needs { pi.Crew } {
     let stop = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move stop)
-    let ran = pi.tools.exec("env", ["LC_ALL=C", "TZ=UTC", "ps", "-o", "lstart=", "-p", "$pid"], "/", stop, 10000, 4096)
+    let ran = pi.tools.exec("ps", ["-o", "pid=", "-p", "$pid"], "/", stop, 10000, 4096)
     if ran.code != 0 && ran.code != 1 { return .None }
-    .Some(ran.stdout.trim().clone())
+    .Some(!ran.stdout.trim().is_empty())
 }
 
 fn host() -> str needs { pi.Crew } {
@@ -129,28 +129,32 @@ fn host() -> str needs { pi.Crew } {
     if ran.code != 0 { "" } else { ran.stdout.trim().clone() }
 }
 
-/// Records that this process uses the worktree at `path`: its id, when it began and the host. Where one of them cannot
-/// be told the marker stays incomplete, and the worktree is then never swept.
+/// Records that this process uses the worktree at `path`: its id and the host.
 fn claim(path: str) needs { pi.Crew } {
-    let pid = pi.tools.Posix.getpid().to_u64()
-    let at: str = began(pid) ?? ""
     let parent = path[..path.rfind("/") ?? 0].clone()
     let _ = try std.sys.Fs.make_dir_all(parent)
-    let _ = try std.sys.Fs.write_atomic(owner_file(path), std.bytes.of_str("$pid\n$at\n${host()}").view_of())
+    let _ = try std.sys.Fs.write_atomic(owner_file(path), std.bytes.of_str("${pi.tools.Posix.getpid()}\n${host()}").view_of())
 }
 
 /// Whether the process that claimed the worktree is proven gone. A marker that is missing or not ours, another host, or
-/// anything that cannot be told says it is not.
+/// anything that cannot be told says it is not. A live id keeps the worktree even if another process reuses it: that
+/// only leaves a directory behind, while a start time read from `ps` can shift and lose a live one.
 fn gone(path: str) -> bool needs { pi.Crew } {
     let text = std.sys.Fs.read_text(owner_file(path)) ?? return false
     let lines = text.split("\n")
-    if lines.len() != 3 || lines[1].is_empty() || lines[2].is_empty() || lines[2] != host() { return false }
+    if lines.len() != 2 || lines[1].is_empty() || lines[1] != host() { return false }
     let pid = std.text.parse_u64(lines[0]) ?? return false
-    if pid == 0 { return false }
-    // `ps` must see this very process, or its silence about another one means nothing.
-    if (began(pi.tools.Posix.getpid().to_u64()) ?? "").is_empty() { return false }
-    let now = began(pid) ?? return false
-    if now.is_empty() { pi.tools.Posix.kill(pid.to_i32(), 0) != 0 } else { now != lines[1] }
+    if pid == 0 || pi.tools.Posix.kill(pid.to_i32(), 0) == 0 { return false }
+    // `kill` also fails for a process of another user. `ps` must see this very process, or its silence means nothing.
+    (listed(pi.tools.Posix.getpid().to_u64()) ?? false) && !(listed(pid) ?? true)
+}
+
+/// Whether the worktree holds anything that no commit has, or git cannot say.
+pub fn uncommitted(path: str) -> bool needs { pi.Crew } {
+    match git(path, ["status", "--porcelain", "--", ".", ":(exclude,glob)**/node_modules", ":(exclude,glob)**/node_modules/**"]) {
+        .Ok(out) => !out.is_empty(),
+        .Err(_) => true,
+    }
 }
 
 /// Removes the directory, never the branch. Call it only when nothing uncommitted is left.
@@ -234,6 +238,8 @@ pub fn reap_dead(root: str, live: Vec<str>) -> u64 needs { pi.Crew } {
         // A directory that is away has nothing to save here; a commit that fails keeps the directory.
         let branch = "$BRANCHES${real(path)[real(dir).len() + 1..]}"
         if exists(path) && commit_in(path, "subagent (recovered after interrupted session)", branch) is .Err(_) { continue }
+        // A child that outlived its leader for a moment may have written since: the next start tries again.
+        if exists(path) && uncommitted(path) { continue }
         remove_worktree(top, path)
         reaped += 1
     }
