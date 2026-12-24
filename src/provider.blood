@@ -181,7 +181,7 @@ pub fn headers(m: pi.model.Model, q: Ask, key: str, own: Vec<(str, str)>) -> Vec
     if !key.is_empty() {
         if m.provider == "cloudflare-ai-gateway" { put_header(mut out, "cf-aig-authorization", "Bearer $key") }
         else if key.starts_with("Bearer ") { put_header(mut out, "authorization", key) }
-        else if m.api.starts_with("google-") { put_header(mut out, "x-goog-api-key", key) }
+        else if m.api.starts_with("google-") && m.api != pi.interactions.API { put_header(mut out, "x-goog-api-key", key) }
         else if m.api == pi.azure.RESPONSES { put_header(mut out, "api-key", key) }
         else { put_header(mut out, "authorization", "Bearer $key") }
     }
@@ -203,6 +203,7 @@ pub fn payload(m: pi.model.Model, q: Ask, key: str) -> (str, str) needs { pi.Wor
         else if m.api == "openai-responses" { ("$base/responses", pi.responses.body(m, a)) }
         else if m.api == pi.azure.RESPONSES { (pi.azure.responses_url(base), pi.responses.body(m, a)) }
         else if m.api == "openai-codex-responses" { (pi.codex.url(base), pi.codex.body(m, a)) }
+        else if m.api == pi.interactions.API { ("$base/interactions:createPerUserQuota", pi.interactions.body(m, a)) }
         else if m.api == "google-generative-ai" { ("$base/models/${m.id}:streamGenerateContent?alt=sse", pi.google.body(m, a)) }
         else if m.api == "google-vertex" { (vertex_url(m, key), pi.google.body(m, a)) }
         else if m.api == "mistral-conversations" { ("$base/v1/chat/completions", pi.mistral.body(m, a)) }
@@ -334,7 +335,7 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
         return (f.r.clone(), false)
     }
     if m.provider == "azure" { if pi.azure.base(m) is .Err(why) { f.refuse(why.clone()); return (f.r.clone(), false) } }
-    if !"anthropic-messages openai-completions openai-responses openai-codex-responses google-generative-ai google-vertex pi-messages mistral-conversations azure-openai-responses".split(" ").contains(m.api) {
+    if !"anthropic-messages openai-completions openai-responses openai-codex-responses google-generative-ai google-vertex pi-messages mistral-conversations azure-openai-responses google-interactions".split(" ").contains(m.api) {
         f.refuse("Provider ${m.provider} has no API implementation for \"${m.api}\"")
         return (f.r.clone(), false)
     }
@@ -384,6 +385,7 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
     let stopped = false
     let refused: Option<pi.provider_retry.Failure> = .None
     let loosened = ""
+    let last = false
     let rethread = ("", "", "")
     // Only the user can configure a cleartext provider, so it is one they run themselves.
     let plain = req.url.starts_with("http://")
@@ -395,8 +397,13 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
         if !s.is_ok() {
             let raw = s.read_all_text()?
             if m.api == "pi-messages" { pi.pi_messages.failed(mut f, req.url, s.status(), raw) }
+            else if m.api == pi.interactions.API {
+                let said = pi.interactions.refused(s.status(), s.header("retry-after") ?? "", raw, m.id)
+                f.refuse(said.message)
+                last = said.last
+            }
             else { f.refuse(if m.api == "mistral-conversations" { "Mistral API error (${s.status()}): ${raw.trim()[0..raw.trim().floor_char_boundary(std.num.min<u64>(raw.trim().len(), 4000))]}" } else if codex { pi.codex.http_failure(s.status(), raw, pi.now_ms()) } else if chat || responses { pi.error_body.refused(m, s.status(), raw) } else { http_failure(s.status(), raw) }) }
-            refused = .Some(pi.provider_retry.failure(s.status(), f.r.error, s))
+            if !last { refused = .Some(pi.provider_retry.failure(s.status(), f.r.error, s)) }
             if m.api == "anthropic-messages" { loosened = pi.anthropic.retry_loose(m, q, s.status(), raw) }
             if q.thread.is_empty() && pi.anthropic_threads.threaded(m, q) {
                 let (mode, reason) = pi.anthropic_threads.refused(s.status(), raw)
@@ -410,6 +417,7 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
                 if m.api == "anthropic-messages" { pi.anthropic.feed(mut f, ev.event, ev.data)? }
                 else if responses { pi.responses.fold(mut f, ev.data)? }
                 else if codex { pi.codex.fold(mut f, ev.data)? }
+                else if m.api == pi.interactions.API { pi.interactions.fold(mut f, ev.data)? }
                 else if m.api.starts_with("google-") { pi.google.fold(mut f, ev.data)? }
                 else if m.api == "pi-messages" { pi.pi_messages.fold(mut f, ev.data)? }
                 else if m.api == "mistral-conversations" { pi.mistral.fold(mut f, ev.data)? }
@@ -419,7 +427,7 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
                 if io.stop.is_cancelled() { stopped = true; break }
                 if m.api == "pi-messages" && f.ended { break }
                 // The backend can keep the connection open after the reply.
-                if codex && f.terminal { break }
+                if (codex || m.api == pi.interactions.API) && f.terminal { break }
             }
             // The last event may end with the connection instead of a blank line.
             if codex && !stopped && !f.terminal {
@@ -431,6 +439,7 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
             if !codex && !stopped && unterminated(mut parser) is .Some(data) {
                 if m.api == "anthropic-messages" { pi.anthropic.fold(mut f, data)? }
                 else if responses { pi.responses.fold(mut f, data)? }
+                else if m.api == pi.interactions.API { pi.interactions.fold(mut f, data)? }
                 else if m.api.starts_with("google-") { pi.google.fold(mut f, data)? }
                 else if m.api == "pi-messages" { pi.pi_messages.fold(mut f, data)? }
                 else if m.api == "mistral-conversations" { pi.mistral.fold(mut f, data)? }
@@ -439,7 +448,8 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
             if m.api == "anthropic-messages" { pi.anthropic.finish(mut f) }
             if m.api == "pi-messages" && !stopped { pi.pi_messages.finish(mut f) }
             if codex && !stopped { pi.codex.finish(mut f, q.service_tier) }
-            if m.api.starts_with("google-") && !stopped { pi.google.finish(mut f) }
+            if m.api == pi.interactions.API { if !stopped { pi.interactions.finish(mut f) } }
+            else if m.api.starts_with("google-") && !stopped { pi.google.finish(mut f) }
             if m.api == "mistral-conversations" && !stopped { pi.mistral.finish(mut f) }
             if chat && !stopped { pi.openai.finish(mut f, m) } else if responses && !stopped { pi.responses.finish(mut f) } else { f.settle() }
             for e in f.events { io.update(f.r.usage, e) }
@@ -449,7 +459,8 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
     } catch {
         std.json.Bad { .. } => "The provider sent malformed JSON.",
         http.ClientError.Request { method, url, kind } =>
-            if m.api == "mistral-conversations" && kind is .Timeout { phase: .Header } { "Mistral response headers timed out after ${q.header_ms}ms" }
+            if m.api == pi.interactions.API && kind is .Timeout { phase: .Header } { "Google response headers timed out after ${q.header_ms}ms" }
+            else if m.api == "mistral-conversations" && kind is .Timeout { phase: .Header } { "Mistral response headers timed out after ${q.header_ms}ms" }
             else if codex && kind is .Timeout { phase: .Header } { "Codex SSE response headers timed out after ${q.header_ms}ms" }
             else { "Connection error: ${http.ClientError.Request { method, url, kind }.describe()}" },
         http.ClientError.Response { method, url, status, headers, body, kind } => "Connection error: ${http.ClientError.Response { method, url, status, headers, body, kind }.describe()}",
