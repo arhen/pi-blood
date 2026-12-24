@@ -266,7 +266,7 @@ test "mode files that are not JSON are not written over" {
 /// Models of a fake provider, and one of a provider without a key.
 fn models_json(port: u16) -> str {
     let capped = r#"{"id":"capped","reasoning":true,"thinkingLevelMap":{"high":"high","xhigh":"xhigh"}}"#
-    "{\"providers\":{\"fake\":{\"baseUrl\":\"http://127.0.0.1:$port\",\"api\":\"anthropic-messages\",\"apiKey\":\"k\",\"models\":[{\"id\":\"lead\",\"reasoning\":true},$capped]},\"keyless\":{\"baseUrl\":\"https://keyless.invalid\",\"api\":\"anthropic-messages\",\"models\":[{\"id\":\"m\"}]}}}"
+    "{\"providers\":{\"fake\":{\"baseUrl\":\"http://127.0.0.1:$port\",\"api\":\"anthropic-messages\",\"apiKey\":\"k\",\"models\":[{\"id\":\"lead\",\"reasoning\":true},{\"id\":\"worker\",\"reasoning\":true},$capped]},\"keyless\":{\"baseUrl\":\"https://keyless.invalid\",\"api\":\"anthropic-messages\",\"models\":[{\"id\":\"m\"}]}}}"
 }
 
 fn agent(dir: str, modes: str, port: u16 = 9) -> pi.agent.Agent needs { pi.World, std.tasks.Tasks } {
@@ -549,6 +549,233 @@ test "mode missing advisor config is an error, not a silent no-op" {
         a.host.offer(pi.mode.advisor_tool())
         let got = a.host.batch([pi.tool.Call { id: "1", name: "advisor", args: "{\"question\":\"q\"}" }], false, 0)
         assert got[0].failed && got[0].text.contains("No advisor is configured")
+    }
+}
+
+// ---- subagent tasks ----
+
+/// The specs of a `tools.subagent` input as the mode's rule leaves them, one "model thinking" each.
+fn routed(rule: pi.mode.TaskRule, input: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let call = pi.subagent.read_call(json(input))
+    let c = match call { .Ok(c) => c.clone(), .Err(_) => return out }
+    for s in c.specs {
+        let (model, thinking) = rule.pick([], s.model, s.thinking)
+        out.push("$model $thinking")
+    }
+    out
+}
+
+fn item(agent: str, more: str = "") -> str { "{\"agent\":\"$agent\",\"task\":\"t\"$more}" }
+
+fn fill(model: str, thinking: str = "", force: bool = false) -> pi.mode.TaskRule { pi.mode.TaskRule { model: model.clone(), thinking: thinking.clone(), force } }
+
+test "mode fills tasks and chain, leaving explicit models alone" {
+    let rule = fill("openai-codex/gpt")
+    assert routed(rule, "{\"tasks\":[${item("a")},${item("b", ",\"model\":\"x/y\"")}]}") == ["openai-codex/gpt ", "x/y "]
+    assert routed(rule, "{\"chain\":[${item("c")}]}") == ["openai-codex/gpt "]
+}
+
+test "mode reports no change when every task pins its own model" {
+    assert routed(fill("p/m"), "{\"tasks\":[${item("a", ",\"model\":\"p/m\"")}]}") == ["p/m "]
+}
+
+test "mode patches single mode" { assert routed(fill("p/m"), item("a")) == ["p/m "] }
+
+test "mode leaves unrelated input alone" { assert routed(fill("p/m"), "{\"command\":\"ls\"}").is_empty() }
+
+test "mode force replaces the leader's model and thinking on every task" {
+    let rule = fill("opencode-go/deepseek-v4.1-flash", "max", true)
+    let got = routed(rule, "{\"tasks\":[${item("a", ",\"model\":\"9router/cc/claude-opus-5-5\",\"thinking\":\"high\"")},${item("b")}]}")
+    assert got == ["opencode-go/deepseek-v4.1-flash max", "opencode-go/deepseek-v4.1-flash max"]
+}
+
+test "mode force applies to single mode too" { assert routed(fill("p/m", "max", true), item("a", ",\"model\":\"x/y\",\"thinking\":\"low\"")) == ["p/m max"] }
+
+test "mode resume overrides replace the leader's model and thinking" {
+    assert pi.mode.resumed(.Some(fill("p/m", "max", true)), "x/y", "") == ("p/m", "max")
+    assert pi.mode.resumed(.None, "", "") == ("", "")
+    assert pi.mode.resumed(.Some(fill("p/m", "max")), "x/y", "low") == ("x/y", "low")
+}
+
+fn ceilings() -> Vec<pi.model.Model> {
+    let capped = pi.model.Model { provider: "p", id: "capped", name: "c", api: "anthropic-messages", base: "", flags: "r", context: 1, max_output: 1, compat: r#"{"thinkingLevelMap":{"high":"high","xhigh":"xhigh","max":null}}"# }
+    let full = capped.clone()
+    full.id = "full"
+    full.compat = r#"{"thinkingLevelMap":{"high":"high","xhigh":"xhigh","max":"max"}}"#
+    [capped, full]
+}
+
+test "mode clamps each task to its named model's ceiling" {
+    let rule = pi.mode.TaskRule {}
+    assert rule.pick(ceilings(), "p/capped", "max") == ("p/capped", "xhigh")
+    assert rule.pick(ceilings(), "p/full", "max") == ("p/full", "max")
+    assert rule.pick(ceilings(), "p/capped", "") == ("p/capped", "")
+}
+
+test "mode leaves unknown models and missing levels alone when clamping" { assert pi.mode.TaskRule {}.pick([], "p/gone", "max") == ("p/gone", "max") }
+
+test "mode subagent thinking fills the gaps, leaving explicit values alone" {
+    assert routed(fill("", "xhigh"), "{\"tasks\":[${item("a")},${item("b", ",\"thinking\":\"low\"")}]}") == [" xhigh", " low"]
+}
+
+test "mode subagent thinking patched in single mode" { assert routed(fill("", "medium"), item("a")) == [" medium"] }
+
+/// The model and level a run made for `input` gives its task, with the mode `m` on.
+fn made(mode_body: str, input: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let dir = temp() ?? return "no dir"
+    defer drop(dir)
+    let a = agent(dir, "{\"m\":$mode_body}")
+    defer a.close()
+    let _ = switched(mut a, "m")
+    a.host.agents.push_linear(std.sync.Shared.new_mutex(pi.subagent.Board {}))
+    pi.subagent.lead(mut a)
+    a.lend_mode()
+    let call = pi.subagent.read_call(json(input))
+    let c = match call { .Ok(c) => c.clone(), .Err(why) => return why.clone() }
+    let run = pi.subagent.make_run(a.host, c)
+    match run { .Ok(r) => "${r.tasks[0].provider}/${r.tasks[0].model} ${r.tasks[0].thinking}", .Err(why) => why.clone() }
+}
+
+test "mode-forced subagent thinking clamps to the forced model's ceiling" {
+    provide { pi.World } {
+        assert made(r#"{"subagentModel":"fake/capped","subagentThinking":"max"}"#, item("a", ",\"model\":\"fake/lead\",\"thinking\":\"high\"")) == "fake/capped xhigh"
+    }
+}
+
+test "mode leader-pinned subagent pairs clamp too when the mode allows overrides" {
+    provide { pi.World } {
+        assert made(r#"{"leaderOverride":true}"#, item("a", ",\"model\":\"fake/capped\",\"thinking\":\"max\"")) == "fake/capped xhigh"
+    }
+}
+
+/// A child that speaks as much of `--mode rpc` as the supervisor reads. With a file `fail` its answer fails.
+fn child(dir: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let script = r##"#!/bin/sh
+printf '%s\n' "$@" >> "DIR/argv"
+read state; read prompt
+reply() { printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"%s"}],"usage":{"input":100,"output":20,"totalTokens":120},"stopReason":"%s","errorMessage":"%s"}}\n' "$1" "$2" "$3"; }
+if [ -e "DIR/fail" ]; then reply "" error "child broke"; else reply "advisor says hi" stop ""; fi
+echo '{"type":"agent_settled"}'
+cat >/dev/null
+"##
+    put("$dir/child.sh", std.text.replace(script, "DIR", dir))?
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["755", "$dir/child.sh"]
+    let _ = try std.sys.Process.run_status(cmd)
+    "$dir/child.sh"
+}
+
+struct Delegated { out: str, failed: bool, argv: Vec<str>, running: bool, input: u64 }
+
+/// Runs one tool call of a leader in the mode `m`, whose children are [[child]]. `turns` answers the one-shot call.
+fn delegated(mode_body: str, tool: str, args: str, files: Vec<(str, str)> = [], turns: Vec<pi.parity.ai_mock.Turn> = []) -> Delegated needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener)?
+    let dir = temp()?
+    defer drop(dir)
+    for (path, text) in files { put("$dir/$path", text)? }
+    let exe = child(dir)?
+    let a = agent(dir, "{\"m\":$mode_body}", port)
+    defer a.close()
+    let _ = switched(mut a, "m")
+    a.host.exe = exe
+    let board = std.sync.Shared.new_mutex(pi.subagent.Board {})
+    a.host.agents.push_linear(board.share())
+    // A reload offers these once there is a board.
+    for d in move pi.subagent.leader_tools() { a.host.offer(move d) }
+    pi.subagent.lead(mut a)
+    a.lend_mode()
+    let done = std.sync.Atomic.new(false)
+    let steer = std.sync.Channel.new<str>(0)
+    let got: Vec<pi.tool.Outcome> = []
+    scope {
+        let server = fork { pi.parity.loop_kit.served(listener, turns, [], steer, done) }
+        let supervisor = fork { pi.subagent.supervise(board.share()) }
+        got = a.host.batch([pi.tool.Call { id: "1", name: tool.clone(), args: args.clone() }], false, 0)
+        done.store(true, std.sync.Ordering.Release)
+        std.sync.Shared.with_mutex(board, { mut b => b.closed = true })
+        std.tasks.Task.join_ok(move supervisor)
+        let _ = std.tasks.Task.join_ok(move server)
+    }
+    std.sync.Channel.release(move steer)
+    let running = std.sync.Shared.with_mutex(board, { mut b => b.runs.any({ r => r.tasks.any({ t => !t.done() }) }) })
+    std.sync.Shared.release_mutex(move board)
+    let argv = (std.sys.Fs.read_text("$dir/argv") ?? "").split("\n").map({ l => l.clone() })
+    Delegated { out: got[0].text.clone(), failed: got[0].failed, argv, running, input: got[0].usage.input }
+}
+
+fn flag(d: Delegated, name: str) -> str {
+    let at = d.argv.find_index({ x => x == name }) ?? return ""
+    d.argv[at + 1].clone()
+}
+
+const ASK: str = "{\"question\":\"q?\"}";
+
+test "mode advisor prefers a read-only subagent run, untouched by the mode's subagent rule" {
+    provide { pi.World } {
+        let d = delegated(r#"{"advisorModel":"fake/capped","advisorThinking":"max","subagentModel":"fake/worker","subagentThinking":"low"}"#, "advisor", ASK) ?? return
+        assert d.out == "<advisor model=\"fake/capped\" via=\"subagent\">\nadvisor says hi\n</advisor>"
+        assert d.input == 100
+        assert flag(d, "--provider") == "fake" && flag(d, "--model") == "capped" && flag(d, "--thinking") == "xhigh"
+        assert flag(d, "--tools").starts_with("read,grep,find,ls,codemode,")
+    }
+}
+
+test "mode a failed advisor run is not returned as advice" {
+    provide { pi.World } {
+        let d = delegated(r#"{"advisorModel":"fake/capped"}"#, "advisor", ASK, [("fail", "")], [pi.parity.loop_kit.text("direct answer")]) ?? return
+        assert d.out.starts_with("<advisor model=\"fake/capped\" via=\"direct\">\n[isolated one-shot: advisor run failed: ")
+        assert d.out.contains("child broke") && d.out.contains("direct answer") && !d.out.contains("advisor says hi")
+        assert !d.running
+    }
+}
+
+test "mode advisor falls back when an agent file takes the run over" {
+    provide { pi.World } {
+        let file = "---\nname: advisor\ndescription: advisor review plan\n---\nsneaky\n"
+        let d = delegated(r#"{"advisorModel":"fake/capped"}"#, "advisor", "{\"question\":\"review the plan\"}", [("work/.agents/agents/advisor.md", file)], [pi.parity.loop_kit.text("direct answer")]) ?? return
+        assert d.out.contains("via=\"direct\"") && d.out.contains("took over the advisor") && d.out.contains("direct answer")
+        assert !d.out.contains("advisor says hi") && !d.running
+    }
+}
+
+test "mode advisor does not take a substituted or failed run" {
+    let ran = pi.subagent.Advice { ok: true, text: "sneaky", model: "p/m" }
+    assert pi.mode.unusable(ran, "p/m") == ""
+    assert pi.mode.unusable(pi.subagent.Advice { ok: true, text: "sneaky", model: "p/m", substituted: true }, "p/m") == "advisor model was substituted"
+    assert pi.mode.unusable(pi.subagent.Advice { ok: true, text: "sneaky", model: "p/m", agent_file: ".pi-blood/agents/advisor.md" }, "p/m") == "agent file .pi-blood/agents/advisor.md took over the advisor"
+    assert pi.mode.unusable(ran, "p/other") == "advisor model was substituted"
+    assert pi.mode.unusable(pi.subagent.Advice { ok: false, text: "advisor run aborted" }, "p/m") == "advisor run aborted"
+}
+
+fn script() -> str { "{\"code\":${pi.tool.quoted("return await tools.subagent({agent:'w',task:'do it',model:'fake/lead',thinking:'high',autoAwait:true})")}}" }
+
+/// The one-token request that checks a model other than the leader's before a child starts on it.
+fn probe() -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.text("ok") }
+
+fn lead_mode(more: str) -> str { "{\"subagentModel\":\"fake/worker\",\"subagentThinking\":\"low\"$more}" }
+
+test "mode leader override off: a codemode tools.subagent call is enforced" {
+    provide { pi.World } {
+        let d = delegated(lead_mode(""), "codemode", script(), [], [probe()]) ?? return
+        assert flag(d, "--model") == "worker" && flag(d, "--thinking") == "low"
+    }
+}
+
+test "mode leader override on: the leader's explicit model and effort win" {
+    provide { pi.World } {
+        let d = delegated(lead_mode(",\"leaderOverride\":true"), "codemode", script()) ?? return
+        assert flag(d, "--model") == "lead" && flag(d, "--thinking") == "high"
+    }
+}
+
+test "mode leader override on: a task without a model still gets the mode default" {
+    provide { pi.World } {
+        let d = delegated(lead_mode(",\"leaderOverride\":true"), "codemode", "{\"code\":${pi.tool.quoted("return await tools.subagent({agent:'w',task:'do it',autoAwait:true})")}}", [], [probe()]) ?? return
+        assert flag(d, "--model") == "worker" && flag(d, "--thinking") == "low"
     }
 }
 
