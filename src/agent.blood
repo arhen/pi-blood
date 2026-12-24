@@ -4,6 +4,7 @@ namespace pi.agent
 const FOLLOW_UP: str = "\u{1}";
 const ABORT_RETRY: str = "\u{2}";
 const WITH_IMAGES: str = "\u{3}";
+const ANSWER: str = "\u{4}";
 
 /// Where a run's events go: JSON lines on stdout, a queue another task reads, or nowhere.
 @derive(Copy, Eq)
@@ -144,6 +145,9 @@ pub linear struct Agent {
     defer_start: bool = false,
     /// The model patterns of `--models` or the `enabledModels` setting.
     scope: Vec<str> = [],
+    /// The scope is the saved `enabledModels`, so another session reads it again; `scope_told` holds what was warned.
+    scope_saved: bool = false,
+    scope_told: Vec<str> = [],
     /// "tui", "rpc" or "print", as extensions see it.
     ui_mode: str = "print",
     /// The `images.blockImages` setting.
@@ -173,6 +177,17 @@ pub fn line(follow: bool, text: str, images: Vec<pi.tool.Image>) -> str {
         "$WITH_IMAGES{\"text\":${pi.tool.quoted(text)},\"images\":[${std.text.join(parts, ",")}]}"
     }
     if follow { follow_up(body) } else { body }
+}
+
+/// A line whose sender waits for `response` until the `input` handlers were asked; it says "queued".
+pub fn awaited(response: str, line: str) -> str { "$ANSWER$response$ANSWER$line" }
+
+/// The response a line waits for ("" for none), and the line without it.
+pub fn split_awaited(line: str) -> (str, str) {
+    if !line.starts_with(ANSWER) { return ("", line.clone()) }
+    let rest = line[ANSWER.len()..]
+    let end = rest.find(ANSWER) ?? return ("", line.clone())
+    (rest[..end].clone(), rest[end + ANSWER.len()..].clone())
 }
 
 /// What a line built by [[line]] says: whether it is a follow-up, and the message.
@@ -404,7 +419,11 @@ fn Agent.ask(mut a: Agent, forced: str, io: Io) -> pi.message.Reply needs { pi.W
     }
     a.provider_hooks(mut q)
     a.message_event(io, "message_start", pi.message.Message.Assistant { reply: blank })
-    let (got, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, io)
+    let using = a.model.clone()
+    let why = a.extension_auth(using.provider)
+    let got = if !why.is_empty() { pi.message.Reply { api: using.api.clone(), provider: using.provider.clone(), model: using.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
+        else if a.extension_stream(using, q, io) is .Some(own) { own.clone() }
+        else { let (streamed, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, io); streamed.clone() }
     if got.diagnostics.any({ d => d.contains("_strict_tools_fallback") }) { a.loose_session = a.session.id.clone() }
     a.provider_heard(got)
     got
@@ -729,12 +748,17 @@ fn Agent.drain(mut a: Agent, steer: std.sync.Channel<str>, io: Io) needs { pi.Wo
     }
 }
 
-fn Agent.receive(mut a: Agent, line: str, io: Io) needs { pi.World, std.tasks.Tasks } {
-    let (follow, item) = parse_line(line)
+pub fn Agent.receive(mut a: Agent, line: str, io: Io) needs { pi.World, std.tasks.Tasks } {
+    let (response, rest) = split_awaited(line)
+    let (follow, item) = parse_line(rest)
     let text = item.text.clone()
     let images = item.images.clone()
-    if a.input(mut text, mut images, if follow { "followUp" } else { "steer" }) { a.enqueue(follow, Queued { text, images }) }
+    let taken = !a.input(mut text, mut images, if follow { "followUp" } else { "steer" })
+    // What a handler sent of its own accord is queued before the answer goes out.
+    a.flush(io)
+    if !taken { a.enqueue(follow, Queued { text, images }) }
     io.emit(a.queue_event())
+    if !response.is_empty() { io.emit(if taken { std.text.replace(response, "\"disposition\":\"queued\"", "\"disposition\":\"handled\"") } else { response.clone() }) }
 }
 
 fn strings(all: Vec<str>) -> str {

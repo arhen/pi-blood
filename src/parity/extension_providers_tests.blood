@@ -1,0 +1,234 @@
+/// Upstream's cases about the functions an extension's `registerProvider` brings: `oauth`, `streamSimple` and
+/// `getDefaultModelId`.
+namespace pi.parity.extension_providers
+
+fn model_of(id: str) -> str { "{ id: '$id', contextWindow: 10000, maxTokens: 1000 }" }
+
+fn oauth(extra: str) -> str {
+    "oauth: { name: 'Extension subscription', login: async () => ({ access: 'access', refresh: 'refresh', expires: Date.now() + 60000 }), refreshToken: async (c) => ({ ...c, access: 'renewed', expires: Date.now() + 60000 }), getApiKey: (c) => c.access $extra }"
+}
+
+fn scratch(extension: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = "/tmp/pi-ext-provider-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    std.sys.Fs.write_atomic("$dir/extensions/test.js", "export default (pi) => { $extension }")?
+    dir
+}
+
+/// An agent in `dir` with its extension loaded.
+fn loaded(dir: str, io: pi.agent.Io) -> pi.agent.Agent needs { pi.World, std.tasks.Tasks } {
+    let model = pi.parity.ai_mock.model("anthropic", "claude-sonnet-5-6", "anthropic-messages")
+    let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), model, "off", pi.session.Session.new("", dir, "", ""))
+    agent.host.reload(false, true)
+    agent.started()
+    agent.flush(io)
+    agent
+}
+
+fn pick(a: pi.agent.Agent, provider: str, id: str) -> pi.model.Model {
+    for m in a.models.all() { if m.provider == provider && m.id == id { return m.clone() } }
+    pi.model.none()
+}
+
+/// What a request to the extension's `model` comes back with.
+fn asked(mut a: pi.agent.Agent, io: pi.agent.Io, m: pi.model.Model) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    a.ask_once(m, pi.aag.hello("off"), io)
+}
+
+fn text(r: pi.message.Reply) -> str {
+    let out = ""
+    for b in r.blocks { if b is .Text { text } { out.push(text) } }
+    out
+}
+
+test "unregisterProvider removes the runtime OAuth overlay without mutating global state" {
+    provide { pi.World } {
+        let dir = scratch("pi.registerProvider('anthropic', { ${oauth("")} }); pi.registerCommand('gone', { handler: async () => pi.unregisterProvider('anthropic') })")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = loaded(dir, io)
+        defer a.close()
+        assert pi.ext_providers.sign_ins(a.models) == [("anthropic", "Extension subscription")]
+        let _ = pi.commands.scripted(mut a, "/gone", io)
+        a.flush(io)
+        assert pi.ext_providers.sign_ins(a.models).len() == 0
+        assert pi.ext_providers.hooks(a.models, "anthropic").is_null()
+        // Another program over the same directory never saw it.
+        assert pi.ext_providers.sign_ins(pi.model.Registry.load(a.host.dir)).len() == 0
+    }
+}
+
+test "streamSimple overlays do not mutate the global compat API registry" {
+    provide { pi.World } {
+        let dir = scratch("pi.registerProvider('stream-override-provider', { api: 'openai-completions', streamSimple: () => { throw new Error('custom streamSimple override') } }); pi.registerCommand('gone', { handler: async () => pi.unregisterProvider('stream-override-provider') })")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = loaded(dir, io)
+        defer a.close()
+        let other = pi.model.builtin("openai", "gpt-4o-mini") ?? pi.model.none()
+        assert a.extension_stream(other, pi.aag.hello("off"), io) is .None
+        let own = other.clone()
+        own.provider = "stream-override-provider"
+        let reply = a.extension_stream(own, pi.aag.hello("off"), io) ?? pi.message.Reply { api: "", provider: "", model: "" }
+        assert reply.error.contains("custom streamSimple override")
+        let _ = pi.commands.scripted(mut a, "/gone", io)
+        a.flush(io)
+        assert a.extension_stream(own, pi.aag.hello("off"), io) is .None
+    }
+}
+
+fn chosen(mut a: pi.agent.Agent, saved: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let all = a.models.all()
+    let ready = a.models.usable(all)
+    let available = all.clone()
+    available.retain({ m => ready.contains(m.provider) && m.provider == "gateway" })
+    let start = pi.resolve.Start { saved_provider: if saved.is_empty() { "" } else { "gateway" }, saved_id: saved.clone(), recommended: a.extension_recommendations() }
+    let got = pi.resolve.initial(start, all, available)
+    if got.model is .Some(m) { m.id.clone() } else { "" }
+}
+
+test "uses a custom extension’s current recommendation without refreshing its catalog" {
+    provide { pi.World } {
+        let dir = scratch("let recommended = 'second'; pi.registerProvider('gateway', { api: 'openai-completions', baseUrl: 'https://gateway.example/v1', apiKey: 'test-key', models: [${model_of("first")}, ${model_of("second")}], getDefaultModelId: () => recommended }); pi.registerCommand('gone', { handler: async () => { recommended = 'unavailable' } })")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = loaded(dir, io)
+        defer a.close()
+        assert chosen(mut a, "") == "second"
+        assert chosen(mut a, "first") == "first"
+        let _ = pi.commands.scripted(mut a, "/gone", io)
+        assert chosen(mut a, "") == "first"
+    }
+}
+
+test "silently ignores a throwing getter, and keeps the base recommendation when the extension getter throws" {
+    provide { pi.World } {
+        let dir = scratch("pi.registerProvider('openai', { apiKey: 'test-key', getDefaultModelId: () => { throw new Error('private provider details') } })")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = loaded(dir, io)
+        defer a.close()
+        assert a.extension_recommendations().len() == 0
+        assert a.host.ext.notices.len() == 0
+        let all = a.models.all()
+        let base = pi.model.default_of("openai")
+        let own = all.clone()
+        own.retain({ m => m.provider == "openai" })
+        // With the built-in default available it is taken, else the first one that is usable.
+        let got = pi.resolve.initial(pi.resolve.Start { recommended: a.extension_recommendations() }, all, own.clone())
+        assert (if got.model is .Some(m) { m.id == base } else { false })
+        let usable = own.clone()
+        usable.retain({ m => m.id != base })
+        let fallback = pi.resolve.initial(pi.resolve.Start { recommended: [] }, all, [usable[0].clone()])
+        assert (if fallback.model is .Some(m) { m.id == usable[0].id } else { false }) && fallback.message.is_empty()
+    }
+}
+
+const HEADERS: str = "pi.registerProvider('header-provider', { baseUrl: 'https://example.test/v1', apiKey: 'generated-key', authHeader: true, headers: { 'x-provider': 'provider' }, api: 'openai-completions', streamSimple: (model, context, options) => { throw new Error('captured ' + JSON.stringify(options.headers)) }, models: [{ id: 'm', headers: { 'x-model': 'model' } }] });"
+
+test "lets an explicit Authorization header override authHeader case-insensitively" {
+    provide { pi.World } {
+        let dir = scratch(HEADERS)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = loaded(dir, io)
+        defer a.close()
+        let q = pi.aag.hello("off")
+        q.headers = [("Authorization", "Explicit token")]
+        let reply = a.ask_once(pick(a, "header-provider", "m"), q, io)
+        assert reply.error.contains("\"Authorization\":\"Explicit token\"")
+        assert !reply.error.contains("Bearer generated-key")
+    }
+}
+
+test "transforms fully assembled headers once without forwarding the transform" {
+    provide { pi.World } {
+        let dir = scratch("$HEADERS let times = 0; pi.on('before_provider_headers', (e) => { times++; e.headers['x-transformed'] = 'yes ' + times })")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = loaded(dir, io)
+        defer a.close()
+        a.set_model(pick(a, "header-provider", "m"))
+        let reply = a.ask("", io)
+        for wanted in ["Bearer generated-key", "\"x-provider\":\"provider\"", "\"x-model\":\"model\"", "\"x-transformed\":\"yes 1\""] { assert reply.error.contains(wanted) }
+        assert !reply.error.contains("transformHeaders")
+    }
+}
+
+fn expired(a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
+    let _ = pi.login.save(a.models.dir, "extension-oauth", r#"{"type":"oauth","access":"expired","refresh":"refresh","expires":0,"apiKey":"expired"}"#)
+}
+
+test "does not cancel an extension OAuth refresh with the request" {
+    provide { pi.World } {
+        let dir = scratch("pi.registerProvider('extension-oauth', { baseUrl: 'https://example.test/v1', api: 'openai-completions', models: [${model_of("extension-model")}], oauth: { name: 'Extension subscription', login: async () => ({}), getApiKey: (c) => c.access, refreshToken: async (c, signal) => ({ ...c, access: 'renewed', expires: Date.now() + 60000, seen: signal.aborted }) } })")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = loaded(dir, io)
+        defer a.close()
+        expired(a)
+        io.stop.cancel()
+        assert a.extension_auth("extension-oauth") == ""
+        let saved = pi.login.stored(a.models.dir, "extension-oauth") ?? std.json.Value.Null
+        assert pi.tool.text_at(saved, "access") == "renewed" && !pi.tool.flag_at(saved, "seen", true)
+        assert a.models.key(pick(a, "extension-oauth", "extension-model")) == "renewed"
+    }
+}
+
+test "does not fabricate an API key method for an extension OAuth-only provider" {
+    provide { pi.World } {
+        let dir = scratch("pi.registerProvider('extension-oauth', { name: 'Extension OAuth', baseUrl: 'https://example.test/v1', api: 'openai-completions', ${oauth(", isSubscription: true")}, models: [${model_of("extension-model")}] })")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = loaded(dir, io)
+        defer a.close()
+        assert pi.ext_providers.sign_ins(a.models) == [("extension-oauth", "Extension subscription")]
+        assert !pi.login.others(a.models).contains("extension-oauth")
+    }
+}
+
+test "an extension's /login signs in, its key reaches streamSimple, and the reply comes back" {
+    provide { pi.World } {
+        let dir = scratch("pi.registerProvider('corp', { baseUrl: 'https://corp.example', api: 'corp-api', models: [${model_of("big")}], ${oauth("")}, streamSimple: async function* (model, context, options) { yield { type: 'text_delta', contentIndex: 0, delta: 'key ' + options.apiKey }; yield { type: 'text_delta', contentIndex: 0, delta: ' for ' + model.id + ': ' + context.messages.at(-1).content } } })")?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = loaded(dir, io)
+        defer a.close()
+        let m = pick(a, "corp", "big")
+        assert m.api == "corp-api"
+        let signed = a.extension_login("corp") ?? ("", true)
+        assert signed == ("Logged in to Extension subscription. Credentials saved to ${pi.login.file_of(a.models.dir)}", false)
+        let reply = asked(mut a, io, m)
+        assert reply.error == ""
+        assert reply.stop == pi.message.Stop.Stop
+        assert text(reply).starts_with("key access for big: ")
+        assert a.extension_login("anthropic") is .None
+    }
+}

@@ -346,14 +346,14 @@ fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.t
             else if "new_session switch_session fork clone".split(" ").contains(kind) { stop.cancel(); let _ = later.try_send(line.clone()); "" }
             else if kind == "abort_retry" { let _ = steer.try_send(pi.agent.abort_retry()); yes(id, kind, "") }
             else if (kind == "steer" || kind == "follow_up") && calm.commands.contains(command_name(text)) { no(id, kind, unqueueable(text)) }
-            else if kind == "steer" || kind == "follow_up" { take(calm, steer, queues, out, kind == "follow_up", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
+            else if kind == "steer" || kind == "follow_up" { take(calm, steer, queues, out, kind == "follow_up", text, images_of(v), yes(id, kind, "{\"disposition\":\"queued\"}")) }
             else if kind == "prompt" && calm.state.contains("\"isCompacting\":true") { no(id, kind, "Cannot submit a prompt while compaction is in progress. Wait for compaction to finish and retry.") }
             else if kind == "prompt" && !text.starts_with("/") {
-                if behavior == "steer" || behavior == "followUp" { take(calm, steer, queues, out, behavior == "followUp", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
+                if behavior == "steer" || behavior == "followUp" { take(calm, steer, queues, out, behavior == "followUp", text, images_of(v), yes(id, kind, "{\"disposition\":\"queued\"}")) }
                 else { no(id, kind, "Agent is already processing. Specify streamingBehavior ('steer' or 'followUp') to queue the message.") }
             }
             else if kind == "clear_queue" {
-                while steer.try_recv() is .Ok(s) { keep(queues, s) }
+                while steer.try_recv() is .Ok(s) { keep(queues, s, out) }
                 let taken = pi.agent.empty_queues(queues)
                 let _ = out.try_send(pi.agent.queued_event(queues))
                 yes(id, kind, cleared(taken))
@@ -367,21 +367,24 @@ fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.t
 }
 
 /// Puts a line sent to a run that did not take it into the queue it was for.
-fn keep(queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, line: str) {
+fn keep(queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, line: str, out: std.sync.Channel<str>) {
     if line == pi.agent.abort_retry() { return }
-    let (follow, item) = pi.agent.parse_line(line)
+    let (response, rest) = pi.agent.split_awaited(line)
+    let (follow, item) = pi.agent.parse_line(rest)
     pi.agent.add_queued(queues, follow, item)
+    if !response.is_empty() { let _ = out.try_send(response.clone()) }
 }
 
-/// A message for the running prompt. With `input` handlers it goes through the run, which asks them.
-fn take(calm: Calm, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, out: std.sync.Channel<str>, follow: bool, text: str, images: Vec<pi.tool.Image>) {
-    if calm.hears_input { queue(steer, follow, text, images); return }
+/// A message for the running prompt; returns the response to send now. With `input` handlers the run asks them
+/// first, and sends the response itself.
+fn take(calm: Calm, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, out: std.sync.Channel<str>, follow: bool, text: str, images: Vec<pi.tool.Image>, response: str) -> str {
+    if calm.hears_input {
+        let _ = steer.try_send(pi.agent.awaited(response, pi.agent.line(follow, text, images)))
+        return ""
+    }
     pi.agent.add_queued(queues, follow, pi.agent.Queued { text: text.clone(), images: images.clone() })
     let _ = out.try_send(pi.agent.queued_event(queues))
-}
-
-fn queue(steer: std.sync.Channel<str>, follow: bool, text: str, images: Vec<pi.tool.Image>) {
-    let _ = steer.try_send(pi.agent.line(follow, text, images))
+    response.clone()
 }
 
 /// The command a line runs, "" when it is not one.
@@ -464,7 +467,8 @@ fn images_of(v: std.json.Value) -> Vec<pi.tool.Image> {
 
 /// Takes commands from `input` until it closes, and writes answers and events to `out`. A prompt, a
 /// compaction or a command runs while another task keeps reading, so aborts, steering and state reads work.
-pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+/// Returns the exit status: that of the signal that started the shutdown, 0 when something else did.
+pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Channel<str>) -> u8 needs { pi.World, std.tasks.Tasks } {
     let idle = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move idle)
     let io = pi.agent.Io.queued(out, idle)
@@ -525,16 +529,16 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         std.sync.Shared.release_mutex(move queues)
         std.sync.Shared.release_atomic(move heard)
         // What arrived too late for this run waits for the next.
-        let later_queues = a.queues()
-        while steer.try_recv() is .Ok(s) { keep(later_queues, s) }
-        std.sync.Shared.release_mutex(move later_queues)
+        while steer.try_recv() is .Ok(s) { if s != pi.agent.abort_retry() { a.receive(s, io) } }
         run_io.close()
         std.sync.Channel.release(move steer)
         std.tasks.CancelSource.close(move stop)
         while later.try_recv() is .Ok(s) { held.push(s) }
     }
+    let status = a.signalled().to_u8()
     a.shutdown_event("quit")
     while a.host.screen.len() > 0 { let s = a.host.screen.pop_linear() ?? break; s.close() }
+    status
 }
 
 fn print(out: std.sync.Channel<str>) needs { pi.Crew } {
@@ -549,17 +553,18 @@ pub fn serve(mut a: pi.agent.Agent) -> u8 needs { pi.World, std.tasks.Tasks } fa
     let over = std.sync.Atomic.new(false)
     let ready = std.sync.Atomic.new(false)
     let heard = a.ending.share()
-    scope {
+    let status = scope {
         let watcher = fork { pi.shutdown.watch(heard, over, true, ready) }
         let feeder = fork { feed(input, over) }
         let writer = fork { print(out) }
-        run(mut a, input, out)
+        let status = run(mut a, input, out)
         over.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move watcher)
         std.sync.Channel.close(out)
         std.tasks.Task.join_ok(move writer)
         std.tasks.Task.join_ok(move feeder)
+        status
     }
     std.sync.Shared.release_atomic(move heard)
-    a.signalled().to_u8()
+    status
 }
