@@ -1,0 +1,56 @@
+/// The catalog refresh after a sign-in: `auth-login.test.ts` and `7027-credential-refresh-hang.test.ts`.
+namespace pi.parity.login_refresh
+
+/// A server that takes connections and never answers.
+fn stalled() -> (std.os.Fd, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } { pi.parity.login.open()? }
+
+test "Ctrl+C during the catalog refresh skips it and keeps the login" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = stalled()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test, std.sys.Stdio.Capture, std.sys.Signals.Test } {
+            std.sys.Env.Test.set("PI_CATALOG_URL", base)
+            std.sys.Stdio.Capture.set_tty(true)
+            std.sys.Stdio.Capture.feed_text("sk-test\n")
+            let code = scope {
+                let key = fork {
+                    while !std.sys.Signals.Test.is_watching(std.sys.Signal.Int) { std.sys.Clock.sleep(std.time.millis(5)) }
+                    std.sys.Signals.Test.inject(std.sys.Signal.Int)
+                }
+                let terminal = pi.auth_login.Terminal { raw: false }
+                let code = pi.auth_login.run(dir, ["anthropic", "--api-key"], mut terminal)
+                std.tasks.Task.join_ok(move key)
+                code
+            }
+            assert code == 0
+            assert (std.sys.Stdio.Capture.stdout_text() ?? "").contains("Skipped the Anthropic model catalog refresh; pi refreshes it on next start.")
+            assert pi.parity.login.credential(dir, "anthropic", "key") == "sk-test"
+        }
+    }
+}
+
+test "bounds refresh to 15 seconds" {
+    provide { pi.World } {
+        assert pi.login_refresh.LIMIT_MS == 15000
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = stalled()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            pi.parity.radius.signed_in(dir, "radius", "")
+            let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.offline(dir), pi.model.none(), "off", pi.session.Session.new("", dir, "", ""))
+            defer a.close()
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            assert pi.login_refresh.warning(dir, "radius", "Saved API key for Stalled Login", stop, 200) == "Saved API key for Stalled Login, but its model catalog refresh timed out; using cached models."
+            let (said, bad) = pi.commands.after_login(mut a, "radius", "Signed in to radius", true)
+            assert bad && said.contains("no models are available")
+            assert a.model.is_none()
+        }
+    }
+}
