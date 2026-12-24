@@ -26,8 +26,6 @@ pub linear struct Host {
     caller: str,
     made: u64,
     record: pi.nested.Record,
-    /// The extension tools that run now.
-    running: Vec<Frame>,
     answers: std.sync.Channel<str>,
     /// Kept for the host's life: a channel closes with its last sink.
     post: std.sync.Sink<str>,
@@ -101,7 +99,7 @@ pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
     Host {
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [], listener: Vec.new_linear<std.sync.Sink<pi.mcp.Order>>(),
         servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), live: Vec.new_linear<pi.agent.Io>(), answers, post, store: Map.new<str, str>(),
-        writes: [], loaded: [], held: [], caller: "", made: 0, record: pi.nested.Record {}, running: [], loads: [], startup_ms: 10000, waited: false, ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
+        writes: [], loaded: [], held: [], caller: "", made: 0, record: pi.nested.Record {}, loads: [], startup_ms: 10000, waited: false, ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
         default_tools: .None, tool_changes: [], no_builtin: false, stop: std.tasks.CancelSource.new(),
     }
 }
@@ -614,60 +612,6 @@ pub fn Host.nested(mut h: Host, calls: Vec<pi.tool.Call>, limit_ns: u64) -> Vec<
     got
 }
 
-/// An extension tool that runs: the calls it makes are numbered under its id. One the model called records them.
-pub struct Frame { id: str, made: u64, record: pi.nested.Record, top: bool }
-
-/// `call`, made by the running tool `caller`.
-pub fn Host.nested_of(mut h: Host, caller: str, call: pi.tool.Call) -> Vec<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
-    let found = h.running.find_index({ f => f.id == caller })
-    let .Some(k) = found else { return h.nested([call.clone()], 0) }
-    let f = h.running.remove(k) ?? return h.nested([call.clone()], 0)
-    let before = std.mem.replace(mut h.caller, f.id.clone())
-    let made = std.mem.replace(mut h.made, f.made)
-    let outer = if f.top { std.mem.replace(mut h.record, f.record.clone()) } else { pi.nested.Record {} }
-    let got = h.nested([call.clone()], 0)
-    let after = Frame { id: f.id.clone(), made: h.made, record: if f.top { std.mem.replace(mut h.record, outer) } else { f.record.clone() }, top: f.top }
-    h.running.push(after)
-    h.caller = before
-    h.made = made
-    got
-}
-
-/// The extension calls `late` of one reply, side by side.
-fn Host.together(mut h: Host, calls: Vec<pi.tool.Call>, late: Vec<(u64, str, str)>, nested: bool, mut out: Vec<pi.tool.Outcome>) needs { pi.World, std.tasks.Tasks } {
-    let began = std.sys.Clock.now()
-    let wanted: Vec<(str, str, str)> = []
-    for (i, name, args) in late {
-        h.running.push(Frame { id: calls[i].id.clone(), made: 0, record: pi.nested.Record {}, top: !nested })
-        wanted.push((name.clone(), args.clone(), calls[i].id.clone()))
-    }
-    // `pi.tools` does not say who asks: its calls are recorded only while one tool runs.
-    let before = std.mem.replace(mut h.caller, if late.len() == 1 { calls[late[0].0].id.clone() } else { "" })
-    let made = std.mem.replace(mut h.made, 0)
-    let outer = if late.len() == 1 && !nested { std.mem.replace(mut h.record, pi.nested.Record {}) } else { pi.nested.Record {} }
-    let got = h.call_extensions(wanted)
-    let alone = if late.len() == 1 && !nested { std.mem.replace(mut h.record, outer) } else { pi.nested.Record {} }
-    h.caller = before
-    h.made = made
-    let ended = std.sys.Clock.now()
-    for n in 0..late.len() {
-        let i = late[n].0
-        out[i] = got[n].clone()
-        let found = h.running.find_index({ f => f.id == calls[i].id })
-        if found is .Some(k) {
-            let f = h.running.remove(k) ?? continue
-            if f.top {
-                // One that runs alone also records what it did through `pi.tools`.
-                let record = if f.record.calls.len() == 0 { alone.clone() } else { f.record.clone() }
-                out[i].calls = record.json()
-                out[i].usage.add(record.usage)
-            }
-        }
-        out[i].ended = ended
-        out[i].ms = (ended - began) / 1000000
-    }
-}
-
 fn Host.tell_nested(h: Host, kind: str, id: str, name: str, parent: str, rest: str) needs { pi.Crew, std.tasks.Tasks } {
     if h.live.len_linear() == 0 { return }
     h.live[0].emit("{\"type\":\"$kind\",\"toolCallId\":${pi.tool.quoted(id)},\"toolName\":${pi.tool.quoted(name)}$rest,\"parentToolCallId\":${pi.tool.quoted(parent)}}")
@@ -690,13 +634,11 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         out.push(pi.tool.bad("Tool did not run"))
         let c = calls[i]
         let .Some(d) = h.locate(c.name) else {
-            let why: Option<str> = if nested { h.missing(c.name) } else { h.direct_error(c.name, h.callable()) }
+            let why: Option<str> = if nested { h.missing(c.name) } else { .None }
             out[i] = pi.tool.bad(why ?? "Tool ${c.name} not found")
             continue
         }
-        if nested && d.model_only { out[i] = pi.tool.bad("Tool ${c.name} not found"); continue }
         if !nested && d.reach != pi.tool.Reach.Direct {
-            if h.direct_error(d.name, h.callable()) is .Some(why) { out[i] = pi.tool.bad(why); continue }
             out[i] = pi.tool.bad(if h.codemode { "Tool ${d.name} is not available as a direct tool call: call it from a codemode script, as `await tools.${pi.declare.ident(d.name)}(args)`" } else { "Tool ${d.name} not found" })
             continue
         }
@@ -711,8 +653,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         // Every call of an aborted turn is answered, and none of the rest runs.
         if h.stop.is_cancelled() { continue }
         if h.ext.hears("tool_call") {
-            let by = if nested && !h.caller.is_empty() { ",\"parentToolCallId\":${pi.tool.quoted(h.caller)}" } else { "" }
-            let event = "{\"type\":\"tool_call\",\"toolCallId\":${pi.tool.quoted(c.id)},\"toolName\":${pi.tool.quoted(d.name)},\"input\":$args$by}"
+            let event = "{\"type\":\"tool_call\",\"toolCallId\":${pi.tool.quoted(c.id)},\"toolName\":${pi.tool.quoted(d.name)},\"input\":$args}"
             let answer = h.emit("tool_call", event)
             // `ctx.abort()` is acted on after the batch; the calls of this one must already see it.
             if h.ext.actions.find_index({ a => a.0 == "abort" }).is_some() { h.stop.cancel() }
@@ -796,22 +737,13 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         }
     }
     for (i, _, _) in waits { out[i].ended = std.sys.Clock.now(); out[i].ms = (out[i].ended - began) / 1000000 }
-    let together: Vec<(u64, str, str)> = []
     for (i, d, args) in late {
-        if d.runner != pi.tool.Runner.Extension { continue }
-        if h.stop.is_cancelled() && !nested { out[i] = pi.tool.bad("Operation aborted"); continue }
-        ran.push(i)
-        together.push((i, d.name.clone(), args.clone()))
-    }
-    if together.len() > 0 { h.together(calls, together, nested, mut out) }
-    for (i, d, args) in late {
-        if d.runner == pi.tool.Runner.Extension { continue }
         let at = std.sys.Clock.now()
         let caller = std.mem.replace(mut h.caller, calls[i].id.clone())
         let made = std.mem.replace(mut h.made, 0)
         if h.stop.is_cancelled() && !nested { out[i] = pi.tool.bad("Operation aborted"); h.caller = caller; h.made = made; continue }
         ran.push(i)
-        out[i] = h.meta(d.name, args)
+        out[i] = if d.runner == pi.tool.Runner.Extension { h.call_extension(d.name, args) } else { h.meta(d.name, args) }
         h.caller = caller
         h.made = made
         if !nested {
@@ -829,17 +761,6 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         }
     }
     out
-}
-
-/// The names tools and scripts may call, as a JSON array.
-pub fn Host.callable(h: Host) -> str {
-    let out: Vec<str> = []
-    for d in h.defs { if h.may_call(d) { out.push(pi.tool.quoted(d.name)) } }
-    "[${std.text.join(out, ",")}]"
-}
-
-pub fn Host.may_call(h: Host, d: pi.tool.Def) -> bool {
-    !d.model_only && d.reach != pi.tool.Reach.Hidden && d.name != "codemode" && !(d.reach == pi.tool.Reach.Direct && h.ext.inactive.contains(d.name))
 }
 
 fn Host.sequential(h: Host, name: str) -> bool {
