@@ -1,0 +1,124 @@
+/// coding-agent/test/http-dispatcher.test.ts, and the proxy that stands in for undici's.
+namespace pi.parity.http_dispatcher
+
+shareable extern service Env { fn unsetenv(name: std.ffi.CStr) -> i32 = "unsetenv"; fn setenv(name: std.ffi.CStr, value: std.ffi.CStr, overwrite: i32) -> i32 = "setenv"; }
+
+fn clear() needs { Env } {
+    provide { std.mem.Arena } {
+        for name in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"] { let _ = Env.unsetenv(std.ffi.CStr.from_str(name) ?? return) }
+    }
+}
+
+fn var(name: str) -> str needs { pi.World } { std.sys.Env.var(name) ?? "" }
+
+// One test: all three change the environment of this process.
+test "applies httpProxy to HTTP_PROXY and HTTPS_PROXY, does not override existing proxy env vars, ignores empty values" {
+    provide { pi.World, Env } {
+        let saved = (var("HTTP_PROXY"), var("HTTPS_PROXY"))
+        clear()
+        pi.proxy.apply_setting("http://127.0.0.1:7890")
+        assert var("HTTP_PROXY") == "http://127.0.0.1:7890"
+        assert var("HTTPS_PROXY") == "http://127.0.0.1:7890"
+        let _ = Env.setenv(c"HTTP_PROXY", c"http://env-http:8080", 1)
+        let _ = Env.setenv(c"HTTPS_PROXY", c"http://env-https:8080", 1)
+        pi.proxy.apply_setting("http://settings:7890")
+        assert var("HTTP_PROXY") == "http://env-http:8080"
+        assert var("HTTPS_PROXY") == "http://env-https:8080"
+        let both = pi.proxy.read("http://settings:7890")
+        assert both.http == "http://env-http:8080" && both.https == "http://env-https:8080"
+        clear()
+        pi.proxy.apply_setting("   ")
+        assert var("HTTP_PROXY") == "" && var("HTTPS_PROXY") == ""
+        assert pi.proxy.read("   ").http == ""
+        if !saved.0.is_empty() {
+            provide { std.mem.Arena } { let _ = Env.setenv(c"HTTP_PROXY", std.ffi.CStr.from_str(saved.0) ?? c"", 1) }
+        }
+        if !saved.1.is_empty() {
+            provide { std.mem.Arena } { let _ = Env.setenv(c"HTTPS_PROXY", std.ffi.CStr.from_str(saved.1) ?? c"", 1) }
+        }
+    }
+}
+
+/// A proxy that accepts one tunnel, then answers as the origin would. Gives what each side was sent.
+fn tunnel(listener: std.os.Fd, reply: str) -> (str, str) needs { pi.Crew, std.sys.Net } {
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let asked = pi.parity.ai_mock.read_request(fd).head
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 ${reply}\r\n\r\n")
+        if !reply.starts_with("200") { return (asked, "") }
+        let inside = std.bytes.Bytes.new()
+        while std.sys.Clock.now() < deadline {
+            let n = std.sys.Net.recv_upto(fd, mut inside, 4096) ?? 0
+            // A request head, or a TLS client hello.
+            if inside.len() > 0 && (inside.view_of()[0] == 22 && inside.len() > 100 || std.text.from_utf8_lossy(inside).contains("\r\n\r\n")) { break }
+            if n == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        }
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 OK\r\ncontent-length: 6\r\nconnection: close\r\n\r\norigin")
+        return (asked, std.text.from_utf8_lossy(inside))
+    }
+    ("", "")
+}
+
+fn get(url: str) -> str needs { pi.World, std.tasks.Tasks } {
+    try {
+        let s = http.HttpStream.open(http.ClientRequest.get(url), http.StreamConfig { allow_http: true, allow_private_ips: url.starts_with("http://") })?
+        defer http.HttpStream.close(move s)
+        s.read_all_text()?
+    } catch { e => e.describe() }
+}
+
+/// One request for `url` through a proxy that replies `reply` to CONNECT.
+fn through(url: str, reply: str = "200 Connection Established", login: str = "", no: str = "") -> (str, str, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let proxy = "http://${login}127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    pi.proxy.Names.set(pi.proxy.Config { http: proxy.clone(), https: proxy.clone(), no: no.clone() })
+    scope {
+        let server = fork { tunnel(listener, reply) }
+        let body = get(url)
+        let (asked, inside) = std.tasks.Task.join_ok(move server)
+        (body, asked, inside)
+    }
+}
+
+test "tunnels proxied HTTP origins" {
+    provide { pi.World } {
+        for _ in 0..2 {
+            let (body, asked, inside) = through("http://127.0.0.1:9/v1/chat/completions")?
+            assert body == "origin"
+            assert asked.starts_with("CONNECT 127.0.0.1:9 HTTP/1.1\r\n")
+            assert inside.starts_with("POST /v1/chat/completions") || inside.starts_with("GET /v1/chat/completions")
+        }
+    }
+}
+
+test "a proxy gets an HTTPS host by name, its login, and its refusal is reported" {
+    provide { pi.World } {
+        // The name resolves nowhere: only the proxy can reach it. What follows the tunnel is TLS.
+        let (_, asked, inside) = through("https://api.example.invalid/v1", "200 Connection Established", "me:s%40cret@")?
+        assert asked.starts_with("CONNECT api.example.invalid:443 HTTP/1.1\r\n")
+        assert asked.contains("Proxy-Authorization: Basic ${std.enc.base64_str("me:s@cret", std.enc.Base64.Standard)}")
+        assert inside.contains("api.example.invalid")
+        let (body, _, _) = through("http://api.example.invalid/v1", "407 Proxy Authentication Required")?
+        assert body != "origin"
+    }
+}
+
+test "NO_PROXY keeps hosts off the proxy" {
+    assert pi.proxy.excluded("*", "a.com", 443)
+    assert pi.proxy.excluded("localhost, .corp.net", "git.corp.net", 443)
+    assert pi.proxy.excluded("*.corp.net", "corp.net", 80)
+    assert pi.proxy.excluded("a.com:8080", "a.com", 8080)
+    assert !pi.proxy.excluded("a.com:8080", "a.com", 443)
+    assert !pi.proxy.excluded("corp.net", "othercorp.net", 443)
+    let c = pi.proxy.Config { http: "http://plain", https: "http://secure" }
+    assert pi.proxy.chosen(c, "a.com", 80) == "http://plain" && pi.proxy.chosen(c, "a.com", 443) == "http://secure"
+    assert pi.proxy.parse("socks5://h:1") is .Err(_)
+    let .Ok(p) = pi.proxy.parse("u:p@host:3128/") else { assert false; return }
+    assert p.host == "host" && p.port == 3128 && p.login == "u:p"
+}

@@ -1,0 +1,153 @@
+/// Models, messages and a mock ConverseStream server for the Bedrock tests.
+namespace pi.parity.bedrock_kit
+
+pub fn sonnet() -> pi.model.Model {
+    pi.model.Model {
+        provider: "amazon-bedrock", id: "us.anthropic.claude-sonnet-4-5-20250929-v1:0", name: "Claude Sonnet 4.5 (US)", api: "bedrock-converse-stream",
+        base: "https://bedrock-runtime.us-east-1.amazonaws.com", flags: "ri", context: 200000, max_output: 64000,
+        input: 3000, output: 15000, cache_read: 300, cache_write: 3750, compat: r#"{"supportsStrictMode":true}"#,
+    }
+}
+
+pub fn nova() -> pi.model.Model {
+    let m = sonnet()
+    m.id = "amazon.nova-lite-v1:0"
+    m.name = "Nova Lite"
+    m.flags = "i"
+    m.compat = ""
+    m
+}
+
+pub fn catalog(id: str) -> pi.model.Model {
+    pi.model.builtin("amazon-bedrock", id) ?? pi.model.Model { provider: "missing", id: id.clone(), name: "", api: "", base: "" }
+}
+
+pub fn ask(messages: Vec<pi.message.Message>) -> pi.provider.Ask {
+    pi.provider.Ask { system: "", tools: [], messages: messages.clone(), max_tokens: 0 }
+}
+
+pub fn user(text: str) -> pi.message.Message { pi.message.Message.User { text: text.clone(), images: [], at_ms: 0 } }
+
+pub fn hello() -> pi.provider.Ask { ask([user("Hello")]) }
+
+pub fn text(t: str) -> pi.message.Block { pi.message.Block.Text { text: t.clone() } }
+
+pub fn call(id: str, name: str, args: str) -> pi.message.Block { pi.message.Block.Call { id: id.clone(), name: name.clone(), args: args.clone() } }
+
+pub fn thought(t: str, signature: str) -> pi.message.Block { pi.message.Block.Thinking { text: t.clone(), signature: signature.clone() } }
+
+pub fn said(model: str, blocks: Vec<pi.message.Block>) -> pi.message.Message {
+    pi.message.Message.Assistant { reply: pi.message.Reply { api: "bedrock-converse-stream", provider: "amazon-bedrock", model: model.clone(), blocks: blocks.clone(), stop: pi.message.Stop.ToolUse } }
+}
+
+pub fn result(id: str, name: str, output: str, images: Vec<pi.tool.Image>, failed: bool) -> pi.message.Message {
+    pi.message.Message.Result { call: id.clone(), tool: name.clone(), text: output.clone(), images: images.clone(), failed, at_ms: 0 }
+}
+
+pub fn png(data: str) -> pi.tool.Image { pi.tool.Image { mime: "image/png", data: data.clone() } }
+
+/// The member of the command input at `path`, as JSON text; "" when it is not there.
+pub fn at(json: str, path: str) -> str { pi.parity.openai_support.at(json, path) }
+
+/// The command input of `q`, without cache points.
+pub fn payload(m: pi.model.Model, q: pi.provider.Ask) -> str needs { std.sys.Env } {
+    let a = q.clone()
+    a.cache = "none"
+    match pi.bedrock.body(m, a) { .Ok(b) => b.clone(), .Err(why) => why.clone() }
+}
+
+pub struct Turn {
+    status: u16 = 200,
+    headers: str = "x-amzn-requestid: req-1\r\n",
+    body: Vec<u8> = [],
+}
+
+/// One event frame.
+pub fn item(kind: str, payload: str) -> (str, str, str) { ("event", kind.clone(), payload.clone()) }
+
+/// One modeled exception frame.
+pub fn thrown(kind: str, payload: str) -> (str, str, str) { ("exception", kind.clone(), payload.clone()) }
+
+pub fn frames(items: Vec<(str, str, str)>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for (shape, kind, payload) in items {
+        let headers: Vec<(str, str)> = [(":message-type", shape.clone()), (if shape == "exception" { ":exception-type" } else { ":event-type" }, kind.clone())]
+        let frame = pi.eventstream.encode(headers, payload)
+        let view = frame.view_of()
+        for i in 0..view.len() { out.push(view[i]) }
+    }
+    out
+}
+
+pub fn events(items: Vec<(str, str, str)>) -> Turn { Turn { body: frames(items) } }
+
+pub fn start() -> (str, str, str) { item("messageStart", r#"{"role":"assistant"}"#) }
+
+pub fn delta(index: u64, body: str) -> (str, str, str) { item("contentBlockDelta", "{\"contentBlockIndex\":$index,\"delta\":$body}") }
+
+pub fn stopped(index: u64) -> (str, str, str) { item("contentBlockStop", "{\"contentBlockIndex\":$index}") }
+
+pub fn done(reason: str) -> (str, str, str) { item("messageStop", "{\"stopReason\":\"$reason\"}") }
+
+/// A reply that says `said` and ends.
+pub fn saying(said: str) -> Turn { events([start(), delta(0, "{\"text\":\"$said\"}"), stopped(0), done("end_turn")]) }
+
+/// A refused request.
+pub fn refusal(status: u16, name: str, body: str) -> Turn {
+    let out: Vec<u8> = []
+    for i in 0..body.len() { out.push(body.byte(i)) }
+    Turn { status, headers: if name.is_empty() { "x-amzn-requestid: req-1\r\n" } else { "x-amzn-requestid: req-1\r\nx-amzn-errortype: $name\r\n" }, body: out }
+}
+
+pub fn serve(listener: std.os.Fd, turns: Vec<Turn>) -> Vec<pi.parity.ai_mock.Seen> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<pi.parity.ai_mock.Seen> = []
+    let deadline = std.sys.Clock.now() + 8000000000
+    while seen.len() < turns.len() && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let request = pi.parity.ai_mock.read_request(fd)
+        let turn = turns[seen.len()].clone()
+        let out = std.bytes.Bytes.new()
+        out.push_str("HTTP/1.1 ${turn.status} X\r\ncontent-type: application/vnd.amazon.eventstream\r\n${turn.headers}connection: close\r\n\r\n")
+        for b in turn.body { out.push_byte(b) }
+        let _ = try std.sys.Net.send(fd, out.view_of())
+        seen.push(request)
+    }
+    seen
+}
+
+pub struct Run { replies: Vec<pi.message.Reply>, seen: Vec<pi.parity.ai_mock.Seen> }
+
+/// Streams `q` once per turn-taking call of `times` against a server that answers with `turns`.
+pub fn run(m: pi.model.Model, q: pi.provider.Ask, key: str, times: u64, turns: Vec<Turn>) -> Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    let there = m.clone()
+    there.base = base.clone()
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let replies: Vec<pi.message.Reply> = []
+    let seen = scope {
+        let server = fork { serve(listener, turns) }
+        for _ in 0..times { let (reply, _) = pi.provider.stream(there, q, key, io); replies.push(reply.clone()) }
+        std.tasks.Task.join_ok(move server)
+    }
+    Run { replies, seen }
+}
+
+/// The first reply to `q` with a bearer token.
+pub fn reply(q: pi.provider.Ask, turn: Turn) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    run(sonnet(), q, "token", 1, [turn.clone()])?.replies[0].clone()
+}
+
+/// The value of a request header, "" when it was not sent.
+pub fn header(seen: pi.parity.ai_mock.Seen, name: str) -> str {
+    for l in seen.head.split("\r\n") {
+        if std.text.lower(l).starts_with("$name:") { return l[name.len() + 1..].trim().clone() }
+    }
+    ""
+}

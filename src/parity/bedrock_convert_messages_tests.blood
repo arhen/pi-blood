@@ -1,0 +1,137 @@
+namespace pi.parity.bedrock_convert_messages
+
+fn request(m: pi.model.Model, messages: Vec<pi.message.Message>) -> str {
+    provide { std.sys.Env.Test } { pi.parity.bedrock_kit.payload(m, pi.parity.bedrock_kit.ask(messages)) }
+}
+
+fn sent(messages: Vec<pi.message.Message>, path: str) -> str { pi.parity.bedrock_kit.at(request(pi.parity.bedrock_kit.sonnet(), messages), path) }
+
+const ID: str = "us.anthropic.claude-sonnet-4-5-20250929-v1:0";
+
+test "gates native strict tool use by model capability" {
+    let def = pi.tool.Def { name: "lookup", about: "Look up a value", schema: r#"{"type":"object","properties":{"value":{"type":"string"}},"required":["value"]}"#, sampling: "require" }
+    let q = pi.parity.bedrock_kit.ask([pi.parity.bedrock_kit.user("Use the tool")])
+    q.tools = [def.clone()]
+    let strict = "toolConfig.tools.0.toolSpec.strict"
+    let claude = provide { std.sys.Env.Test } { pi.parity.bedrock_kit.payload(pi.parity.bedrock_kit.sonnet(), q) }
+    assert pi.parity.bedrock_kit.at(claude, strict) == "true"
+    def.sampling = "prefer"
+    q.tools = [def]
+    let nova = provide { std.sys.Env.Test } { pi.parity.bedrock_kit.payload(pi.parity.bedrock_kit.nova(), q) }
+    assert pi.parity.bedrock_kit.at(nova, "toolConfig.tools.0.toolSpec.name") == "\"lookup\"" && pi.parity.bedrock_kit.at(nova, strict) == ""
+}
+
+test "preserves empty property names in streamed tool arguments" {
+    provide { pi.World } {
+        let args = r#"{"path":"/workspace/foobar/file.js","edits":[{"oldText":"first","newText":"updated first"},{"oldText":"second","newText":"updated second","":""}]}"#
+        let got = pi.parity.bedrock_kit.reply(pi.parity.bedrock_kit.hello(), pi.parity.bedrock_kit.events([
+            pi.parity.bedrock_kit.start(),
+            pi.parity.bedrock_kit.item("contentBlockStart", r#"{"contentBlockIndex":0,"start":{"toolUse":{"toolUseId":"tool-1","name":"edit"}}}"#),
+            pi.parity.bedrock_kit.delta(0, "{\"toolUse\":{\"input\":${pi.tool.quoted(args)}}}"),
+            pi.parity.bedrock_kit.stopped(0),
+            pi.parity.bedrock_kit.done("tool_use"),
+        ]))?
+        assert got.blocks[0] is .Call { id, name, args: a } && id == "tool-1" && name == "edit" && a == args
+    }
+}
+
+test "skips unknown user content blocks instead of throwing" {
+    let images: Vec<pi.tool.Image> = []
+    let v = std.json.Value.parse(r#"{"content":[{"type":"text","text":"hello"},{"type":"unknown","data":"foo"}]}"#) ?? std.json.Value.Null
+    let said = pi.message.read_content(v, mut images)
+    let messages: Vec<pi.message.Message> = [pi.message.Message.User { text: said, images, at_ms: 0 }]
+    assert sent(messages, "messages") == r#"[{"role":"user","content":[{"text":"hello"}]}]"#
+}
+
+fn read_reply(content: str) -> pi.message.Message {
+    let r = pi.message.Reply { api: "bedrock-converse-stream", provider: "amazon-bedrock", model: ID, stop: pi.message.Stop.Stop }
+    pi.message.read_blocks(std.json.Value.parse(content) ?? std.json.Value.Null, mut r)
+    pi.message.Message.Assistant { reply: r }
+}
+
+test "skips unknown assistant content blocks instead of throwing" {
+    let messages: Vec<pi.message.Message> = [read_reply(r#"[{"type":"text","text":"hello"},{"type":"unknown","data":"foo"}]"#)]
+    assert sent(messages, "messages") == r#"[{"role":"assistant","content":[{"text":"hello"}]}]"#
+}
+
+test "replaces user messages with only unknown content blocks with a placeholder" {
+    let images: Vec<pi.tool.Image> = []
+    let said = pi.message.read_content(std.json.Value.parse(r#"{"content":[{"type":"unknown","data":"foo"}]}"#) ?? std.json.Value.Null, mut images)
+    assert sent([pi.message.Message.User { text: said, images, at_ms: 0 }], "messages.0.content") == r#"[{"text":"<empty>"}]"#
+}
+
+test "replaces blank user string content with a placeholder" {
+    assert sent([pi.parity.bedrock_kit.user("   ")], "messages") == r#"[{"role":"user","content":[{"text":"<empty>"}]}]"#
+}
+
+test "filters blank user text blocks when other content remains" {
+    let images: Vec<pi.tool.Image> = []
+    let said = pi.message.read_content(std.json.Value.parse(r#"{"content":[{"type":"text","text":""},{"type":"text","text":"hello"}]}"#) ?? std.json.Value.Null, mut images)
+    assert sent([pi.message.Message.User { text: said, images, at_ms: 0 }], "messages.0.content") == r#"[{"text":"hello"}]"#
+}
+
+test "replaces blank tool result content with a placeholder" {
+    let messages: Vec<pi.message.Message> = [pi.parity.bedrock_kit.said(ID, [pi.parity.bedrock_kit.call("tool-1", "tool", "{}")]), pi.parity.bedrock_kit.result("tool-1", "tool", "", [], false)]
+    assert sent(messages, "messages.1.content.0.toolResult.content") == r#"[{"text":"<empty>"}]"#
+}
+
+test "moves images of error tool results after the tool results" {
+    let messages: Vec<pi.message.Message> = [
+        pi.parity.bedrock_kit.said(ID, [pi.parity.bedrock_kit.call("call-1", "codemode", "{}"), pi.parity.bedrock_kit.call("call-2", "read", "{}")]),
+        pi.parity.bedrock_kit.result("call-1", "codemode", "Script failed\nScript error", [pi.parity.bedrock_kit.png("AAAA")], true),
+        pi.parity.bedrock_kit.result("call-2", "read", "", [pi.parity.bedrock_kit.png("BBBB")], false),
+    ]
+    // pi-blood keeps one text per result, so the two texts upstream interleaves with the image are one here.
+    assert sent(messages, "messages.1.content.0.toolResult") == r#"{"toolUseId":"call-1","content":[{"text":"Script failed\nScript error"},{"text":"(image attached after the tool results)"}],"status":"error"}"#
+    assert sent(messages, "messages.1.content.1.toolResult.status") == "\"success\""
+    assert sent(messages, "messages.1.content.1.toolResult.content") == r#"[{"image":{"source":{"bytes":"BBBB"},"format":"png"}}]"#
+    assert sent(messages, "messages.1.content.2") == r#"{"text":"Images from the error result of tool call call-1 (codemode):"}"#
+    assert sent(messages, "messages.1.content.3") == r#"{"image":{"source":{"bytes":"AAAA"},"format":"png"}}"#
+    assert sent(messages, "messages.1.content.4") == ""
+}
+
+test "keeps images in error tool results for non-Claude models" {
+    let messages: Vec<pi.message.Message> = [pi.parity.bedrock_kit.said("amazon.nova-lite-v1:0", [pi.parity.bedrock_kit.call("call-1", "codemode", "{}")]), pi.parity.bedrock_kit.result("call-1", "codemode", "Script failed", [pi.parity.bedrock_kit.png("AAAA")], true)]
+    let body = request(pi.parity.bedrock_kit.nova(), messages)
+    assert pi.parity.bedrock_kit.at(body, "messages.1.content") == r#"[{"toolResult":{"toolUseId":"call-1","content":[{"text":"Script failed"},{"image":{"source":{"bytes":"AAAA"},"format":"png"}}],"status":"error"}}]"#
+}
+
+test "skips assistant messages with only unknown content blocks" {
+    assert sent([read_reply(r#"[{"type":"unknown","data":"foo"}]"#)], "messages") == "[]"
+}
+
+test "removes empty property names only from replayed Bedrock input" {
+    let args = r#"{"path":"/workspace/foobar/file.js","edits":[{"oldText":"first","newText":"updated first"},{"oldText":"second","newText":"updated second","":""}]}"#
+    let messages: Vec<pi.message.Message> = [
+        pi.parity.bedrock_kit.said(ID, [pi.parity.bedrock_kit.call("tool-1", "edit", args)]),
+        pi.parity.bedrock_kit.result("tool-1", "edit", "done", [], false),
+        pi.parity.bedrock_kit.user("Continue"),
+    ]
+    assert sent(messages, "messages.0.content.0.toolUse.input") == r#"{"path":"/workspace/foobar/file.js","edits":[{"oldText":"first","newText":"updated first"},{"oldText":"second","newText":"updated second"}]}"#
+    assert messages[0] is .Assistant { reply } && reply.blocks[0] is .Call { args: kept, .. } && kept == args
+}
+
+fn tool_turn(model: str) -> Vec<pi.message.Message> {
+    [
+        pi.parity.bedrock_kit.user("Read the file"),
+        pi.parity.bedrock_kit.said(model, [pi.parity.bedrock_kit.thought("I should read it.", ""), pi.parity.bedrock_kit.call("tool-1", "read", r#"{"path":"a.txt"}"#)]),
+        pi.parity.bedrock_kit.result("tool-1", "read", "hello", [], false),
+    ]
+}
+
+const REPLAYED_CALL: str = r#"{"toolUse":{"toolUseId":"tool-1","name":"read","input":{"path":"a.txt"}}}"#;
+
+test "sends earlier reasoning back by default" {
+    let m = pi.parity.bedrock_kit.nova()
+    m.flags = "ri"
+    let body = request(m, tool_turn(m.id))
+    assert pi.parity.bedrock_kit.at(body, "messages.1.content") == "[{\"reasoningContent\":{\"reasoningText\":{\"text\":\"I should read it.\"}}},$REPLAYED_CALL]"
+}
+
+test "drops earlier reasoning for Kimi K3 models" {
+    for id in ["global.moonshotai.kimi-k3", "us.moonshotai.kimi-k3.1"] {
+        let m = pi.parity.bedrock_kit.catalog(id)
+        assert !pi.anthropic.quirk(m, "supportsReasoningReplay", true)
+        assert pi.parity.bedrock_kit.at(request(m, tool_turn(id)), "messages.1.content") == "[$REPLAYED_CALL]"
+    }
+}
