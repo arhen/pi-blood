@@ -1,0 +1,110 @@
+/// `pi-core-subagent`'s request that tries a model before a child is started on it (`smoke.test.ts`, `probe.test.ts`),
+/// against a local model server, and the thinking level of a resumed task.
+namespace pi.parity.subagent_preflight
+
+struct Tried { model: str = "", thinking: str = "", note: str = "", requests: Vec<str> = [] }
+
+/// A leader on `session` starts a task on `asked`; the server answers each request with `turn`. With `down` nothing listens.
+fn tried(asked: str, turn: pi.parity.ai_mock.Turn, thinking: str = "", down: bool = false, session: str = "p/lead") -> Tried needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = if down { 1 } else { std.sys.Net.local_port(listener)? }
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path().clone()
+    let models = r#"[{"id":"lead"},{"id":"other"},{"id":"thinks","reasoning":true,"thinkingLevelMap":{"off":null,"minimal":null,"low":"low","medium":"medium","high":"high"}}]"#
+    let providers: Vec<str> = []
+    for name in ["p", "opencode-go"] { providers.push("\"$name\":{\"baseUrl\":\"http://127.0.0.1:$port\",\"api\":\"openai-completions\",\"apiKey\":\"k\",\"models\":$models}") }
+    std.sys.Fs.write_atomic("$dir/models.json", "{\"providers\":{${std.text.join(providers, ",")}}}")?
+    let registry = pi.model.Registry.offline(dir)
+    let h = pi.host.Host.new(dir, dir, dir)
+    let on = session.split("/")
+    h.leader = pi.subagent.Leader { model: registry.find(on[1], on[0]) ?? pi.model.none(), models: [registry] }
+    let spec = pi.subagent.Spec { agent: "a", task: "t", model: asked.clone(), thinking: thinking.clone() }
+    let steer = std.sync.Channel.new<str>(0)
+    let done = std.sync.Atomic.new(false)
+    let out = Tried {}
+    scope {
+        let server = fork { pi.parity.loop_kit.served(listener, [turn.clone(), turn.clone()], [], steer, done) }
+        if pi.subagent.make_run(h, pi.subagent.Call { mode: "single", specs: [spec], concurrency: 1, notify_per_task: true, auto_await: false }) is .Ok(made) {
+            let run = made.clone()
+            pi.subagent.probe_models(h, mut run)
+            out = Tried { model: "${run.tasks[0].provider}/${run.tasks[0].model}", thinking: run.tasks[0].thinking.clone(), note: run.tasks[0].model_note.clone() }
+        }
+        done.store(true, std.sync.Ordering.Release)
+        out.requests = std.tasks.Task.join_ok(move server).0.clone()
+    }
+    std.sync.Channel.release(move steer)
+    h.close()
+    out
+}
+
+fn answers() -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.say("openai-completions", pi.parity.ai_mock.Say { text: "pong" }) }
+
+fn refuses() -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.failure(403, "MODEL_NOT_IN_PLAN") }
+
+test "the leader's own model is not tried, and one that answers is kept with no note" {
+    provide { pi.World } {
+        let own = tried("p/lead", refuses())?
+        assert own.model == "p/lead" && own.note == "" && own.requests.is_empty()
+        let other = tried("p/other", answers())?
+        assert other.model == "p/other" && other.note == "" && other.requests.len() == 1
+    }
+}
+
+test "a model the provider refuses or cannot be reached gives way to the leader's, and says so" {
+    provide { pi.World } {
+        let refused = tried("p/other", refuses())?
+        assert refused.model == "p/lead" && refused.note.contains("MODEL_NOT_IN_PLAN") && refused.note.contains("p/other failed preflight") && refused.note.contains("using session model p/lead")
+        let unreachable = tried("p/other", answers(), "", true)?
+        assert unreachable.model == "p/lead" && unreachable.note.contains("p/other failed preflight")
+    }
+}
+
+test "opencode-go is not tried, since only a full session's request carries its session header" {
+    provide { pi.World } {
+        let r = tried("opencode-go/other", pi.parity.ai_mock.failure(400, "MissingSessionID"))?
+        assert r.model == "opencode-go/other" && r.note == "" && r.requests.is_empty()
+    }
+}
+
+test "a task with thinking off is tried at the cheapest level of a model that cannot turn it off, then falls back" {
+    provide { pi.World } {
+        let r = tried("p/thinks", refuses(), "off")?
+        assert r.requests[0].contains("\"reasoning_effort\":\"low\"")
+        assert r.model == "p/lead" && r.note.contains("p/thinks failed preflight") && r.note.contains("using session model p/lead")
+    }
+}
+
+/// The note and the level of a resumed task that had `level` on a model with low, high and max alone.
+fn resumed(level: str, with_model: bool = true) -> (str, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path().clone()
+    std.sys.Fs.write_atomic("$dir/models.json", r#"{"providers":{"p":{"baseUrl":"http://127.0.0.1:1","api":"openai-completions","apiKey":"k","models":[{"id":"ds","reasoning":true,"thinkingLevelMap":{"off":"none","minimal":null,"low":"low","medium":null,"high":"high","xhigh":null,"max":"max"}}]}}}"#)?
+    std.sys.Fs.write_atomic("$dir/child.jsonl", "")?
+    let registry = pi.model.Registry.offline(dir)
+    let h = pi.host.Host.new(dir, dir, dir)
+    h.leader = pi.subagent.Leader { model: registry.find("ds", "p") ?? pi.model.none(), models: [registry] }
+    h.agents.push_linear(std.sync.Shared.new_mutex(pi.subagent.Board { served: true }))
+    let task = pi.subagent.Task { id: "task_1", agent: "a", task: "t", cwd: dir.clone(), status: "failed", wave: 1, settled: true, session_file: "$dir/child.jsonl", thinking: level.clone(), model: if with_model { "ds" } else { "" }, provider: if with_model { "p" } else { "" } }
+    std.sync.Shared.with_mutex(h.agents[0], { mut b => b.runs.push(pi.subagent.Run { id: "run_r", mode: "single", status: "failed", ended: true, tasks: [task] }) })
+    let out = pi.subagent.call(mut h, "resume_subagent", std.json.Value.parse(r#"{"runId":"run_r","taskId":"task_1"}"#) ?? std.json.Value.Null)
+    let now: str = std.sync.Shared.with_mutex(h.agents[0], { mut b => b.runs[0].tasks[0].thinking.clone() })
+    h.close()
+    (out.text, now)
+}
+
+test "a resumed task's level is clamped to what the model takes, and an accepted one or none is left" {
+    provide { pi.World } {
+        let clamped = resumed("xhigh")?
+        assert clamped.0.contains("Adjusted thinking xhigh → max") && clamped.1 == "max"
+        let kept = resumed("high")?
+        assert !kept.0.contains("Adjusted") && kept.1 == "high"
+        let none = resumed("")?
+        assert !none.0.contains("Adjusted") && none.1 == ""
+        let unbound = resumed("xhigh", false)?
+        assert !unbound.0.contains("Adjusted") && unbound.1 == "xhigh"
+    }
+}
