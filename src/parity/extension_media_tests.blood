@@ -1,0 +1,70 @@
+/// Image and classifier models of `registerProvider`.
+namespace pi.parity.extension_media
+
+// `coding-agent/test/model-runtime-images.test.ts`
+
+const IMAGE: str = r#"{ type: "image", id: "shared", api: "test-images", baseUrl: "https://ext.test/v1", input: ["text"], output: ["image"], headers: { "X-Operation": "image" } }"#;
+const CLASSIFIER: str = r#"{ type: "classifier", id: "shared", api: "test-classifier", baseUrl: "https://ext.test/v1", input: ["text"], contextWindow: 1000, headers: { "X-Operation": "classifier" } }"#;
+
+fn extension(more: str) -> str {
+    "export default function (pi) { pi.registerProvider(\"ops\", { apiKey: \"extension-secret\", models: [$IMAGE, $CLASSIFIER], images: { \"test-images\": { generateImages: async (model, context, options) => ({ output: [{ type: \"text\", text: \"drew \" + options.apiKey + \" \" + options.headers[\"X-Operation\"] }] }) } }, classifiers: { \"test-classifier\": { classify: async (model, context, options) => ({ answers: { approved: { type: \"bool\", probability: 0.9, seen: options.apiKey + \" \" + options.headers[\"X-Operation\"] } } }) } } }); $more }"
+}
+
+/// What a codemode script returned after `extension` loaded.
+fn script(source: str, code: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let r = pi.parity.ext_kit.play([source.clone()], [pi.parity.ext_kit.calls([("codemode", "{\"code\":${pi.tool.quoted(code)}}")]), pi.parity.ext_kit.reply("done")], ["go"])?
+    let ended = pi.parity.ext_kit.of(r, "tool_execution_end")
+    let v = std.json.Value.parse(ended[0]) ?? std.json.Value.Null
+    let result = v.get_view("result") ?? return ""
+    let content = result.get_view("content") ?? return ""
+    let text = pi.tool.text_at(content.at_view(0).map({ move x => x.to_owned() }) ?? std.json.Value.Null, "text")
+    let at = text.find("Output:\n") ?? return text.clone()
+    text[at + 8..].clone()
+}
+
+const LIST: str = r#"const of = async (type) => (await models.getModelsOfType(type, "ops")).map((m) => m.id);"#;
+
+test "registers extension image and classifier models with their implementations" {
+    provide { pi.World } {
+        let got = script(extension(""), "const image = await models.getModelOfType(\"image\", \"ops\", \"shared\"); const classifier = await models.getModelOfType(\"classifier\", \"ops\", \"shared\"); const drawn = await models.generateImages(image, { input: [{ type: \"text\", text: \"a fox\" }] }); const judged = await models.classify(classifier, { state: {}, questions: { approved: { type: \"bool\", instructions: \"ok?\", criteria: { true: \"y\", false: \"n\" } } } }); return [drawn.stopReason, drawn.output[0].text, judged.stopReason, judged.answers.approved.seen];")?
+        assert got == r#"["stop","drew extension-secret image","stop","extension-secret classifier"]"#
+    }
+}
+
+test "extension model lists replace undeclared models of every operation" {
+    provide { pi.World } {
+        let chat = "pi.registerProvider(\"ops\", { baseUrl: \"https://chat-proxy.test/v1\", api: \"openai-completions\", models: [{ id: \"extension-chat\" }] });"
+        let got = script(extension(chat), "$LIST return [await of(\"chat\"), await of(\"image\"), await of(\"classifier\")];")?
+        assert got == r#"[["extension-chat"],[],[]]"#
+    }
+}
+
+/// The requests a script sent to the server the extension names, answered with `body`.
+fn requests(source: str, code: str, body: str) -> Vec<pi.parity.ai_mock.Seen> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let turns: Vec<pi.parity.ai_mock.Turn> = [pi.parity.ext_kit.calls([("codemode", "{\"code\":${pi.tool.quoted(code)}}")]), pi.parity.ai_mock.Turn { body: body.clone() }, pi.parity.ext_kit.reply("done")]
+    let r = pi.parity.ext_kit.play([source.clone()], turns, ["go"])?
+    r.seen.clone()
+}
+
+// `coding-agent/test/model-runtime-classifiers.test.ts`
+test "lets override headers win over extension model headers" {
+    provide { pi.World } {
+        let source = r##"export default async function (pi) {
+            await pi.exec("cat > " + pi.dir + "/models.json <<'END'\n" + JSON.stringify({ providers: { "ext-jev": { classifierModelOverrides: { jev: { headers: { "X-Route": "replacement" } } } } } }) + "\nEND");
+            pi.registerProvider("ext-jev", { baseUrl: "__SERVER__/v1", apiKey: "ext-key", models: [{ type: "classifier", id: "jev", api: "typesafe-system-one", input: ["text"], contextWindow: 1000, headers: { "X-Route": "original" } }] });
+        }"##
+        let seen = requests(source, "await models.classify({ provider: \"ext-jev\", id: \"jev\" }, { state: {}, questions: { ok: { type: \"bool\", instructions: \"ok?\", criteria: { true: \"y\", false: \"n\" } } } });", "{\"answers\":{}}")?
+        let head = std.text.lower(seen[1].head)
+        assert head.starts_with("post /v1/systemone ") && head.contains("x-route: replacement") && !head.contains("original")
+    }
+}
+
+test "falls back to built-in image APIs for extension image models without an implementation" {
+    provide { pi.World } {
+        let source = r#"export default function (pi) {
+            pi.registerProvider("ext-images", { baseUrl: "__SERVER__/v1", apiKey: "ext-key", models: [{ type: "image", id: "flux", api: "openrouter-images", input: ["text"], output: ["image"] }] });
+        }"#
+        let seen = requests(source, "await models.generateImages({ provider: \"ext-images\", id: \"flux\" }, { input: [{ type: \"text\", text: \"a fox\" }] });", "{\"data\":[{\"b64_json\":\"aGk=\",\"media_type\":\"image/png\"}]}")?
+        assert seen[1].head.starts_with("POST /v1/images ")
+    }
+}
