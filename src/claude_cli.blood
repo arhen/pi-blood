@@ -1,0 +1,447 @@
+/// The provider `claude-code`: the user's installed `claude` program, started in its documented print mode.
+/// `claude` signs in and talks to Anthropic by itself; pi-blood never reads its credentials.
+///
+/// Tools: claude's own are off (`--tools ""`). pi-blood's tools reach it through `--mcp-config` as the stdio
+/// server `pi claude-mcp`, so each call runs in pi-blood's Host. The server and the running agent talk through
+/// files in a private directory: `call-N` asks, `answer-N` replies. The child stays alive between the reply that
+/// asks for tools and the request that carries their results.
+///
+/// Conversation: a finished reply records claude's session id and its place in the history. The next request
+/// resumes that session with `--fork-session`, so a branch or a retry starts from exactly that reply. When the
+/// history before it changed (compaction, another provider), a new claude session gets the history as text.
+namespace pi.claude_cli
+
+pub const ID: str = "claude-code";
+pub const API: str = "claude-cli";
+pub const LABEL: str = "Claude subscription (uses your installed claude program)";
+
+const PREFIX: str = "mcp__pi__";
+const POLL_NS: u64 = 20000000;
+
+pub fn program() -> Option<str> needs { pi.Crew, std.sys.Env } {
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") {
+        if !dir.is_empty() && (std.sys.Fs.exists("$dir/claude") ?? false) { return .Some("$dir/claude") }
+    }
+    .None
+}
+
+/// The provider's models, under the aliases `claude --model` takes.
+pub fn models() -> Vec<pi.model.Model> needs { pi.Crew, std.sys.Env } {
+    let out: Vec<pi.model.Model> = []
+    if program().is_none() { return out }
+    for (id, name) in [("opus", "Claude Opus"), ("sonnet", "Claude Sonnet"), ("haiku", "Claude Haiku"), ("fable", "Claude Fable")] {
+        out.push(pi.model.Model { provider: ID, id: id.clone(), name: "$name (subscription)", api: API, base: "", flags: "rit", context: 200000, max_output: 32000, extra: "xhigh,max", rank: 1000, limits: r#"{"images":{"resize":{"maxWidth":2000,"maxHeight":2000,"maxBytes":4718592,"jpegQuality":80}}}"# })
+    }
+    out
+}
+
+/// What `/login` says, and whether something is missing. It never starts a sign-in.
+pub fn login_text() -> (str, bool) needs { pi.Crew, std.sys.Env } {
+    let found = program() ?? return ("The claude program is not on PATH. Install Claude Code, then run: claude auth login", true)
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let ran = pi.tools.exec(found, ["auth", "status"], "/", stop, 20000)
+    let signed_out = ran.code != 0 || std.text.replace(ran.stdout, " ", "").contains("\"loggedIn\":false")
+    if signed_out { return ("claude is installed but not signed in. Run in a terminal: claude auth login", true) }
+    ("claude is installed and signed in. Choose a model with /model $ID/sonnet", false)
+}
+
+/// A running `claude`, with what is needed to go on after its tool calls.
+pub linear struct Live {
+    kids: Vec<std.sys.IoChild>,
+    guards: Vec<std.sys.IoChild>,
+    dir: str,
+    buf: std.bytes.Bytes,
+    errors: str = "",
+    session: str = "",
+    resumed: bool = false,
+    persist: bool = false,
+    model: str = "",
+    tools: str = "",
+    /// Where in the history the reply being read stands, and the calls it made.
+    at: u64 = 0,
+    calls: Vec<pi.tool.Call> = [],
+    /// Results not yet asked for, as (name, arguments, MCP result).
+    answers: Vec<(str, str, str)> = [],
+    next: u64 = 1,
+}
+
+pub fn none() -> Vec<Live> { Vec.new_linear<Live>() }
+
+/// Ends the child and everything it started.
+pub fn stop(mut kept: Vec<Live>) needs { pi.Crew } {
+    while kept.len_linear() > 0 {
+        let live = kept.pop_linear() ?? break
+        live.close()
+    }
+}
+
+/// [[stop]] for an owner that is going away.
+pub fn close(move kept: Vec<Live>) needs { pi.Crew } { kept.drain_with { move live => live.close() } }
+
+fn Live.close(move live: Live) needs { pi.Crew } {
+    let Live { kids, guards, dir, .. } = move live
+    kids.drain_with { move k => end(move k) }
+    guards.drain_with { move g => std.sys.IoChild.abort(move g) }
+    let _ = try std.sys.Fs.remove_tree(dir)
+}
+
+fn end(move child: std.sys.IoChild) needs { pi.Crew } {
+    let pid = std.sys.IoChild.pid(child).to_i32()
+    if pid > 0 {
+        let _ = pi.tools.Posix.kill(0 - pid, 15)
+        let gone = child.wait_within(2000000000) ?? .None
+        let _ = pi.tools.Posix.kill(0 - pid, 9)
+    }
+    std.sys.IoChild.abort(move child)
+}
+
+fn is_system(m: pi.message.Message) -> bool { m is .System { .. } }
+
+/// Whether `live` waits for exactly what `past` now adds to it.
+fn fits(live: Live, m: pi.model.Model, tools: str, past: Vec<pi.message.Message>) -> bool {
+    if live.model != m.id || live.tools != tools || live.calls.is_empty() || past.len() != live.at + 1 + live.calls.len() { return false }
+    if past[live.at] is .Assistant { reply } {
+        let made = reply.calls()
+        if made.len() != live.calls.len() { return false }
+        for i in 0..made.len() { if made[i].id != live.calls[i].id { return false } }
+    } else { return false }
+    for i in (live.at + 1)..past.len() {
+        if past[i] is .Result { call, .. } { if !live.calls.any({ c => c.id == call }) { return false } } else { return false }
+    }
+    true
+}
+
+fn result_json(text: str, images: Vec<pi.tool.Image>, failed: bool) -> str {
+    let parts: Vec<str> = ["{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}"]
+    for i in images { parts.push("{\"type\":\"image\",\"data\":${pi.tool.quoted(i.data)},\"mimeType\":${pi.tool.quoted(i.mime)}}") }
+    "{\"content\":[${std.text.join(parts, ",")}],\"isError\":$failed}"
+}
+
+fn compact_json(text: str) -> str { (std.json.Value.parse(text) ?? std.json.Value.Null).encode() }
+
+fn take_results(mut live: Live, past: Vec<pi.message.Message>) {
+    for i in (live.at + 1)..past.len() {
+        if past[i] is .Result { call, text, images, failed, .. } {
+            for c in live.calls { if c.id == call { live.answers.push((c.name.clone(), compact_json(c.args), result_json(text, images, failed))) } }
+        }
+    }
+    live.calls = []
+}
+
+/// Answers the MCP server's calls that have arrived.
+fn serve_calls(mut live: Live) needs { pi.Crew } {
+    while !live.answers.is_empty() {
+        let path = "${live.dir}/call-${live.next}"
+        if !(std.sys.Fs.exists(path) ?? false) { return }
+        let asked = std.json.Value.parse(std.sys.Fs.read_text(path) ?? return) ?? std.json.Value.Null
+        let name = pi.tool.text_at(asked, "name")
+        let args = if asked.get_view("arguments") is .Some(a) { a.encode() } else { "{}" }
+        let at = live.answers.find_index({ a => a.0 == name && a.1 == args }) ?? live.answers.find_index({ a => a.0 == name }) ?? return
+        let found = live.answers.remove(at) ?? return
+        let _ = try std.sys.Fs.write_atomic("${live.dir}/answer-${live.next}", std.bytes.of_str(found.2).view_of())
+        live.next += 1
+    }
+}
+
+/// The last reply claude's own session can continue from: (session id, its place in `past`).
+fn anchor(past: Vec<pi.message.Message>) -> Option<(str, u64)> {
+    for back in 0..past.len() {
+        let i = past.len() - 1 - back
+        if past[i] is .Assistant { reply } {
+            if reply.provider != ID || reply.thread.is_empty() { continue }
+            let words = reply.thread.split(" ")
+            if words.len() == 2 && (std.num.parse_u64(words[1]) ?? 18446744073709551615) == i { return .Some((words[0].clone(), i)) }
+        }
+    }
+    .None
+}
+
+fn told(m: pi.message.Message) -> str {
+    match m {
+        .User { text, .. } => "User: $text"
+        .Assistant { reply } => {
+            let parts: Vec<str> = []
+            for b in reply.blocks {
+                match b {
+                    .Text { text } => parts.push("Assistant: $text")
+                    .Call { name, args, .. } => parts.push("Assistant called the tool $name with $args")
+                    .Thinking { .. } => {}
+                }
+            }
+            std.text.join(parts, "\n")
+        }
+        .Result { tool, text, failed, .. } => "${if failed { "Error" } else { "Result" }} of $tool: $text"
+        .System { .. } => ""
+    }
+}
+
+/// The one input line: the new user messages, after the history claude's session does not hold.
+pub fn input(past: Vec<pi.message.Message>, from: u64) -> str {
+    let tail = past.len()
+    while tail > from && past[tail - 1] is .User { .. } { tail -= 1 }
+    let blocks: Vec<str> = []
+    let history: Vec<str> = []
+    for i in from..tail { history.push(told(past[i])) }
+    if !history.is_empty() { blocks.push(text_block("<conversation_so_far>\n${std.text.join(history, "\n\n")}\n</conversation_so_far>")) }
+    for i in tail..past.len() {
+        if past[i] is .User { text, images, .. } {
+            if !text.is_empty() { blocks.push(text_block(text)) }
+            for img in images { blocks.push("{\"type\":\"image\",\"source\":{\"type\":\"base64\",\"media_type\":${pi.tool.quoted(img.mime)},\"data\":${pi.tool.quoted(img.data)}}}") }
+        }
+    }
+    if tail == past.len() { blocks.push(text_block("Continue.")) }
+    "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":[${std.text.join(blocks, ",")}]}}"
+}
+
+fn text_block(text: str) -> str { "{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}" }
+
+pub fn effort(level: str) -> str { if level == "off" || level == "minimal" { "low" } else { level.clone() } }
+
+/// The command line after `claude`. `mcp` is "" without tools.
+pub fn arguments(model: str, thinking: str, system: str, mcp: str, resume: str, persist: bool) -> Vec<str> {
+    let a: Vec<str> = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--include-partial-messages", "--verbose",
+        "--model", model.clone(), "--tools", "", "--disable-slash-commands", "--setting-sources", "user", "--strict-mcp-config"]
+    if !mcp.is_empty() { for x in ["--mcp-config", mcp.clone(), "--allowedTools", "mcp__pi"] { a.push(x.clone()) } }
+    if !thinking.is_empty() { a.push("--effort"); a.push(effort(thinking)) }
+    if !system.is_empty() { for x in ["--append-system-prompt", system.clone(), "--system-prompt-snapshot", "off"] { a.push(x.clone()) } }
+    if !persist { a.push("--no-session-persistence") }
+    else if !resume.is_empty() { for x in ["--resume", resume.clone(), "--fork-session"] { a.push(x.clone()) } }
+    a
+}
+
+fn start(m: pi.model.Model, q: pi.provider.Ask, past: Vec<pi.message.Message>, persist: bool, resume: bool) -> Result<Live, str> needs { pi.World, std.tasks.Tasks } {
+    let found = program() ?? return .Err("The claude program is not on PATH. Install Claude Code, or choose another model.")
+    let dir = "/tmp/pi-claude-${pi.random_hex(8)}"
+    let made = try std.os.mkdir(dir, 448u32)
+    if made is .Err(_) { return .Err("Could not create $dir") }
+    let defs: Vec<str> = []
+    for d in q.tools { defs.push("{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"inputSchema\":${d.schema}}") }
+    let _ = try std.sys.Fs.write_atomic("$dir/tools", std.bytes.of_str("[${std.text.join(defs, ",")}]").view_of())
+    let mcp = ""
+    let system = q.system.clone()
+    if !defs.is_empty() {
+        let own = std.sys.Process.self_path() ?? "pi"
+        mcp = "{\"mcpServers\":{\"pi\":{\"command\":${pi.tool.quoted(own)},\"args\":[\"claude-mcp\",${pi.tool.quoted(dir)},\"${std.sys.Process.pid()}\"]}}}"
+        system = "$system\n\nYour tools are the MCP tools named $PREFIX<name>. Where these instructions name a tool <name>, call $PREFIX<name>."
+    }
+    let from: u64 = 0
+    let session = ""
+    if persist && resume { if anchor(past) is .Some(a) { session = a.0.clone(); from = a.1 + 1 } }
+    let cmd = std.sys.command(found)
+    cmd.args = arguments(m.id, q.thinking, system, mcp, session, persist)
+    // With a key in the environment, claude would bill the API instead of the subscription.
+    let env: Vec<str> = []
+    for e in std.sys.Env.snapshot().entries_bytes() {
+        let key = std.text.from_utf8_lossy(e.key)
+        if key != "ANTHROPIC_API_KEY" && key != "ANTHROPIC_AUTH_TOKEN" { env.push("$key=${std.text.from_utf8_lossy(e.value)}") }
+    }
+    cmd.env = .Some(env)
+    let o = std.sys.SpawnOptions.piped()
+    o.own_group = true
+    let child = try { std.sys.spawn_io(cmd, o)? } catch { e => { let _ = try std.sys.Fs.remove_tree(dir); return .Err("Could not start $found: ${pi.tools.why(e)}") } }
+    let live = Live {
+        kids: Vec.new_linear<std.sys.IoChild>(), guards: Vec.new_linear<std.sys.IoChild>(), dir: dir.clone(), buf: std.bytes.Bytes.new(),
+        resumed: !session.is_empty(), persist, model: m.id.clone(), tools: names(q.tools), at: past.len(),
+    }
+    if pi.mcp.guard(std.sys.IoChild.pid(child)) is .Some(g) { live.guards.push_linear(move g) }
+    // A failed write shows as the child's own error, which is read below.
+    let _ = try child.write_all("${input(past, from)}\n")
+    std.sys.IoChild.close_stdin(mut child)
+    live.kids.push_linear(move child)
+    .Ok(move live)
+}
+
+fn names(tools: Vec<pi.tool.Def>) -> str {
+    let out: Vec<str> = []
+    for d in tools { out.push(d.name.clone()) }
+    std.text.join(out, " ")
+}
+
+/// What to say about a turn that claude reports as failed.
+pub fn failure(kind: str, text: str) -> str {
+    let low = std.text.lower(text)
+    if kind == "authentication_failed" || low.contains("not logged in") || low.contains("/login") || low.contains("invalid api key") || low.contains("authentication_error") {
+        return "claude is not signed in. Run in a terminal: claude auth login ($text)"
+    }
+    // "quota exceeded" keeps the agent from retrying (`pi.retry`).
+    if kind == "rate_limit" || low.contains("limit reached") || low.contains("hit your") { return "Claude subscription quota exceeded: $text" }
+    "claude: $text"
+}
+
+/// Folds one line of claude's output. True ends the request.
+fn line(mut live: Live, mut f: pi.stream.Fold, mut kind: str, text: str) -> bool {
+    let v = std.json.Value.parse(text) ?? return false
+    let what = pi.tool.text_at(v, "type")
+    let session = pi.tool.text_at(v, "session_id")
+    if !session.is_empty() { live.session = session }
+    if !(v.get_view("parent_tool_use_id").map({ move p => p.as_str().is_some() }) ?? false) && what == "stream_event" {
+        let event = v.get_view("event") ?? return false
+        let data = event.encode()
+        let step = pi.tool.text_at(event.to_owned(), "type")
+        if step == "content_block_start" { data = std.text.replace(data, "\"name\":\"$PREFIX", "\"name\":\"") }
+        // Claude has all it asked for; a result it never asked for must not answer a later call.
+        if step == "message_start" { live.answers = [] }
+        if step == "error" { return false }
+        if (try pi.anthropic.fold(mut f, data)) is .Err(_) { f.refuse("claude sent malformed JSON."); return true }
+        return step == "message_stop" && f.r.stop == pi.message.Stop.ToolUse
+    }
+    if what == "assistant" { let said = pi.tool.text_at(v, "error"); if !said.is_empty() { kind = said } }
+    if what != "result" { return false }
+    let subtype = pi.tool.text_at(v, "subtype")
+    let bad = v.get_view("is_error").map({ move b => b.as_bool() ?? false }) ?? false
+    if bad || subtype != "success" {
+        let why = pi.tool.text_at(v, "result")
+        if why.is_empty() { why = std.text.join(pi.tool.strings_at(v, "errors"), "; ") }
+        if why.is_empty() { why = subtype }
+        f.refuse(failure(kind, why))
+    } else if f.r.stop == pi.message.Stop.Pending {
+        // Without partial messages there is still the final text.
+        f.r.stop = pi.message.Stop.Stop
+        f.begin(pi.stream.Kind.Text)
+        f.grow(pi.stream.Kind.Text, pi.tool.text_at(v, "result"))
+    }
+    true
+}
+
+fn emit(mut f: pi.stream.Fold, io: pi.agent.Io) needs { pi.World, std.tasks.Tasks } {
+    for e in f.events { io.update(f.r.usage, e) }
+    f.events.clear()
+}
+
+/// The first whole line of `buf`, taken out of it.
+fn take_line(mut buf: std.bytes.Bytes) -> Option<str> {
+    let d: [u8] = buf.view_of()
+    let at: u64 = 0
+    while at < d.len() && d[at] != 10 { at += 1 }
+    if at == d.len() { return .None }
+    let one = std.text.from_utf8_lossy(d[..at])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(d[at + 1..])
+    buf = rest
+    .Some(one)
+}
+
+/// Reads until the reply is whole, claude ends or the user stops it.
+fn pump(mut live: Live, mut f: pi.stream.Fold, io: pi.agent.Io) needs { pi.World, std.tasks.Tasks } {
+    let chunk = std.bytes.Bytes.new()
+    let kind = ""
+    let ended = false
+    loop {
+        if io.stop.is_cancelled() { return }
+        serve_calls(mut live)
+        if take_line(mut live.buf) is .Some(one) {
+            let done = line(mut live, mut f, mut kind, one)
+            emit(mut f, io)
+            if done { return }
+            continue
+        }
+        if ended { break }
+        let got = try { live.kids[0].read_stdout_within(mut chunk, POLL_NS)? } catch {
+            std.sys.IoError { kind: .TimedOut, .. } => 18446744073709551615,
+            _ => 0,
+        }
+        if got == 0 { ended = true; if !live.buf.view_of().is_empty() { live.buf.push_str("\n") } }
+        else if got != 18446744073709551615 { live.buf.push_bytes(chunk.view_of()); chunk.clear() }
+        let err = std.bytes.Bytes.new()
+        let _ = live.kids[0].read_stderr_within(mut err, 0) ?? 0
+        if err.len() > 0 && live.errors.len() < 4000 { live.errors.push(std.text.from_utf8_lossy(err)) }
+    }
+    let err = std.bytes.Bytes.new()
+    let _ = live.kids[0].read_stderr_within(mut err, 1000000000) ?? 0
+    live.errors.push(std.text.from_utf8_lossy(err))
+    f.refuse(failure("", if live.errors.trim().is_empty() { "the program stopped without a result" } else { live.errors.trim() }))
+}
+
+/// One reply. `kept` holds the child that waits for tool results, if any.
+pub fn stream(mut kept: Vec<Live>, m: pi.model.Model, q: pi.provider.Ask, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    let at_ms = pi.now_ms()
+    let laid = pi.provider.lay(pi.provider.prepare(q), false, pi.transcript.Support.None).q
+    let past: Vec<pi.message.Message> = []
+    for x in laid.messages { if !is_system(x) { past.push(x.clone()) } }
+    let persist = q.transcript && !q.session.is_empty()
+    let resume = true
+    loop {
+        let f = pi.stream.Fold { r: pi.message.Reply { api: API, provider: m.provider.clone(), model: m.id.clone(), at_ms } }
+        if kept.len_linear() > 0 {
+            if fits(kept[0], m, names(laid.tools), past) { take_results(mut kept[0], past); kept[0].at = past.len() } else { stop(mut kept) }
+        }
+        if kept.len_linear() == 0 {
+            match start(m, laid, past, persist, resume) {
+                .Ok(live) => kept.push_linear(move live)
+                .Err(why) => { f.refuse(why.clone()); return (f.r.clone(), false) }
+            }
+        }
+        pump(mut kept[0], mut f, io)
+        if resume && kept[0].resumed && f.r.error.contains("No conversation found") {
+            stop(mut kept)
+            resume = false
+            continue
+        }
+        if io.stop.is_cancelled() {
+            f.r.stop = pi.message.Stop.Aborted
+            f.r.error = "Request was aborted"
+        }
+        f.settle()
+        emit(mut f, io)
+        f.r.duration_ms = .Some(pi.now_ms() - at_ms)
+        if f.r.stop == pi.message.Stop.ToolUse {
+            kept[0].calls = f.r.calls()
+        } else {
+            if kept[0].persist && !kept[0].session.is_empty() && f.r.stop != pi.message.Stop.Error && f.r.stop != pi.message.Stop.Aborted {
+                f.r.thread = "${kept[0].session} ${past.len()}"
+            }
+            // It saves its session before it exits.
+            if !io.stop.is_cancelled() { let _ = kept[0].kids[0].wait_within(5000000000) ?? .None }
+            stop(mut kept)
+        }
+        return (f.r.clone(), f.r.stop == pi.message.Stop.Error && pi.retry.retryable(f.r.error))
+    }
+}
+
+/// The answer of `pi claude-mcp` to one JSON-RPC line, or `.None` when it needs none. `call` waits for pi.
+pub fn answer(dir: str, text: str, call: str -> str) -> Option<str> needs { pi.Crew } {
+    let v = std.json.Value.parse(text) ?? return .None
+    let id = if v.get_view("id") is .Some(x) { x.encode() } else { return .None }
+    let method = pi.tool.text_at(v, "method")
+    let params = v.get_view("params").map({ move p => p.to_owned() }) ?? std.json.Value.Null
+    let result = if method == "initialize" {
+        let version = pi.tool.text_at(params, "protocolVersion")
+        "{\"protocolVersion\":${pi.tool.quoted(if version.is_empty() { "2025-06-18" } else { version })},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"pi\",\"version\":${pi.tool.quoted(pi.VERSION)}}}"
+    } else if method == "tools/list" {
+        "{\"tools\":${std.sys.Fs.read_text("$dir/tools") ?? "[]"}}"
+    } else if method == "tools/call" {
+        call(params.encode())
+    } else if method == "ping" {
+        "{}"
+    } else {
+        return .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")
+    }
+    .Some("{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}")
+}
+
+/// Hands a call to the running pi and waits for its result, as long as that pi lives.
+pub fn ask(dir: str, owner: i32, n: u64, params: str) -> str needs { pi.Crew } {
+    let _ = try std.sys.Fs.write_atomic("$dir/call-$n", std.bytes.of_str(params).view_of())
+    loop {
+        let found: Option<str> = try { std.sys.Fs.read_text("$dir/answer-$n")? }
+        if found is .Some(text) { return text.clone() }
+        if !(std.sys.Fs.exists(dir) ?? false) || pi.tools.Posix.kill(owner, 0) != 0 { return result_json("pi stopped before the tool ran", [], true) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// `pi claude-mcp <dir> <pid>`: the MCP server `claude` starts.
+pub fn serve(dir: str, pid: str) -> u8 needs { pi.World, std.tasks.Tasks } {
+    let owner = (std.num.parse_u64(pid) ?? 0).to_i32()
+    let held = std.bytes.Bytes.new()
+    let n: u64 = 0
+    loop {
+        if take_line(mut held) is .Some(one) {
+            let out = answer(dir, one, { params => n += 1; ask(dir, owner, n, params) })
+            if out is .Some(text) { let _ = try std.sys.Stdio.write_out("$text\n") }
+            continue
+        }
+        if (std.sys.Stdio.read_in(mut held) ?? 0) == 0 { return 0 }
+    }
+}
