@@ -1,0 +1,182 @@
+/// `pi-core-subagent`'s `notification-dedup.test.ts`: upstream's receipts guard against `sendUserMessage` losing a
+/// notice. What a user sees is that each notice reaches the leader once, whatever the leader does; the real agent loop
+/// runs here against a local model server.
+namespace pi.parity.subagent_notice
+
+/// What happens while request `at` is answered: a notice arrives, and with `abort` the run is stopped.
+struct During { at: u64 = 99, notice: str = "", abort: bool = false }
+
+struct Ran { requests: Vec<str> = [], messages: Vec<str> = [] }
+
+struct Step { kind: str, text: str = "", turns: u64 = 0, during: During = During {} }
+
+fn serve(listener: std.os.Fd, turns: Vec<pi.parity.ai_mock.Turn>, during: Vec<During>, move board: std.sync.Shared<std.sync.Mutex<pi.subagent.Board>>, stop: std.tasks.CancelSource, done: std.sync.Atomic<bool>) -> Vec<str> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 30000000000
+    while !done.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let n = seen.len()
+        seen.push(pi.parity.ai_mock.read_request(fd).body.clone())
+        let abort = false
+        for d in during {
+            if d.at != n { continue }
+            std.sync.Shared.with_mutex(board, { mut b => { let _ = b.report("run_x", "task_1", d.notice, "info", false) } })
+            if d.abort { abort = true; stop.cancel() }
+        }
+        if abort { continue }
+        let turn = if n < turns.len() { turns[n].clone() } else { pi.parity.ai_mock.failure(400, "no reply was prepared") }
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 ${turn.status} X\r\ncontent-type: ${if turn.status == 200 { "text/event-stream" } else { "application/json" }}\r\nconnection: close\r\n\r\n${turn.body}")
+    }
+    std.sync.Shared.release_mutex(move board)
+    seen
+}
+
+fn board_of() -> pi.subagent.Board {
+    pi.subagent.Board { runs: [pi.subagent.Run { id: "run_x", mode: "parallel", status: "running", tasks: [pi.subagent.Task { id: "task_1", agent: "worker", task: "do it", cwd: "/tmp", status: "running", wave: 1 }] }] }
+}
+
+fn said(mut a: pi.agent.Agent, prompt: str, io: pi.agent.Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } { a.run(prompt.clone(), [], io, steer) }
+
+/// The idle loop of the screen and of RPC mode: what waits starts a turn.
+fn idle(mut a: pi.agent.Agent, io: pi.agent.Io, steer: std.sync.Channel<str>) needs { pi.World, std.tasks.Tasks } {
+    a.tick(io)
+    while a.host.ext.say.len() > 0 { let next = a.host.ext.say.remove(0) ?? break; a.run(next, [], io, steer) }
+}
+
+/// Runs `steps` in one leader: "prompt", "idle", "notice", "compact" or "new". `session` is a file to keep and resume.
+fn lead(turns: Vec<pi.parity.ai_mock.Turn>, steps: Vec<Step>, during: Vec<During> = [], session: str = "", extension: str = "") -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener)?
+    let dir = "/tmp/pi-notice-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    if !extension.is_empty() { std.sys.Fs.write_atomic("$dir/extensions/test.js", extension)? }
+    let m = pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages")
+    m.base = "http://127.0.0.1:$port"
+    m.context = 200000
+    m.max_output = 100
+    let models = pi.model.Registry.load(dir)
+    models.override_key = "test-key"
+    let log: pi.session.Session = if session.is_empty() { pi.session.Session.new(dir, dir, "", "") } else { pi.session.Session.open(session) ?? pi.session.Session.new(dir, dir, "", "") }
+    let host = pi.host.Host.new(dir, dir, dir)
+    let board = std.sync.Shared.new_mutex(board_of())
+    host.agents.push_linear(board.share())
+    let agent = pi.agent.Agent.new(move host, models, m, "off", log)
+    defer agent.close()
+    agent.host.reload(false, !extension.is_empty())
+    agent.replay()
+    if !extension.is_empty() { agent.started() }
+    let stop = std.tasks.CancelSource.new()
+    let events = std.sync.Channel.new<str>(10000)
+    let steer = std.sync.Channel.new<str>(0)
+    let done = std.sync.Atomic.new(false)
+    let requests = scope {
+        let server = fork { serve(listener, turns, during, board.share(), stop, done) }
+        for i in 0..steps.len() {
+            let step = steps[i].clone()
+            // Each job of a front end has its own stop; an abort hits the first one.
+            let own = if i == 0 && !during.is_empty() { stop.share() } else { std.tasks.CancelSource.new() }
+            defer std.tasks.CancelSource.close(move own)
+            let io = pi.agent.Io.queued(events, own)
+            defer io.close()
+            if step.kind == "prompt" { said(mut agent, step.text, io, steer) }
+            else if step.kind == "idle" { idle(mut agent, io, steer) }
+            else if step.kind == "compact" { let _ = pi.compact.run(mut agent, "manual", "", io) }
+            else if step.kind == "new" { agent.session = pi.session.Session.new(dir, dir, "", ""); agent.replay(); pi.subagent.follow_session(mut agent) }
+            else { std.sync.Shared.with_mutex(board, { mut b => { let _ = b.report("run_x", "task_1", step.text, "info", false) } }) }
+        }
+        done.store(true, std.sync.Ordering.Release)
+        std.tasks.Task.join_ok(move server)
+    }
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move steer)
+    std.tasks.CancelSource.close(move stop)
+    let messages: Vec<str> = []
+    for x in agent.messages { if x is .User { text, .. } { messages.push(text.clone()) } }
+    std.sync.Shared.release_mutex(move board)
+    Ran { requests, messages }
+}
+
+fn reply(text: str) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.say("anthropic-messages", pi.parity.ai_mock.Say { text: text.clone() }) }
+
+fn prompt(text: str) -> Step { Step { kind: "prompt", text: text.clone() } }
+
+fn notice(text: str) -> Step { Step { kind: "notice", text: text.clone() } }
+
+fn times(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+/// How often the leader's model was told `mark`, in the whole conversation as the last request sends it.
+fn told(r: Ran, mark: str) -> u64 { if r.requests.is_empty() { 0 } else { times(r.requests[r.requests.len() - 1], mark) } }
+
+test "a notice that arrives while the leader is idle starts one turn and is told once" {
+    provide { pi.World } {
+        let r = lead([reply("hi"), reply("noted"), reply("again")], [prompt("go"), notice("MARK_IDLE"), Step { kind: "idle" }, Step { kind: "idle" }, prompt("more")])?
+        assert r.requests.len() == 3
+        assert times(r.requests[0], "MARK_IDLE") == 0 && times(r.requests[1], "MARK_IDLE") == 1 && told(r, "MARK_IDLE") == 1
+    }
+}
+
+test "a notice that arrives while the leader is streaming is told once, after its answer" {
+    provide { pi.World } {
+        let r = lead([reply("hi"), reply("noted")], [prompt("go"), Step { kind: "idle" }], [During { at: 0, notice: "MARK_BUSY" }])?
+        assert r.requests.len() == 2
+        assert times(r.requests[0], "MARK_BUSY") == 0 && told(r, "MARK_BUSY") == 1
+    }
+}
+
+test "a notice that arrives while the leader compacts is told once" {
+    provide { pi.World } {
+        let long = "long ".repeat(20000)
+        let r = lead([reply(long), reply("second"), reply("the summary"), reply("noted"), reply("after")], [prompt("go"), prompt(long), Step { kind: "compact" }, Step { kind: "idle" }, Step { kind: "idle" }, prompt("more")], [During { at: 2, notice: "MARK_COMPACT" }])?
+        assert r.requests.len() == 5
+        assert times(r.requests[2], "MARK_COMPACT") == 0 && times(r.requests[3], "MARK_COMPACT") == 1 && told(r, "MARK_COMPACT") == 1
+    }
+}
+
+test "a notice that arrives as the leader is aborted is kept and told once" {
+    provide { pi.World } {
+        let r = lead([reply("unused"), reply("noted"), reply("after")], [prompt("go"), Step { kind: "idle" }, Step { kind: "idle" }, prompt("more")], [During { at: 0, notice: "MARK_ABORT", abort: true }])?
+        assert r.requests.len() == 3
+        assert times(r.requests[1], "MARK_ABORT") == 1 && told(r, "MARK_ABORT") == 1
+    }
+}
+
+test "a notice already told is not told again when the session is resumed" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let path = "${tmp.path()}/s.jsonl"
+        let _ = try std.sys.Fs.write(path, std.bytes.of_str("{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n"))
+        let first = lead([reply("hi"), reply("noted")], [prompt("go"), notice("MARK_RESUME"), Step { kind: "idle" }], [], path)?
+        assert told(first, "MARK_RESUME") == 1
+        let again = lead([reply("back")], [Step { kind: "idle" }, prompt("more")], [], path)?
+        assert again.requests.len() == 1 && told(again, "MARK_RESUME") == 1
+    }
+}
+
+test "a held notice of a session that was left is not told to the next one" {
+    provide { pi.World } {
+        let r = lead([reply("hi"), reply("fresh")], [prompt("go"), notice("MARK_LEFT"), Step { kind: "new" }, Step { kind: "idle" }, prompt("more")])?
+        assert r.requests.len() == 2 && told(r, "MARK_LEFT") == 0
+    }
+}
+
+test "a notice whose request failed stays in the conversation and is sent once" {
+    provide { pi.World } {
+        let r = lead([reply("hi"), pi.parity.ai_mock.failure(400, "bad request"), reply("after")], [prompt("go"), notice("MARK_FAILED"), Step { kind: "idle" }, Step { kind: "idle" }, prompt("more")])?
+        assert r.requests.len() == 3 && told(r, "MARK_FAILED") == 1
+    }
+}
+
+test "a notice is told once when an extension wraps what is submitted" {
+    provide { pi.World } {
+        let code = "export default (pi) => { pi.on(\"input\", (e) => ({ action: \"transform\", text: \"<<\" + e.text + \">>\" })) }"
+        let r = lead([reply("hi"), reply("noted"), reply("after")], [prompt("go"), notice("MARK_WRAPPED"), Step { kind: "idle" }, Step { kind: "idle" }, prompt("more")], [], "", code)?
+        assert r.requests.len() == 3 && told(r, "MARK_WRAPPED") == 1 && told(r, "<<[Subagent worker") == 1
+    }
+}
