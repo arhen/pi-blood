@@ -43,8 +43,9 @@ pub fn excluded(list: str, host: str, port: u16) -> bool {
         if item == "*" { return true }
         if item.is_empty() { continue }
         let (domain, only) = split_port(item)
-        if only != 0 && port != 0 && only != port { continue }
-        let bare = if domain.starts_with("*.") { domain[2..domain.len()] } else if domain.starts_with(".") { domain[1..domain.len()] } else { domain[0..domain.len()] }
+        if only != 0 && only != port { continue }
+        let named = if domain.starts_with("[") && domain.ends_with("]") { domain[1..domain.len() - 1].clone() } else { domain.clone() }
+        let bare = if named.starts_with("*.") { named[2..named.len()] } else if named.starts_with(".") || named.starts_with("*") { named[1..named.len()] } else { named[0..named.len()] }
         if name == bare || name.ends_with(".$bare") { return true }
     }
     false
@@ -99,9 +100,25 @@ pub fn chosen(c: Config, host: str, port: u16) -> str {
     if c.https.is_empty() { c.http.clone() } else { c.https.clone() }
 }
 
+fn scoped_value(env: Vec<(str, str)>, name: str) -> str {
+    for (key, v) in env { if key == name && !v.is_empty() { return v.trim().clone() } }
+    for (key, v) in env { if key == std.text.upper(name) { return v.trim().clone() } }
+    ""
+}
+
+/// Has the host of `url` use the proxy variables a credential sets for it, over those of the environment.
+pub fn scope(env: Vec<(str, str)>, url: str) needs { Names } {
+    let at = url.find("://") ?? return
+    let rest = url[at + 3..url.len()].clone()
+    let (host, _) = split_port(rest[0..rest.find("/") ?? rest.len()].clone())
+    let bare = if host.starts_with("[") && host.ends_with("]") { host[1..host.len() - 1].clone() } else { host.clone() }
+    Names.scoped(bare, Config { http: scoped_value(env, "http_proxy"), https: scoped_value(env, "https_proxy"), no: scoped_value(env, "no_proxy") })
+}
+
 /// The proxy settings, and the host names that stand-in addresses stand for.
 pub shareable service Names {
     fn set(c: Config);
+    fn scoped(host: str, c: Config);
     fn url(host: str, port: u16) -> str;
     fn number(host: str) -> u32;
     fn name(address: u32) -> Option<str>;
@@ -110,17 +127,24 @@ pub shareable service Names {
 // 192.0.1.0/24 is unassigned, and http's private-address guard lets it pass.
 const FIRST: u32 = 3221225728
 
-struct State { config: Config, hosts: Vec<str> }
+struct State { config: Config, hosts: Vec<str>, own: Vec<(str, Config)> }
 
 pub layer Table: Names {
-    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(State { config: Config {}, hosts: [] })
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex(State { config: Config {}, hosts: [], own: [] })
 
     fn set(c: Config) {
         std.sync.Shared.with_mutex(state, { mut s => s.config = Config { http: c.http.clone(), https: c.https.clone(), no: c.no.clone() } })
     }
 
+    fn scoped(host: str, c: Config) {
+        std.sync.Shared.with_mutex(state, { mut s =>
+            s.own.retain({ o => o.0 != host })
+            if !c.http.is_empty() || !c.https.is_empty() || !c.no.is_empty() { s.own.push((host.clone(), Config { http: c.http.clone(), https: c.https.clone(), no: c.no.clone() })) }
+        })
+    }
+
     fn url(host: str, port: u16) -> str {
-        std.sync.Shared.with_mutex(state, { mut s => picked(s.config, host, port) })
+        std.sync.Shared.with_mutex(state, { mut s => picked(over(s.config, s.own, host), host, port) })
     }
 
     fn number(host: str) -> u32 {
@@ -132,6 +156,17 @@ pub layer Table: Names {
         let i = (address - FIRST).to_u64()
         std.sync.Shared.with_mutex(state, { mut s => if i < s.hosts.len() { .Some(s.hosts[i].clone()) } else { .None } })
     }
+}
+
+fn over(c: Config, own: Vec<(str, Config)>, host: str) -> Config {
+    let out = Config { http: c.http.clone(), https: c.https.clone(), no: c.no.clone() }
+    for (name, o) in own {
+        if name != host { continue }
+        if !o.http.is_empty() { out.http = o.http.clone() }
+        if !o.https.is_empty() { out.https = o.https.clone() }
+        if !o.no.is_empty() { out.no = o.no.clone() }
+    }
+    out
 }
 
 // A lookup does not know the port yet (0), and asks whether either proxy serves the host.
