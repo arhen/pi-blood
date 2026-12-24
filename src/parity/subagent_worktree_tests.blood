@@ -33,6 +33,21 @@ fn committed(w: pi.subagent.Worktree, message: str) -> str needs { pi.Crew } {
 
 fn drop(w: pi.subagent.Worktree) needs { pi.Crew } { pi.subagent.remove_worktree(w.root, w.path) }
 
+/// Makes the marker of `w` name a process that cannot be.
+fn orphan(w: pi.subagent.Worktree) needs { std.sys.Fs } {
+    let marker: str = std.sys.Fs.read_text("${w.path}.owner") ?? ""
+    let lines = marker.split("\n")
+    put("${w.path}.owner", "2147483647\n${lines[1]}")
+}
+
+/// A hook that writes into the checkout right after its work is committed, as a child still running would.
+fn late_writer(root: str) needs { pi.Crew } {
+    put("$root/.git/hooks/post-commit", "#!/bin/sh\necho late > late.txt\n")
+    let c = std.sys.command("chmod")
+    c.args = ["755", "$root/.git/hooks/post-commit"]
+    let _ = try std.sys.Process.run_status(c)
+}
+
 fn branch_exists(root: str, branch: str) -> bool needs { pi.Crew } { !git(root, "branch --list $branch").is_empty() }
 
 test "a write task gets a branch and a checkout under the git directory" {
@@ -44,8 +59,8 @@ test "a write task gets a branch and a checkout under the git directory" {
         assert pi.subagent.repo_root("$root/missing") is .None
         assert pi.subagent.repo_root(tmp.path()) is .None
         let w = create(root, "run_1", "task_1")
-        assert w.path == "$root/.git/subagents/run_1/task_1" && exists("${w.path}/a.txt")
-        assert branch_exists(root, "subagents/run_1/task_1") && w.base == git(root, "rev-parse HEAD")
+        assert w.path == "$root/.git/pi-blood/subagents/run_1/task_1" && exists("${w.path}/a.txt")
+        assert branch_exists(root, "pi-blood/subagents/run_1/task_1") && w.base == git(root, "rev-parse HEAD")
         put("${w.path}/b.txt", "new\n")
         assert committed(w, "child work") == "committed"
         assert git(root, "log --oneline -1 ${w.branch}").contains("child work")
@@ -106,31 +121,109 @@ test "node_modules is linked into the worktree and never committed" {
     }
 }
 
-test "what a dead session left is committed to its branch, and a claimed checkout is left alone" {
+test "what a dead session left is committed to its branch, and a live one's checkout is left alone" {
     provide { pi.World } {
         let tmp = std.r#test.TempDir.new()?
         defer { let _ = try std.r#test.TempDir.close(move tmp) }
         let root = repo("${tmp.path()}/repo")
         let crashed = create(root, "run_12", "task_12")
         put("${crashed.path}/crashed.txt", "half\n")
+        assert pi.subagent.reap_dead(root, []) == 0 && exists(crashed.path)
+        orphan(crashed)
         assert pi.subagent.reap_dead(root, []) == 1
-        assert !exists(crashed.path) && git(root, "show --name-only --format= ${crashed.branch}") == "crashed.txt"
-
-        let owned = create(root, "run_own", "task_own")
-        pi.subagent.claim_worktree(owned)
-        put("${owned.path}/live.txt", "going\n")
-        assert pi.subagent.reap_dead(root, []) == 0 && exists(owned.path) && exists("${owned.path}.owner")
-        put("${owned.path}.owner", "2147483647")
-        assert pi.subagent.reap_dead(root, []) == 1 && !exists(owned.path)
-        assert git(root, "show --name-only --format= ${owned.branch}") == "live.txt"
+        assert !exists(crashed.path) && !exists("${crashed.path}.owner") && git(root, "show --name-only --format= ${crashed.branch}") == "crashed.txt"
 
         let marked = create(root, "run_mark", "task_mark")
-        pi.subagent.claim_worktree(marked)
         assert committed(marked, "nothing") == "empty"
         put("${marked.path}/real.txt", "work\n")
         assert committed(marked, "work") == "committed"
         assert git(root, "show --name-only --format= ${marked.branch}") == "real.txt"
         drop(marked)
+    }
+}
+
+test "a checkout stays while a process with its owner's id is alive" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = repo("${tmp.path()}/repo")
+        let tree = create(root, "run_reuse", "task_reuse")
+        let marker: str = std.sys.Fs.read_text("${tree.path}.owner") ?? ""
+        let lines = marker.split("\n")
+        assert lines.len() == 2 && !lines[1].is_empty()
+        assert pi.subagent.reap_dead(root, []) == 0 && exists(tree.path)
+        // Another live process, and one of another user.
+        put("${tree.path}.owner", "1\n${lines[1]}")
+        assert pi.subagent.reap_dead(root, []) == 0 && exists(tree.path)
+        put("${tree.path}/live.txt", "in progress\n")
+        orphan(tree)
+        assert pi.subagent.reap_dead(root, []) == 1 && !exists(tree.path)
+        assert git(root, "show --name-only --format= ${tree.branch}") == "live.txt"
+    }
+}
+
+test "a dead session's checkout that is written to after its commit stays for the next start" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = repo("${tmp.path()}/repo")
+        let tree = create(root, "run_late", "task_late")
+        put("${tree.path}/early.txt", "early\n")
+        late_writer(root)
+        orphan(tree)
+        assert pi.subagent.reap_dead(root, []) == 0 && exists("${tree.path}/late.txt")
+        let _ = try std.sys.Fs.remove("$root/.git/hooks/post-commit")
+        assert pi.subagent.reap_dead(root, []) == 1 && !exists(tree.path)
+        assert git(root, "show --name-only --format= ${tree.branch}") == "late.txt"
+    }
+}
+
+/// A checkout as pi's own extension leaves it: under `subagents/`, with its JSON marker and work in progress.
+fn theirs(root: str, name: str, marker: str) -> str needs { pi.Crew } {
+    let path = "$root/.git/subagents/$name/task_1"
+    let _ = git(root, "worktree add -q -b subagents/$name/task_1 $path")
+    put("$path/wip.txt", "unsaved\n")
+    put("$path.owner", marker)
+    path
+}
+
+fn untouched(root: str, path: str, name: str) -> bool needs { pi.Crew } {
+    exists("$path/wip.txt") && exists("$path.owner") && branch_exists(root, "subagents/$name/task_1") && git(path, "status --porcelain") == "?? wip.txt"
+}
+
+test "nothing that pi's own extension made is touched, and neither is a checkout of ours whose owner is in doubt" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = repo("${tmp.path()}/repo")
+        let live = theirs(root, "run_live", "{\"pid\":1,\"host\":\"h\",\"boot\":\"1\",\"at\":1}")
+        let dead = theirs(root, "run_dead", "{\"pid\":2147483647,\"host\":\"h\",\"boot\":\"1\",\"at\":1}")
+        let _ = git(root, "branch subagents/run_merged/task_1")
+        let _ = git(root, "worktree add -q -b subagents/run_away/task_1 $root/.git/subagents/run_away/task_1")
+        let _ = try std.sys.Fs.remove_tree("$root/.git/subagents/run_away/task_1")
+        let unmarked = create(root, "run_unmarked", "task_1")
+        let _ = try std.sys.Fs.remove("${unmarked.path}.owner")
+        put("${unmarked.path}/wip.txt", "unsaved\n")
+        let foreign = create(root, "run_foreign", "task_1")
+        orphan(foreign)
+        let marker: str = std.sys.Fs.read_text("${foreign.path}.owner") ?? ""
+        put("${foreign.path}.owner", std.text.replace(marker, "\n${marker.split("\n")[1]}", "\nanother-host"))
+        let odd = create(root, "run_odd", "task_1")
+        put("${odd.path}.owner", "2147483647")
+        let mine = create(root, "run_gone", "task_1")
+        put("${mine.path}/saved.txt", "half\n")
+        orphan(mine)
+
+        pi.subagent.tidy(root)
+        pi.subagent.tidy(live)
+        assert pi.subagent.cleanup_merged(root, []) == 0 && pi.subagent.reap_dead(root, []) == 0
+        pi.subagent.remove_worktree(root, live)
+
+        assert untouched(root, live, "run_live") && untouched(root, dead, "run_dead")
+        assert branch_exists(root, "subagents/run_merged/task_1") && git(root, "worktree list").contains("run_away")
+        for kept in [unmarked.path.clone(), foreign.path.clone(), odd.path.clone()] { assert exists(kept) }
+        assert !exists(mine.path) && git(root, "show --name-only --format= ${mine.branch}") == "saved.txt"
+        assert pi.subagent.attach_worktree(root, unmarked.branch) is .Err(_)
     }
 }
 
@@ -142,7 +235,7 @@ test "work that cannot be committed stays where it is" {
         let moved = create(root, "run_head", "task_head")
         put("${moved.path}/x.txt", "x\n")
         let _ = git(moved.path, "checkout -q --detach")
-        assert committed(moved, "refuse").contains("expected subagents/run_head/task_head")
+        assert committed(moved, "refuse").contains("expected pi-blood/subagents/run_head/task_head")
         drop(moved)
         let locked = create(root, "run_lock", "task_lock")
         put("${locked.path}/wip.txt", "unsaved\n")
@@ -150,6 +243,7 @@ test "work that cannot be committed stays where it is" {
         let first = "$root/.git/worktrees/task_lock/index.lock"
         let at: str = if exists("$root/.git/worktrees/task_lock") { first } else { lock }
         put(at, "")
+        orphan(locked)
         assert pi.subagent.reap_dead(root, []) == 0 && exists(locked.path)
         let _ = try std.sys.Fs.remove(at)
         assert pi.subagent.reap_dead(root, []) == 1
@@ -172,7 +266,7 @@ test "a stacked worktree sees its upstream's work, and a vanished upstream falls
         assert diff.1.len() == 1 && diff.1[0] == "from-b.txt"
         let sibling = create(root, "run_stack", "task_c")
         assert !exists("${sibling.path}/from-a.txt")
-        let ghost = create(root, "run_ghost", "task_ghost", "subagents/does/not-exist")
+        let ghost = create(root, "run_ghost", "task_ghost", "pi-blood/subagents/does/not-exist")
         assert exists(ghost.path)
         let inner = create(sibling.path, "run_in", "task_in")
         assert exists("${inner.path}/a.txt")
@@ -196,7 +290,7 @@ test "a branch is attached again after its directory went, and only a subagent b
         assert diff.1[0] == "att.txt"
         let .Ok(.Some(twice)) = pi.subagent.attach_worktree(root, w.branch) else { assert false; return }
         assert twice.path == again.path
-        assert pi.subagent.attach_worktree(root, "subagents/nope/x") is .Ok(.None)
+        assert pi.subagent.attach_worktree(root, "pi-blood/subagents/nope/x") is .Ok(.None)
         assert pi.subagent.attach_worktree(root, "main") is .Ok(.None)
     }
 }

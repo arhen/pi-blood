@@ -1,0 +1,382 @@
+/// `pi-core-subagent`'s runs through the real pipeline (`presentation/*.test.ts`): the agent loop against a local model
+/// server, a script that calls the tools, the supervisor, and children that are a shell script speaking RPC.
+namespace pi.parity.subagent_exposure
+
+const CHILD: str = r##"#!/bin/sh
+say() { printf '%s\n' "$1"; }
+talk() {
+  say "{\"type\":\"extension_ui_request\",\"id\":\"u$1\",\"method\":\"subagent\",\"tool\":\"$2\",\"args\":$3}"
+  while IFS= read -r reply; do
+    case "$reply" in *extension_ui_response*) break;; *'"steer"'*STEER_MARKER*) STEERED=1;; esac
+  done
+}
+answer() {
+  say "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"$1\"}],\"stopReason\":\"stop\"}}"
+  say '{"type":"agent_settled"}'
+}
+report() { talk 1 notify_parent "{\"message\":\"$1\",\"final\":true}"; answer "$1"; }
+FILE="$PWD/child-$$.jsonl"; : > "$FILE"
+STEERED=0
+while IFS= read -r line; do
+  case "$line" in
+  *get_state*) say "{\"type\":\"response\",\"id\":\"state\",\"success\":true,\"data\":{\"sessionFile\":\"$FILE\"}}";;
+  *'"type":"prompt"'*)
+    case "$line" in
+    *fixture-one*) report RESULT_1;;
+    *fixture-two*) report RESULT_2;;
+    *fixture-three*) report RESULT_3;;
+    *fixture-wide*) report "FIRST_$(head -c 24570 /dev/zero | tr '\0' x)";;
+    *fixture-late*) report LATE_REPORT_QZX;;
+    *fixture-dup*)
+      talk 1 notify_parent '{"message":"PROGRESS_QZX"}'
+      talk 2 send_agent_message '{"to":"leader","message":"PROGRESS_QZX"}'
+      answer COMPLETED_QZX;;
+    *fixture-ask*)
+      talk 1 ask_parent '{"question":"Which file should I touch?"}'
+      if [ $STEERED = 1 ]; then answer CHILD_STEERED; else answer CHILD_REPLIED; fi;;
+    *fixture-flaky*)
+      : > "$PWD/flaked"
+      say '{"type":"message_end","message":{"role":"assistant","content":[],"stopReason":"error","errorMessage":"faux provider exploded"}}'
+      say '{"type":"agent_settled"}';;
+    *) if [ -f "$PWD/flaked" ]; then answer CHILD_RECOVERED; else answer CHILD_OK; fi;;
+    esac;;
+  esac
+done
+"##;
+
+struct Setup {
+    /// What the model says, turn by turn: a script to run, or with "" the text "done".
+    scripts: Vec<str> = [],
+    /// The model's later turns wait until no child is left.
+    held: bool = false,
+    only: Vec<str> = [],
+    without: Vec<str> = [],
+    inline_budget: u64 = 0,
+    only_scripts: bool = false,
+    extension: str = "",
+}
+
+struct Ran {
+    /// What each script gave back.
+    results: Vec<str> = [],
+    /// The requests the model got.
+    requests: Vec<str> = [],
+    /// What was said to the leader as a user.
+    said: Vec<str> = [],
+    turns: u64 = 0,
+    runs: u64 = 0,
+    callable: Vec<str> = [],
+}
+
+fn serve(listener: std.os.Fd, scripts: Vec<str>, held: bool, move board: std.sync.Shared<std.sync.Mutex<pi.subagent.Board>>, done: std.sync.Atomic<bool>) -> Vec<str> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<str> = []
+    let deadline = std.sys.Clock.now() + 40000000000
+    while !done.load(std.sync.Ordering.Acquire) && std.sys.Clock.now() < deadline {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let n = seen.len()
+        seen.push(pi.parity.ai_mock.read_request(fd).body.clone())
+        if held && n > 0 {
+            while std.sync.Shared.with_mutex(board, { mut b => b.runs.any({ r => !r.ended }) }) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(2)) }
+        }
+        let script: str = if n < scripts.len() { scripts[n].clone() } else { "" }
+        // `@name` calls that tool directly.
+        let say = if script.is_empty() { pi.parity.ai_mock.Say { text: "done" } }
+            else if script.starts_with("@") { pi.parity.ai_mock.Say { calls: [("call-$n", script[1..].clone(), "{}")] } }
+            else { pi.parity.ai_mock.Say { calls: [("call-$n", "codemode", "{\"code\":${pi.tool.quoted(script)}}")] } }
+        let turn = pi.parity.ai_mock.say("anthropic-messages", say)
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n${turn.body}")
+    }
+    std.sync.Shared.release_mutex(move board)
+    seen
+}
+
+fn lead(p: Setup) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let port = std.sys.Net.local_port(listener)?
+    let dir = "/tmp/pi-expose-${pi.random_hex(8)}"
+    std.sys.Fs.make_dir_all("$dir/extensions")?
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    std.sys.Fs.write_atomic("$dir/child.sh", CHILD)?
+    let chmod = std.sys.command("chmod")
+    chmod.args = ["755", "$dir/child.sh"]
+    let _ = try std.sys.Process.run_status(chmod)
+    if !p.extension.is_empty() { std.sys.Fs.write_atomic("$dir/extensions/test.js", p.extension)? }
+    let m = pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages")
+    m.base = "http://127.0.0.1:$port"
+    m.context = 200000
+    m.max_output = 100
+    let models = pi.model.Registry.load(dir)
+    models.override_key = "test-key"
+    let host = pi.host.Host.new(dir, dir, dir)
+    host.exe = "$dir/child.sh"
+    host.only = p.only.clone()
+    host.without = p.without.clone()
+    host.inline_budget = p.inline_budget
+    host.only_scripts = p.only_scripts
+    let board = std.sync.Shared.new_mutex(pi.subagent.Board {})
+    host.agents.push_linear(board.share())
+    let agent = pi.agent.Agent.new(move host, models, m, "off", pi.session.Session.new(dir, dir, "", ""))
+    defer agent.close()
+    agent.host.reload(true, !p.extension.is_empty())
+    if !p.extension.is_empty() { agent.started() }
+    let stop = std.tasks.CancelSource.new()
+    let events = std.sync.Channel.new<str>(100000)
+    let steer = std.sync.Channel.new<str>(0)
+    let done = std.sync.Atomic.new(false)
+    let over = std.sync.WaitFlag.new()
+    let requests = scope {
+        let supervisor = fork { pi.subagent.supervise(board.share(), over) }
+        let server = fork { serve(listener, p.scripts, p.held, board.share(), done) }
+        let io = pi.agent.Io.queued(events, stop)
+        agent.run("go", [], io, steer)
+        io.close()
+        done.store(true, std.sync.Ordering.Release)
+        std.sync.Shared.with_mutex(board, { mut b => b.closed = true })
+        over.notify_all()
+        std.tasks.Task.join_ok(move supervisor)
+        std.tasks.Task.join_ok(move server)
+    }
+    std.sync.WaitFlag.close(move over)
+    std.sync.Channel.release(move events)
+    std.sync.Channel.release(move steer)
+    std.tasks.CancelSource.close(move stop)
+    let results: Vec<str> = []
+    let said: Vec<str> = []
+    let turns: u64 = 0
+    for x in agent.messages {
+        if x is .Result { text, .. } { results.push(text.clone()) }
+        if x is .User { text, .. } { said.push(text.clone()) }
+        if x is .Assistant { .. } { turns += 1 }
+    }
+    let runs: u64 = std.sync.Shared.with_mutex(board, { mut b => b.runs.len() })
+    std.sync.Shared.release_mutex(move board)
+    let callable: Vec<str> = []
+    for d in agent.host.defs { if d.space == pi.subagent.NAMESPACE && agent.host.has(d.name) { callable.push(d.name.clone()) } }
+    Ran { results, requests, said: said[1..].to_vec(), turns, runs, callable }
+}
+
+fn times(text: str, part: str) -> u64 { text.split(part).len() - 1 }
+
+fn joined(all: Vec<str>) -> str { std.text.join(all, "\n") }
+
+/// Spawns `args`, then runs `rest` with the run's id in `runId`.
+fn spawning(args: str, rest: str) -> str {
+    "const started = await tools.subagent($args); const runId = started.match(/run_[a-z0-9]+_[a-z0-9]+/)[0]; $rest"
+}
+
+test "a background run is spawned, awaited and read, with its session file" {
+    provide { pi.World } {
+        let r = lead(Setup { scripts: [spawning(r#"{agent:"worker",task:"say done"}"#, "return [started, await tools.await_subagent({runId}), await tools.subagent_status({runId}), await tools.subagent_result({runId})].join('\\n=====\\n')")] })?
+        let parts = r.results[0].split("\n=====\n")
+        assert parts[0].contains("Background run started") && times(parts[1], "CHILD_OK") == 1
+        assert parts[2].contains("Live session files") && parts[2].contains("child-")
+        assert parts[3].contains("CHILD_OK") && parts[3].contains("completed") && !parts[3].contains("Branch:")
+    }
+}
+
+test "autoAwait returns the child's result and its final report once, and nothing echoes" {
+    provide { pi.World } {
+        let plain = lead(Setup { scripts: ["return await tools.subagent({agent:'worker',task:'auto',autoAwait:true})"] })?
+        assert times(plain.results[0], "CHILD_OK") == 1 && plain.results[0].contains("succeeded") && plain.said.is_empty()
+        let reported = lead(Setup { scripts: ["return await tools.subagent({agent:'reporter',task:'fixture-one',autoAwait:true})"] })?
+        assert times(reported.results[0], "RESULT_1") == 1 && reported.said.is_empty()
+    }
+}
+
+test "autoAwait keeps a final report that the run summary cuts off" {
+    provide { pi.World } {
+        let r = lead(Setup { scripts: ["return await tools.subagent({tasks:[{agent:'wide',task:'fixture-wide'},{agent:'late',task:'fixture-late'}],concurrency:1,autoAwait:true})"] })?
+        assert times(joined(r.results), "LATE_REPORT_QZX") + times(joined(r.said), "LATE_REPORT_QZX") >= 1
+        assert times(joined(r.results), "LATE_REPORT_QZX") <= 1
+    }
+}
+
+test "final reports held while the leader is busy arrive in one message, each once" {
+    provide { pi.World } {
+        for per_task in ["true", "false"] {
+            let r = lead(Setup { held: true, scripts: ["return await tools.subagent({tasks:[{agent:'worker-1',task:'fixture-one'},{agent:'worker-2',task:'fixture-two'},{agent:'worker-3',task:'fixture-three'}],notifyPerTask:$per_task})"] })?
+            assert r.said.len() == 1
+            for report in ["RESULT_1", "RESULT_2", "RESULT_3"] { assert times(r.said[0], report) == 1 }
+            assert r.turns == 3
+        }
+    }
+}
+
+test "reports read with subagent_result are not delivered later" {
+    provide { pi.World } {
+        let take = "const runId = load('run'); return await tools.subagent_result({runId})"
+        let r = lead(Setup { held: true, scripts: [spawning("{tasks:[{agent:'reader-1',task:'fixture-one'},{agent:'reader-2',task:'fixture-two'}]}", "store('run', runId); return runId"), take] })?
+        assert r.results[1].contains("RESULT_1") && r.results[1].contains("RESULT_2")
+        assert r.said.is_empty()
+    }
+}
+
+test "the same progress through both talk tools arrives once, and the completion stays" {
+    provide { pi.World } {
+        let r = lead(Setup { held: true, scripts: ["return await tools.subagent({agent:'reporter',task:'fixture-dup'})"] })?
+        assert r.said.len() == 1 && times(r.said[0], "PROGRESS_QZX") == 1 && times(r.said[0], "COMPLETED_QZX") == 1
+    }
+}
+
+test "a child's question parks it until the reply, and the await carries the answer" {
+    provide { pi.World } {
+        let r = lead(Setup { scripts: [spawning("{agent:'worker',task:'fixture-ask'}", "const asked = await tools.await_subagent({runId}); await tools.reply_subagent({runId,taskId:'task_1',message:'src/index.ts'}); return [asked, await tools.await_subagent({runId})].join('\\n=====\\n')")] })?
+        let parts = r.results[0].split("\n=====\n")
+        assert times(parts[0], "Which file should I touch?") == 1 && parts[1].contains("CHILD_REPLIED")
+    }
+}
+
+test "a steer reaches a child that waits for its answer, before the reply" {
+    provide { pi.World } {
+        let r = lead(Setup { scripts: [spawning("{agent:'worker',task:'fixture-ask'}", "await tools.await_subagent({runId}); await tools.steer_subagent({runId,taskId:'task_1',message:'STEER_MARKER'}); await tools.reply_subagent({runId,taskId:'task_1',message:'yes'}); return await tools.await_subagent({runId})")] })?
+        assert r.results[0].contains("CHILD_STEERED") && !r.results[0].contains("CHILD_REPLIED")
+    }
+}
+
+test "canceling a parked run leaves it aborted, and no notice follows what was read" {
+    provide { pi.World } {
+        let r = lead(Setup { held: true, scripts: [spawning("{agent:'worker',task:'fixture-ask'}", "await tools.await_subagent({runId}); const c = await tools.subagent_cancel({runId}); return c + '\\n' + await tools.subagent_result({runId})")] })?
+        assert r.results[0].contains("Canceled 1 task") && r.results[0].contains("aborted")
+        assert !r.said.any({ s => s.contains("aborted") })
+    }
+}
+
+test "a failed task keeps its session file, and resume brings it to completion" {
+    provide { pi.World } {
+        let r = lead(Setup { scripts: [spawning("{agent:'worker',task:'fixture-flaky'}", "const failed = await tools.await_subagent({runId}); const resumed = await tools.resume_subagent({runId,taskId:'task_1'}); return [failed, resumed, await tools.await_subagent({runId})].join('\\n=====\\n')")] })?
+        let parts = r.results[0].split("\n=====\n")
+        assert parts[0].contains("faux provider exploded") && parts[1].contains("Resumed") && parts[2].contains("CHILD_RECOVERED")
+    }
+}
+
+// ---- what the model is given ----
+
+const NINE: str = "subagent_status subagent_result await_subagent reply_subagent steer_subagent resume_subagent subagent_cancel subagent_models";
+
+fn declared(r: Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    let v = std.json.Value.parse(r.requests[0]) ?? return out
+    let .Some(list) = v.get_view("tools") else { return out }
+    for i in 0..list.len() { if list.at_view(i) is .Some(t) { out.push(pi.tool.text_at(t.to_owned(), "name")) } }
+    out
+}
+
+test "the nine tools are never declared, whatever the inline budget, and codemode shows none of their schemas" {
+    provide { pi.World } {
+        for (budget, only_scripts) in [(0u64, false), (1000000u64, false), (3000u64, true)] {
+            let r = lead(Setup { inline_budget: budget, only_scripts })?
+            let names = declared(r)
+            assert names.contains("codemode") && !names.contains("subagent")
+            for name in NINE.split(" ") { assert !names.contains(name) }
+            let v = std.json.Value.parse(r.requests[0]) ?? std.json.Value.Null
+            let tools = v.get_view("tools").map({ move x => x.to_owned().encode() }) ?? ""
+            assert !tools.contains("subagent_status") && !tools.contains("runId")
+        }
+    }
+}
+
+test "a script discovers the namespace, its reference and a refused call in the sandbox" {
+    provide { pi.World } {
+        let r = lead(Setup { scripts: ["let why = ''; try { await tools.subagent({task:'missing agent'}) } catch (e) { why = String(e.message) } return JSON.stringify(await describeNamespace('subagents')) + '\\n' + why"] })?
+        let got = r.results[0].clone()
+        assert got.contains("subagent_status") && got.contains("runId") && got.contains("subagent({ agent, task")
+        assert got.contains("Provide one subagent mode")
+        assert r.runs == 0
+    }
+}
+
+test "an invalid argument is refused by the schema before anything runs" {
+    provide { pi.World } {
+        let r = lead(Setup { scripts: ["try { await tools.subagent({agent:'worker',task:'do',thinking:'turbo'}); return 'ran' } catch (e) { return String(e.message) }"] })?
+        assert r.results[0].contains("thinking") && !r.results[0].contains("Background run started") && r.runs == 0
+    }
+}
+
+test "subagent_models is callable from a script and reports the catalog" {
+    provide { pi.World } {
+        let r = lead(Setup { scripts: ["return await tools.subagent_models({})"] })?
+        assert r.results[0].contains("model: \"") && r.results[0].contains("not a billing quote")
+    }
+}
+
+const REACH: str = "const names = ['subagent','subagent_status','resume_subagent','subagent_models']; return names.filter(n => n in tools).join(',') + '|' + ('read' in tools ? 'read' : '')";
+
+test "a tool selection without the subagent tools, or excluding them, leaves none for scripts" {
+    provide { pi.World } {
+        let selected = Setup { scripts: [REACH], only: ["codemode", "read"] }
+        let excluded = Setup { scripts: [REACH], without: ["subagent*", "*_subagent"] }
+        for r in [lead(selected)?, lead(excluded)?] {
+            assert r.callable.is_empty()
+            assert r.results[0].contains("|read") && !r.results[0].contains("subagent")
+        }
+        let none = lead(Setup { only: ["-", "mcp__-"] })?
+        assert none.callable.is_empty()
+    }
+}
+
+test "a partial allowlist keeps exactly the helpers it names, beside unrelated tools" {
+    provide { pi.World } {
+        let r = lead(Setup { only: ["read", "codemode", "subagent", "subagent_status"], scripts: [REACH] })?
+        r.callable.sort()
+        assert std.text.join(r.callable, " ") == "subagent subagent_status"
+        assert r.results[0].contains("subagent,subagent_status|read")
+        assert !declared(r).contains("subagent")
+    }
+}
+
+test "the guide names the spawn path and one targeted lookup, which gives that signature alone" {
+    assert pi.subagent.NOTE.contains("tools.subagent(args)") && pi.subagent.NOTE.contains("describeTool(\"subagent\")") && pi.subagent.NOTE.contains("once")
+    assert !pi.subagent.NOTE.contains("searchTools(")
+    provide { pi.World } {
+        let r = lead(Setup { scripts: ["return JSON.stringify(await describeTool('subagent'))"] })?
+        let got = r.results[0].clone()
+        assert got.contains("tasks") && got.contains("autoAwait")
+        assert !got.contains("function subagent_status") && !got.contains("function resume_subagent")
+        assert r.requests[0].contains("describeTool(\\\"subagent\\\")")
+        let hidden = lead(Setup { only: ["read", "codemode", "subagent_status"], scripts: ["return (await describeTool('subagent')) === undefined ? 'UNAVAILABLE' : 'FOUND'"] })?
+        assert hidden.results[0].contains("UNAVAILABLE")
+    }
+}
+
+test "every tool description is short, and the namespace carries the long reference" {
+    for d in pi.subagent.leader_tools() { assert d.about.len() < 400 }
+    let guide = pi.subagent.leader_tools()[0].space_about
+    for part in ["describeTool", "subagent(", "subagents-config.json", "subagent_status({ runId })", "resume_subagent({ runId, taskId, message?, model?, thinking? })", "matched by `description` against the goal, never by name", "only the per-call `tools` and `write` override them", "read-only", "worktree", "end your turn", "Verify"] {
+        assert guide.contains(part)
+    }
+}
+
+const TOGGLE: str = "export default (pi) => { for (const [tool, name] of [['toggle_codemode','codemode'],['toggle_status','subagent_status']]) pi.registerTool({ name: tool, description: 'toggles', parameters: { type: 'object', properties: {} }, async execute() { const on = pi.getActiveTools(); pi.setActiveTools(on.includes(name) ? on.filter(n => n !== name) : [...on, name]); return { content: [{ type: 'text', text: 'ok' }] } } }) }";
+
+const CALLABLE: str = "if (!('subagent_status' in tools)) return 'NOT_CALLABLE'; try { await tools.subagent_status({runId:'missing'}); return 'ran' } catch (e) { return 'CALLABLE ' + e.message }";
+
+fn scripted(r: Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in r.results { if x.contains("CALLABLE") { out.push(x.clone()) } }
+    out
+}
+
+test "a helper turned off between turns cannot be called, and turned on again it can" {
+    provide { pi.World } {
+        let r = lead(Setup { extension: TOGGLE, scripts: ["@toggle_status", CALLABLE, "@toggle_status", CALLABLE] })?
+        let got = scripted(r)
+        assert got.len() == 2 && got[0].contains("NOT_CALLABLE") && got[1].contains("CALLABLE Unknown runId")
+        for request in r.requests { assert !request.contains("\"name\":\"subagent_status\"") }
+    }
+}
+
+fn names(request: str) -> Vec<str> { declared(Ran { requests: [request.clone()] }) }
+
+test "codemode turned off and on between turns reaches the next request" {
+    provide { pi.World } {
+        let r = lead(Setup { extension: TOGGLE, scripts: ["@toggle_codemode", "@toggle_status", "@toggle_status", "@toggle_codemode", CALLABLE] })?
+        assert !names(r.requests[1]).contains("codemode") && !names(r.requests[1]).contains("subagent_status")
+        assert names(r.requests[4]).contains("codemode") && !names(r.requests[4]).contains("subagent_status")
+        assert scripted(r)[0].contains("CALLABLE Unknown runId")
+    }
+}

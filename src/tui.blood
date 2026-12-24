@@ -61,6 +61,7 @@ struct Ui {
     queue: Vec<pi.keys.Input> = [],
     keys: pi.keybindings.Bindings = pi.keybindings.Bindings {},
     subs: pi.subagent.View = pi.subagent.View {},
+    peek: Peek = Peek {},
     editor: pi.editor.Editor = pi.editor.Editor {},
     clipboard: Option<pi.clipboard.Machine> = .None,
     /// Reply text that is not on the scrollback yet.
@@ -345,15 +346,19 @@ fn Ui.restyle(mut u: Ui, set: pi.settings.Settings) {
 /// A click on a row of the conversation: a run of thinking, or an item that folds, turns the other way.
 fn Ui.toggle_at(mut u: Ui, row: u64) {
     if row >= u.full.kept { u.toggle_live(row - u.full.kept); return }
+    u.toggle_line(row, pi.ansi.strip(u.full.line(row)).trim())
+}
+
+/// `row` of the conversation, which reads `seen`, was clicked.
+fn Ui.toggle_line(mut u: Ui, row: u64, seen: str) {
     let i = u.ends.find_index({ end => end > row }) ?? return
     let part: u64 = 0
     match u.log[i] {
         .Reply { reply } => {
             // Found by its text: a reply that streamed in is laid out a little differently from one drawn again.
-            let clicked = pi.ansi.strip(u.full.line(row)).trim()
-            if clicked.is_empty() { return }
+            if seen.is_empty() { return }
             let (lines, runs) = pi.view.assistant_parts(u.dressed(reply), u.style, u.flipped(i))
-            part = runs.find_index({ r => shows(lines, r, clicked) }) ?? return
+            part = runs.find_index({ r => shows(lines, r, seen) }) ?? return
         }
         .Tool { .. } | .Script { .. } | .Summary { .. } | .Skill { .. } | .Shell { .. } | .Custom { .. } => {}
         .Calls { group } => {
@@ -1192,12 +1197,16 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         for l in lines { out.push(l.clone()) }
         return (out, at, col, true)
     }
+    u.subs.clickable = u.full.on
+    u.subs.height = u.rows
+    u.peek.top = out.len() - u.dock_at
+    u.peek.rows = 0
     if u.subs.pane != 0 {
         for l in u.subs.pane_lines(u.style.theme, u.cols - 1, u.rows, u.busy, pi.now_ms()) { out.push(l.clone()) }
         let row = out.len() - 1
         return (out, row, 0, true)
     }
-    for l in u.subs.widget(u.style.theme, u.cols - 1, pi.now_ms()) { out.push(l.clone()) }
+    for l in u.subs.widget(u.style.theme, u.cols - 1, pi.now_ms()) { out.push(l.clone()); u.peek.rows += 1 }
     for (_, lines) in u.ext.widgets { for l in lines { out.push(pi.ansi.fit(pi.ext_ui.styled(l), u.cols - 1)) } }
     let level = u.facts.thinking.clone()
     let bash = u.editor.text().trim_start().starts_with("!")
@@ -1624,6 +1633,7 @@ fn Ui.screen_input(mut u: Ui, data: str) -> bool needs { pi.Crew } {
     u.screen_signals()
     for row in u.full.history_clicks() { u.toggle_at(row) }
     for (x, y) in u.full.clicks() {
+        if u.sel.is_none() && u.ext.top().is_none() && u.dock_click(y) { continue }
         if u.sel.is_none() && u.ext.top().is_none() && y >= u.editor_top { let _ = pi.screen.click_editor(mut u.editor, x, y - u.editor_top) }
     }
     u.dirty = true
@@ -1772,6 +1782,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str
             looked = std.sys.Clock.now()
             let moved = u.subs.moving()
             u.subs.sync(board)
+            u.peek_draw()
             if moved || u.subs.moving() { u.dirty = true }
         }
         let on = busy.load(std.sync.Ordering.Acquire)
@@ -2188,38 +2199,41 @@ fn Ui.shell_done(mut u: Ui, session: pi.session.Session, answer: str) {
 
 fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
     u.stale = true
-    let costs = current_settings(a).notices().compaction_costs
-    let items = a.session.projection(a.session.leaf)
+    u.replay_session(a.session, current_settings(a).notices().compaction_costs)
+}
+
+fn Ui.replay_session(mut u: Ui, session: pi.session.Session, costs: bool) needs { pi.Crew } {
+    let items = session.projection(session.leaf)
     // The context starts with the latest compaction; on screen it follows the messages it kept.
     let top: Option<u64> = .None
     let kept: u64 = 0
     for k in 0..items.len() {
         let at = items[k].0
-        if a.session.entries[at].kind == "compaction" && items[k].1 is .Some(.User { .. }) && top.is_none() { top = .Some(at) }
+        if session.entries[at].kind == "compaction" && items[k].1 is .Some(.User { .. }) && top.is_none() { top = .Some(at) }
         else if top is .Some(c) { if at < c && items[k].1.is_some() { kept += 1 } }
     }
-    if top is .Some(c) { if kept > 0 { u.compacted_above(pi.tool.count_at(a.session.value(c), "tokensBefore", 0)) } }
+    if top is .Some(c) { if kept > 0 { u.compacted_above(pi.tool.count_at(session.value(c), "tokensBefore", 0)) } }
     let calls: Vec<pi.tool.Call> = []
     let waiting = top
     for k in 0..items.len() {
         let at = items[k].0
-        if waiting is .Some(c) { if at > c { u.summarized(a.session.value(c), costs); waiting = .None } }
-        if a.session.entries[at].kind == "compaction" {
+        if waiting is .Some(c) { if at > c { u.summarized(session.value(c), costs); waiting = .None } }
+        if session.entries[at].kind == "compaction" {
             // An older compaction among the kept entries gives the model nothing, but was on screen.
-            if !(top is .Some(c) && c == at) { u.summarized(a.session.value(at), costs) }
+            if !(top is .Some(c) && c == at) { u.summarized(session.value(at), costs) }
             continue
         }
         let m = match items[k].1 { .Some(x) => x.clone(), .None => continue }
-        if a.session.entries[at].kind == "custom_message" {
-            let v = a.session.value(at)
-            if pi.tool.flag_at(v, "display", false) { u.add(Item.Custom { kind: pi.tool.text_at(v, "customType"), text: pi.agent.custom_text(a.session.entries[at].raw), details: pi.tool.raw_at(v, "details") }) }
+        if session.entries[at].kind == "custom_message" {
+            let v = session.value(at)
+            if pi.tool.flag_at(v, "display", false) { u.add(Item.Custom { kind: pi.tool.text_at(v, "customType"), text: pi.agent.custom_text(session.entries[at].raw), details: pi.tool.raw_at(v, "details") }) }
             continue
         }
-        if a.session.entries[at].kind == "branch_summary" { u.add(Item.Summary { kind: "branch", text: pi.tool.text_at(a.session.value(at), "summary") }); continue }
+        if session.entries[at].kind == "branch_summary" { u.add(Item.Summary { kind: "branch", text: pi.tool.text_at(session.value(at), "summary") }); continue }
         match m {
             .System { .. } => {}
             .User { text, .. } => {
-                if u.shell_again(a.session, a.session.entries[at].id) { continue }
+                if u.shell_again(session, session.entries[at].id) { continue }
                 u.editor.remember(text); u.said_by_user(text)
             }
             .Assistant { reply } => {
@@ -2234,7 +2248,7 @@ fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
             }
         }
     }
-    if waiting is .Some(c) { u.summarized(a.session.value(c), costs) }
+    if waiting is .Some(c) { u.summarized(session.value(c), costs) }
 }
 
 /// A compaction's summary and, when the setting asks for it, what it billed.
@@ -3340,6 +3354,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
                 u.subs.load(a.host.dir)
                 let moved = u.subs.moving()
                 u.subs.sync(a.host.agents[0])
+                u.peek_draw()
                 if moved || u.subs.moving() { u.dirty = true }
             }
             let due = a.due()
