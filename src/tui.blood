@@ -16,7 +16,7 @@ enum Item {
     Reply { reply: pi.message.Reply },
     Tool { row: pi.tool_row.Row },
     Script { args: str, details: str, text: str, failed: bool, ms: u64 },
-    Shell { text: str },
+    Shell { text: str, status: Vec<(str, str)> },
     Summary { kind: str, text: str },
     Note { text: str, token: str },
     Line { text: str },
@@ -114,6 +114,8 @@ struct Ui {
     progressed: u64 = 0,
     ext: pi.ext_ui.Screen = pi.ext_ui.Screen {},
     ext_commands: Vec<str> = [],
+    /// The model's id when it takes no images.
+    blind: str = "",
     /// Keys extensions bound.
     shortcuts: Vec<str> = [],
     cwd: str = "",
@@ -235,7 +237,7 @@ fn Ui.draws_in(u: Ui, item: Item, style: pi.view.Style) -> Vec<str> {
         .Reply { reply } => pi.view.assistant(reply, style),
         .Tool { row } => pi.tool_row.lines(row, style),
         .Script { args, details, text, failed, ms } => pi.codemode_view.block(args, details, text, failed, ms, style),
-        .Shell { text } => pi.view.shell(text, style),
+        .Shell { text, status } => pi.view.shell(text, style, status),
         .Summary { kind, text } => pi.view.summary(kind, text, style),
         .Note { text, token } => pi.view.note(text, token, style),
         .Line { text } => [text.clone()],
@@ -281,6 +283,9 @@ fn Ui.redraw(mut u: Ui) {
     }
     u.dirty = true
 }
+
+/// Diagnostics, as part of the conversation.
+fn Ui.warn_all(mut u: Ui, notes: Vec<str>) { for n in notes { u.note(n, "warning") } }
 
 /// Text in a theme color; "" for the terminal's own.
 fn Ui.note(mut u: Ui, text: str, token: str) { u.add(Item.Note { text: text.clone(), token: token.clone() }) }
@@ -347,7 +352,7 @@ fn Ui.enter(mut u: Ui) -> str needs { pi.Crew } {
 /// Gives the terminal up. A full screen that is not to be `keep`t prints the conversation behind it.
 fn Ui.leave(mut u: Ui, keep: bool = true) -> str {
     u.progressed = 0
-    let off = if u.progress { pi.terminal.PROGRESS_OFF } else { "" }
+    let off = "${if u.progress { pi.terminal.PROGRESS_OFF } else { "" }}${if u.watching { "\x1b[?2031l" } else { "" }}"
     // The keyboard flags are per screen, so they are popped before the full screen is left.
     let modes = "$off${std.text.join(u.term.stop(), "")}\x1b[?2004l\x1b[?25h"
     // In the regular mode the cursor first goes below what is drawn.
@@ -595,6 +600,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         if v.get_view("result") is .Some(r) { row.details = pi.tool.raw_at(r, "details") }
         row.failed = pi.tool.flag_at(v, "isError", false)
         if v.get_view("durationMs") is .Some(d) { row.ms = d.as_u64() }
+        if pictures.len() > 0 { row.blind = u.blind.clone() }
         u.finished(row)
         for p in pictures { u.picture(p.mime, p.data) }
         return
@@ -1258,15 +1264,22 @@ fn waits(text: str) -> bool {
 fn Ui.next_queued(mut u: Ui) -> Option<str> { if u.follow.len() > 0 { .Some(u.follow.remove(0) ?? "") } else { .None } }
 
 /// A line entered while a run goes on.
-fn Ui.submit_busy(mut u: Ui, text: str, steer: std.sync.Channel<str>) {
+/// Returns whether the run has to stop for it: `/compact` cuts the response short, then runs.
+fn Ui.submit_busy(mut u: Ui, text: str, steer: std.sync.Channel<str>) -> bool {
+    if (text == "/compact" || text.starts_with("/compact ")) && u.compacting.is_empty() {
+        u.follow.push(text.clone())
+        u.status = "Stopping"
+        return true
+    }
     if text == "/reload" {
         let compacting = !u.compacting.is_empty() || u.status == "Compacting" || u.status == "Summarizing branch" || u.status == "Navigating"
         u.note("Wait for ${if compacting { "compaction" } else { "the current response" }} to finish before reloading.", "warning")
-        return
+        return false
     }
     // The run holds the extensions, so their commands run after it instead of reaching the model as text.
     let command = text.starts_with("/") && u.ext_commands.contains(text[1..text.find(" ") ?? text.len()].clone())
     if command || waits(text) { u.follow.push(text.clone()) } else { u.queued.push(text.clone()); let _ = steer.try_send(text.clone()) }
+    false
 }
 
 fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>, ending: std.sync.Shared<std.sync.Atomic<u64>>) -> Ui needs { pi.Crew, std.tasks.Tasks } {
@@ -1287,7 +1300,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, answers: std.sync.Sink<str
         if u.progressed > 0 && std.sys.Clock.now() - u.progressed >= 1000000000 { u.show_progress(true) }
         u.draw()
         match u.step(mut p, FRAME_MS) {
-            .Submit { text } => u.submit_busy(text, steer),
+            .Submit { text } => if u.submit_busy(text, steer) { stop.cancel() },
             .Picked { what } => match what {
                 .Cancel => { u.status = "Stopping"; stop.cancel() }
                 .Submit { text } => { let _ = steer.try_send(text.clone()) }
@@ -1465,6 +1478,7 @@ fn Ui.account(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
         if !providers.contains(m.provider) { providers.push(m.provider.clone()) }
     }
     u.facts.providers = providers.len()
+    u.blind = if a.model.is_none() || a.model.has("i") { "" } else { a.model.id.clone() }
     u.logins.clear()
     let known: Vec<str> = []
     for id in pi.login.FIRST.split(" ") { known.push(id.clone()) }
@@ -1517,9 +1531,30 @@ fn Ui.shell_again(mut u: Ui, session: pi.session.Session, id: str) -> bool {
     let command = pi.tool.text_at(message, "command")
     u.editor.remember("!$command")
     u.add(Item.Line { text: "${" ".repeat(u.style.pad)}${u.paint("bashMode", "$$")} ${pi.ansi.clean(command)}" })
-    let output = pi.tool.text_at(message, "output")
-    u.add(Item.Shell { text: if output.is_empty() { "(no output)" } else { output } })
+    u.add(shell_item(message))
     true
+}
+
+/// A `bashExecution` message as its row: the output, and how the command ended.
+fn shell_item(message: std.json.Value) -> Item {
+    let output = pi.tool.text_at(message, "output")
+    let status: Vec<(str, str)> = []
+    let code = pi.tool.count_at(message, "exitCode", 0)
+    if pi.tool.flag_at(message, "cancelled", false) { status.push(("warning", "(cancelled)")) } else if code != 0 { status.push(("error", "(exit $code)")) }
+    if pi.tool.flag_at(message, "truncated", false) {
+        let full = pi.tool.text_at(message, "fullOutputPath")
+        let failed = pi.tool.text_at(message, "fullOutputError")
+        status.push(("warning", if !full.is_empty() { "Output truncated. Full output: $full" } else if !failed.is_empty() { "Output truncated. Could not save the full output: $failed" } else { "Output truncated." }))
+    }
+    Item.Shell { text: if output.is_empty() { "(no output)" } else { output }, status }
+}
+
+/// The row of the command that just ran, from its record in the session.
+fn Ui.shell_done(mut u: Ui, session: pi.session.Session, answer: str) {
+    let n = session.entries.len()
+    let entry = if n > 0 { std.json.Value.parse(session.entries[n - 1].raw) ?? std.json.Value.Null } else { std.json.Value.Null }
+    let message = std.json.Value.parse(pi.tool.raw_at(entry, "message")) ?? std.json.Value.Null
+    if pi.tool.text_at(message, "role") == "bashExecution" { u.add(shell_item(message)) } else { u.add(Item.Shell { text: answer.clone(), status: [] }) }
 }
 
 fn Ui.replay(mut u: Ui, a: pi.agent.Agent) needs { pi.Crew } {
@@ -2529,7 +2564,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         }
         let (after, answer, left) = during(mut a, move u, job, status)
         u = move after
-        if !answer.is_empty() { if job is .Shell { .. } { u.add(Item.Shell { text: answer.clone() }) } else { u.note(answer, "muted") } }
+        if job is .Shell { .. } { u.shell_done(a.session, answer) } else if !answer.is_empty() { u.note(answer, "muted") }
         if job is .Command { .. } { u.account(a) }
         if line.starts_with("/login radius ") && answer.starts_with("Signed in") && u.offer_radius_mcp(mut p, a.models.dir) {
             let (reloaded, said, _) = during(mut a, move u, Job.Command { line: "/reload" }, "Reloading")
@@ -2541,7 +2576,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         if job is .Prompt { .. } && a.messages.len() > 0 {
             if a.messages[a.messages.len() - 1] is .Assistant { reply } { if pi.bug.suggests(reply.stop, reply.error) { u.note(pi.bug.HINT, "muted") } }
         }
-        for n in a.host.notes.clone() { u.note(n, "warning") }
+        u.warn_all(a.host.notes.clone())
         a.host.notes.clear()
         if left { break }
     }
@@ -2564,7 +2599,6 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
                 u.dirty = true
                 u.draw()
                 let out = u.leave(current_settings(a).fullscreen_exit_output() == "resume-hint")
-                if u.watching { out.push("\x1b[?2031l") }
                 if !signalled && !back.token.is_empty() { if back.clear(seconds()) is .Some(s) { out.push(s) } }
                 let _ = try std.sys.Stdio.write_out(out)
                 drain(mut p)
