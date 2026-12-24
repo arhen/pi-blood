@@ -1,0 +1,80 @@
+namespace pi.parity.bedrock_redacted_reasoning
+
+const DATA: str = "cnNuXzVaVnJpZjRKMGJYSXFtV2RsZWRqN1FJRmVOaWtSUWJF";
+
+fn gpt() -> pi.model.Model {
+    pi.model.Model {
+        provider: "amazon-bedrock", id: "global.openai.gpt-5.6-terra", name: "GPT-5.6 Terra (Global)", api: "bedrock-converse-stream",
+        base: "https://bedrock-runtime.ap-northeast-1.amazonaws.com", flags: "r", context: 400000, max_output: 128000,
+    }
+}
+
+fn thinking_delta(data: str) -> (str, str, str) { pi.parity.bedrock_kit.delta(0, "{\"reasoningContent\":{\"redactedContent\":\"$data\"}}") }
+
+fn streamed(items: Vec<(str, str, str)>) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.bedrock_kit.run(gpt(), pi.parity.bedrock_kit.hello(), "token", 1, [pi.parity.bedrock_kit.events(items)])?.replies[0].clone()
+}
+
+fn usual() -> Vec<(str, str, str)> {
+    [
+        pi.parity.bedrock_kit.start(), thinking_delta(DATA), pi.parity.bedrock_kit.stopped(0),
+        pi.parity.bedrock_kit.delta(1, r#"{"text":"done"}"#), pi.parity.bedrock_kit.stopped(1), pi.parity.bedrock_kit.done("end_turn"),
+    ]
+}
+
+fn kept(r: pi.message.Reply) -> (str, str) {
+    for b in r.blocks { if b is .Thinking { text, signature } { return (text.clone(), signature.clone()) } }
+    ("", "")
+}
+
+test "does not fail the stream when reasoning arrives as redactedContent" {
+    provide { pi.World } {
+        let r = streamed(usual())?
+        assert r.stop == pi.message.Stop.Stop && r.blocks.len() == 2
+        assert r.blocks[0] is .Thinking { .. } && r.blocks[1] is .Text { text } && text == "done"
+    }
+}
+
+test "preserves the encrypted reasoning payload on the assistant message" {
+    provide { pi.World } {
+        assert kept(streamed(usual())?).1 == "${pi.message.REDACTED}$DATA"
+    }
+}
+
+test "encodes the payload when the stream never sends contentBlockStop" {
+    provide { pi.World } {
+        let r = streamed([pi.parity.bedrock_kit.start(), thinking_delta(DATA), pi.parity.bedrock_kit.done("end_turn")])?
+        assert kept(r).1 == "${pi.message.REDACTED}$DATA"
+    }
+}
+
+test "joins encrypted reasoning split across deltas" {
+    provide { pi.World } {
+        let bytes = std.enc.base64_decode_vec(DATA, std.enc.Base64.Standard)?
+        let head = std.enc.base64_str(bytes[0..7], std.enc.Base64.Standard)
+        let tail = std.enc.base64_str(bytes[7..], std.enc.Base64.Standard)
+        let r = streamed([pi.parity.bedrock_kit.start(), thinking_delta(head), thinking_delta(tail), pi.parity.bedrock_kit.stopped(0), pi.parity.bedrock_kit.done("end_turn")])?
+        let (text, signature) = kept(r)
+        assert signature == "${pi.message.REDACTED}$DATA" && text == "[Reasoning redacted]"
+    }
+}
+
+fn replayed(blocks: Vec<pi.message.Block>, after: pi.message.Message) -> str {
+    let q = pi.parity.bedrock_kit.ask([pi.parity.bedrock_kit.user("hello"), pi.parity.bedrock_kit.said(gpt().id, blocks), after.clone()])
+    provide { std.sys.Env.Test } { pi.parity.bedrock_kit.at(pi.parity.bedrock_kit.payload(gpt(), q), "messages.1.content") }
+}
+
+const BLOCK: str = r#"{"reasoningContent":{"redactedContent":"cnNuXzVaVnJpZjRKMGJYSXFtV2RsZWRqN1FJRmVOaWtSUWJF"}}"#;
+
+test "replays redacted reasoning as reasoningContent.redactedContent" {
+    let got = replayed([pi.parity.bedrock_kit.thought("", "${pi.message.REDACTED}$DATA"), pi.parity.bedrock_kit.text("done")], pi.parity.bedrock_kit.user("continue"))
+    assert got == "[$BLOCK,{\"text\":\"done\"}]"
+}
+
+test "replays redacted reasoning before the toolUse block it belongs to" {
+    let got = replayed(
+        [pi.parity.bedrock_kit.thought("", "${pi.message.REDACTED}$DATA"), pi.parity.bedrock_kit.call("tool-1", "read", r#"{"path":"/tmp/a.txt"}"#)],
+        pi.parity.bedrock_kit.result("tool-1", "read", "file body", [], false),
+    )
+    assert got == "[$BLOCK,{\"toolUse\":{\"toolUseId\":\"tool-1\",\"name\":\"read\",\"input\":{\"path\":\"/tmp/a.txt\"}}}]"
+}
