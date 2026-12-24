@@ -1,0 +1,99 @@
+namespace pi.parity.goal
+
+// `test/goal.test.ts` of pi-core-goal.
+
+test "validateObjective trims and rejects empty/overlong" {
+    assert pi.goal.validate_objective("  ship it  ") == .Ok("ship it")
+    assert pi.goal.validate_objective("   ") == .Err("goal objective must not be empty")
+    let .Err(why) = pi.goal.validate_objective("x".repeat(4001)) else { assert false; return }
+    assert why.starts_with("Goal objective is too long: 4,001 characters. Limit: 4,000 characters.")
+}
+
+test "normalizeStatus maps aliases and defaults to active" {
+    assert pi.goal.normalize_status("usage_limited") == "usageLimited"
+    assert pi.goal.normalize_status("budget_limited") == "budgetLimited"
+    assert pi.goal.normalize_status("paused") == "paused"
+    assert pi.goal.normalize_status("garbage") == "active"
+    assert pi.goal.normalize_status("") == "active"
+}
+
+test "assistantUsageTokens counts input minus cacheRead plus output" {
+    let total = pi.goal.reply_tokens(pi.message.Usage { input: 1000, output: 200, cache_read: 800 })
+        + pi.goal.reply_tokens(pi.message.Usage { input: 500, output: 100 })
+        // A reply that names only its total.
+        + pi.goal.reply_tokens(pi.message.Usage { cache_write: 50 })
+    assert total == 400 + 600 + 50
+    assert pi.goal.reply_tokens(pi.message.Usage {}) == 0
+}
+
+test "statusAfterObjectiveEdit reactivates only terminal states" {
+    for (from, to) in [("complete", "active"), ("budgetLimited", "active"), ("paused", "paused"), ("blocked", "blocked"), ("usageLimited", "usageLimited")] {
+        assert pi.goal.status_after_edit(from) == to
+    }
+}
+
+// What the port adds to them.
+
+test "goal prompts carry the audits and the objective as data" {
+    let g = pi.goal.Goal { id: "g", objective: "a <b> & {USED}", tokens: 7, budget: .Some(10) }
+    let turn = pi.goal.continuation_prompt(g)
+    assert turn.contains("<untrusted_objective>\na &lt;b&gt; &amp; {USED}\n</untrusted_objective>")
+    assert turn.contains("- Tokens used: 7\n- Token budget: 10\n- Tokens remaining: 3\n")
+    assert turn.contains("Completion audit:\nBefore deciding that the goal is achieved, treat completion as unproven")
+    assert turn.contains("- Do not call update_goal with status \"blocked\" the first time a blocker appears.")
+    assert !pi.goal.system_prompt(g).contains("Tokens used")
+}
+
+test "goal tools answer as pi-core-goal does" {
+    provide { pi.World } {
+        let r = pi.goal.Runtime { now: 1000000, session: "s" }
+        let empty = r.tool("get_goal", "{}")
+        assert empty.details == r#"{"goal":null,"remainingTokens":null,"completionBudgetReport":null}"#
+        assert r.tool("update_goal", r#"{"status":"complete"}"#).text == "cannot update goal because no goal exists"
+        assert r.tool("create_goal", r#"{"objective":"x","token_budget":1.5}"#).text == "goal budgets must be positive integers when provided"
+        assert !r.tool("create_goal", r#"{"objective":"x","token_budget":100}"#).failed
+        assert r.tool("create_goal", r#"{"objective":"y"}"#).text.starts_with("cannot create a new goal because this thread already has an unfinished goal")
+        assert r.tool("update_goal", r#"{"status":"paused"}"#).failed
+        r.now += 65000
+        let done = r.tool("update_goal", r#"{"status":"complete"}"#)
+        assert done.details.contains(r#""remainingTokens":100"#)
+        assert done.details.contains("Goal achieved. Report final budget usage to the user: tokens used: 0 of 100; time used: 1m 5s.")
+        assert done.text.starts_with("{\n  \"goal\": {\n    \"threadId\": \"s\",")
+        assert !r.tool("create_goal", r#"{"objective":"y"}"#).failed
+    }
+}
+
+test "goal commands say what happened" {
+    provide { pi.World } {
+        let r = pi.goal.Runtime { now: 1000000, ui: true }
+        r.command("")
+        assert said(mut r) == "Usage: /goal <objective>\n\nNo goal is currently set."
+        r.command("pause")
+        assert said(mut r) == "Failed to update thread goal: cannot update goal because no goal exists"
+        r.command("clear")
+        assert said(mut r) == "No goal to clear\n\nThis thread does not currently have a goal."
+        r.command("edit")
+        assert said(mut r) == "No goal is currently set.\n\nUsage: /goal <objective>"
+        r.command("  Ship It  ")
+        assert said(mut r) == "Goal active\n\nGoal\nStatus: active\nObjective: Ship It\nTime used: 0s\nTokens used: 0\n\nCommands: /goal edit, /goal pause, /goal clear"
+        r.command("other")
+        let .Some(q) = r.asking else { assert false; return }
+        assert q.title == "Replace goal?" && q.message == "New objective: other"
+        r.answer(.Some("no"))
+        r.command("edit")
+        r.answer(.None)
+        assert r.goal is .Some(g) && g.objective == "Ship It"
+        r.ui = false
+        r.command("other")
+        assert said(mut r) == "An unfinished goal already exists. Run /goal clear first, or use interactive mode to confirm replacement."
+        r.command("edit")
+        assert said(mut r) == "/goal edit requires interactive mode. Use /goal <objective> to replace the current goal."
+    }
+}
+
+/// The latest message the goal showed; what else it asked for is dropped.
+fn said(mut r: pi.goal.Runtime) -> str {
+    let last = ""
+    for e in std.mem.replace(mut r.out, []) { if e is .Message { content } { last = content.clone() } }
+    last
+}

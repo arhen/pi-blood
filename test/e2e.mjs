@@ -183,6 +183,87 @@ async function until(done, why) {
 }
 
 const tests = {
+	async "goal: two automatic turns, then marked complete, in print and RPC mode"() {
+		const turns = [{ text: "one" }, { text: "two" }, { calls: [["update_goal", { status: "complete" }]] }, { text: "done" }];
+		const at = setup();
+		plays(...turns);
+		const r = await run(at, ["-p", ...M, "/goal ship <it>"]);
+		assert.equal(r.code, 0, r.err);
+		assert.equal(r.out.trim(), "done");
+		assert.equal(seen.length, 4);
+		const continuations = (request) => request.body.messages.filter((m) => JSON.stringify(m).includes("Continue working toward the active thread goal."));
+		// Only the latest continuation is sent, and none once the goal is no longer active.
+		assert.deepEqual(seen.map((request) => continuations(request).length), [1, 1, 1, 0]);
+		assert.match(JSON.stringify(continuations(seen[2])[0]), /ship &lt;it&gt;[\s\S]*Tokens used: 30/);
+		assert.deepEqual(seen.map((s) => JSON.stringify(s.body.system)), Array(4).fill(JSON.stringify(seen[0].body.system)));
+		assert.match(JSON.stringify(seen[0].body.system), /A thread goal is active/);
+		for (const name of ["create_goal", "get_goal", "update_goal"]) assert.ok(seen[0].body.tools.some((t) => t.name === name), name);
+		const sessions = join(at.dir, "sessions");
+		const file = readdirSync(sessions, { recursive: true }).find((f) => f.endsWith(".jsonl"));
+		const entries = readFileSync(join(sessions, file), "utf8").trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "custom" && e.customType === "goal");
+		assert.deepEqual(entries.map((e) => [e.data.version, e.data.action]), [[2, "set"], [2, "account"], [2, "account"], [2, "status"], [2, "account"]].slice(0, entries.length));
+		assert.equal(entries.at(-1).data.goal.status, "complete");
+
+		plays(...turns);
+		const child = start(setup(), ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		const until = async (text) => { for (let i = 0; i < 600 && !out.includes(text); i++) await new Promise((ok) => setTimeout(ok, 10)); assert.ok(out.includes(text), out.slice(-2000)); };
+		child.stdin.write('{"id":1,"type":"prompt","message":"/goal ship it"}\n');
+		await until('"statusText":"Goal complete"');
+		await until('"text":"done"');
+		assert.match(out, /"statusText":"Pursuing goal \(/);
+		child.stdin.write('{"id":2,"type":"prompt","message":"/goal another"}\n');
+		plays({ calls: [["update_goal", { status: "blocked" }]] }, { text: "stuck" }, { calls: [["update_goal", { status: "blocked" }]] });
+		await until('"statusText":"Goal blocked (/goal resume)"');
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+	},
+	async "goal: it pauses before the first turn when update_goal is off"() {
+		for (const flags of [["--tools", "read"], ["--no-builtin-tools"], ["--exclude-tools", "update_goal"]]) {
+			const at = setup();
+			plays({ text: "must not run" });
+			const r = await run(at, ["--mode", "json", ...M, ...flags, "/goal ship it"]);
+			assert.equal(seen.length, 0, flags.join(" "));
+			assert.match(r.out + r.err, /update_goal is off/);
+			assert.match(r.out, /"status":"paused"/);
+		}
+	},
+	async "goal: replacing and aborting ask first over RPC"() {
+		const child = start(setup(), ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		const until = async (text) => { for (let i = 0; i < 600 && !out.includes(text); i++) await new Promise((ok) => setTimeout(ok, 10)); assert.ok(out.includes(text), out.slice(-2000)); };
+		const send = (line) => child.stdin.write(JSON.stringify(line) + "\n");
+		plays({ hang: true });
+		send({ type: "prompt", message: "/goal first" });
+		await until("partial");
+		send({ type: "abort" });
+		await until('"title":"Pause active goal?"');
+		send({ type: "extension_ui_response", id: "goal-1", confirmed: true });
+		await until('"statusText":"Goal paused (/goal resume)"');
+		send({ type: "prompt", message: "/goal second" });
+		await until('"title":"Replace goal?","method":"confirm","message":"New objective: second"');
+		plays({ calls: [["update_goal", { status: "complete" }]] }, { text: "replaced" });
+		send({ type: "extension_ui_response", id: "goal-2", confirmed: true });
+		await until('"text":"replaced"');
+		assert.match(JSON.stringify(seen[0].body.messages), /second/);
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+	},
+	async "goal: the terminal shows the status, asks to pause on escape and replaces on request"() {
+		const at = setup();
+		plays({ hang: true }, { calls: [["update_goal", { status: "complete" }]] }, { text: "REPLACED" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home,
+			"/goal first\\r", "@1.5", "\\x1b", "@1", "?", "\\r", "@1", "?",
+			"/goal edit\\r", "@0.3", "\\r", "@1", "?", " more\\r", "@1", "\x0f", "@0.5", "?", "\x0f", "@0.3",
+			"/goal second\\r", "@1", "?", "\\r", "@2.5", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		for (const shown of [/Pause active goal\?/, /Goal paused \(\/goal resume\)/, /Edit goal objective:[\s\S]*first/, /Objective: first more/, /Replace goal\?[\s\S]*New objective: second/, /REPLACED/, /Goal complete/]) assert.match(s, shown, s);
+	},
 	async "claude-code: a call that claude refuses does not run, and calls made at once all answer"() {
 		const at = setup({
 			"bin/claude": CLAUDE + `const calls = [
