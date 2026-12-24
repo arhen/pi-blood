@@ -1,0 +1,173 @@
+/// `coding-agent/test/suite/agent-session-tool-orchestration.test.ts`, the nested-call cases of `agent-loop.test.ts` and
+/// `agent-session-dynamic-tools.test.ts`: tools that call tools, and tools of one reply that run side by side.
+namespace pi.parity.tool_orchestration
+
+const ORCHESTRATOR: str = r#"
+const object = { type: "object", properties: {} };
+const textOf = (outcome) => outcome.result.content[0].text;
+export default function (pi) {
+  pi.registerTool({ name: "echo", description: "Echo text.", parameters: { type: "object", properties: { text: { type: "string" } } }, execute: async ({ text }) => "echo: " + text });
+  pi.registerTool({ name: "helper", description: "Only reachable from other tools.", parameters: object, exposure: "codemode", execute: async () => "helped" });
+  pi.registerTool({ name: "run_tools", description: "Runs tools.", parameters: object, exposure: "model-only",
+    prepareLoadout: (loadout) => ({ descriptions: { run_tools: "Runs tools: " + loadout.callable.map((t) => t.name).join(", "), echo: "Echo text (also callable from run_tools)." }, hiddenDeclarations: ["echo"] }),
+    execute: async (_args, ctx) => {
+      const helper = await ctx.executeTool("helper", {});
+      const echo = await ctx.executeTool("echo", { text: "hi" });
+      const self = await ctx.executeTool("run_tools", {});
+      return [helper, echo, self].map(textOf).join(" | ");
+    } });
+  pi.on("session_start", () => pi.setActiveTools(["echo", "run_tools"]));
+  pi.on("tool_call", (event) => { pi.appendEntry("call", event.toolName + ":" + (event.parentToolCallId ?? "top")); });
+}
+"#;
+
+const GUIDE: str = r#"
+export default function (pi) {
+  pi.registerTool({ name: "helper", description: "Only reachable from other tools.", parameters: { type: "object", properties: {} }, exposure: "codemode", execute: async () => "helped" });
+  pi.registerTool({ name: "guide", description: "Says where tools are.", parameters: { type: "object", properties: {} }, exposure: "model-only",
+    directCallError: (name, loadout) => {
+      if (name === "boom") throw new Error("guide failed");
+      if (name === "ghost") return "ghost is elsewhere";
+      return loadout.callable.some((tool) => tool.name === name) ? "Call " + name + " through run_tools" : undefined;
+    },
+    execute: async (_args, ctx) => (await ctx.executeTool("ghost", {})).result.content[0].text });
+}
+"#;
+
+fn parsed(raw: str) -> std.json.Value { std.json.Value.parse(raw) ?? std.json.Value.Null }
+
+fn call(wanted: Vec<(str, str, str)>) -> pi.parity.ai_mock.Turn { pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: wanted.clone() }) }
+
+fn play(source: str, turns: Vec<pi.parity.ai_mock.Turn>, prompts: Vec<str>) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: source.clone(), turns: turns.clone(), prompts: prompts.clone() })?
+}
+
+/// The texts of the tool results, in order.
+fn results(r: pi.parity.loop_kit.Ran) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in r.messages { if m is .Result { text, .. } { out.push(text.clone()) } }
+    out
+}
+
+fn data(r: pi.parity.loop_kit.Ran, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in r.entries { let v = parsed(e); if pi.tool.text_at(v, "customType") == kind { out.push(pi.tool.text_at(v, "data")) } }
+    out
+}
+
+fn declared(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if parsed(body).get_view("tools") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(t) { out.push("${pi.tool.text_at(t.to_owned(), "name")}: ${pi.tool.text_at(t.to_owned(), "description")}") } } }
+    out
+}
+
+test "should allow parallel execution when all tools have executionMode=parallel" {
+    provide { pi.World } {
+        // The first call ends only when the second ran: one at a time, it never would.
+        let source = "export default (pi) => { let release; const gate = new Promise((r) => { release = r; }); pi.registerTool({ name: \"echo\", description: \"Echo tool\", parameters: { type: \"object\", properties: { value: { type: \"string\" } } }, executionMode: \"parallel\", execute: async ({ value }) => { if (value === \"first\") await gate; else release(); return \"echoed: \" + value; } }); }"
+        let r = play(source, [call([("tool-1", "echo", "{\"value\":\"first\"}"), ("tool-2", "echo", "{\"value\":\"second\"}")]), pi.parity.loop_kit.text("done")], ["echo both"])?
+        let got = results(r)
+        assert got.len() == 2 && got[0] == "echoed: first" && got[1] == "echoed: second"
+        // Ends are told in the order the calls finished.
+        let ends = pi.parity.loop_kit.of(r, "tool_execution_end")
+        assert pi.tool.text_at(ends[0], "toolCallId") == "tool-2" && pi.tool.text_at(ends[1], "toolCallId") == "tool-1"
+    }
+}
+
+test "supports tools that call other tools under any name through the extension API" {
+    provide { pi.World } {
+        let r = play(ORCHESTRATOR, [call([("t1", "run_tools", "{}")]), pi.parity.loop_kit.text("done")], ["go"])?
+        let tools = declared(r.requests[0])
+        assert tools.len() == 1 && tools[0] == "run_tools: Runs tools: echo, helper"
+        let got = results(r)
+        assert got.len() == 1 && got[0] == "helped | echo: hi | Tool run_tools not found"
+        assert std.text.join(data(r, "call"), " ") == "run_tools:top helper:t1 echo:t1"
+        let persisted = r.entries.filter({ e => e.contains("\"role\":\"toolResult\"") })
+        let record = persisted[0].clone()
+        assert record.contains("\"nestedCalls\"") && record.contains("\"id\":\"t1/1\",\"name\":\"helper\"") && record.contains("\"id\":\"t1/2\",\"name\":\"echo\"") && record.contains("\"id\":\"t1/3\",\"name\":\"run_tools\"")
+    }
+}
+
+test "answers the model's direct call of a tool it does not have with an active tool's directCallError" {
+    provide { pi.World } {
+        let turns: Vec<pi.parity.ai_mock.Turn> = []
+        for name in ["helper", "nope", "boom", "ghost", "guide"] {
+            turns.push(call([("c-$name", name, "{}")]))
+            turns.push(pi.parity.loop_kit.text("done"))
+        }
+        let r = play(GUIDE, turns, ["go", "go", "go", "go", "go"])?
+        assert std.text.join(results(r), " | ") == "Call helper through run_tools | Tool nope not found | Tool boom not found | ghost is elsewhere | Tool ghost not found"
+        let errors = pi.parity.loop_kit.of(r, "extension_error")
+        assert errors.len() == 1 && pi.tool.text_at(errors[0], "event") == "direct_call_error" && pi.tool.text_at(errors[0], "error") == "guide failed"
+    }
+}
+
+/// An extension whose `run` tool makes the calls of `script` and answers with what it wrote down.
+fn runner(script: str) -> str {
+    let tools = r#"
+  const object = { type: "object", properties: { value: {} } };
+  pi.registerTool({ name: "echo", description: "Echo", parameters: { type: "object", properties: { value: { type: "string" } } }, execute: async ({ value }, ctx) => { ctx.update("partial"); return { content: [{ type: "text", text: value }], structuredContent: { value } }; } });
+  pi.registerTool({ name: "failing", description: "Fails", parameters: object, execute: async () => ({ content: [{ type: "text", text: "failed" }], isError: true, details: { partial: true } }) });
+"#
+    "export default function (pi) { const hooks = [];\n$tools\n  pi.registerTool({ name: \"run\", description: \"Runs\", parameters: object, exposure: \"model-only\", execute: async (_args, ctx) => { $script } });\n}"
+}
+
+test "validates, runs the hooks, and reports failures as error outcomes" {
+    provide { pi.World } {
+        let script = "const out = []; for (const [name, args] of [[\"echo\", { value: \"a\" }], [\"echo\", { value: { nested: true } }], [\"echo\", { value: \"blocked\" }], [\"missing\", {}], [\"failing\", {}]]) out.push(await ctx.executeTool(name, args)); return JSON.stringify({ out, hooks });"
+        let hooks = "pi.on(\"tool_call\", (e) => { if (e.toolName === \"run\") return; hooks.push(\"before \" + e.toolName + \" \" + (e.input.value ?? \"\")); if (e.input.value === \"blocked\") return { block: true, reason: \"nope\" }; }); pi.on(\"tool_result\", (e) => { if (e.toolName !== \"run\") hooks.push(\"after \" + e.toolName); });"
+        let source = runner(script)
+        let r = play("${source[0..source.len() - 1]}  $hooks\n}", [call([("t1", "run", "{}")]), pi.parity.loop_kit.text("done")], ["go"])?
+        let got = results(r)
+        let all = parsed(got[0])
+        let out = all.get_view("out").map({ move v => v.to_owned() }) ?? std.json.Value.Null
+        let shown: Vec<str> = []
+        for i in 0..out.len() { if out.at_view(i) is .Some(x) { shown.push(x.encode()) } }
+        assert shown.len() == 5
+        assert shown[0].contains("\"structuredContent\":{\"value\":\"a\"}") && shown[0].contains("\"isError\":false")
+        assert shown[1].contains("\"isError\":true")
+        assert shown[2].contains("\"text\":\"nope\"") && shown[2].contains("\"isError\":true")
+        assert shown[3].contains("Tool missing not found") && shown[3].contains("\"isError\":true")
+        assert shown[4].contains("\"details\":{\"partial\":true}") && shown[4].contains("\"isError\":true")
+        assert pi.tool.raw_at(all, "hooks") == "[\"before echo a\",\"after echo\",\"before echo blocked\",\"before failing \",\"after failing\"]"
+        let updates = pi.parity.loop_kit.of(r, "tool_execution_update")
+        assert updates.len() == 1 && pi.tool.text_at(updates[0], "toolCallId") == "t1/1"
+    }
+}
+
+test "lets afterToolCall replace structured content and drops it when only content is replaced" {
+    provide { pi.World } {
+        let script = "const seen = []; for (const value of [\"content\", \"structured\", \"both\", \"details\"]) seen.push((await ctx.executeTool(\"echo\", { value })).result.structuredContent ?? null); return JSON.stringify(seen);"
+        let hook = "const red = [{ type: \"text\", text: \"redacted\" }]; pi.on(\"tool_result\", (e) => ({ content: { content: red }, structured: { structuredContent: { value: \"replaced\" } }, both: { content: red, structuredContent: { value: \"both\" } }, details: { details: { note: \"kept\" } } })[e.input.value]);"
+        let source = runner(script)
+        let r = play("${source[0..source.len() - 1]}  $hook\n}", [call([("t1", "run", "{}")]), pi.parity.loop_kit.text("done")], ["go"])?
+        let got = results(r)
+        assert got[0] == "[null,{\"value\":\"replaced\"},{\"value\":\"both\"},{\"value\":\"details\"}]"
+    }
+}
+
+test "refreshes tool registry when tools are registered after initialization" {
+    provide { pi.World } {
+        let source = r#"export default function (pi) {
+  pi.on("session_start", () => {
+    pi.registerTool({ name: "dynamic_tool", description: "Tool registered from session_start", promptSnippet: "Run dynamic test behavior", promptGuidelines: ["Use dynamic_tool when the user asks for dynamic behavior tests."], parameters: { type: "object", properties: {} }, execute: async () => "ok" });
+  });
+  pi.on("turn_start", () => {
+    const all = pi.getAllTools();
+    const pick = (name) => { const t = all.find((x) => x.name === name); return { guidelines: t.promptGuidelines ?? null, source: t.sourceInfo }; };
+    pi.appendEntry("tools", JSON.stringify({ dynamic: pick("dynamic_tool"), read: pick("read"), active: pi.getActiveTools().includes("dynamic_tool") }));
+  });
+}
+"#
+        let r = play(source, [pi.parity.loop_kit.text("done")], ["go"])?
+        let got = parsed(data(r, "tools")[0])
+        let dynamic = got.get_view("dynamic").map({ move v => v.to_owned() }) ?? std.json.Value.Null
+        let read = got.get_view("read").map({ move v => v.to_owned() }) ?? std.json.Value.Null
+        assert pi.tool.raw_at(dynamic, "guidelines") == "[\"Use dynamic_tool when the user asks for dynamic behavior tests.\"]"
+        let from = pi.tool.raw_at(dynamic, "source")
+        assert from.contains("extensions/test.js") && from.contains("\"source\":\"extension\"") && from.contains("\"scope\":\"temporary\"") && from.contains("\"origin\":\"top-level\"")
+        assert pi.tool.raw_at(read, "source").contains("\"path\":\"builtin:read\"") && pi.tool.raw_at(read, "source").contains("\"source\":\"builtin\"")
+        assert pi.tool.flag_at(got, "active", false)
+        assert r.requests[0].contains("- dynamic_tool: Run dynamic test behavior") && r.requests[0].contains("- Use dynamic_tool when the user asks for dynamic behavior tests.")
+    }
+}

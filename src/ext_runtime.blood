@@ -210,6 +210,8 @@ const RUNTIME: str = r#"(function (send, info) {
 			if (owner !== file) { tell("conflict", "Extension " + file + ': Tool "' + tool.name + '" conflicts with ' + owner); return; }
 			tools.set(tool.name, { tool, file });
 			if (tool.renderCall || tool.renderResult) tell("renders");
+			if (tool.directCallError) tell("direct");
+			if (tool.prepareLoadout) tell("loadout");
 			const entry = { name: tool.name, description: tool.description, active: tool.defaultActive !== false };
 			state.tools = [...state.tools.filter((t) => t.name !== tool.name), entry];
 			tell("tool", tool.name, tool.description, JSON.stringify(tool.parameters), tool.outputSchema ? JSON.stringify(tool.outputSchema) : "", tool.exposure ?? "direct", tool.namespace?.name ?? "", tool.namespace?.description ?? "", String(tool.promptSnippet ?? "").replace(/[\r\n]+/g, " ").trim(), JSON.stringify(tool.promptGuidelines ?? []), JSON.stringify(tool.constrainedSampling || null), tool.defaultActive === false ? "off" : "", tool.annotations ? JSON.stringify(tool.annotations) : "", tool.reachesTools ? "reaches" : "", tool.executionMode ?? "");
@@ -330,7 +332,12 @@ const RUNTIME: str = r#"(function (send, info) {
 			const at = (name) => (order.includes(name) ? order.indexOf(name) : order.length);
 			return state.tools.filter((t) => t.active).map((t) => t.name).sort((a, b) => at(a) - at(b));
 		},
-		getAllTools: () => state.tools.map((t) => ({ name: t.name, description: t.description, annotations: t.annotations })),
+		getAllTools: () => state.tools.map((t) => {
+			const own = tools.get(t.name);
+			return { name: t.name, description: t.description, annotations: t.annotations, promptGuidelines: own?.tool.promptGuidelines,
+				sourceInfo: { path: own ? own.file : "builtin:" + t.name, source: own ? "extension" : "builtin", scope: "temporary", origin: "top-level" } };
+		}),
+		getCallableToolNames: () => state.tools.filter((t) => t.callable).map((t) => t.name),
 		setActiveTools: (names) => {
 			const byName = new Map(state.tools.map((t) => [t.name, t]));
 			const wanted = [...new Set(names)].filter((name) => byName.has(name));
@@ -401,15 +408,40 @@ const RUNTIME: str = r#"(function (send, info) {
 			if (got !== undefined && got !== null && each(got) === false) break;
 		}
 	};
-	// Each handler sees the drafts so far; what it returns replaces them.
+	// Handlers build one list of entries to append; each sees what the one before proposed.
 	const boundary = async (name, event, ctx) => {
-		event.entries = [];
-		event.continue = false;
-		await dispatch(name, event, ctx, (got) => {
-			if (got.entries !== undefined) event.entries = got.entries;
-			if (got.continue !== undefined) event.continue = got.continue;
-		});
-		return { entries: event.entries, continue: event.continue };
+		// What the model would be given with `drafts` appended to the branch.
+		const preview = (drafts) => {
+			const pending = event.pendingMessages ?? [];
+			const known = new Set(state.entries.map((e) => e.id));
+			const edits = new Map();
+			for (const draft of drafts) {
+				if (!["custom", "custom_message", "context_edit", "compaction"].includes(draft?.type)) throw new Error("Unknown entry type " + draft?.type);
+				if (draft.type !== "context_edit") continue;
+				if (!known.has(draft.targetId)) throw new Error("Entry " + draft.targetId + " not found");
+				edits.set(draft.targetId, draft.replacement);
+			}
+			const all = [...ctx.sessionManager.getBranch(), ...drafts.map((draft, i) => ({ ...draft, id: "draft-" + i }))];
+			const contextEntries = all.map((sourceEntry) => {
+				const own = sourceEntry.type === "message" ? sourceEntry.message : sourceEntry.type === "custom_message" ? { role: "user", content: sourceEntry.content } : undefined;
+				const messages = edits.has(sourceEntry.id) ? (edits.get(sourceEntry.id) === null ? [] : [{ ...own, content: edits.get(sourceEntry.id) }]) : own ? [own] : [];
+				return { sourceEntry, messages };
+			});
+			const contextMessages = contextEntries.flatMap((e) => e.messages);
+			const last = contextMessages.at(-1);
+			return { contextEntries, contextMessages, llmMessages: contextMessages, pendingMessages: pending, canContinue: !!last && (last.role !== "assistant" || pending.length > 0) };
+		};
+		let entries = [], next = false, context = preview(entries), valid = true;
+		for (const { file, handler } of snapshot(name)) {
+			try {
+				const got = await handler({ ...event, entries, continue: next, context }, ctx);
+				if (got?.entries !== undefined) entries = got.entries;
+				if (got?.continue !== undefined) next = got.continue;
+			} catch (error) { report(file, name, error); }
+			try { context = preview(entries); valid = true; }
+			catch (error) { valid = false; report(file, name, new Error("Invalid boundary entries: " + error.message)); }
+		}
+		return valid ? { entries, continue: next } : { entries: [], continue: false };
 	};
 	const reducers = {
 		async input(event, ctx) {
@@ -468,40 +500,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			}
 			return {};
 		},
-		// Handlers build one list of entries to append; each sees what the one before proposed.
-		async agent_before_settle(event, ctx) {
-			// What the model would be given with `drafts` appended to the branch.
-			const preview = (drafts) => {
-				const known = new Set(state.entries.map((e) => e.id));
-				const edits = new Map();
-				for (const draft of drafts) {
-					if (!["custom", "custom_message", "context_edit", "compaction"].includes(draft?.type)) throw new Error("Unknown entry type " + draft?.type);
-					if (draft.type !== "context_edit") continue;
-					if (!known.has(draft.targetId)) throw new Error("Entry " + draft.targetId + " not found");
-					edits.set(draft.targetId, draft.replacement);
-				}
-				const all = [...ctx.sessionManager.getBranch(), ...drafts.map((draft, i) => ({ ...draft, id: "draft-" + i }))];
-				const contextEntries = all.map((sourceEntry) => {
-					const own = sourceEntry.type === "message" ? sourceEntry.message : sourceEntry.type === "custom_message" ? { role: "user", content: sourceEntry.content } : undefined;
-					const messages = edits.has(sourceEntry.id) ? (edits.get(sourceEntry.id) === null ? [] : [{ ...own, content: edits.get(sourceEntry.id) }]) : own ? [own] : [];
-					return { sourceEntry, messages };
-				});
-				const contextMessages = contextEntries.flatMap((e) => e.messages);
-				const last = contextMessages.at(-1);
-				return { contextEntries, contextMessages, llmMessages: contextMessages, pendingMessages: [], canContinue: !!last && last.role !== "assistant" };
-			};
-			let entries = [], next = false, context = preview(entries), valid = true;
-			for (const { file, handler } of snapshot("agent_before_settle")) {
-				try {
-					const got = await handler({ ...event, entries, continue: next, context }, ctx);
-					if (got?.entries !== undefined) entries = got.entries;
-					if (got?.continue !== undefined) next = got.continue;
-				} catch (error) { report(file, "agent_before_settle", error); }
-				try { context = preview(entries); valid = true; }
-				catch (error) { valid = false; report(file, "agent_before_settle", new Error("Invalid boundary entries: " + error.message)); }
-			}
-			return valid ? { entries, continue: next } : { entries: [], continue: false };
-		},
+		async agent_before_settle(event, ctx) { return boundary("agent_before_settle", event, ctx); },
 		async before_agent_start(event, ctx) {
 			const messages = [];
 			let changed;
@@ -615,11 +614,37 @@ const RUNTIME: str = r#"(function (send, info) {
 			const lines = await render?.(value, { expanded, keyText, keyHint, toolName: name, theme });
 			return lines === undefined || lines === null ? "" : [lines].flat().join("\n");
 		},
-		async tool(name, args) {
+		// `callable` names the tools other tools may call.
+		direct(name, callable) {
+			for (const t of state.tools) {
+				const own = tools.get(t.name);
+				if (!t.active || !own?.tool.directCallError) continue;
+				try {
+					const error = own.tool.directCallError(name, { callable: callable.map((n) => ({ name: n })) });
+					if (error !== undefined) return error;
+				} catch (error) { report(own.file, "direct_call_error", error); }
+			}
+			return null;
+		},
+		loadout(_, loadout) {
+			const out = { descriptions: {}, hidden: [] };
+			for (const { name } of loadout.declared) {
+				const own = tools.get(name);
+				if (!own?.tool.prepareLoadout) continue;
+				try {
+					const got = own.tool.prepareLoadout(loadout);
+					Object.assign(out.descriptions, got?.descriptions);
+					out.hidden.push(...(got?.hiddenDeclarations ?? []));
+				} catch (error) { report(own.file, "prepare_loadout", error); }
+			}
+			return out;
+		},
+		async tool(name, args, id) {
 			let open = true;
 			// An update that comes after the tool is done is dropped.
-			const update = (partial) => { if (open) tell("update", name, JSON.stringify({ args, partialResult: typeof partial === "string" ? { content: [{ type: "text", text: partial }] } : partial })); };
-			try { return await tools.get(name).tool.execute(args, Object.assign(Object.create(context()), { update }), update); }
+			const update = (partial) => { if (open) tell("update", name, JSON.stringify({ args, partialResult: typeof partial === "string" ? { content: [{ type: "text", text: partial }] } : partial }), id); };
+			const executeTool = (tool, input) => host("tool", { name: String(tool), args: input ?? {}, caller: id });
+			try { return await tools.get(name).tool.execute(args, Object.assign(Object.create(context()), { update, executeTool, toolCallId: id }), update); }
 			finally { open = false; }
 		},
 		async callback(id, { error }) {
@@ -685,7 +710,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		}
 	} });
 	Object.defineProperty(globalThis, "__recv", { value: async (text) => {
-		const [kind, id, a, b] = JSON.parse(text);
+		const [kind, id, a, b, c] = JSON.parse(text);
 		if (kind === "settle") {
 			const waiting = pending.get(id);
 			pending.delete(id);
@@ -699,7 +724,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		}
 		if (kind === "state") return void Object.assign(state, b);
 		state.aborted = state.stopped === true;
-		try { post("result", id, true, JSON.stringify(await run[kind](a, b)) ?? ""); }
+		try { post("result", id, true, JSON.stringify(await run[kind](a, b, c)) ?? ""); }
 		// A tool that throws tells the model its message only, as upstream does.
 		catch (error) { post("result", id, false, kind === "tool" ? error?.message ?? String(error) : describe(error)); }
 	} });
