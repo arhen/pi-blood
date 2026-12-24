@@ -483,6 +483,11 @@ export default function (pi) {
 		plays({ text: "first" }, { hang: true });
 		s = await tui(at, "ask\\r", "@0.5", "again\\r", "@0.5", "/tree\\r", "@0.5", "\\x1b[A", "@0.1", "\\r", "@0.4", "\\r", "@0.8");
 		assert.match(s, /Navigated to selected point/);
+		// A command of the user runs beside the reply and joins the chat when the reply ends.
+		plays({ hang: true });
+		s = await tui(at, "go\\r", "@0.5", "!echo side$((1+1))\\r", "@1", "?", "\\x1b", "@0.8");
+		assert.match(s, /side2/);
+		assert.match(s, /\$ echo side/);
 	},
 	async "terminal: steering and follow-up queues, and taking them back"() {
 		const at = setup({});
