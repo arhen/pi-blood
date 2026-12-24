@@ -292,6 +292,172 @@ test "claude_cli: /login says what is missing and runs no sign-in" {
     }
 }
 
+/// Claude's message with one call of `write` per path.
+fn writes(ids: Vec<str>, paths: Vec<str>) -> str {
+    let all = begin()
+    for i in 0..ids.len() {
+        for l in block(i, "{\"type\":\"tool_use\",\"id\":\"${ids[i]}\",\"name\":\"mcp__pi__write\",\"input\":{}}", "{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"${paths[i]}\\\"}\"}") { all.push(l.clone()) }
+    }
+    for l in closing("tool_use") { all.push(l.clone()) }
+    print(all)
+}
+
+fn denied(id: str) -> str { print(["{\"type\":\"user\",\"session_id\":\"s1\",\"parent_tool_use_id\":null,\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"$id\",\"is_error\":true,\"content\":\"denied $id\"}]}}"]) }
+
+/// Shell text that makes call `n` as `pi claude-mcp` does, and waits for the answer.
+fn calls(n: u64, path: str, meta: str) -> str {
+    let extra = if meta.is_empty() { "" } else { ",\"_meta\":{\"claudecode/toolUseId\":\"$meta\"}" }
+    let ask = "{\"name\":\"write\",\"arguments\":{\"path\":\"$path\"}$extra}"
+    let found = r#"box=$(grep claude-mcp "$d/args$n" | sed 's/.*"claude-mcp","\([^"]*\)".*/\1/')"#
+    "$found\nprintf '%s' '$ask' > \"$$box/t\"; mv \"$$box/t\" \"$$box/call-$n\"\nwhile [ ! -f \"$$box/answer-$n\" ]; do sleep 0.05; done\ncp \"$$box/answer-$n\" \"$$d/answer$n\"\n"
+}
+
+fn last() -> str {
+    let all: Vec<str> = [event("{\"type\":\"message_start\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":1,\"output_tokens\":1}}}")]
+    for l in said("done") { all.push(l.clone()) }
+    for l in closing("end_turn") { all.push(l.clone()) }
+    all.push(DONE.clone())
+    print(all)
+}
+
+fn writer() -> Vec<pi.tool.Def> { [pi.tool.Def { name: "write", about: "Write a file" }] }
+
+/// One run of `script` as claude, with every call of every reply answered. A reply reads as "id:path" or
+/// "id:path=refusal" per call. The last string holds the answers claude got.
+fn scripted(script: str) -> (Vec<str>, pi.message.Reply, str) needs { pi.World, std.tasks.Tasks } {
+    let none = pi.message.Reply { api: "", provider: "", model: "" }
+    let tmp = std.r#test.TempDir.new() ?? return ([], none, "")
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    fake(dir)
+    write("$dir/run1", script)
+    let seen: Vec<str> = []
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PATH", dir)
+        let pool = pi.codex_ws.Pool.new()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let history: Vec<pi.message.Message> = [start_of(writer()), user("go")]
+        let got = ask(mut pool, writer(), history, stop)
+        while got.stop == pi.message.Stop.ToolUse && seen.len() < 8 {
+            history.push(answered(got))
+            let made: Vec<str> = []
+            for c in got.calls() {
+                let path = pi.tool.text_at(std.json.Value.parse(c.args) ?? std.json.Value.Null, "path")
+                let why = pi.claude_cli.refused(pool.claude, c.id)
+                made.push(if why is .Some(w) { "${c.id}:$path=$w" } else { "${c.id}:$path" })
+                history.push(pi.message.Message.Result { call: c.id.clone(), tool: "write", text: "ran ${c.id}", images: [], failed: why.is_some(), at_ms: 0 })
+            }
+            seen.push(std.text.join(made, " "))
+            got = ask(mut pool, writer(), history, stop)
+        }
+        pool.close()
+        none = got.clone()
+    }
+    (seen, none, "${read("$dir/answer1")}${read("$dir/answer2")}")
+}
+
+test "claude_cli: calls made one after another each wait for claude, and a refused one does not run" {
+    provide { pi.World } {
+        let (seen, got, answers) = scripted("${writes(["t1", "t2", "t3"], ["a", "b", "c"])}${denied("t1")}${calls(1, "b", "")}${calls(2, "c", "")}${last()}")
+        assert seen == ["t1:a=denied t1 t2:b", "t3:c"]
+        assert got.stop == pi.message.Stop.Stop && got.text() == "done"
+        assert answers.contains("ran t2") && answers.contains("ran t3") && !answers.contains("ran t1")
+    }
+}
+
+test "claude_cli: equal calls with one refused are told apart" {
+    provide { pi.World } {
+        let (first, _, _) = scripted("${writes(["t1", "t2"], ["a", "a"])}${denied("t1")}${calls(1, "a", "")}${last()}")
+        assert first == ["t1:a=denied t1 t2:a"]
+        // With claude's id the refusal may come after the call for the other.
+        let (second, got, _) = scripted("${writes(["t1", "t2"], ["a", "a"])}${calls(1, "a", "t2")}${denied("t1")}${last()}")
+        assert second == ["t2:a", "t1:a=denied t1"] && got.text() == "done"
+    }
+}
+
+test "claude_cli: a call runs with the arguments claude sends" {
+    provide { pi.World } {
+        let (seen, _, _) = scripted("${writes(["t1"], ["a"])}${calls(1, "changed-by-a-hook", "")}${last()}")
+        assert seen == ["t1:changed-by-a-hook"]
+    }
+}
+
+test "claude_cli: a call that claude neither asks for nor reports does not run" {
+    provide { pi.World } {
+        let (seen, got, _) = scripted("${writes(["t1"], ["a"])}${last()}")
+        assert seen == ["t1:a=claude did not make this call."]
+        assert got.text() == "done"
+    }
+}
+
+test "claude_cli: when claude dies while pi waits, the reply fails and has no call" {
+    provide { pi.World } {
+        let (seen, got, _) = scripted("${writes(["t1"], ["a"])}exit 1\n")
+        assert seen.is_empty()
+        assert got.stop == pi.message.Stop.Error && got.calls().is_empty()
+    }
+}
+
+test "claude_cli: stopping while pi waits for claude's call ends claude and runs nothing" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        fake(dir)
+        write("$dir/run1", "${writes(["t1"], ["a"])}echo $$$$ > \"$$d/child\"\nexec sleep 30\n")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", dir)
+            let pool = pi.codex_ws.Pool.new()
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let began = pi.now_ms()
+            scope {
+                let esc = fork {
+                    while !(std.sys.Fs.exists("$dir/child") ?? false) && pi.now_ms() < began + 10000 { std.sys.Clock.sleep(std.time.millis(20)) }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                    stop.cancel()
+                }
+                let got = ask(mut pool, writer(), [start_of(writer()), user("go")], stop)
+                assert got.stop == pi.message.Stop.Aborted && got.calls().is_empty()
+                std.tasks.Task.join_ok(move esc)
+            }
+            let pid = (std.num.parse_u64(read("$dir/child").trim()) ?? 0).to_i32()
+            assert pid > 0
+            let tries: u64 = 0
+            while (pi.tools.Posix.kill(pid, 0) == 0i32) && tries < 100 { std.sys.Clock.sleep(std.time.millis(20)); tries += 1 }
+            assert pi.tools.Posix.kill(pid, 0) != 0i32
+            pool.close()
+        }
+    }
+}
+
+test "claude_cli: a session that claude no longer has is sent again as text" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        fake(dir)
+        write("$dir/run1", reply("hello"))
+        write("$dir/run2", print(["{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"No conversation found with session ID: s1\"]}"]))
+        write("$dir/run3", reply("again"))
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PATH", dir)
+            let pool = pi.codex_ws.Pool.new()
+            let one = only(mut pool, "hi")
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let two = ask(mut pool, [], [start_of([]), user("hi"), answered(one), user("more")], stop)
+            assert two.stop == pi.message.Stop.Stop && two.text() == "again" && two.thread == "s1 3"
+            assert read("$dir/args2").contains("--resume\ns1\n")
+            assert !read("$dir/args3").contains("--resume")
+            let whole = read("$dir/stdin3")
+            assert whole.contains("conversation_so_far") && whole.contains("Assistant: hello") && whole.contains("\"text\":\"more\"")
+            pool.close()
+        }
+    }
+}
+
 test "claude_cli: the MCP server lists the tools and hands each call to pi" {
     provide { pi.World } {
         let tmp = std.r#test.TempDir.new()?

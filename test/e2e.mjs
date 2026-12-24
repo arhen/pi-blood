@@ -123,11 +123,8 @@ const plays = (...replies) => { script = replies; seen = []; };
 const lastResult = (k = 1) => seen[k].body.messages.at(-1).content.map((b) => b.content);
 const M = ["--model", "anthropic/claude-opus-5-5"];
 
-const tests = {
-	async "claude-code: the installed claude answers, runs pi's tools over MCP and resumes"() {
-		const at = setup({
-			"work/a.txt": "from the file\n",
-			"bin/claude": `#!${process.execPath}
+// A fake `claude`: `rpc` talks to the real `pi claude-mcp`, any number of requests at once.
+const CLAUDE = `#!${process.execPath}
 const fs = require("fs"), { spawn } = require("child_process");
 const argv = process.argv.slice(2), after = (flag) => argv[argv.indexOf(flag) + 1];
 const emit = (o) => console.log(JSON.stringify({ session_id: "s1", ...o }));
@@ -142,7 +139,83 @@ const message = (block, delta, stop) => {
 };
 const done = (text) => { message({ type: "text", text: "" }, { type: "text_delta", text }, "end_turn"); emit({ type: "result", subtype: "success", is_error: false, result: text }); };
 const input = fs.readFileSync(0, "utf8");
-if (argv.includes("--resume")) return done("resumed " + after("--resume"));
+const mcpServer = () => {
+	const server = JSON.parse(after("--mcp-config")).mcpServers.pi;
+	const mcp = spawn(server.command, server.args, { stdio: ["pipe", "pipe", "inherit"] });
+	const waiting = new Map();
+	let held = "";
+	mcp.stdout.on("data", (d) => {
+		for (held += d; held.includes("\\n"); held = held.slice(held.indexOf("\\n") + 1)) {
+			const { id, result } = JSON.parse(held.slice(0, held.indexOf("\\n")));
+			waiting.get(id)(result);
+		}
+	});
+	const rpc = (id, method, params) => new Promise((ok) => { waiting.set(id, ok); mcp.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\\n"); });
+	return { mcp, rpc };
+};
+`;
+
+const tests = {
+	async "claude-code: a call that claude refuses does not run, and calls made at once all answer"() {
+		const at = setup({
+			"bin/claude": CLAUDE + `const calls = [
+	["t1", "write", { path: "yes.txt", content: "y" }],
+	["t2", "write", { path: "no.txt", content: "n" }],
+	["t3", "bash", { command: "echo ran >> log" }],
+	["t4", "bash", { command: "echo ran >> log" }],
+];
+const refuse = (id) => emit({ type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: id, is_error: true, content: "denied by a rule " + id }] } });
+(async () => {
+	const { mcp, rpc } = mcpServer();
+	await rpc(1, "initialize", {});
+	say({ type: "message_start", message: { id: "m", usage: { input_tokens: 4, output_tokens: 1 } } });
+	calls.forEach(([id, name, input], index) => {
+		say({ type: "content_block_start", index, content_block: { type: "tool_use", id, name: "mcp__pi__" + name, input: {} } });
+		say({ type: "content_block_delta", index, delta: { type: "input_json_delta", partial_json: JSON.stringify(input) } });
+		say({ type: "content_block_stop", index });
+	});
+	say({ type: "message_delta", delta: { stop_reason: "tool_use" }, usage: { output_tokens: 2 } });
+	say({ type: "message_stop" });
+	refuse("t2");
+	refuse("t4");
+	const got = await Promise.all([calls[0], calls[2]].map(([, name, args], i) => rpc(2 + i, "tools/call", { name, arguments: args })));
+	mcp.stdin.end();
+	done("errors " + got.filter((r) => r.isError).length);
+})();
+`,
+		});
+		chmodSync(join(at.home, "bin/claude"), 0o755);
+		plays();
+		const env = { PATH: join(at.home, "bin") + ":" + process.env.PATH };
+		const r = await run(at, ["--mode", "json", "--model", "claude-code/sonnet", "go"], { env });
+		assert.equal(r.code, 0, r.err);
+		const messages = r.out.trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "message_end").map((e) => e.message);
+		const results = Object.fromEntries(messages.filter((m) => m.role === "toolResult").map((m) => [m.toolCallId, [m.isError, m.content[0].text]]));
+		assert.deepEqual(results.t2, [true, "denied by a rule t2"]);
+		assert.deepEqual(results.t4, [true, "denied by a rule t4"]);
+		assert.deepEqual([results.t1[0], results.t3[0]], [false, false]);
+		assert.equal(messages.at(-1).content[0].text, "errors 0");
+		assert.equal(readFileSync(join(at.cwd, "yes.txt"), "utf8"), "y");
+		assert.equal(readFileSync(join(at.cwd, "log"), "utf8"), "ran\n");
+		assert.ok(!existsSync(join(at.cwd, "no.txt")));
+		assert.equal(seen.length, 0);
+	},
+	async "terminal: /login offers the Claude subscription and says what claude reports"() {
+		const at = setup({ "bin/claude": `#!/bin/sh\necho '{"loggedIn": true}'\n` });
+		chmodSync(join(at.home, "bin/claude"), 0o755);
+		const down = "\x1b[B".repeat(5);
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/login\r", "@0.5", down, "@0.3", "?", "\r", "@1.5", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi, PATH: join(at.home, "bin") + ":" + process.env.PATH } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /› Claude subscription \(uses your installed claude program\)/);
+		assert.match(s, /claude is installed and signed in/);
+	},
+	async "claude-code: the installed claude answers, runs pi's tools over MCP and resumes"() {
+		const at = setup({
+			"work/a.txt": "from the file\n",
+			"bin/claude": CLAUDE + `if (argv.includes("--resume")) return done("resumed " + after("--resume"));
 const server = JSON.parse(after("--mcp-config")).mcpServers.pi;
 const mcp = spawn(server.command, server.args, { stdio: ["pipe", "pipe", "inherit"] });
 let held = "", next;
