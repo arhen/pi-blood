@@ -29,10 +29,17 @@ if pid == 0:
         time.sleep(0.2)
         os.tcsetpgrp(0, child)
         os.killpg(child, signal.SIGCONT)
+# Whatever hangs, a test must fail and not wait for ever.
+signal.alarm(180)
 fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
 raw = b""
 # A busy machine draws late, and these steps wait by the clock.
 SLOW = min(2.5, max(1.0, os.getloadavg()[0] / 6))
+def reap():
+    # The terminal goes first: a killed pi cannot finish exiting while its output waits there unread.
+    try: os.close(fd)
+    except OSError: pass
+    return os.waitpid(pid, 0)[1]
 def pump(secs):
     global raw
     secs *= SLOW
@@ -103,5 +110,6 @@ for s in steps:
 print(screen())
 if os.environ.get("JOB"): print("--- stopped in a cooked terminal" if b"[stopped cooked=1]" in raw else "--- never stopped")
 alive = pump(1.0)
-if alive: os.kill(pid, 9); os.waitpid(pid, 0)
-print("--- alive" if alive else "--- exited %d" % os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]))
+if alive: os.kill(pid, 9)
+status = reap()
+print("--- alive" if alive else "--- exited %d" % os.waitstatus_to_exitcode(status))
