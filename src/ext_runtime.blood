@@ -365,14 +365,15 @@ const RUNTIME: str = r#"(function (send, info) {
 		setThinkingLevel: (level) => { state.thinking = state.model?.reasoning === false ? "off" : level; action("thinking", { level }); },
 		registerProvider: (name, config) => {
 			need(typeof config === "object" && config !== null, "registerProvider needs a provider config");
-			const refused = config.streamSimple && !config.api ? "\"api\" is required when registering streamSimple." : config.images || config.classifiers ? "images and classifiers implementations are not supported; use an api pi-blood has" : "";
+			const refused = config.streamSimple && !config.api ? "\"api\" is required when registering streamSimple." : "";
 			if (refused) return void tell("notify", "Provider " + name + ": " + refused);
 			// Registering again changes what it names and keeps the rest.
 			const merged = { ...providers.get(name) };
 			for (const [key, value] of Object.entries(config)) if (value !== undefined) merged[key] = value;
 			providers.set(name, merged);
-			const { streamSimple, oauth, getDefaultModelId, ...plain } = merged;
-			plain.hooks = { stream: typeof streamSimple === "function", recommend: typeof getDefaultModelId === "function", models: typeof merged.refreshModels === "function" || typeof oauth?.modifyModels === "function", oauth: oauth ? { name: String(oauth.name ?? name), isSubscription: oauth.isSubscription === true } : undefined };
+			const { streamSimple, oauth, getDefaultModelId, images, classifiers, ...plain } = merged;
+			const implemented = (map, method) => Object.entries(map ?? {}).filter(([, impl]) => typeof impl?.[method] === "function").map(([api]) => api);
+			plain.hooks = { images: implemented(images, "generateImages"), classifiers: implemented(classifiers, "classify"), stream: typeof streamSimple === "function", recommend: typeof getDefaultModelId === "function", models: typeof merged.refreshModels === "function" || typeof oauth?.modifyModels === "function", oauth: oauth ? { name: String(oauth.name ?? name), isSubscription: oauth.isSubscription === true } : undefined };
 			action("provider", { name, config: plain });
 		},
 		unregisterProvider: (name) => { providers.delete(name); action("provider", { name }); },
@@ -404,6 +405,19 @@ const RUNTIME: str = r#"(function (send, info) {
 	const console = {};
 	for (const level of ["log", "info", "warn", "error", "debug"]) console[level] = (...args) => post("notify", args.map((arg) => typeof arg === "string" ? arg : JSON.stringify(arg)).join(" "));
 	Object.defineProperty(globalThis, "console", { value: Object.freeze(console) });
+
+	// The host keeps the clock and says which timer is due.
+	const timers = new Map();
+	let lastTimer = 0;
+	const arm = (every) => (callback, ms, ...args) => {
+		need(typeof callback === "function", "A timer needs a function");
+		const id = ++lastTimer;
+		timers.set(id, { callback, args, every });
+		tell("timer", id, Math.max(0, Math.round(Number(ms) || 0)), every);
+		return id;
+	};
+	const disarm = (id) => { if (timers.delete(id)) tell("untimer", id); };
+	Object.assign(globalThis, { setTimeout: arm(false), setInterval: arm(true), clearTimeout: disarm, clearInterval: disarm });
 
 	const snapshot = (name) => handlers.get(name) ?? [];
 	const report = (file, name, error) => post("error", file, name, error?.message ?? String(error), describe(error));
@@ -607,8 +621,8 @@ const RUNTIME: str = r#"(function (send, info) {
 		return last ?? { content: blocks.filter(Boolean), stopReason: blocks.some((b) => b?.type === "toolCall") ? "toolUse" : "stop" };
 	};
 	const run = {
-		async markdown(messageType, { text, width }) {
-			const context = { messageType, isStreaming: false, availableWidth: width };
+		async markdown(messageType, { text, width, messageId, timestamp }) {
+			const context = { messageType, isStreaming: false, availableWidth: width, messageId, timestamp };
 			return markdownTransformers.reduce((markdown, { transformer, types }) => {
 				if (!types.has(messageType)) return markdown;
 				try {
@@ -670,6 +684,11 @@ const RUNTIME: str = r#"(function (send, info) {
 			const { oauth } = config;
 			// `type` is what auth.json calls the entry, not the extension's.
 			const signed = async ({ type, ...credential }) => ({ ...credential, apiKey: await oauth.getApiKey(credential) });
+			if (ask.op === "images" || ask.op === "classify") {
+				const impl = ask.op === "images" ? config.images[ask.model.api] : config.classifiers[ask.model.api];
+				const got = await impl[ask.op === "images" ? "generateImages" : "classify"](ask.model, ask.context, { ...ask.options, signal: signalOf() });
+				return { stopReason: "stop", ...got };
+			}
 			if (ask.op === "recommend") return config.getDefaultModelId();
 			if (ask.op === "models") {
 				const listed = config.refreshModels ? await config.refreshModels({ allowNetwork: !ask.offline, signal: signalOf() }) : config.models ?? [];
@@ -697,6 +716,12 @@ const RUNTIME: str = r#"(function (send, info) {
 			return Boolean(found);
 		},
 		async command(name, args) { return invocations().find((c) => c.invocation === name).command.handler(args, commandContext()); },
+		async timer(id) {
+			const timer = timers.get(Number(id));
+			if (!timer) return;
+			if (!timer.every) timers.delete(Number(id));
+			try { await timer.callback(...timer.args); } catch (error) { report("extension", "timer", error); }
+		},
 		async shortcut(key) { await shortcuts.findLast((s) => s.key === key)?.shortcut.handler(context()); },
 		async event(name, event) {
 			return reducers[name] ? reducers[name](event, context()) : reducers.other(name, event, context());
@@ -739,6 +764,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			return;
 		}
 		if (kind === "state") return void Object.assign(state, b);
+		if (kind === "tick") return void run.timer(a);
 		state.aborted = state.stopped === true;
 		try { post("result", id, true, JSON.stringify(await run[kind](a, b, c)) ?? ""); }
 		// A tool that throws tells the model its message only, as upstream does.

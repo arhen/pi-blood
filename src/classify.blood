@@ -82,12 +82,21 @@ pub fn find(kind: str, provider: str, id: str) -> Option<pi.model.Model> {
 const CLASSIFIER_APIS: str = "typesafe-system-one cloudflare-workers-ai-system-one openai-decisions llama-cpp-classify pi-decision";
 const IMAGE_APIS: str = "pi-image";
 
-/// What `models.json` adds or changes for the media models of `kind`: a provider's address, key and headers, and
-/// entries with a `type`.
-fn with_configured(dir: str, kind: str, provider: str, mut list: Vec<pi.model.Model>) needs { pi.World, std.tasks.Tasks } {
-    let text = std.sys.Fs.read_text("$dir/models.json") ?? return
-    let v = std.json.Value.parse(text) ?? return
-    for (name, p) in members(field(v, "providers")) {
+/// What extensions and then `models.json` add or change for the media models of `kind`: a provider's address, key
+/// and headers, and entries with a `type`. An extension's model list replaces the provider's.
+fn with_configured(r: pi.model.Registry, kind: str, provider: str, mut list: Vec<pi.model.Model>) needs { pi.World, std.tasks.Tasks } {
+    let configs: Vec<(str, std.json.Value)> = []
+    for i in 0..r.registered.len() {
+        let (name, config) = r.registered[i].clone()
+        // A provider registered again carries what it named before.
+        configs.retain({ c => c.0 != name })
+        let p = std.json.Value.parse(config) ?? continue
+        if items(field(p, "models")).len() > 0 { list.retain({ m => m.provider != name }) }
+        configs.push((name.clone(), p))
+    }
+    let text = std.sys.Fs.read_text("${r.dir}/models.json") ?? ""
+    for c in members(field(std.json.Value.parse(text) ?? std.json.Value.Null, "providers")) { configs.push(c.clone()) }
+    for (name, p) in configs {
         if !provider.is_empty() && provider != name { continue }
         let base = pi.tool.text_at(p, "baseUrl")
         let key = pi.tool.text_at(p, "apiKey")
@@ -96,8 +105,8 @@ fn with_configured(dir: str, kind: str, provider: str, mut list: Vec<pi.model.Mo
         for i in 0..list.len() {
             if list[i].provider != name { continue }
             if !base.is_empty() { list[i].base = base.clone() }
-            list[i].key = key.clone()
-            list[i].headers = headers.clone()
+            if !key.is_empty() { list[i].key = key.clone() }
+            if !headers.is_empty() { list[i].headers = headers.clone() }
             if kind == "classifier" { list[i].compat = system_fields(list[i].compat, field(p, "compat")) }
         }
         for x in items(field(p, "models")) {
@@ -190,7 +199,7 @@ pub fn listed(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Mo
     for name in pi.remote_catalog.saved(r.dir) {
         if provider.is_empty() || provider == name { with_saved(r.dir, kind, name, mut out) }
     }
-    with_configured(r.dir, kind, provider, mut out)
+    with_configured(r, kind, provider, mut out)
     out
 }
 
@@ -198,12 +207,17 @@ pub fn listed(r: pi.model.Registry, kind: str, provider: str) -> Vec<pi.model.Mo
 fn with_saved(dir: str, kind: str, provider: str, mut list: Vec<pi.model.Model>) needs { pi.World, std.tasks.Tasks } {
     let entry = pi.remote_catalog.stored(dir, provider) ?? return
     if pi.tool.count_at(entry, "lastModified", 0) <= pi.remote_catalog.GENERATED_MS { return }
-    for x in items(field(entry, "models")) {
+    let saved = items(field(entry, "models"))
+    // A list from before upstream's rename says `openrouter-images` for the chat completions image API, which
+    // is `openrouter-chat-images` now. A newer list always holds some of the latter.
+    let old = !saved.any({ x => pi.tool.text_at(x, "api") == "openrouter-chat-images" })
+    for x in saved {
         let id = pi.tool.text_at(x, "id")
         if pi.tool.text_at(x, "type") != kind || id.is_empty() { continue }
+        let api = pi.tool.text_at(x, "api")
         let at = list.find_index({ m => m.provider == provider && m.id == id })
         let m = pi.model.Model {
-            provider: provider.clone(), id: id.clone(), name: id.clone(), api: pi.tool.text_at(x, "api"),
+            provider: provider.clone(), id: id.clone(), name: id.clone(), api: if old && api == "openrouter-images" { "openrouter-chat-images" } else { api.clone() },
             base: pi.tool.text_at(x, "baseUrl"), context: 0, max_output: 0, compat: pi.tool.raw_at(x, "compat"),
         }
         set_fields(mut m, kind, x)
@@ -293,7 +307,7 @@ pub fn Ready.run(c: Ready, io: pi.agent.Io) -> Outcome needs { pi.Crew, std.sys.
 /// `run` for a fork, which cannot use its parent's TLS service.
 pub fn Ready.run_apart(c: Ready, stop: std.tasks.CancelSource) -> Outcome needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
     let io = pi.agent.Io.new(pi.agent.Out.None, stop)
-    let out = provide { http.tls.Live } { c.run(io) }
+    let out = provide { http.tls.Live, pi.user_agent.Tls } { c.run(io) }
     io.close()
     out
 }
@@ -778,7 +792,7 @@ fn attempt(label: str, target: str, headers: Vec<(str, str)>, body: str, o: Opti
     let why = ""
     let done: Option<Got> = try {
         let r = http.ClientRequest.post(target).with_json_body(body.clone())
-        for (name, value) in headers { if std.text.lower(name) != "user-agent" { r = r.with_header(name, value)? } }
+        for (name, value) in headers { r = r.with_header(name, value)? }
         if o.timeout_ms > 0 { r = r.with_timeout(http.ClientTimeout { headers_ms: o.timeout_ms, total_ms: o.timeout_ms, idle_ms: o.timeout_ms }) }
         let s = http.HttpStream.open_with_cancel(r, http.StreamConfig { allow_http: plain, allow_private_ips: plain }, token)?
         defer http.HttpStream.close(move s)
