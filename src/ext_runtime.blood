@@ -210,6 +210,8 @@ const RUNTIME: str = r#"(function (send, info) {
 			if (owner !== file) { tell("conflict", "Extension " + file + ': Tool "' + tool.name + '" conflicts with ' + owner); return; }
 			tools.set(tool.name, { tool, file });
 			if (tool.renderCall || tool.renderResult) tell("renders");
+			if (tool.directCallError) tell("direct");
+			if (tool.prepareLoadout) tell("loadout");
 			const entry = { name: tool.name, description: tool.description, active: tool.defaultActive !== false };
 			state.tools = [...state.tools.filter((t) => t.name !== tool.name), entry];
 			tell("tool", tool.name, tool.description, JSON.stringify(tool.parameters), tool.outputSchema ? JSON.stringify(tool.outputSchema) : "", tool.exposure ?? "direct", tool.namespace?.name ?? "", tool.namespace?.description ?? "", String(tool.promptSnippet ?? "").replace(/[\r\n]+/g, " ").trim(), JSON.stringify(tool.promptGuidelines ?? []), JSON.stringify(tool.constrainedSampling || null), tool.defaultActive === false ? "off" : "", tool.annotations ? JSON.stringify(tool.annotations) : "", tool.reachesTools ? "reaches" : "", tool.executionMode ?? "");
@@ -330,7 +332,12 @@ const RUNTIME: str = r#"(function (send, info) {
 			const at = (name) => (order.includes(name) ? order.indexOf(name) : order.length);
 			return state.tools.filter((t) => t.active).map((t) => t.name).sort((a, b) => at(a) - at(b));
 		},
-		getAllTools: () => state.tools.map((t) => ({ name: t.name, description: t.description, annotations: t.annotations })),
+		getAllTools: () => state.tools.map((t) => {
+			const own = tools.get(t.name);
+			return { name: t.name, description: t.description, annotations: t.annotations, promptGuidelines: own?.tool.promptGuidelines,
+				sourceInfo: { path: own ? own.file : "builtin:" + t.name, source: own ? "extension" : "builtin", scope: "temporary", origin: "top-level" } };
+		}),
+		getCallableToolNames: () => state.tools.filter((t) => t.callable).map((t) => t.name),
 		setActiveTools: (names) => {
 			const byName = new Map(state.tools.map((t) => [t.name, t]));
 			const wanted = [...new Set(names)].filter((name) => byName.has(name));
@@ -579,11 +586,37 @@ const RUNTIME: str = r#"(function (send, info) {
 			const lines = await render?.(value, { expanded, keyText, keyHint, toolName: name, theme });
 			return lines === undefined || lines === null ? "" : [lines].flat().join("\n");
 		},
-		async tool(name, args) {
+		// `callable` names the tools other tools may call.
+		direct(name, callable) {
+			for (const t of state.tools) {
+				const own = tools.get(t.name);
+				if (!t.active || !own?.tool.directCallError) continue;
+				try {
+					const error = own.tool.directCallError(name, { callable: callable.map((n) => ({ name: n })) });
+					if (error !== undefined) return error;
+				} catch (error) { report(own.file, "direct_call_error", error); }
+			}
+			return null;
+		},
+		loadout(_, loadout) {
+			const out = { descriptions: {}, hidden: [] };
+			for (const { name } of loadout.declared) {
+				const own = tools.get(name);
+				if (!own?.tool.prepareLoadout) continue;
+				try {
+					const got = own.tool.prepareLoadout(loadout);
+					Object.assign(out.descriptions, got?.descriptions);
+					out.hidden.push(...(got?.hiddenDeclarations ?? []));
+				} catch (error) { report(own.file, "prepare_loadout", error); }
+			}
+			return out;
+		},
+		async tool(name, args, id) {
 			let open = true;
 			// An update that comes after the tool is done is dropped.
-			const update = (partial) => { if (open) tell("update", name, JSON.stringify({ args, partialResult: typeof partial === "string" ? { content: [{ type: "text", text: partial }] } : partial })); };
-			try { return await tools.get(name).tool.execute(args, Object.assign(Object.create(context()), { update }), update); }
+			const update = (partial) => { if (open) tell("update", name, JSON.stringify({ args, partialResult: typeof partial === "string" ? { content: [{ type: "text", text: partial }] } : partial }), id); };
+			const executeTool = (tool, input) => host("tool", { name: String(tool), args: input ?? {}, caller: id });
+			try { return await tools.get(name).tool.execute(args, Object.assign(Object.create(context()), { update, executeTool, toolCallId: id }), update); }
 			finally { open = false; }
 		},
 		async callback(id, { error }) {
@@ -638,7 +671,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		}
 	} });
 	Object.defineProperty(globalThis, "__recv", { value: async (text) => {
-		const [kind, id, a, b] = JSON.parse(text);
+		const [kind, id, a, b, c] = JSON.parse(text);
 		if (kind === "settle") {
 			const waiting = pending.get(id);
 			pending.delete(id);
@@ -652,7 +685,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		}
 		if (kind === "state") return void Object.assign(state, b);
 		state.aborted = state.stopped === true;
-		try { post("result", id, true, JSON.stringify(await run[kind](a, b)) ?? ""); }
+		try { post("result", id, true, JSON.stringify(await run[kind](a, b, c)) ?? ""); }
 		// A tool that throws tells the model its message only, as upstream does.
 		catch (error) { post("result", id, false, kind === "tool" ? error?.message ?? String(error) : describe(error)); }
 	} });
