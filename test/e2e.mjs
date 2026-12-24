@@ -217,6 +217,19 @@ const tests = {
 		child.stdin.end();
 		await new Promise((ok) => child.on("close", ok));
 	},
+	async "goal: the terminal shows the status, asks to pause on escape and replaces on request"() {
+		const at = setup();
+		plays({ hang: true }, { calls: [["update_goal", { status: "complete" }]] }, { text: "REPLACED" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home,
+			"/goal first\\r", "@1.5", "\\x1b", "@1", "?", "\\r", "@1", "?",
+			"/goal edit\\r", "@0.3", "\\r", "@1", "?", " more\\r", "@1", "?",
+			"/goal second\\r", "@1", "?", "\\r", "@2.5", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		for (const shown of [/Pause active goal\?/, /Goal paused \(\/goal resume\)/, /Edit goal objective:[\s\S]*first/, /Objective: first more/, /Replace goal\?[\s\S]*New objective: second/, /REPLACED/, /Goal complete/]) assert.match(s, shown, s);
+	},
 	async "claude-code: a call that claude refuses does not run, and calls made at once all answer"() {
 		const at = setup({
 			"bin/claude": CLAUDE + `const calls = [
