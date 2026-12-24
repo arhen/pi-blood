@@ -402,15 +402,40 @@ const RUNTIME: str = r#"(function (send, info) {
 			if (got !== undefined && got !== null && each(got) === false) break;
 		}
 	};
-	// Each handler sees the drafts so far; what it returns replaces them.
+	// Handlers build one list of entries to append; each sees what the one before proposed.
 	const boundary = async (name, event, ctx) => {
-		event.entries = [];
-		event.continue = false;
-		await dispatch(name, event, ctx, (got) => {
-			if (got.entries !== undefined) event.entries = got.entries;
-			if (got.continue !== undefined) event.continue = got.continue;
-		});
-		return { entries: event.entries, continue: event.continue };
+		// What the model would be given with `drafts` appended to the branch.
+		const preview = (drafts) => {
+			const pending = event.pendingMessages ?? [];
+			const known = new Set(state.entries.map((e) => e.id));
+			const edits = new Map();
+			for (const draft of drafts) {
+				if (!["custom", "custom_message", "context_edit", "compaction"].includes(draft?.type)) throw new Error("Unknown entry type " + draft?.type);
+				if (draft.type !== "context_edit") continue;
+				if (!known.has(draft.targetId)) throw new Error("Entry " + draft.targetId + " not found");
+				edits.set(draft.targetId, draft.replacement);
+			}
+			const all = [...ctx.sessionManager.getBranch(), ...drafts.map((draft, i) => ({ ...draft, id: "draft-" + i }))];
+			const contextEntries = all.map((sourceEntry) => {
+				const own = sourceEntry.type === "message" ? sourceEntry.message : sourceEntry.type === "custom_message" ? { role: "user", content: sourceEntry.content } : undefined;
+				const messages = edits.has(sourceEntry.id) ? (edits.get(sourceEntry.id) === null ? [] : [{ ...own, content: edits.get(sourceEntry.id) }]) : own ? [own] : [];
+				return { sourceEntry, messages };
+			});
+			const contextMessages = contextEntries.flatMap((e) => e.messages);
+			const last = contextMessages.at(-1);
+			return { contextEntries, contextMessages, llmMessages: contextMessages, pendingMessages: pending, canContinue: !!last && (last.role !== "assistant" || pending.length > 0) };
+		};
+		let entries = [], next = false, context = preview(entries), valid = true;
+		for (const { file, handler } of snapshot(name)) {
+			try {
+				const got = await handler({ ...event, entries, continue: next, context }, ctx);
+				if (got?.entries !== undefined) entries = got.entries;
+				if (got?.continue !== undefined) next = got.continue;
+			} catch (error) { report(file, name, error); }
+			try { context = preview(entries); valid = true; }
+			catch (error) { valid = false; report(file, name, new Error("Invalid boundary entries: " + error.message)); }
+		}
+		return valid ? { entries, continue: next } : { entries: [], continue: false };
 	};
 	const reducers = {
 		async input(event, ctx) {
@@ -469,40 +494,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			}
 			return {};
 		},
-		// Handlers build one list of entries to append; each sees what the one before proposed.
-		async agent_before_settle(event, ctx) {
-			// What the model would be given with `drafts` appended to the branch.
-			const preview = (drafts) => {
-				const known = new Set(state.entries.map((e) => e.id));
-				const edits = new Map();
-				for (const draft of drafts) {
-					if (!["custom", "custom_message", "context_edit", "compaction"].includes(draft?.type)) throw new Error("Unknown entry type " + draft?.type);
-					if (draft.type !== "context_edit") continue;
-					if (!known.has(draft.targetId)) throw new Error("Entry " + draft.targetId + " not found");
-					edits.set(draft.targetId, draft.replacement);
-				}
-				const all = [...ctx.sessionManager.getBranch(), ...drafts.map((draft, i) => ({ ...draft, id: "draft-" + i }))];
-				const contextEntries = all.map((sourceEntry) => {
-					const own = sourceEntry.type === "message" ? sourceEntry.message : sourceEntry.type === "custom_message" ? { role: "user", content: sourceEntry.content } : undefined;
-					const messages = edits.has(sourceEntry.id) ? (edits.get(sourceEntry.id) === null ? [] : [{ ...own, content: edits.get(sourceEntry.id) }]) : own ? [own] : [];
-					return { sourceEntry, messages };
-				});
-				const contextMessages = contextEntries.flatMap((e) => e.messages);
-				const last = contextMessages.at(-1);
-				return { contextEntries, contextMessages, llmMessages: contextMessages, pendingMessages: [], canContinue: !!last && last.role !== "assistant" };
-			};
-			let entries = [], next = false, context = preview(entries), valid = true;
-			for (const { file, handler } of snapshot("agent_before_settle")) {
-				try {
-					const got = await handler({ ...event, entries, continue: next, context }, ctx);
-					if (got?.entries !== undefined) entries = got.entries;
-					if (got?.continue !== undefined) next = got.continue;
-				} catch (error) { report(file, "agent_before_settle", error); }
-				try { context = preview(entries); valid = true; }
-				catch (error) { valid = false; report(file, "agent_before_settle", new Error("Invalid boundary entries: " + error.message)); }
-			}
-			return valid ? { entries, continue: next } : { entries: [], continue: false };
-		},
+		async agent_before_settle(event, ctx) { return boundary("agent_before_settle", event, ctx); },
 		async before_agent_start(event, ctx) {
 			const messages = [];
 			let changed;
