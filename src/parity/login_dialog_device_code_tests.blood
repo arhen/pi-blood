@@ -1,0 +1,136 @@
+namespace pi.parity.login_dialog_device_code
+
+// `coding-agent/test/login-dialog-device-code.test.ts`.
+
+const CTRL_X: str = "\x18";
+const PAGE: str = "https://example.com/device";
+const AUTH: str = "https://example.com/authorize";
+
+fn program(dir: str, name: str, body: str) needs { pi.World, std.tasks.Tasks } {
+    let script = "#!/bin/sh\nd='$dir'\n$body\n"
+    let _ = try std.sys.Fs.write_atomic("$dir/$name", std.bytes.of_str(script).view_of())
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["+x", "$dir/$name"]
+    let _ = try std.sys.run_bytes(cmd, 1000)
+}
+
+fn scratch() -> str needs { pi.World, std.tasks.Tasks } {
+    let dir = "/tmp/pi-blood-device-${pi.random_hex(8)}"
+    let _ = try std.sys.Fs.make_dir_all(dir)
+    program(dir, "open", "printf '%s\\n' \"$$1\" >> \"$$d/opened\"")
+    program(dir, "pbcopy", "/bin/cat >> \"$$d/copied\"; printf '\\n' >> \"$$d/copied\"")
+    dir
+}
+
+fn screen(dir: str) -> pi.tui.Ui needs { pi.World } {
+    let u = pi.tui.blank()
+    u.busy = true
+    u.status = "Working"
+    u.clipboard = .Some(pi.clipboard.Machine { os: "darwin", env: Map.new<str, str>(), path: dir.clone() })
+    u.browser = "$dir/open"
+    u
+}
+
+fn said(mut u: pi.tui.Ui, text: str) needs { pi.World } { u.event("{\"type\":\"extension_notice\",\"text\":${pi.tool.quoted(text)}}") }
+
+fn device(mut u: pi.tui.Ui, page: str) needs { pi.World } { said(mut u, pi.login.device_prompt(page, "ABCD-EFGH")) }
+
+fn auth(mut u: pi.tui.Ui) needs { pi.World } { said(mut u, "Open this URL to sign in:\n  $AUTH") }
+
+/// Presses a key and does what the running screen does with the answer.
+fn press(mut u: pi.tui.Ui, key: str) needs { pi.World, std.tasks.Tasks } {
+    if u.press(key) is .Command { line } {
+        if line == "/confirm-device" { u.confirm_device() } else if line == "/copy-url" { u.copy_sign_url() }
+    }
+}
+
+fn drawn(mut u: pi.tui.Ui) -> str needs { pi.World } { pi.ansi.strip("${std.text.join(u.ready, "\n")}\n${std.text.join(u.live().0, "\n")}") }
+
+fn read(path: str) -> str needs { pi.World } { std.sys.Fs.read_text(path) ?? "" }
+
+test "opens the verification page and copies the code once after confirmation" {
+    provide { pi.World } {
+        let d = scratch()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let u = screen(d)
+        device(mut u, PAGE)
+        assert drawn(mut u).contains("to open browser and copy code")
+        assert read("$d/opened") == "" && read("$d/copied") == ""
+        press(mut u, "\r")
+        press(mut u, "\r")
+        assert read("$d/opened") == "$PAGE\n" && read("$d/copied") == "ABCD-EFGH\n"
+        let shown = drawn(mut u)
+        assert shown.contains("Code copied to clipboard") && shown.contains("Enter code: ABCD-EFGH") && shown.contains("Working")
+        assert !shown.contains("to open browser and copy code")
+    }
+}
+
+test "clears the previous auth URL copy action when showing a device code" {
+    provide { pi.World } {
+        let d = scratch()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let u = screen(d)
+        auth(mut u)
+        device(mut u, PAGE)
+        press(mut u, CTRL_X)
+        assert read("$d/copied") == "" && read("$d/opened") == ""
+        press(mut u, "\r")
+        assert read("$d/copied") == "ABCD-EFGH\n"
+    }
+}
+
+test "clears device actions when switching to browser authentication" {
+    provide { pi.World } {
+        let d = scratch()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let u = screen(d)
+        device(mut u, PAGE)
+        auth(mut u)
+        press(mut u, "\r")
+        assert read("$d/copied") == "" && read("$d/opened") == ""
+        press(mut u, CTRL_X)
+        assert read("$d/copied") == "$AUTH\n"
+    }
+}
+
+test "cancels without opening a browser or changing the clipboard" {
+    provide { pi.World } {
+        let d = scratch()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        let u = screen(d)
+        device(mut u, PAGE)
+        assert u.press("\x1b") is .Abort
+        press(mut u, "\r")
+        assert read("$d/copied") == "" && read("$d/opened") == ""
+    }
+}
+
+test "keeps manual login available when browser and clipboard access fail" {
+    provide { pi.World } {
+        let d = scratch()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        program(d, "open", "printf '%s\\n' \"$$1\" >> \"$$d/opened\"; exit 1")
+        program(d, "xclip", "printf tried >> \"$$d/copied\"; exit 1")
+        let u = screen(d)
+        let env: Map<str, str> = Map.new<str, str>()
+        env.insert("DISPLAY", ":0")
+        u.clipboard = .Some(pi.clipboard.Machine { os: "linux", env, path: d.clone() })
+        device(mut u, PAGE)
+        press(mut u, "\r")
+        assert read("$d/opened") == "$PAGE\n"
+        let shown = drawn(mut u)
+        assert shown.contains(PAGE) && shown.contains("Enter code: ABCD-EFGH") && shown.contains("Copy code manually") && shown.contains("Working")
+        assert u.busy && u.device.is_some()
+    }
+}
+
+test "opens only http(s) sign-in URLs" {
+    provide { pi.World } {
+        let d = scratch()
+        defer { let _ = try std.sys.Fs.remove_tree(d) }
+        pi.oauth.open_page("file:///Users/victim/Downloads/payload.app", "$d/open")
+        assert read("$d/opened") == ""
+        pi.oauth.open_page(AUTH, "$d/open")
+        assert read("$d/opened") == "$AUTH\n"
+    }
+}

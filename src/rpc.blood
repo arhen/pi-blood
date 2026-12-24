@@ -157,11 +157,11 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
         let text = pi.tool.text_at(v, "message")
         let images = images_of(v)
         if is_command(a, text) { return no(id, kind, unqueueable(text)) }
-        let taken = a.input(mut text, mut images, if kind == "steer" { "steer" } else { "followUp" })
-        if taken { a.enqueue(kind == "follow_up", pi.agent.Queued { text, images }) }
+        let taken = !a.input(mut text, mut images, if kind == "steer" { "steer" } else { "followUp" })
+        if !taken { a.enqueue(kind == "follow_up", pi.agent.Queued { text, images }) }
         a.flush(io)
         io.emit(a.queue_event())
-        return yes(id, kind, "{\"disposition\":\"${if taken { "queued" } else { "handled" }}\"}")
+        return yes(id, kind, "{\"disposition\":\"${if taken { "handled" } else { "queued" }}\"}")
     }
     if kind == "clear_queue" {
         let taken = a.clear_queue()
@@ -179,31 +179,22 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
     if kind == "set_auto_retry" { a.retry.enabled = pi.tool.flag_at(v, "enabled", true); return yes(id, kind, "") }
     if kind == "abort" || kind == "abort_retry" || kind == "abort_bash" { return yes(id, kind, "") }
     if kind == "get_session_stats" { return yes(id, kind, stats(a)) }
-    if kind == "new_session" || kind == "clone" {
-        if kind == "clone" && a.session.leaf.is_empty() { return no(id, kind, "Cannot clone session: no current entry selected") }
-        let parent = pi.tool.text_at(v, "parentSession")
-        let _ = pi.commands.scripted(mut a, if kind == "clone" { "/fork" } else { "/new" }, io)
-        if kind == "new_session" && !parent.is_empty() { a.session.set_parent(parent) }
-        return yes(id, kind, "{\"cancelled\":false}")
+    if kind == "new_session" {
+        let made = a.new_session(pi.tool.text_at(v, "parentSession"))
+        return yes(id, kind, "{\"cancelled\":${flag(!made)}}")
     }
-    if kind == "fork" {
-        let target = pi.tool.text_at(v, "entryId")
-        let found = a.session.at(target) ?? return no(id, kind, "Invalid entry ID for forking")
-        let entry = a.session.entries[found].clone()
-        let said = std.json.Value.parse(entry.raw) ?? std.json.Value.Null
-        let text = match pi.message.Message.read(said.get_view("message") ?? std.json.Value.Null) {
-            .Some(.User { text, .. }) => text.clone(),
-            _ => return no(id, kind, "Invalid entry ID for forking"),
+    if kind == "clone" || kind == "fork" {
+        if kind == "clone" && a.session.leaf.is_empty() { return no(id, kind, "Cannot clone session: no current entry selected") }
+        let entry = if kind == "clone" { a.session.leaf.clone() } else { pi.tool.text_at(v, "entryId") }
+        return match a.fork_session(entry, kind == "clone") {
+            .Done { text } => yes(id, kind, if kind == "clone" { "{\"cancelled\":false}" } else { "{\"text\":${pi.tool.quoted(text)},\"cancelled\":false}" }),
+            .Cancelled => yes(id, kind, "{\"cancelled\":true}"),
+            .Refused { why } => no(id, kind, why),
         }
-        let dir = if a.session.path.is_empty() { "" } else { a.sessions.clone() }
-        a.session = if entry.parent.is_empty() { pi.session.Session.new(dir, a.host.cwd, "", a.session.path) } else { a.session.branched(entry.parent, dir) ?? return no(id, kind, "Invalid entry ID for forking") }
-        a.replay()
-        return yes(id, kind, "{\"text\":${pi.tool.quoted(text)},\"cancelled\":false}")
     }
     if kind == "switch_session" {
         let .Some(s) = pi.session.Session.open(pi.tool.text_at(v, "sessionPath")) else { return no(id, kind, "Not a session file") }
-        a.session = s.clone()
-        a.replay()
+        if !a.resume_session(s.clone()) { return yes(id, kind, "{\"cancelled\":true}") }
         let lost = pi.commands.restore_model(mut a)
         if !lost.is_empty() { std.sys.Stdio.eprintln("Warning: $lost") }
         return yes(id, kind, "{\"cancelled\":false}")
@@ -224,8 +215,7 @@ fn answer(mut a: pi.agent.Agent, v: std.json.Value, io: pi.agent.Io) -> str need
     if kind == "set_session_name" {
         let name = pi.tool.text_at(v, "name").trim()
         if name.is_empty() { return no(id, kind, "Session name cannot be empty") }
-        let _ = a.session.set_name(name)
-        a.name = a.session.name()
+        a.rename(name, io)
         return yes(id, kind, "")
     }
     if kind == "get_commands" { return yes(id, kind, "{\"commands\":${commands(a)}}") }
@@ -319,6 +309,8 @@ fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.t
         let reply = if kind == "extension_ui_response" { let _ = answers.try_send(line.clone()); "" }
             else if kind == "abort" || kind == "abort_bash" { stop.cancel(); yes(id, kind, "") }
             else if starting { let _ = later.try_send(line.clone()); "" }
+            // The response settles before another session takes its place.
+            else if "new_session switch_session fork clone".split(" ").contains(kind) { stop.cancel(); let _ = later.try_send(line.clone()); "" }
             else if kind == "abort_retry" { let _ = steer.try_send(pi.agent.abort_retry()); yes(id, kind, "") }
             else if (kind == "steer" || kind == "follow_up") && calm.commands.contains(command_name(text)) { no(id, kind, unqueueable(text)) }
             else if kind == "steer" || kind == "follow_up" { take(calm, steer, queues, out, kind == "follow_up", text, images_of(v)); yes(id, kind, "{\"disposition\":\"queued\"}") }
@@ -374,8 +366,12 @@ fn unqueueable(text: str) -> str { "Extension command \"/${command_name(text)}\"
 
 enum Work { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Bash { command: str, excluded: bool } }
 
+fn bash_update(id: str, delta: str) -> str {
+    "{\"type\":\"bash_execution_update\"${if id.is_empty() { "" } else { ",\"id\":$id" }},\"delta\":${pi.tool.quoted(delta)}}"
+}
+
 fn shell(mut a: pi.agent.Agent, id: str, command: str, excluded: bool, io: pi.agent.Io) -> str needs { pi.World, std.tasks.Tasks } {
-    let o = a.user_bash(command, excluded) ?? a.host.run_shell(command, 0, io.stop)
+    let o = a.user_bash(command, excluded, { (d: str) -> () => io.emit(bash_update(id, d)) }) ?? a.host.run_shell(command, 0, io.stop, { (d: str) -> () => io.emit(bash_update(id, d)) })
     a.flush(io)
     // An aborted command is a result, not a failure to run one.
     let aborted = o.text.ends_with("Command aborted")
@@ -451,7 +447,7 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
     let waiting = a.queues()
     scope {
         let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null", commands: [], hears_input: false }, waiting.share(), true) }
-        a.started()
+        a.started_to(io)
         starting.store(false, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move watch)
     }
@@ -471,7 +467,7 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         let work = if kind == "prompt" { Work.Prompt { text: pi.tool.text_at(v, "message"), images: images_of(v) } }
             else if kind == "compact" { Work.Compact { focus: pi.tool.text_at(v, "customInstructions") } }
             else if kind == "bash" { Work.Bash { command: pi.tool.text_at(v, "command"), excluded: pi.tool.flag_at(v, "excludeFromContext", false) } }
-            else { io.emit(answer(mut a, v, io)); continue }
+            else { io.emit(answer(mut a, v, io)); a.flush(io); continue }
         let calm = during(a, kind == "compact")
         let busy = std.sync.Atomic.new(true)
         let stop = std.tasks.CancelSource.new()

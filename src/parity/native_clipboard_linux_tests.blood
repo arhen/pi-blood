@@ -1,0 +1,332 @@
+namespace pi.parity.native_clipboard_linux
+
+// A scripted X server: it owns the clipboard with what a case gives it, and answers as a real server does.
+
+struct Owner { offers: Vec<(str, Vec<u8>)> = [], refuse_targets: bool = false, mode: str = "" }
+
+struct Shown { type_atom: u64, format: u8, data: std.bytes.Bytes }
+
+pub fn bytes(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(text) { out.push(b) }
+    out
+}
+
+pub fn filled(count: u64, value: u8) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..count { out.push(value) }
+    out
+}
+
+fn need(fd: std.os.Fd, mut inbox: std.bytes.Bytes, n: u64) -> bool needs { pi.Crew } {
+    while inbox.len() < n {
+        if (std.sys.Net.recv_upto(fd, mut inbox, 65536) ?? 0) == 0 { return false }
+    }
+    true
+}
+
+fn message(head: Vec<u64>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for h in head { pi.x11.put32(mut b, h) }
+    while b.len() < 32 { b.push_byte(0) }
+    b
+}
+
+fn send(fd: std.os.Fd, b: std.bytes.Bytes) needs { pi.Crew } { let _ = try std.sys.Net.send(fd, b.view_of()) }
+
+fn property_reply(fd: std.os.Fd, p: Shown) needs { pi.Crew } {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(1)
+    b.push_byte(p.format)
+    pi.x11.put16(mut b, 0)
+    for v in [pi.x11.padded(p.data.len()) / 4, p.type_atom, 0, if p.format == 0 { 0 } else { p.data.len() / (p.format.to_u64() / 8) }] { pi.x11.put32(mut b, v) }
+    while b.len() < 32 { b.push_byte(0) }
+    b.push_bytes(p.data.view_of())
+    pi.x11.pad(mut b)
+    send(fd, b)
+}
+
+fn id(mut names: Vec<str>, name: str) -> u64 {
+    if names.find_index({ n => n == name }) is .Some(i) { return 100 + i }
+    names.push(name.clone())
+    99 + names.len()
+}
+
+fn shown(type_atom: u64, format: u8, data: [u8]) -> Shown {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(data)
+    Shown { type_atom, format, data: b }
+}
+
+fn words(values: Vec<u64>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for v in values { pi.x11.put32(mut b, v) }
+    b
+}
+
+fn serve(listener: std.os.Fd, owner: Owner) needs { pi.Crew } {
+    let fd = std.sys.Net.accept(listener) ?? return
+    defer std.sys.Net.close_quiet(move fd)
+    let inbox = std.bytes.Bytes.new()
+    if !need(fd, mut inbox, 12) { return }
+    if owner.mode == "stall" { std.sys.Clock.sleep(std.time.millis(300)); return }
+    let setup = 12 + pi.x11.padded(pi.x11.get16(inbox.view_of(), 6)) + pi.x11.padded(pi.x11.get16(inbox.view_of(), 8))
+    if !need(fd, mut inbox, setup) { return }
+    inbox.consume(setup)
+    // Protocol 11.0, ids from 0x200000, no vendor or formats, one screen whose root is 7.
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(1)
+    hello.push_byte(0)
+    for v in [11u64, 0, 19] { pi.x11.put16(mut hello, v) }
+    for v in [0u64, 0x200000, 0x1fffff, 0, 0, 1, 0, 0] { pi.x11.put32(mut hello, v) }
+    pi.x11.put32(mut hello, 7)
+    while hello.len() < 84 { hello.push_byte(0) }
+    send(fd, hello)
+
+    let names: Vec<str> = []
+    let property = shown(0, 0, [])
+    let queue: Vec<Shown> = []
+    loop {
+        if !need(fd, mut inbox, 4) { return }
+        let size = 4 * pi.x11.get16(inbox.view_of(), 2)
+        if !need(fd, mut inbox, size) { return }
+        let r = std.bytes.Bytes.new()
+        r.push_bytes(inbox.view_of()[..size])
+        inbox.consume(size)
+        let d: [u8] = r.view_of()
+        let opcode = d[0]
+        if opcode == 16 {
+            let name = std.text.from_utf8_lossy(d[8..8 + pi.x11.get16(d, 4)])
+            send(fd, message([1, 0, id(mut names, name)]))
+        } else if opcode == 24 {
+            let (requestor, selection, target, at) = (pi.x11.get32(d, 4), pi.x11.get32(d, 8), pi.x11.get32(d, 12), pi.x11.get32(d, 16))
+            let answer = at
+            if target == id(mut names, "TARGETS") {
+                if owner.refuse_targets || owner.offers.len() == 0 { answer = 0 }
+                else {
+                    let atoms: Vec<u64> = []
+                    for (name, _) in owner.offers { atoms.push(id(mut names, name)) }
+                    property = Shown { type_atom: 4, format: 32, data: words(atoms) }
+                }
+            } else {
+                let data: Vec<u8> = []
+                let found = false
+                for (name, offered) in owner.offers { if id(mut names, name) == target { found = true; data = offered.clone() } }
+                if !found { answer = 0 }
+                else if owner.mode == "idle" { continue }
+                else if owner.mode == "disconnect" { return }
+                else if owner.mode.is_empty() {
+                    let type_atom = if target == id(mut names, "STRING") { 31 } else { target }
+                    property = shown(type_atom, 8, data.view_of())
+                } else {
+                    property = Shown { type_atom: id(mut names, "INCR"), format: 32, data: words([data.len()]) }
+                    let chunk = if owner.mode == "incr" { 262144 } else { 4096 }
+                    let from: u64 = 0
+                    while from < data.len() {
+                        let to = std.num.min<u64>(from + chunk, data.len())
+                        queue.push(shown(target, 8, data.view_of()[from..to]))
+                        from = to
+                        if owner.mode != "incr" { break }
+                    }
+                    if owner.mode == "incr" { queue.push(shown(target, 8, [])) }
+                    if owner.mode == "invalid" { queue.push(shown(4, 32, [])) }
+                }
+            }
+            send(fd, message([31, 0, requestor, selection, target, answer]))
+        } else if opcode == 20 {
+            property_reply(fd, property)
+        }
+        // A deleted property asks for the next chunk of an incremental transfer.
+        if (opcode == 19 || (opcode == 20 && d[1] == 1)) && queue.len() > 0 {
+            property = queue.remove(0) ?? return
+            send(fd, message([28, pi.x11.get32(d, 4), id(mut names, "PI_CLIPBOARD"), 0]))
+        }
+    }
+}
+
+/// Runs `ask` against a server with `owner`'s clipboard; `ask` gets the display.
+pub fn with_server(offers: Vec<(str, Vec<u8>)>, refuse_targets: bool, mode: str, ask: |str| -> ()) needs { pi.World, std.tasks.Tasks } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {}) ?? return
+    let port = std.sys.Net.local_port(listener) ?? 0
+    let owner = Owner { offers: offers.clone(), refuse_targets, mode: mode.clone() }
+    scope {
+        let server = fork { serve(listener, owner) }
+        ask("127.0.0.1:${port.to_u64() - 6000}")
+        std.tasks.Task.join_ok(move server)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// What one read of that server gives: the text, "<empty>", "<unavailable>" or "<failed>".
+fn ask(offers: Vec<(str, Vec<u8>)>, image: bool = false, refuse: bool = false, mode: str = "", timeout_ms: u64 = 2000) -> (str, Vec<u8>) needs { pi.World, std.tasks.Tasks } {
+    let what = ""
+    let data: Vec<u8> = []
+    with_server(offers, refuse, mode, { display =>
+        match pi.x11.read(display, "/nonexistent", image, timeout_ms) {
+            .Unavailable => what = "<unavailable>",
+            .Empty => what = "<empty>",
+            .Failed => what = "<failed>",
+            .Data { bytes, latin1 } => { what = if latin1 { "latin1" } else { "utf8" }; data = bytes.clone() }
+        }
+    })
+    (what, data)
+}
+
+fn part(items: u64, format: u8, type_atom: u64, len: u64) -> pi.x11.Property {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..len { b.push_byte(0) }
+    pi.x11.Property { data: b, items, format, type_atom }
+}
+
+test "validates X11 incremental property metadata before accumulating bytes" {
+    let all = part(0, 0, 0, 0)
+    assert pi.x11.append_property(mut all, part(1, 32, 4, 4)) && pi.x11.append_property(mut all, part(1, 32, 4, 4))
+    assert all.data.len() == 8 && all.items == 2
+    assert !pi.x11.append_property(mut all, part(4, 8, 4, 4))
+    assert !pi.x11.append_property(mut all, part(1, 32, 31, 4))
+    assert !pi.x11.append_property(mut all, part(1, 32, 4, 3))
+    assert all.data.len() == 8 && all.items == 2
+    assert !pi.x11.append_property(mut all, part(0, 8, 4, 0))
+    assert pi.x11.append_property(mut all, part(0, 32, 4, 0))
+}
+
+test "keeps JS responsive during stalled X11 connection setup: getText and getImage" {
+    provide { pi.World } {
+        for image in [false, true] {
+            let began = std.sys.Clock.now()
+            assert ask([], image, false, "stall").0 == "<unavailable>"
+            assert std.sys.Clock.now() - began < 3500000000
+        }
+    }
+}
+
+test "decodes X11 STRING as Latin-1" {
+    provide { pi.World } {
+        // "café £ÿ" in Latin-1.
+        let latin: Vec<u8> = [99, 97, 102, 233, 32, 163, 255]
+        let (what, data) = ask([("STRING", latin)])
+        assert what == "latin1" && pi.x11.latin1(data.view_of()) == "café £ÿ"
+    }
+}
+
+test "reads UTF8_STRING when X11 TARGETS is refused" {
+    provide { pi.World } {
+        let (what, data) = ask([("UTF8_STRING", bytes("café 日本語"))], false, true)
+        assert what == "utf8" && std.text.from_utf8_lossy(data) == "café 日本語"
+    }
+}
+
+test "returns null for empty X11 clipboards and text-only selections" {
+    provide { pi.World } {
+        assert ask([]).0 == "<empty>" && ask([], true).0 == "<empty>"
+        assert ask([("UTF8_STRING", bytes("text only"))], true).0 == "<empty>"
+    }
+}
+
+test "preserves X11 Unicode and incremental text/image transfers" {
+    provide { pi.World } {
+        let (_, data) = ask([("UTF8_STRING", bytes("café 日本語"))])
+        assert std.text.from_utf8_lossy(data) == "café 日本語"
+        for (target, image, value) in [("UTF8_STRING", false, 120u8), ("image/png", true, 123u8)] {
+            let (what, got) = ask([(target.clone(), filled(4194304, value))], image, false, "incr", 30000)
+            assert what == "utf8" && got.len() == 4194304 && got == filled(4194304, value)
+        }
+    }
+}
+
+test "reports X11 transfer disconnect and timeout as an exception, not an unavailable display" {
+    provide { pi.World } {
+        for mode in ["disconnect", "idle"] {
+            let began = std.sys.Clock.now()
+            assert ask([("UTF8_STRING", bytes("x"))], false, false, mode).0 == "<failed>"
+            assert std.sys.Clock.now() - began < 3500000000
+        }
+    }
+}
+
+test "frees partially received X11 text and image after invalid metadata" {
+    provide { pi.World } {
+        for (target, image) in [("UTF8_STRING", false), ("image/png", true)] {
+            let (what, data) = ask([(target.clone(), filled(8192, 0))], image, false, "invalid")
+            assert what == "<failed>" && data.len() == 0
+        }
+    }
+}
+
+test "times out stalled X11 text and image after a partial transfer without blocking JS" {
+    provide { pi.World } {
+        for (target, image) in [("UTF8_STRING", false), ("image/png", true)] {
+            let began = std.sys.Clock.now()
+            assert ask([(target.clone(), filled(8192, 0))], image, false, "partial").0 == "<failed>"
+            assert std.sys.Clock.now() - began < 3500000000
+        }
+    }
+}
+
+test "Linux loads X11 lazily and rechecks DISPLAY" {
+    provide { pi.World } {
+        let without: Option<str> = .Some("")
+        let found: Option<str> = .None
+        with_server([("UTF8_STRING", bytes("X11"))], false, "", { display =>
+            let env = Map.new<str, str>()
+            env.insert("WAYLAND_DISPLAY", "wayland-0")
+            let m = pi.clipboard.Machine { os: "linux", env, path: "/nonexistent" }
+            without = pi.clipboard.read_text(m)
+            m.env.insert("DISPLAY", display.clone())
+            found = pi.clipboard.read_text(m)
+        })
+        assert without == .None && found == .Some("X11")
+    }
+}
+
+/// A Linux machine whose clipboard programs all fail, with `display` to ask.
+fn linux(display: str, wayland: bool = false) -> pi.clipboard.Machine {
+    let env = Map.new<str, str>()
+    env.insert("DISPLAY", display.clone())
+    if wayland { env.insert("WAYLAND_DISPLAY", "wayland-0") }
+    pi.clipboard.Machine { os: "linux", env, path: "/nonexistent" }
+}
+
+fn png() -> Vec<u8> {
+    std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==", std.enc.Base64.Standard) ?? []
+}
+
+test "native X11 result stops fallback" {
+    provide { pi.World } {
+        let cases: Vec<(Vec<u8>, u64)> = [(png(), png().len()), (bytes(""), 0)]
+        for (offered, want) in cases {
+            let got: u64 = 99
+            with_server([("image/png", offered.clone())], false, "", { display =>
+                got = match pi.clipboard.read_image(linux(display)) {
+                    .Ok(p) => if p is .Some(x) { if x.mime == "image/png" && x.bytes == png() { x.bytes.len() } else { 98 } } else { 0 },
+                    .Err(_) => 97,
+                }
+            })
+            assert got == want
+        }
+    }
+}
+
+test "propagates native transfer errors without fallback" {
+    provide { pi.World } {
+        let said = ""
+        with_server([("image/png", png())], false, "disconnect", { display =>
+            if pi.clipboard.read_image(linux(display, true)) is .Err(why) { said = why.clone() }
+        })
+        assert said == "Could not read X11 clipboard"
+    }
+}
+
+test "uses native X11 after command failures" {
+    provide { pi.World } {
+        let cases: Vec<(str, Option<str>)> = [("native text", Option.Some("native text")), ("", Option.None)]
+        for (text, want) in cases {
+            let got: Option<str> = .Some("unread")
+            with_server([("UTF8_STRING", bytes(text))], false, "", { display => got = pi.clipboard.read_text(linux(display, true)) })
+            assert got == want
+        }
+        let unowned: Option<str> = .Some("unread")
+        with_server([], false, "", { display => unowned = pi.clipboard.read_text(linux(display, true)) })
+        assert unowned == .None && pi.clipboard.read_text(linux("127.0.0.1:1", true)) == .None
+    }
+}
