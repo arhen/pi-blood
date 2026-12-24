@@ -293,6 +293,8 @@ struct Calm { state: str, messages: str, last: str, commands: Vec<str>, hears_in
 
 /// Left among the held lines by an `abort_bash`: the `bash` commands before it have not run yet.
 const ABORTED_BASH: str = "{\"type\":\"aborted_bash\"}";
+/// A timer of an extension is due: what it starts is handled like any other work.
+const TICK: str = "\x00tick";
 
 fn during(a: pi.agent.Agent, kind: str) -> Calm {
     let compacting = kind == "compact"
@@ -397,7 +399,7 @@ fn is_command(a: pi.agent.Agent, text: str) -> bool {
 
 fn unqueueable(text: str) -> str { "Extension command \"/${command_name(text)}\" cannot be queued. Use prompt() or execute the command when not streaming." }
 
-enum Work { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Bash { command: str, excluded: bool } }
+enum Work { Prompt { text: str, images: Vec<pi.tool.Image> }, Compact { focus: str }, Bash { command: str, excluded: bool }, Tick }
 
 fn bash_update(id: str, delta: str) -> str {
     "{\"type\":\"bash_execution_update\"${if id.is_empty() { "" } else { ",\"id\":$id" }},\"delta\":${pi.tool.quoted(delta)}}"
@@ -505,6 +507,10 @@ fn perform(mut a: pi.agent.Agent, id: str, kind: str, work: Work, io: pi.agent.I
             io.emit(yes(id, kind, data))
         }
         .Bash { command, excluded } => io.emit(shell(mut a, id, command, excluded, io)),
+        .Tick => {
+            a.tick(io)
+            while a.host.ext.say.len() > 0 { let next = a.host.ext.say.remove(0) ?? break; a.run(next, [], io, steer) }
+        }
     }
 }
 
@@ -559,15 +565,21 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         recorded(mut a, ran)
         if a.host.ext.quit || a.signalled() != 0 { break }
         let line = if held.len() > 0 { held.remove(0) ?? "" } else {
-            match input.recv_timeout(20000000) { .Ok(got) => got.clone(), .Err(.Timeout) => continue, .Err(_) => { a.host.ext.closed = true; break } }
+            match input.recv_timeout(20000000) {
+                .Ok(got) => got.clone()
+                .Err(.Timeout) => { if a.host.ext.due() != .Some(0) { continue }; TICK.clone() }
+                .Err(_) => { a.host.ext.closed = true; break }
+            }
         }
         if line.is_empty() || line == ABORTED_BASH { continue }
-        let v = std.json.Value.parse(line) ?? { io.emit(no("", "parse", "Failed to parse command")); continue }
+        let ticking = line == TICK
+        let v = if ticking { std.json.Value.Null } else { std.json.Value.parse(line) ?? { io.emit(no("", "parse", "Failed to parse command")); continue } }
         let kind = pi.tool.text_at(v, "type")
         let id = pi.tool.raw_at(v, "id")
         recorded(mut a, ran)
         if kind == "abort_bash" { raise(aborts) }
-        let work = if kind == "prompt" { Work.Prompt { text: pi.tool.text_at(v, "message"), images: images_of(v) } }
+        let work = if ticking { Work.Tick }
+            else if kind == "prompt" { Work.Prompt { text: pi.tool.text_at(v, "message"), images: images_of(v) } }
             else if kind == "compact" { Work.Compact { focus: pi.tool.text_at(v, "customInstructions") } }
             else if kind == "bash" { Work.Bash { command: pi.tool.text_at(v, "command"), excluded: pi.tool.flag_at(v, "excludeFromContext", false) } }
             else { io.emit(answer(mut a, v, io)); a.flush(io); continue }
@@ -582,7 +594,7 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         let early = std.mem.replace(mut held, [])
         let heard = a.ending.share()
         scope {
-            let watch = fork { attend(mine, steer, stop, input, later, out, busy, calm, queues.share(), heard, side, aborts, false, early) }
+            let watch = fork { attend(mine, steer, stop, input, later, out, busy, calm, queues.share(), heard, side, aborts, ticking, early) }
             perform(mut a, id, kind, work, run_io, steer)
             busy.store(false, std.sync.Ordering.Release)
             std.tasks.Task.join_ok(move watch)
