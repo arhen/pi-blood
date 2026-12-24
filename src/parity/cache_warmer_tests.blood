@@ -55,7 +55,7 @@ fn usage_entries(a: pi.session.Session) -> Vec<std.json.Value> {
 struct Ran { requests: Vec<str>, lines: Vec<str>, entries: Vec<str>, usage: Vec<std.json.Value>, status: str }
 
 /// One prompt of 200k tokens, then `ticks` refreshes a second apart. `turns` answer the requests.
-fn warm(extension: str, turns: Vec<pi.parity.ai_mock.Turn>, ticks: u64) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+fn warm(extension: str, turns: Vec<pi.parity.ai_mock.Turn>, ticks: u64, compacted: bool = false) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let _ = try std.sys.Net.set_nonblocking(listener, true)
@@ -97,6 +97,9 @@ fn warm(extension: str, turns: Vec<pi.parity.ai_mock.Turn>, ticks: u64) -> Ran n
             std.tasks.CancelSource.close(move held)
             if !line.is_empty() { lines.push(line) }
         }
+        // The same conversation again, then one whose start is gone.
+        agent.replay()
+        if compacted { let _ = agent.session.add_compaction_with("summary", "", 100, "", "", false) }
         status = pi.cache_warmer.status_line(agent.warmer.status("idle", pi.cache_warmer.mark(agent), pi.cache_warmer.prompt_tokens(agent)), pi.cache_warmer.now_ms())
         done.store(true, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move server)
@@ -204,5 +207,33 @@ test "uses the last extension override" {
         let r = warm(two, [long_prompt(), warmed()], 1)?
         assert r.requests.len() == 1
         assert r.status.starts_with("Stopped (extension override")
+    }
+}
+
+// `coding-agent/test/sdk-stream-options.test.ts`: what a session does with the warmer.
+
+test "schedules cache warming after a completed session request" {
+    provide { pi.World } {
+        assert warm("", [long_prompt()], 0)?.status.starts_with("Decision in ")
+        assert warm("", [long_prompt()], 0, true)?.status == "Inactive (conversation context changed)"
+    }
+}
+
+test "waits for the next request instead of restoring cache warming" {
+    provide { pi.World } {
+        let dir = "/tmp/pi-warm-${pi.random_hex(8)}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "test"), pi.parity.session_kit.answer("a1", "u1", "answer")])
+        let m = priced("ra", "anthropic-messages", "{\"short\":300}")
+        m.base = "http://127.0.0.1:9"
+        let session = pi.session.Session.parse(past) ?? return
+        let _ = session.add_usage("cache_warm", m.provider, m.id, "{\"input\":0,\"output\":1,\"cacheRead\":100000}", "")
+        let agent = pi.agent.Agent.new(pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), m, "off", session)
+        defer agent.close()
+        agent.replay()
+        assert !agent.warmer.due(pi.cache_warmer.now_ms() + 3600000)
+        let now = agent.warmer.status("idle", pi.cache_warmer.mark(agent), pi.cache_warmer.prompt_tokens(agent))
+        assert now.state == "inactive" && now.reason == "waiting for first request"
     }
 }
