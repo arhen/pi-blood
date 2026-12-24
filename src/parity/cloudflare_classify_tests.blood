@@ -246,3 +246,78 @@ test "registers every built-in classifier and image API in the compat registries
         }
     }
 }
+
+// coding-agent/test/model-runtime-cloudflare-compat.test.ts
+const COMPAT_URL: str = "https://gateway.ai.cloudflare.com/v1/test-account/test-gateway/compat/chat/completions";
+
+/// The address and headers of a request with the sign-in saved in `auth.json`, through `request_auth` when `resolved`.
+fn compat(resolved: bool) -> (str, Vec<(str, str)>) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let _ = pi.login.save_key_env(tmp.path(), "cloudflare-ai-gateway", "test-token", [("CLOUDFLARE_ACCOUNT_ID", "test-account"), ("CLOUDFLARE_GATEWAY_ID", "test-gateway")])
+    let r = pi.model.Registry.offline(tmp.path())
+    let m = r.all().find({ x => x.provider == "cloudflare-ai-gateway" && x.id == "workers-ai/@cf/zai-org/glm-5.3" }) ?? pi.model.none()
+    let q = pi.aag.hello("off")
+    let key = r.key(m)
+    let own: Vec<(str, str)> = []
+    if resolved { if r.request_auth(m) is .Ok(a) { key = a.key.clone(); own = a.headers.clone() } }
+    let there = r.with_env(m)
+    (pi.provider.payload(there, q, key).0.clone(), pi.provider.headers(there, q, key, own))
+}
+
+fn named(list: Vec<(str, str)>, name: str) -> str {
+    for (n, v) in list { if std.text.lower(n) == name { return v.clone() } }
+    ""
+}
+
+test "materializes the Cloudflare endpoint through ModelRuntime streaming" {
+    provide { pi.World } {
+        let (url, headers) = compat(false) ?? ("", [])
+        assert url == COMPAT_URL && named(headers, "cf-aig-authorization") == "Bearer test-token"
+    }
+}
+
+test "materializes the Cloudflare endpoint after extension-style auth resolution" {
+    provide { pi.World } {
+        let (url, headers) = compat(true) ?? ("", [])
+        assert url == COMPAT_URL && named(headers, "cf-aig-authorization") == "Bearer test-token"
+        assert named(headers, "authorization") == "" && named(headers, "x-api-key") == ""
+    }
+}
+
+// coding-agent/test/model-runtime-classifiers.test.ts:286, on local addresses.
+test "uses the base provider's classifier implementation only for the APIs it lists" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Fs.write("$dir/models.json", std.bytes.of_str("{\"providers\":{\"cloudflare-workers-ai\":{\"models\":[{\"type\":\"classifier\",\"id\":\"@cf/acme/clef-tuned\",\"api\":\"cloudflare-workers-ai-system-one\",\"baseUrl\":\"$base/accounts/{CLOUDFLARE_ACCOUNT_ID}/ai\",\"contextWindow\":1000},{\"type\":\"classifier\",\"id\":\"jev-direct\",\"api\":\"typesafe-system-one\",\"baseUrl\":\"$base/v1\",\"contextWindow\":1000}]}}}"))?
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("CLOUDFLARE_ACCOUNT_ID", "acct")
+            let r = pi.model.Registry.offline(dir)
+            r.override_provider = "cloudflare-workers-ai"
+            r.override_key = "cf-key"
+            let listed = pi.classify.listed(r, "classifier", "cloudflare-workers-ai")
+            let context = std.json.Value.parse(r#"{"state":{},"questions":{"approved":{"type":"noul","question":"ok?"}}}"#) ?? std.json.Value.Null
+            let stop = std.tasks.CancelSource.new()
+            let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+            let answer = r#"{"answers":{"approved":{"type":"noul","noul":0.8}},"result":{"answers":{"approved":{"type":"noul","noul":0.8}}},"success":true}"#
+            let problems: Vec<str> = []
+            let paths: Vec<str> = []
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, answer.clone()), (200u16, answer.clone())]) }
+                for id in ["@cf/acme/clef-tuned", "jev-direct"] {
+                    let .Some(m) = listed.find({ m => m.id == id }) else { problems.push("missing $id"); continue }
+                    problems.push(pi.classify.classify_configured(r, m, context, pi.classify.Options { max_retries: 0 }, io).error)
+                }
+                for seen in std.tasks.Task.join_ok(move server) { paths.push(seen.head.split(" ")[1].clone()) }
+            }
+            io.close()
+            std.tasks.CancelSource.close(move stop)
+            assert problems == ["", ""]
+            assert paths == ["/accounts/acct/ai/run", "/v1/systemone"]
+        }
+    }
+}
