@@ -1,0 +1,469 @@
+namespace pi.parity.recovery
+
+// `test/recovery.test.ts` of pi-core-goal. Its mock of pi drives [[pi.goal.Runtime]], with its own clock.
+
+/// 2026-06-01T00:00:00Z
+const NOW: i64 = 1780272000000;
+const QUOTA: str = "Usage limit reached";
+
+pub struct H {
+    r: pi.goal.Runtime,
+    /// The continuation messages that were sent.
+    sent: Vec<str> = [],
+    /// The data of the session's `goal` entries.
+    branch: Vec<str> = [],
+    status: str = "",
+    notices: Vec<str> = [],
+    asked: Vec<str> = [],
+    idle: bool = true,
+    pending: bool = false,
+    fail_sends: u64 = 0,
+    confirm: bool = true,
+}
+
+fn harness(saved: str = "") -> H {
+    let h = H { r: pi.goal.Runtime { now: NOW, ui: true, session: "session-1" } }
+    if !saved.is_empty() { h.branch.push("{\"version\":2,\"action\":\"status\",\"goal\":$saved}") }
+    h
+}
+
+/// What the program does after anything happened: stores, answers questions and sends what is due.
+fn H.pump(mut h: H) needs { pi.World } {
+    loop {
+        for e in std.mem.replace(mut h.r.out, []) {
+            match e {
+                .Entry { data } => h.branch.push(data.clone()),
+                .Status { text } => h.status = text.clone(),
+                .Notify { text, .. } => h.notices.push(text.clone()),
+                .Message { .. } => (),
+            }
+        }
+        if h.r.asking is .Some(q) {
+            h.asked.push(q.title.clone())
+            h.r.answer(.Some(if q.kind == "edit" { "edited objective" } else if h.confirm { "yes" } else { "no" }))
+            continue
+        }
+        if h.r.due() != .Some(0) { return }
+        if h.r.fire(!h.idle || h.pending) is .Some(message) {
+            if h.fail_sends > 0 { h.fail_sends -= 1; h.r.failed("queue unavailable") } else { h.sent.push(message.clone()) }
+        }
+    }
+}
+
+fn H.advance(mut h: H, ms: i64) needs { pi.World } {
+    let target = h.r.now + ms
+    while h.r.due() is .Some(wait) {
+        if h.r.now + wait.to_i64() > target { break }
+        h.r.now += wait.to_i64()
+        h.pump()
+    }
+    h.r.now = target
+}
+
+fn H.command(mut h: H, args: str) needs { pi.World } { h.r.command(args); h.pump() }
+
+fn H.tool(mut h: H, name: str, args: str) -> pi.tool.Outcome needs { pi.World } {
+    let out = h.r.tool(name, args)
+    h.pump()
+    out
+}
+
+fn field(raw: str, path: Vec<str>) -> str {
+    let v = std.json.Value.parse(raw) ?? return ""
+    for key in path {
+        let next = v.get_view(key).map({ move x => x.to_owned() }) ?? return ""
+        v = next
+    }
+    v.as_str() ?? v.encode()
+}
+
+fn H.restore(mut h: H) needs { pi.World } {
+    let session = h.r.session.clone()
+    h.r.restore(session, h.branch.clone())
+    h.pump()
+}
+
+fn H.start(mut h: H) needs { pi.World } {
+    h.r.before_start()
+    h.pump()
+    h.idle = false
+    h.r.agent_start()
+    if h.sent.len() > 0 { h.r.delivered(field(h.sent[h.sent.len() - 1], ["details", "continuationId"])) }
+}
+
+fn H.end(mut h: H, error: str = "", tokens: u64 = 0, stop: str = "") needs { pi.World } {
+    h.r.agent_end(tokens, if !stop.is_empty() { stop.clone() } else if error.is_empty() { "stop" } else { "error" }, error)
+    h.pump()
+}
+
+fn H.settle(mut h: H, aborted: bool = false) needs { pi.World } {
+    h.idle = true
+    h.r.settled(aborted)
+    h.pump()
+}
+
+fn H.limited(mut h: H, error: str = "Usage limit reached") needs { pi.World } {
+    h.start()
+    h.end(error)
+    h.settle()
+}
+
+/// A member of the latest stored goal, as JSON or as its string.
+fn H.goal(h: H, key: str) -> str { if h.branch.is_empty() { "" } else { field(h.branch[h.branch.len() - 1], ["goal", key.clone()]) } }
+
+fn H.timers(h: H) -> u64 { (if h.r.wake != 0 { 1 } else { 0 }) + (if h.r.pending.is_some() { 1 } else { 0 }) }
+
+fn retry(attempt: u64, at: i64) -> str { "{\"attempt\":$attempt,\"retryAt\":$at}" }
+
+fn saved(status: str = "usageLimited", usage: str = "{\"attempt\":2,\"retryAt\":1780272300000}", more: str = "") -> str {
+    "{\"id\":\"goal-1\",\"objective\":\"ship it\",\"status\":\"$status\",\"tokensUsed\":10,\"timeUsedSeconds\":20,\"createdAt\":1780272000,\"updatedAt\":1780272000${if usage.is_empty() { "" } else { ",\"usageRetry\":$usage" }}$more}"
+}
+
+test "waits for settlement and reset before queuing one automatic retry" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.start()
+        h.end("Usage limit reached. Try again in 2 minutes.")
+        assert h.goal("status") == "active" && h.timers() == 0 && h.sent.len() == 1
+        h.settle()
+        assert h.goal("status") == "usageLimited"
+        h.settle()
+        assert h.timers() == 1
+        assert h.status.contains("auto-retry at")
+        assert h.tool("get_goal", "{}").details.contains("\"usageRetry\":${retry(1, NOW + 150000)}")
+        h.advance(149999)
+        assert h.sent.len() == 1
+        h.advance(1)
+        assert h.sent.len() == 2 && h.goal("status") == "active" && h.goal("timeUsedSeconds") == "0"
+        h.start()
+        assert h.timers() == 0
+    }
+}
+
+test "native recovery success does not leave a stale quota retry" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.start()
+        h.end("429: Too Many Requests")
+        h.r.agent_start()
+        h.end()
+        h.settle()
+        assert h.goal("status") == "active" && h.goal("usageRetry") == "" && h.sent.len() == 2
+        h.start()
+        assert h.timers() == 0
+    }
+}
+
+test "abort during native recovery prompts to pause before classifying the pending quota error" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.start()
+        h.end("429: Too Many Requests")
+        h.settle(true)
+        assert h.asked.contains("Pause active goal?")
+        assert h.goal("status") == "paused" && h.timers() == 0
+    }
+}
+
+test "declining the native recovery pause still queues quota recovery" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.start()
+        h.end("429: Too Many Requests")
+        h.confirm = false
+        h.settle(true)
+        assert h.goal("status") == "usageLimited" && h.timers() == 1
+    }
+}
+
+test "native recovery exhaustion schedules one quota retry after the final failure" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.start()
+        h.end("429: Too Many Requests")
+        h.r.agent_start()
+        h.end("429: Too Many Requests. Retry after 10 minutes")
+        h.settle()
+        assert h.goal("usageRetry") == retry(1, NOW + 630000) && h.timers() == 1
+    }
+}
+
+test "requeues repeated quota failures, resets backoff after success, and stops when done" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.limited()
+        assert h.goal("usageRetry").contains("\"attempt\":1")
+        h.advance(5 * 60000)
+        h.limited()
+        assert h.goal("usageRetry") == retry(2, NOW + 15 * 60000)
+        h.advance(10 * 60000)
+        h.start()
+        h.advance(2000)
+        h.end("", 100)
+        assert h.goal("usageRetry") == "" && h.goal("tokensUsed") == "100" && h.goal("timeUsedSeconds") == "2"
+        h.settle()
+        h.limited()
+        assert h.goal("usageRetry").contains("\"attempt\":1")
+        let _ = h.tool("update_goal", r#"{"status":"complete"}"#)
+        let count = h.sent.len()
+        h.advance(86400000)
+        h.settle()
+        assert h.goal("status") == "complete" && h.sent.len() == count && h.timers() == 0
+    }
+}
+
+fn cancels(command: str) needs { pi.World } {
+    let h = harness()
+    h.command("ship it")
+    h.limited()
+    h.command(command)
+    let count = h.sent.len()
+    if command == "replacement objective" { h.start() }
+    h.advance(86400000)
+    assert h.sent.len() == count && h.timers() == 0
+}
+
+test "pause cancels old quota retries" { provide { pi.World } { cancels("pause") } }
+
+test "clear cancels old quota retries" { provide { pi.World } { cancels("clear") } }
+
+test "replacement objective cancels old quota retries" { provide { pi.World } { cancels("replacement objective") } }
+
+test "manual resume retries immediately and cancels the delayed retry" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.limited()
+        h.command("resume")
+        assert h.goal("status") == "active" && h.goal("usageRetry") == "" && h.sent.len() == 2
+        h.start()
+        h.advance(60 * 60000)
+        assert h.sent.len() == 2
+    }
+}
+
+test "manual input while waiting resumes goal instructions and rearms on another quota error" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.limited()
+        h.r.before_start()
+        h.pump()
+        assert h.r.section.contains("Active thread goal") && h.timers() == 0
+        h.limited()
+        assert h.goal("usageRetry").contains("\"attempt\":2") && h.timers() == 1
+    }
+}
+
+test "defers overdue retries while busy or while other messages are pending" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.limited()
+        h.idle = false
+        h.advance(5 * 60000)
+        assert h.goal("status") == "usageLimited" && h.sent.len() == 1
+        h.idle = true
+        h.pending = true
+        h.advance(30000)
+        assert h.sent.len() == 1
+        h.pending = false
+        h.advance(30000)
+        assert h.sent.len() == 2
+    }
+}
+
+test "unacknowledged continuations are resubmitted after asynchronous delivery loss" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        let lost = field(h.sent[0], ["details", "continuationId"])
+        h.advance(60000)
+        assert h.sent.len() == 2 && field(h.sent[1], ["details", "continuationId"]) != lost
+        h.r.delivered(lost)
+        assert h.timers() == 1
+        h.start()
+        assert h.timers() == 0
+    }
+}
+
+test "delivery receipts survive unrelated agent runs without duplicating a queued continuation" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.r.agent_start()
+        h.end()
+        h.settle()
+        assert h.sent.len() == 1
+        h.pending = true
+        h.advance(60000)
+        assert h.sent.len() == 1
+        h.pending = false
+        h.advance(60000)
+        assert h.sent.len() == 2
+    }
+}
+
+fn stops(command: str) needs { pi.World } {
+    let h = harness()
+    h.command("ship it")
+    h.command(command)
+    h.advance(60000)
+    assert h.sent.len() == 1 && h.timers() == 0
+}
+
+test "pause cancels continuation delivery recovery" { provide { pi.World } { stops("pause") } }
+
+test "clear cancels continuation delivery recovery" { provide { pi.World } { stops("clear") } }
+
+test "retries synchronous queue failures without losing the goal" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.limited()
+        h.fail_sends = 1
+        h.advance(5 * 60000)
+        assert h.goal("status") == "usageLimited" && h.timers() == 1
+        assert h.notices.contains("Failed to queue goal continuation: queue unavailable")
+        h.advance(60000)
+        assert h.goal("status") == "active" && h.sent.len() == 2
+    }
+}
+
+test "restores a saved quota retry after reload and stops old runtime callbacks" {
+    provide { pi.World } {
+        let h = harness(saved())
+        h.restore()
+        assert h.timers() == 1
+        h.r.stop()
+        assert h.timers() == 0 && h.sent.len() == 0
+        h.restore()
+        h.advance(5 * 60000)
+        assert h.sent.len() == 1 && h.goal("usageRetry").contains("\"attempt\":2")
+    }
+}
+
+test "restores legacy usage-limited goals without retry metadata" {
+    provide { pi.World } {
+        let h = harness(saved("usageLimited", ""))
+        h.restore()
+        assert h.goal("usageRetry") == retry(1, NOW + 5 * 60000)
+        h.advance(5 * 60000)
+        assert h.sent.len() == 1
+    }
+}
+
+test "recovers an overdue retry interrupted after switching the goal active" {
+    provide { pi.World } {
+        let h = harness(saved("active", retry(3, NOW - 1000)))
+        h.restore()
+        h.advance(1)
+        assert h.sent.len() == 1 && h.goal("usageRetry").contains("\"attempt\":3")
+    }
+}
+
+test "tree navigation and session replacement cannot deliver stale retries" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.limited()
+        h.branch.clear()
+        h.restore()
+        assert h.timers() == 0
+        h.command("another goal")
+        h.limited()
+        h.r.restore("session-2", [])
+        h.advance(5 * 60000)
+        assert h.sent.len() == 2
+    }
+}
+
+test "objective edits retain retry timing and deliver only the updated objective" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.limited()
+        h.command("edit")
+        assert h.timers() == 1
+        h.advance(5 * 60000)
+        let turn = field(h.sent[1], ["content"])
+        assert turn.contains("edited objective") && !turn.contains("ship it")
+    }
+}
+
+test "provider reset hints do not overflow the native timer delay" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.limited("Monthly usage limit reached. Retry after 35 days.")
+        h.advance(2147483647)
+        assert h.sent.len() == 1
+        h.advance(35 * 86400000 + 30000 - 2147483647)
+        assert h.sent.len() == 2
+    }
+}
+
+test "budget exhaustion takes priority over quota retry" {
+    provide { pi.World } {
+        let h = harness()
+        let _ = h.tool("create_goal", r#"{"objective":"ship it","token_budget":100}"#)
+        h.start()
+        h.end(QUOTA, 100)
+        h.settle()
+        assert h.goal("status") == "budgetLimited" && h.timers() == 0
+        h.advance(86400000)
+        assert h.sent.len() == 1
+    }
+}
+
+test "restored retries cannot bypass an already exhausted token budget" {
+    provide { pi.World } {
+        let h = harness(saved("usageLimited", retry(2, NOW + 300000), ",\"tokenBudget\":10"))
+        h.restore()
+        h.advance(5 * 60000)
+        assert h.goal("status") == "budgetLimited" && h.sent.len() == 0
+    }
+}
+
+fn blocks(error: str) needs { pi.World } {
+    let h = harness()
+    h.command("ship it")
+    h.limited(error)
+    assert h.goal("status") == "blocked" && h.timers() == 0
+}
+
+test "Context limit exceeded blocks instead of retrying indefinitely" { provide { pi.World } { blocks("Context limit exceeded") } }
+
+test "429 insufficient_quota: billing blocks instead of retrying indefinitely" { provide { pi.World } { blocks("429 insufficient_quota: billing") } }
+
+test "Invalid API key blocks instead of retrying indefinitely" { provide { pi.World } { blocks("Invalid API key") } }
+
+test "noninteractive quota retries do not require a dialog" {
+    provide { pi.World } {
+        let h = harness()
+        h.r.ui = false
+        h.command("ship it")
+        h.limited()
+        h.advance(5 * 60000)
+        assert h.sent.len() == 2 && h.asked.is_empty()
+    }
+}
+
+test "aborting a retried turn can pause and cancel automatic work" {
+    provide { pi.World } {
+        let h = harness()
+        h.command("ship it")
+        h.limited()
+        h.advance(5 * 60000)
+        h.start()
+        h.end("", 0, "aborted")
+        h.settle()
+        assert h.goal("status") == "paused" && h.goal("usageRetry") == "" && h.timers() == 0
+    }
+}
