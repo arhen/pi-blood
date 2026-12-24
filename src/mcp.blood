@@ -77,6 +77,8 @@ pub linear struct Server {
     resources: bool,
     /// The stdio process, when one runs.
     kids: Vec<std.sys.IoChild>,
+    /// Kills the server's process group when this program ends without closing the server.
+    guards: Vec<std.sys.IoChild>,
     inbox: std.bytes.Bytes,
     /// The request the last progress notification spoke of.
     progressed: u64,
@@ -97,6 +99,13 @@ pub linear struct Server {
     stale: bool,
     /// The open `subscriptions/listen` request, 0 without one.
     listen: u64,
+    /// Whether the server acknowledged it, when it was opened, how many ended soon, and when to open the next.
+    acked: bool,
+    listened: u64,
+    ends: u64,
+    reopen_at: u64,
+    /// Why the last one ended.
+    listen_error: str,
     /// The last `WWW-Authenticate` header of the server; a sign-in starts from it.
     challenge: str,
     /// The names of the tools it listed, hidden ones too.
@@ -279,9 +288,9 @@ pub fn servers_section(servers: Vec<Listing>) -> str {
 pub fn Server.new(move config: Config, cwd: str, dir: str) -> Server {
     Server {
         config, state: State.Idle, error: "", instructions: "", caps: "", server_name: "", server_version: "",
-        resources: false, kids: Vec.new_linear<std.sys.IoChild>(), inbox: std.bytes.Bytes.new(), dropping: false, progressed: 0, errors: "",
+        resources: false, kids: Vec.new_linear<std.sys.IoChild>(), guards: Vec.new_linear<std.sys.IoChild>(), inbox: std.bytes.Bytes.new(), dropping: false, progressed: 0, errors: "",
         session: "", version: "", listener: Vec.new_linear<std.sync.Sink<Order>>(), stream: Vec.new_linear<Held>(), close_ms: 2000, sent: [], next_id: 1, replies: Map.new<u64, str>(), asked: Map.new<u64, Sent>(),
-        bindings: [], excluded: [], stale: false, listen: 0, challenge: "", listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "", pending: .None, started: 0, max_message: MAX_MESSAGE,
+        bindings: [], excluded: [], stale: false, listen: 0, acked: false, listened: 0, ends: 0, reopen_at: 0, listen_error: "", challenge: "", listed: [], problems: [], cwd: cwd.clone(), dir: dir.clone(), bearer: "", pending: .None, started: 0, max_message: MAX_MESSAGE,
     }
 }
 
@@ -289,6 +298,7 @@ pub fn Server.new(move config: Config, cwd: str, dir: str) -> Server {
 pub fn Server.stop(mut s: Server) needs { pi.World, std.tasks.Tasks } {
     if s.listen > 0 { let _ = try s.tell("notifications/cancelled", "{\"requestId\":${s.listen}}") }
     s.listen = 0
+    s.reopen_at = 0
     while s.kids.len_linear() > 0 {
         let k = s.kids.pop_linear() ?? break
         k.close_stdin()
@@ -296,6 +306,7 @@ pub fn Server.stop(mut s: Server) needs { pi.World, std.tasks.Tasks } {
         let _ = try k.wait_within(s.close_ms * 1000000)
         std.sys.IoChild.abort(move k)
     }
+    s.unguard()
     if !s.session.is_empty() {
         if head(s, http.ClientRequest.delete(s.config.url)) is .Some(req) {
             if (try http.HttpStream.open(req, policy(s.config.url))) is .Ok(r) { http.HttpStream.close(move r) }
@@ -312,8 +323,9 @@ pub fn Server.stop(mut s: Server) needs { pi.World, std.tasks.Tasks } {
 
 pub fn Server.close(move s: Server) needs { pi.World, std.tasks.Tasks } {
     s.stop()
-    let Server { kids, listener, stream, .. } = move s
+    let Server { kids, guards, listener, stream, .. } = move s
     kids.drain_with { move k => std.sys.IoChild.abort(move k) }
+    guards.drain_with { move k => std.sys.IoChild.abort(move k) }
     stream.drain_with { move h => h.end() }
     listener.drain_with { move l => std.sync.Sink.release(move l) }
 }
@@ -364,7 +376,28 @@ fn Server.spawn(mut s: Server, home: str) needs { pi.World, std.tasks.Tasks } fa
     let o = std.sys.SpawnOptions.piped()
     o.own_group = true
     let k = try { std.sys.spawn_io(cmd, o)? } catch { e => fail Failure { text: "could not start ${s.config.command}: ${pi.tools.why(e)}" } }
+    let pid = std.sys.IoChild.pid(k)
     s.kids.push_linear(move k)
+    s.guard(pid)
+}
+
+/// A shell in a group of its own that reads a pipe nobody writes to: the pipe ends when this program does, however it ends.
+fn Server.guard(mut s: Server, group: u32) needs { pi.World, std.tasks.Tasks } {
+    if std.os.target() is .Windows { return }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", r#"exec >/dev/null 2>&1; while read -r _; do :; done; kill -TERM -"$1" && sleep 2 && kill -KILL -"$1""#, "sh", "$group"]
+    let o = std.sys.SpawnOptions.piped()
+    o.own_group = true
+    let k = std.sys.spawn_io(cmd, o) ?? return
+    s.guards.push_linear(move k)
+}
+
+/// Ends the guard, once the group it watches is gone.
+fn Server.unguard(mut s: Server) needs { pi.World } {
+    while s.guards.len_linear() > 0 {
+        let k = s.guards.pop_linear() ?? break
+        std.sys.IoChild.abort(move k)
+    }
 }
 
 fn untilde(s: str, home: str) -> str {
@@ -388,6 +421,7 @@ fn Server.drain_errors(mut s: Server) {
 
 /// The server closed its end: reports why and ends what is left of its process group.
 fn Server.ended(mut s: Server) needs { pi.World, std.tasks.Tasks } {
+    if s.listen > 0 { s.listen = 0; s.listen_error = "MCP connection closed" }
     if s.inbox.len() > 0 { s.problems.push("MCP stdio server closed with an incomplete JSON-RPC message") }
     s.inbox.clear()
     while s.kids.len_linear() > 0 {
@@ -396,6 +430,7 @@ fn Server.ended(mut s: Server) needs { pi.World, std.tasks.Tasks } {
         if gone is .Ok(.Some(.Code { code })) { if code != 0 { s.problems.push("MCP stdio server exited with code $code") } }
         std.sys.IoChild.abort(move k)
     }
+    s.unguard()
 }
 
 fn Server.closed(s: Server) -> Failure {
@@ -414,12 +449,20 @@ fn Server.write(mut s: Server, line: str) needs { pi.World, std.tasks.Tasks } fa
 }
 
 /// The answer to what a server may ask, or `.None` when pi does not provide it.
-fn Server.provide_input(s: Server, method: str) -> Option<str> {
+fn Server.provide_input(s: Server, method: str) -> Option<str> { input_for(s.cwd, method) }
+
+/// The reply to a request the server sends.
+fn response_to(cwd: str, method: str, id: str) -> str {
+    if input_for(cwd, method) is .Some(result) { return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":${pi.tool.quoted("Method not found: $method")}}}"
+}
+
+fn input_for(cwd: str, method: str) -> Option<str> {
     if method == "ping" { return .Some("{}") }
     if method != "roots/list" { return .None }
-    let name = s.cwd.clone()
-    for part in s.cwd.split("/") { if !part.is_empty() { name = part.clone() } }
-    .Some("{\"roots\":[{\"uri\":${pi.tool.quoted("file://${s.cwd}")},\"name\":${pi.tool.quoted(name)}}]}")
+    let name = cwd.clone()
+    for part in cwd.split("/") { if !part.is_empty() { name = part.clone() } }
+    .Some("{\"roots\":[{\"uri\":${pi.tool.quoted("file://$cwd")},\"name\":${pi.tool.quoted(name)}}]}")
 }
 
 /// One line of `mcp.log`; continuation lines are indented.
@@ -458,7 +501,7 @@ fn Server.take(mut s: Server, text: str) -> str needs { pi.World, std.tasks.Task
         // Some servers echo the id as a string.
         let bare = if id.starts_with("\"") { id[1..id.len() - 1].clone() } else { id }
         let n = std.num.parse_u64(bare) ?? return ""
-        if n == s.listen { s.listen = 0 }
+        if n == s.listen { s.unsubscribed() }
         s.replies.insert(n, text.clone())
         return ""
     }
@@ -466,15 +509,15 @@ fn Server.take(mut s: Server, text: str) -> str needs { pi.World, std.tasks.Task
         if method == "notifications/tools/list_changed" { s.stale = true }
         if method == "notifications/progress" && v.get_view("params") is .Some(p) { s.progressed = std.num.parse_u64(pi.tool.raw_at(p, "progressToken")) ?? 0 }
         if method == "notifications/cancelled" && v.get_view("params") is .Some(p) {
-            if s.listen > 0 && pi.tool.raw_at(p, "requestId") == "${s.listen}" { s.listen = 0 }
+            if s.listen > 0 && pi.tool.raw_at(p, "requestId") == "${s.listen}" { s.unsubscribed() }
         }
+        if method == "notifications/subscriptions/acknowledged" { s.acked = true }
         if method == "notifications/message" && !s.dir.is_empty() {
             append_log("${s.dir}/mcp.log", log_line(s.config.name, pi.tool.raw_at(v, "params"), pi.stamp()))
         }
         return ""
     }
-    if s.provide_input(method) is .Some(result) { return "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}" }
-    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":-32601,\"message\":${pi.tool.quoted("Method not found: $method")}}}"
+    response_to(s.cwd, method, id)
 }
 
 /// Whether pi signs in itself, rather than sending a configured credential.
@@ -496,6 +539,10 @@ fn provider_token(dir: str, provider: str) -> str needs { pi.World, std.tasks.Ta
 
 /// Posts a message, once more with a refreshed token or a new session when the first one is refused.
 fn Server.post(mut s: Server, body: str, id: u64, extra: Vec<(str, str)>, stop: Option<std.tasks.CancelToken>) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.post_until(body, id, extra, stop, std.sys.Clock.now() + s.config.timeout_ms * 1000000)?
+}
+
+fn Server.post_until(mut s: Server, body: str, id: u64, extra: Vec<(str, str)>, stop: Option<std.tasks.CancelToken>, until: u64) needs { pi.World, std.tasks.Tasks } fails { Failure } {
     let first = try s.post_once(body, id, extra, stop)
     let .Err(e) = first else { return }
     if stop is .Some(t) && t.is_cancelled() {
@@ -527,6 +574,7 @@ fn Server.post(mut s: Server, body: str, id: u64, extra: Vec<(str, str)>, stop: 
         s.bearer = pi.oauth.bearer(cl)
         // Cancelled while the token was refreshed: the server must not run it now.
         if stop is .Some(t) && t.is_cancelled() { fail Failure { text: "MCP request aborted" } }
+        if id > 0 && std.sys.Clock.now() >= until { fail Failure { text: "MCP request timed out", timeout: true } }
         let second = try s.post_once(body, id, extra, stop)
         let .Err(again) = second else { return }
         let more = again.status == 403 && s.challenge.contains("insufficient_scope")
@@ -670,16 +718,19 @@ fn Server.submit(mut s: Server, move sent: Sent, more: str, stop: Option<std.tas
     s.next_id += 1
     let method = sent.method.clone()
     let params = sent.params.clone()
+    let body = s.body(id, method, params, more)
+    s.asked.insert(id, move sent)
+    if s.config.url.is_empty() { s.write(body)? } else { s.post(body, id, s.mirrored(method, params), stop)? }
+    id
+}
+
+fn Server.body(s: Server, id: u64, method: str, params: str, more: str) -> str {
     let p = if params.is_empty() { "{}" } else { params.clone() }
     let meta = s.meta(id, method)
     p = with_members(p, more)
     if !meta.is_empty() { p = with_members(p, "\"_meta\":{$meta}") }
     let tail = if params.is_empty() && meta.is_empty() && more.is_empty() { "" } else { ",\"params\":$p" }
-    let body = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\"$tail}"
-    s.asked.insert(id, move sent)
-    // ponytail: HTTP calls block here, so one server's calls run in turn; fork them if remote batches get slow.
-    if s.config.url.is_empty() { s.write(body)? } else { s.post(body, id, s.mirrored(method, params), stop)? }
-    id
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\"$tail}"
 }
 
 /// The headers that repeat parts of a stateless request.
@@ -743,6 +794,31 @@ fn Server.pump(mut s: Server, ns: u64) -> bool needs { pi.World, std.tasks.Tasks
 pub fn Server.poll(mut s: Server) needs { pi.World, std.tasks.Tasks } {
     if s.state != State.Ready { return }
     if !s.kids.is_empty_linear() { let _ = s.pump(1000000) } else { s.drain_stream() }
+    if s.listen == 0 && s.reopen_at > 0 && std.sys.Clock.now() >= s.reopen_at {
+        s.reopen_at = 0
+        // Changes in between were missed, so the tools are listed again.
+        if (try s.subscribe()) is .Ok(_) { s.stale = true }
+    }
+}
+
+fn Server.subscribe(mut s: Server) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    s.acked = false
+    s.listened = std.sys.Clock.now()
+    s.listen = s.send("subscriptions/listen", "{\"notifications\":{\"toolsListChanged\":true}}")?
+}
+
+/// The server ended the subscription. It is opened again after 1, 5 and 30 seconds, then given up.
+fn Server.unsubscribed(mut s: Server) needs { std.sys.Clock } {
+    s.listen = 0
+    s.listen_error = if s.acked { "" } else { "MCP subscription ended before the server acknowledged it" }
+    let now = std.sys.Clock.now()
+    s.ends = if now - s.listened > 30000000000 { 1 } else { s.ends + 1 }
+    s.reopen_at = match s.ends {
+        1 => now + 1000000000,
+        2 => now + 5000000000,
+        3 => now + 30000000000,
+        _ => 0,
+    }
 }
 
 /// Opens the stream an HTTP server pushes on, once, and takes in what has arrived on it.
@@ -1199,7 +1275,8 @@ fn Server.ready(mut s: Server) needs { pi.World, std.tasks.Tasks } fails { Failu
     let caps = std.json.Value.parse(s.caps) ?? return
     let .Some(tools) = caps.get_view("tools") else { return }
     if s.version == STATELESS && s.config.url.is_empty() && pi.tool.flag_at(tools, "listChanged", false) {
-        s.listen = s.send("subscriptions/listen", "{\"notifications\":{\"toolsListChanged\":true}}")?
+        s.ends = 0
+        s.subscribe()?
     }
 }
 
