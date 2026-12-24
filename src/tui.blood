@@ -4,10 +4,10 @@ const FRAME_MS: i64 = 16;
 /// Two presses of a key within this are a double press, in nanoseconds.
 const TWICE: u64 = 500000000;
 
-struct Tool { id: str, name: str, args: str, shown: str = "", partial: str = "", at_ms: u64 = 0, preview: str = "", preview_error: str = "" }
+struct Tool { id: str, name: str, args: str, shown: str = "", partial: str = "", at_ms: u64 = 0, preview: str = "", preview_error: str = "", flipped: bool = false, full: bool = false }
 
 /// A call whose arguments are still arriving.
-struct Coming { at: u64, name: str, args: pi.stream_json.Arguments }
+struct Coming { at: u64, name: str, args: pi.stream_json.Arguments, flipped: bool = false }
 
 /// One finished piece of the screen, kept so that it can be drawn again.
 enum Item {
@@ -100,6 +100,15 @@ struct Ui {
     aborting: bool = false,
     /// The model whose speed tier was looked at last.
     speed_key: str = "",
+    /// What a click acts on among the rows that still run, as (line under the chat, call, kind), and the
+    /// calls opened while their arguments streamed.
+    live_hits: Vec<(u64, u64, u8)> = [],
+    opened_coming: Vec<str> = [],
+    /// What clicks did to the call that just ended.
+    carried_flip: bool = false,
+    carried_full: bool = false,
+    opened: bool = false,
+    totals_key: str = "",
     git: pi.footer.Watch = pi.footer.Watch {},
     offers: Vec<(str, str)> = [],
     levels: Vec<str> = [],
@@ -231,6 +240,13 @@ fn Ui.flush_calls(mut u: Ui) {
     if u.reply_held.take() is .Some(reply) { u.add(Item.Reply { reply }) }
 }
 
+/// Reasoning kept with a call, back as a reply of its own.
+fn reasoning(notes: Vec<str>) -> pi.message.Reply {
+    let blocks: Vec<pi.message.Block> = []
+    for n in notes { blocks.push(pi.message.Block.Thinking { text: n.clone(), signature: "" }) }
+    pi.message.Reply { api: "", provider: "", model: "", stop: pi.message.Stop.ToolUse, blocks }
+}
+
 /// A finished call as the plain look shows it.
 fn plain_item(row: pi.tool_row.Row) -> Item {
     // A script's result lists its calls.
@@ -247,7 +263,12 @@ fn Ui.regroup(mut u: Ui) {
     u.flips.clear()
     for item in move old {
         if u.senja.off {
-            if item is .Calls { group } { for c in group.calls { u.log.push(plain_item(c.row)) } } else { u.log.push(move item) }
+            if item is .Calls { group } {
+                for c in group.calls {
+                    if c.notes.len() > 0 { u.log.push(Item.Reply { reply: reasoning(c.notes) }) }
+                    u.log.push(plain_item(c.row))
+                }
+            } else { u.log.push(move item) }
             continue
         }
         let row: Option<pi.tool_row.Row> = match item {
@@ -323,6 +344,7 @@ fn Ui.restyle(mut u: Ui, set: pi.settings.Settings) {
 
 /// A click on a row of the conversation: a run of thinking, or an item that folds, turns the other way.
 fn Ui.toggle_at(mut u: Ui, row: u64) {
+    if row >= u.full.kept { u.toggle_live(row - u.full.kept); return }
     let i = u.ends.find_index({ end => end > row }) ?? return
     let part: u64 = 0
     match u.log[i] {
@@ -373,6 +395,7 @@ fn Ui.draws_at(u: Ui, i: u64, item: Item) -> Vec<str> {
 fn clicked(move g: pi.senja_rows.Group, hit: pi.senja_rows.Hit, expanded: bool) -> pi.senja_rows.Group {
     if hit.kind == pi.senja_rows.ALL { g.all = !g.all; return g }
     let k = hit.call
+    if hit.kind == pi.senja_rows.NOTE { g.calls[k].noted = !g.calls[k].noted; return g }
     if hit.kind == pi.senja_rows.FULL { g.calls[k].full = !g.calls[k].full; return g }
     let open = expanded != g.calls[k].flipped
     // A script whose whole result shows folds back first.
@@ -386,7 +409,7 @@ fn Ui.reset_rows(mut u: Ui) {
     for i in 0..u.log.len() {
         if u.log[i] is .Calls { group } {
             let g = group.clone()
-            for k in 0..g.calls.len() { g.calls[k].flipped = false; g.calls[k].full = false }
+            for k in 0..g.calls.len() { g.calls[k].flipped = false; g.calls[k].full = false; g.calls[k].noted = false }
             u.log[i] = Item.Calls { group: g }
         }
     }
@@ -458,6 +481,8 @@ fn Ui.add(mut u: Ui, move item: Item) {
     // A reply that only reasoned belongs to the call after it.
     if u.pending.calls.len() > 0 {
         if item is .Reply { reply } && only_reasons(reply) { u.reply_held = .Some(reply.clone()); return }
+        // An image is a line of escapes alone, which would pass for a blank one.
+        if item is .Line { .. } { u.flush_calls() }
     }
     for l in move u.draws(item) { u.say(l) }
     u.keep(move item)
@@ -548,37 +573,61 @@ fn Ui.finished(mut u: Ui, move row: pi.tool_row.Row) {
     // What an extension draws itself stays as it drew it.
     if u.senja.off || row.custom || !row.shown.is_empty() { u.flush_calls(); u.add(plain_item(row)); return }
     if u.pending.calls.len() > 0 && u.pending.calls[0].row.name != row.name { u.flush_calls() }
-    let call = pi.senja_rows.Call { phase: if u.aborting && row.failed { pi.senja_rows.CANCELLED } else { pi.senja_rows.DONE }, took: row.ms, row }
+    let call = pi.senja_rows.Call { phase: if u.aborting && row.failed { pi.senja_rows.CANCELLED } else { pi.senja_rows.DONE }, took: row.ms, flipped: u.carried_flip, full: u.carried_full, row }
+    u.carried_flip = false; u.carried_full = false
     if u.reply_held.take() is .Some(reply) {
-        for l in move u.draws(Item.Reply { reply }) { if !pi.ansi.strip(l).trim().is_empty() { call.thought.push(l) } }
+        for b in reply.blocks { if b is .Thinking { text, signature } && !text.trim().is_empty() && !signature.starts_with(pi.message.REDACTED) { call.notes.push(text.trim()) } }
     }
-    for l in move std.mem.replace(mut u.lines_held, []) { if !pi.ansi.strip(l).trim().is_empty() { call.thought.push(l) } }
+    u.lines_held.clear()
     u.blank_held = false
     u.pending.calls.push(call)
     u.dirty = true
 }
 
 /// The calls collected so far and the ones that stream or run, as their groups, one under another.
-fn Ui.live_groups(u: Ui, mut out: Vec<str>) needs { pi.Crew } {
+fn Ui.live_groups(mut u: Ui, mut out: Vec<str>) needs { pi.Crew } {
     let calls = u.pending.calls.clone()
     for t in u.tools {
         let row = row_of(t)
         row.text = t.partial.clone()
         row.done = false
-        calls.push(pi.senja_rows.Call { row, phase: pi.senja_rows.RUNNING, took: if t.at_ms > 0 { .Some(pi.now_ms() - t.at_ms) } else { .None } })
+        calls.push(pi.senja_rows.Call { row, flipped: t.flipped, full: t.full, phase: pi.senja_rows.RUNNING, took: if t.at_ms > 0 { .Some(pi.now_ms() - t.at_ms) } else { .None } })
     }
-    for c in u.coming { calls.push(pi.senja_rows.Call { row: pi.tool_row.Row { name: c.name.clone(), args: c.args.shown.clone(), done: false }, phase: pi.senja_rows.PREPARING }) }
+    for c in u.coming { calls.push(pi.senja_rows.Call { row: pi.tool_row.Row { name: c.name.clone(), args: c.args.shown.clone(), done: false }, phase: pi.senja_rows.PREPARING, flipped: c.flipped }) }
+    u.live_hits.clear()
+    let first: u64 = 0
     let look = u.look
     look.frame = std.sys.Clock.now() / 25000000
     let g = pi.senja_rows.Group {}
     for c in move calls {
         if g.calls.len() > 0 && g.calls[0].row.name != c.row.name {
-            for l in move pi.senja_rows.lines(g, u.style, u.width(), look) { out.push(l) }
+            u.live_group(g, first, look, mut out)
+            first += g.calls.len()
             g = pi.senja_rows.Group {}
         }
         g.calls.push(c)
     }
-    for l in move pi.senja_rows.lines(g, u.style, u.width(), look) { out.push(l) }
+    u.live_group(g, first, look, mut out)
+}
+
+fn Ui.live_group(mut u: Ui, g: pi.senja_rows.Group, first: u64, look: pi.senja_rows.Look, mut out: Vec<str>) {
+    let (lines, hits) = pi.senja_rows.draw(g, u.style, u.width(), look)
+    for h in hits { u.live_hits.push((out.len() + h.line, first + h.call, h.kind)) }
+    for l in lines { out.push(l.clone()) }
+}
+
+/// A click on a row that still collects, streams or runs.
+fn Ui.toggle_live(mut u: Ui, line: u64) {
+    let found = u.live_hits.find_index({ h => h.0 == line }) ?? return
+    let (_, k, kind) = u.live_hits[found]
+    let pending = u.pending.calls.len()
+    let running = pending + u.tools.len()
+    if k < pending { u.pending = clicked(u.pending.clone(), pi.senja_rows.Hit { line: 0, call: k, kind }, u.style.expanded) }
+    else if k < running {
+        if kind == pi.senja_rows.FULL { u.tools[k - pending].full = !u.tools[k - pending].full }
+        else if kind == pi.senja_rows.TOGGLE { u.tools[k - pending].flipped = !u.tools[k - pending].flipped }
+    } else if kind == pi.senja_rows.TOGGLE && k - running < u.coming.len() { u.coming[k - running].flipped = !u.coming[k - running].flipped }
+    u.dirty = true
 }
 
 fn Ui.waiting(mut u: Ui) needs { pi.Crew } {
@@ -856,6 +905,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if kind == "message_end" {
         let .Some(m) = v.get_view("message") else { return }
         if pi.tool.text_at(m, "role") != "assistant" { return }
+        for c in u.coming { if c.flipped { u.opened_coming.push(c.name.clone()) } }
         u.coming.clear()
         let .Some(x) = pi.message.Message.read(m) else { return }
         if u.held && x is .Assistant { reply } { u.text = "" }
@@ -875,6 +925,8 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     if kind == "tool_execution_start" {
         let t = Tool { id: pi.tool.text_at(v, "toolCallId"), name: pi.tool.text_at(v, "toolName"), args: pi.tool.raw_at(v, "args"), shown: pi.tool.text_at(v, "shown"), at_ms: pi.tool.count_at(v, "startedAt", 0) }
         u.foresee(mut t)
+        if u.coming.find_index({ c => c.name == t.name && c.flipped }) is .Some(k) { t.flipped = true; u.coming[k].flipped = false }
+        else if u.opened_coming.find_index({ n => n == t.name }) is .Some(k) { t.flipped = true; let _ = try u.opened_coming.remove(k) }
         u.tools.push(t)
         return
     }
@@ -898,6 +950,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
             } } }
         }
         let drawn = pi.tool.text_at(v, "shown")
+        u.carried_flip = t.flipped; u.carried_full = t.full
         let row = row_of(t)
         row.custom = !drawn.is_empty()
         row.text = if drawn.is_empty() { text } else { drawn }
@@ -1002,6 +1055,20 @@ fn Ui.restore_speed(mut u: Ui, mut a: pi.agent.Agent) needs { pi.World, std.task
     if !why.is_empty() { u.note(why, "warning") }
 }
 
+/// Senja starts on a clean screen and keeps the scrollback: once a program, never for another session.
+fn Ui.opening(mut u: Ui) -> str {
+    if u.opened { return "" }
+    u.opened = true
+    "\x1b[2J\x1b[H"
+}
+
+/// What the session used, read again only once it has more entries.
+fn Ui.used(mut u: Ui, s: pi.session.Session) -> pi.footer.Totals needs { pi.Crew } {
+    let key = "${s.id} ${s.entries.len()}"
+    if key != u.totals_key { u.totals_key = key; u.facts.totals = pi.footer.totals(s) }
+    u.facts.totals
+}
+
 fn Ui.toggle_senja(mut u: Ui) {
     u.senja.off = !u.senja.off
     u.style.bulb = !u.senja.off
@@ -1036,7 +1103,13 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
     if u.pending.calls.len() > 0 || (!u.senja.off && u.tools.len() + u.coming.len() > 0) {
         let lines: Vec<str> = []
         u.live_groups(mut lines)
-        tail(lines, std.num.max<u64>(room, 4) + 4, mut out)
+        let most = std.num.max<u64>(room, 4) + 4
+        let cut = if lines.len() > most { lines.len() - most } else { 0 }
+        // Where each row stands once the oldest lines are left out.
+        let moved: Vec<(u64, u64, u8)> = []
+        for h in u.live_hits { if h.0 >= cut { moved.push((out.len() + h.0 - cut, h.1, h.2)) } }
+        u.live_hits = moved
+        tail(lines, most, mut out)
     }
     if !u.thought.is_empty() && u.style.hide_thinking && u.style.bulb { out.push("${" ".repeat(u.style.pad)}${pi.view.hidden_label(u.style, true)}") }
     if !u.thought.is_empty() && !u.style.hide_thinking {
@@ -2044,7 +2117,7 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     f.branch = u.git.branch.clone()
     f.name = a.name.clone()
     f.experimental = pi.footer.experimental()
-    f.totals = pi.footer.totals(a.session)
+    f.totals = u.used(a.session)
     f.used = if f.totals.unmeasured { .None } else { .Some(pi.compact.size(a.messages)) }
     f.window = a.limits_model().context
     f.auto = a.auto_compact
@@ -3154,8 +3227,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         u.go_full(early)
         pi.screen.guard(true)
     } else {
-        // Senja starts on a clean screen and keeps the scrollback.
-        write("\x1b[2J\x1b[H")
+        write(u.opening())
         u.go_inline()
     }
     write(u.enter())
