@@ -1,0 +1,139 @@
+namespace pi.parity.openai_decisions
+
+const STATE: str = r#"{"text":"The deployment succeeded, thank you."}"#;
+const QUESTIONS: str = r#"{"category":{"type":"choice","instructions":"Classify the message","criteria":{"success":"Successful","failure":""}},"satisfaction":{"type":"score","instructions":"Score satisfaction","criteria":["low","neutral","high"]},"approved":{"type":"bool","instructions":"Does the user approve?","criteria":{"true":"Approval","false":"No approval"}}}"#;
+const CHOICE: str = r#"{"type":"choice","name":"category","choice":"success","probabilities":[{"value":"success","probability":0.9},{"value":"failure","probability":0.1}],"confidence":0.8}"#;
+const SCORE: str = r#"{"type":"score","name":"satisfaction","score":1.8,"probabilities":[{"value":0,"label":"low","probability":0.05},{"value":1,"label":"neutral","probability":0.1},{"value":2,"label":"high","probability":0.85}],"confidence":0.7}"#;
+const PREDICATE: str = r#"{"type":"predicate","name":"approved","probability":0.95}"#;
+const USAGE: str = r#"{"input_tokens":164,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":164}"#;
+const PNG: str = r#"{"type":"image","data":"aW1hZ2U=","mimeType":"image/png"}"#;
+
+fn model() -> pi.model.Model {
+    pi.model.Model { provider: "openai", id: "gpt-6-luna", name: "GPT-6 Luna", api: "openai-decisions", base: "https://api.openai.com/v1", flags: "i", context: 922000, input: 100, compat: r#"{"tiers":[{"inputTokensAbove":272000,"input":0.2,"output":0,"cacheRead":0,"cacheWrite":0}]}"# }
+}
+
+fn context() -> str { "{\"state\":$STATE,\"questions\":$QUESTIONS}" }
+
+fn pictures(images: str) -> str { "{\"state\":$STATE,\"images\":[$images],\"questions\":$QUESTIONS}" }
+
+fn answered(answers: str, usage: str) -> pi.parity.media_mock.Turn {
+    pi.parity.media_mock.Turn { body: if usage.is_empty() { "{\"answers\":[$answers]}" } else { "{\"model\":\"gpt-6-luna\",\"answers\":[$answers],\"usage\":$usage}" } }
+}
+
+fn all() -> str { "$CHOICE,$SCORE,$PREDICATE" }
+
+fn run(ctx: str, turns: Vec<pi.parity.media_mock.Turn>, retries: u64 = 0) -> pi.parity.media_mock.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError, std.json.Bad } {
+    let o = pi.parity.media_mock.keyed()
+    o.max_retries = retries
+    o.temperature = 1.5
+    pi.parity.media_mock.run(model(), ctx, o, turns, false)?
+}
+
+test "maps questions to Decisions types and answers back by name" {
+    provide { pi.World } {
+        let r = run(context(), [answered("$PREDICATE,$SCORE,$CHOICE", USAGE)])?
+        assert r.seen.len() == 1 && r.seen[0].head.starts_with("POST /v1/decisions ")
+        assert pi.parity.media_mock.head(r).contains("authorization: bearer secret")
+        let questions = r#"[{"type":"choice","name":"category","instructions":"Classify the message","choices":[{"value":"success","description":"Successful"},{"value":"failure"}]},{"type":"score","name":"satisfaction","instructions":"Score satisfaction","levels":[{"label":"low"},{"label":"neutral"},{"label":"high"}]},{"type":"predicate","name":"approved","instructions":"Does the user approve?\n\nTrue means: Approval\nFalse means: No approval"}]"#
+        assert pi.parity.media_mock.body(r) == "{\"model\":\"gpt-6-luna\",\"input\":${pi.tool.quoted(STATE)},\"questions\":$questions}"
+        assert r.out.stop == pi.message.Stop.Stop
+        assert r.out.answers == r#"{"category":{"type":"choice","choice":"success","probabilities":{"success":0.9,"failure":0.1},"confidence":0.8},"satisfaction":{"type":"score","score":1.8,"confidence":0.7},"approved":{"type":"bool","probability":0.95}}"#
+        assert r.out.usage is .Some(u) && u.input == 164 && u.output == 0 && u.cache_read == 0 && u.total() == 164 && u.cost() == 16400
+    }
+}
+
+test "prices long-context requests at the long-context input rate" {
+    provide { pi.World } {
+        let r = run(context(), [answered(all(), r#"{"input_tokens":300000,"output_tokens":0}"#)])?
+        assert pi.parity.media_mock.cost(r) == 60000000
+    }
+}
+
+test "reports cached and cache-write input tokens separately at the catalog price" {
+    provide { pi.World } {
+        let luna = pi.classify.find("classifier", "openai", "gpt-6-luna") ?? pi.model.none()
+        let usage = r#"{"input_tokens":2000,"input_tokens_details":{"cached_tokens":1600,"cache_write_tokens":100},"output_tokens":0,"total_tokens":2000}"#
+        let r = pi.parity.media_mock.run(luna, context(), pi.parity.media_mock.keyed(), [answered(all(), usage)], false)?
+        assert r.out.usage is .Some(u) && u.input == 300 && u.output == 0 && u.cache_read == 1600 && u.cache_write == 100 && u.total() == 2000 && u.cost() == 200000
+    }
+}
+
+test "sends images after the state in one user message" {
+    provide { pi.World } {
+        let r = run(pictures("$PNG,{\"type\":\"image\",\"data\":\"aW1hZ2U=\",\"mimeType\":\"image/jpeg\"}"), [answered(all(), "")])?
+        assert r.out.stop == pi.message.Stop.Stop
+        let input = "[{\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":${pi.tool.quoted(STATE)}},{\"type\":\"input_image\",\"image_url\":\"data:image/png;base64,aW1hZ2U=\"},{\"type\":\"input_image\",\"image_url\":\"data:image/jpeg;base64,aW1hZ2U=\"}]}]"
+        assert pi.parity.media_mock.body(r).contains("\"input\":$input,\"questions\":")
+    }
+}
+
+test "rejects more than 128 images before sending" {
+    provide { pi.World } {
+        let many: Vec<str> = []
+        for _ in 0..129 { many.push(PNG.clone()) }
+        let r = run(pictures(std.text.join(many, ",")), [answered(all(), "")])?
+        assert r.seen.len() == 0 && r.out.stop == pi.message.Stop.Error && r.out.error.contains("at most 128 images, got 129")
+    }
+}
+
+test "fails the result when a question is refused and keeps the billed usage" {
+    provide { pi.World } {
+        let r = run(context(), [answered("$CHOICE,$SCORE,{\"type\":\"refusal\",\"name\":\"approved\"}", USAGE)])?
+        assert r.out.stop == pi.message.Stop.Error && r.out.answers == "{}"
+        assert r.out.error == "OpenAI Decisions refused to answer approved"
+        assert r.out.usage is .Some(u) && u.input == 164
+    }
+}
+
+test "returns missing and mistyped answers as classifier errors" {
+    provide { pi.World } {
+        let missing = run(context(), [answered("$CHOICE,$SCORE", "")])?
+        let mistyped = run(context(), [answered("$CHOICE,$SCORE,{\"type\":\"score\",\"name\":\"approved\"}", "")])?
+        assert missing.out.stop == pi.message.Stop.Error && missing.out.error.contains("did not return an answer for approved")
+        assert mistyped.out.stop == pi.message.Stop.Error && mistyped.out.error.contains("did not return a predicate answer for approved")
+    }
+}
+
+test "preserves prototype-sensitive question IDs in answers" {
+    provide { pi.World } {
+        let ctx = r#"{"state":{},"questions":{"__proto__":{"type":"bool","instructions":"Is this true?","criteria":{"true":"Yes","false":"No"}}}}"#
+        let r = run(ctx, [answered(r#"{"type":"predicate","name":"__proto__","probability":0.75}"#, "")])?
+        assert r.out.stop == pi.message.Stop.Stop && r.out.answers == r#"{"__proto__":{"type":"bool","probability":0.75}}"#
+    }
+}
+
+test "does not retry gateway timeouts and explains them instead of returning the HTML page" {
+    provide { pi.World } {
+        let r = run(context(), [pi.parity.media_mock.Turn { status: 504, headers: "retry-after-ms: 0\r\n", body: "<!DOCTYPE html><html>Gateway time-out</html>" }], 2)?
+        assert r.seen.len() == 1 && r.out.stop == pi.message.Stop.Error
+        assert r.out.error.contains("OpenAI Decisions error (504): the request timed out at the gateway") && !r.out.error.contains("<html>")
+    }
+}
+
+test "still retries other server errors" {
+    provide { pi.World } {
+        let busy = pi.parity.media_mock.Turn { status: 503, headers: "retry-after-ms: 0\r\n", body: "busy" }
+        let r = run(context(), [busy, answered(all(), "")], 2)?
+        assert r.seen.len() == 2 && r.out.stop == pi.message.Stop.Stop
+    }
+}
+
+test "includes the API error body for other HTTP failures" {
+    provide { pi.World } {
+        let r = run(context(), [pi.parity.media_mock.Turn { status: 400, body: r#"{"error":{"message":"Decision input exceeds the token limit.","type":"invalid_request_error"}}"# }])?
+        assert r.out.stop == pi.message.Stop.Error
+        assert r.out.error.contains("OpenAI Decisions error (400)") && r.out.error.contains("Decision input exceeds the token limit.")
+    }
+}
+
+test "rejects models for other classifier APIs and missing API keys" {
+    provide { pi.World } {
+        // The API of a model picks its client here, so only an API without one is refused.
+        let other = model()
+        other.api = "other-decisions"
+        let wrong = pi.parity.media_mock.run(other, context(), pi.parity.media_mock.keyed(), [answered(all(), "")], false)?
+        let bare = pi.parity.media_mock.run(model(), context(), pi.classify.Options { max_retries: 0 }, [answered(all(), "")], false)?
+        assert wrong.seen.len() == 0 && wrong.out.error.contains("Unsupported classifier API: other-decisions")
+        assert bare.seen.len() == 0 && bare.out.error.contains("No API key for provider: openai")
+    }
+}
