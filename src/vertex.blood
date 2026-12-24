@@ -5,10 +5,14 @@ pub const ADC: str = "gcp-vertex-credentials";
 
 pub struct Setup { project: str = "", location: str = "" }
 
-pub fn env_setup() -> Setup needs { std.sys.Env } {
+pub fn env_setup() -> Setup needs { std.sys.Env } { setup([]) }
+
+/// [[env_setup]] with the variables stored with the credential winning.
+pub fn setup(scoped: Vec<(str, str)>) -> Setup needs { std.sys.Env } {
+    let project = pi.aws.env(scoped, "GOOGLE_CLOUD_PROJECT")
     Setup {
-        project: std.sys.Env.var_non_empty("GOOGLE_CLOUD_PROJECT") ?? std.sys.Env.var("GCLOUD_PROJECT") ?? "",
-        location: std.sys.Env.var("GOOGLE_CLOUD_LOCATION") ?? "",
+        project: if project.is_empty() { pi.aws.env(scoped, "GCLOUD_PROJECT") } else { project },
+        location: pi.aws.env(scoped, "GOOGLE_CLOUD_LOCATION"),
     }
 }
 
@@ -50,34 +54,70 @@ pub fn adc_path() -> str needs { std.sys.Env } {
 }
 
 /// [[ADC]] when a credentials file, a project and a location are all there, else "".
-pub fn ambient() -> str needs { pi.World, std.tasks.Tasks } {
-    let setup = env_setup()
-    if setup.project.is_empty() || setup.location.is_empty() || !(std.sys.Fs.exists(adc_path()) ?? false) { return "" }
+pub fn ambient() -> str needs { pi.World, std.tasks.Tasks } { ambient_with([]) }
+
+pub fn ambient_with(scoped: Vec<(str, str)>) -> str needs { pi.World, std.tasks.Tasks } {
+    let found = setup(scoped)
+    if found.project.is_empty() || found.location.is_empty() || !(std.sys.Fs.exists(adc_path()) ?? false) { return "" }
     ADC
 }
 
-/// An access token for the signed-in user of `gcloud auth application-default login`, or why there is none.
-// ponytail: service account files need RS256 signing, which the standard library does not have.
+fn form_value(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, std.enc.PercentSet.Component)
+    out
+}
+
+fn url_base64(bytes: [u8]) -> str { std.enc.base64_str(bytes, std.enc.Base64.UrlNoPad) }
+
+/// The signed claim of a service account, which the token endpoint exchanges for an access token.
+pub fn assertion(account: std.json.Value, audience: str, now_s: u64) -> Result<str, str> {
+    let header = "{\"alg\":\"RS256\",\"typ\":\"JWT\",\"kid\":${pi.tool.quoted(pi.tool.text_at(account, "private_key_id"))}}"
+    let claims = "{\"iss\":${pi.tool.quoted(pi.tool.text_at(account, "client_email"))},\"scope\":\"https://www.googleapis.com/auth/cloud-platform\",\"aud\":${pi.tool.quoted(audience)},\"exp\":${now_s + 3600},\"iat\":$now_s}"
+    let unsigned = "${url_base64(header)}.${url_base64(claims)}"
+    let signature = pi.rs256.sign(pi.tool.text_at(account, "private_key"), unsigned) ?? return .Err("The service account's private key cannot be read")
+    .Ok("$unsigned.${url_base64(signature)}")
+}
+
+/// The token request of the credentials file: the address and the form.
+fn grant(path: str, v: std.json.Value) -> Result<(str, str), str> needs { pi.World, std.tasks.Tasks } {
+    let kind = pi.tool.text_at(v, "type")
+    let endpoint = std.sys.Env.var("GOOGLE_TOKEN_URL") ?? "https://oauth2.googleapis.com/token"
+    if kind == "authorized_user" {
+        let form = "grant_type=refresh_token"
+        for key in ["client_id", "client_secret", "refresh_token"] { form.push("&$key=${form_value(pi.tool.text_at(v, key))}") }
+        return .Ok((endpoint, form))
+    }
+    if kind != "service_account" { return .Err("$path holds a \"$kind\" credential, which pi-blood cannot use; run `gcloud auth application-default login`") }
+    let own = pi.tool.text_at(v, "token_uri")
+    if !own.is_empty() { endpoint = own }
+    match assertion(v, endpoint, pi.now_ms() / 1000) {
+        .Ok(jwt) => .Ok((endpoint, "grant_type=${form_value("urn:ietf:params:oauth:grant-type:jwt-bearer")}&assertion=$jwt"))
+        .Err(why) => .Err(why.clone())
+    }
+}
+
+/// An access token for the Application Default Credentials, or why there is none.
 pub fn access_token() -> Result<str, str> needs { pi.World, std.tasks.Tasks } {
     let path = adc_path()
     let text = std.sys.Fs.read_text(path) ?? return .Err("Cannot read the Google credentials file $path")
     let v = std.json.Value.parse(text) ?? return .Err("$path is not valid JSON")
-    if pi.tool.text_at(v, "type") != "authorized_user" { return .Err("$path is not a user credential; run `gcloud auth application-default login`") }
-    let form = std.bytes.Bytes.new()
-    form.push_str("grant_type=refresh_token")
-    for key in ["client_id", "client_secret", "refresh_token"] {
-        let encoded = ""
-        std.enc.push_percent(mut encoded, pi.tool.text_at(v, key), std.enc.PercentSet.Component)
-        form.push_str("&$key=$encoded")
-    }
-    let sent = try {
-        let req = http.ClientRequest.post(std.sys.Env.var("GOOGLE_TOKEN_URL") ?? "https://oauth2.googleapis.com/token").with_text_body(form.to_str()?).with_header("content-type", "application/x-www-form-urlencoded")?
+    let (endpoint, form) = match grant(path, v) { .Ok(g) => (g.0.clone(), g.1.clone()), .Err(why) => return .Err(why.clone()) }
+    let sent: Option<str> = try {
+        let req = http.ClientRequest.post(endpoint).with_text_body(form).with_header("content-type", "application/x-www-form-urlencoded")?
         let plain = req.url.starts_with("http://127.0.0.1")
         let s = http.HttpStream.open(req, http.StreamConfig { allow_http: plain, allow_private_ips: plain })?
         defer http.HttpStream.close(move s)
         s.read_all_text()?
-    } catch { _ => return .Err("Google did not answer the token request") }
-    let answer = std.json.Value.parse(sent) ?? std.json.Value.Null
+    }
+    let .Some(body) = sent else { return .Err("Google did not answer the token request") }
+    let answer = std.json.Value.parse(body) ?? std.json.Value.Null
     let token = pi.tool.text_at(answer, "access_token")
-    if token.is_empty() { .Err("Google refused the refresh token: ${pi.tool.text_at(answer, "error_description")}") } else { .Ok(token) }
+    if token.is_empty() { .Err("Google refused the credentials: ${pi.tool.text_at(answer, "error_description")}") } else { .Ok(token) }
+}
+
+/// The project Google bills a user's requests to, when the credentials file names one.
+pub fn quota_project() -> str needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(adc_path()) ?? return ""
+    pi.tool.text_at(std.json.Value.parse(text) ?? std.json.Value.Null, "quota_project_id")
 }
