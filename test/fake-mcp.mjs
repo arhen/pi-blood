@@ -1,6 +1,7 @@
 // A scripted MCP server for the parity tests. argv[2] is JSON:
 //   { log, port?, modern?, auth?, on: { "<method>" | "<method>:<tool or uri>" | "GET": [step, ...] } }
 // With `auth`, an HTTP request without that Authorization header gets a 401.
+// `deny` lists { auth, method?, status, headers }: an HTTP request with that header (and method) is refused so.
 // Steps answer in order and the last one repeats. A step may have: result, error, silent, exit, delay, before and
 // after (messages to push, "$id" stands for the request id), echo (answer with that request parameter as text),
 // and over HTTP: status, headers, body, sse (events as text or messages),
@@ -57,6 +58,8 @@ if (http) {
 			const message = body ? JSON.parse(body) : {};
 			record({ http: req.method, headers: req.headers, message });
 			if (script.auth && req.headers.authorization !== script.auth) return res.writeHead(401).end("no");
+			const denied = script.deny?.find((d) => d.auth === req.headers.authorization && (!d.method || d.method === message.method));
+			if (denied) return res.writeHead(denied.status, denied.headers).end();
 			const request = message.method !== undefined && message.id !== undefined;
 			const step = next(req.method === "POST" ? message : { method: req.method });
 			if (req.method !== "POST" && !step) return res.writeHead(req.method === "DELETE" ? 200 : 405).end();

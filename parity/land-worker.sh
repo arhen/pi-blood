@@ -5,6 +5,9 @@ export PATH=$root/parity/bin:$HOME/.blood/bin:$PATH BROWSER=/usr/bin/true BLOOD_
 [ -d "$w" ] || { git -C "$root" worktree prune; git -C "$root" worktree add -q --detach "$w" main; }
 [ -d "$w/.blood" ] || cp -cR "$root/.blood" "$w/.blood"
 cd "$w" || exit 1
+# What a stopped worker left running here would hold the compile lock for ever.
+tree() { for c in $(pgrep -P "$1"); do tree "$c"; done; echo "$1"; }
+for p in $(lsof -t .blood/turn.lock 2>/dev/null); do kill $(tree "$p") 2>/dev/null; done
 fresh() { git merge --abort 2>/dev/null; git checkout -q --detach main && git reset -q --hard main; }
 passes() { # prints why not
 	local t b e

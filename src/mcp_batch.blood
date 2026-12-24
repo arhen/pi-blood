@@ -1,0 +1,150 @@
+namespace pi.mcp
+
+// Calls to one HTTP server run at once: each request in a fork, which only reads and writes its own stream. What
+// needs the server's state (session, sign-in, resuming) is done here afterwards, one reply at a time.
+
+/// One `tools/call`: its params and how long it may wait for a sign-in to recover.
+pub struct Outgoing { params: str, limit_ms: u64 }
+
+/// What a fork read.
+struct Reply {
+    status: u64 = 0,
+    session: str = "",
+    challenge: str = "",
+    error: str = "",
+    messages: Vec<str>,
+    last_id: str = "",
+    retry_ms: u64 = 0,
+}
+
+struct Request { url: str, body: str, headers: Vec<(str, str)>, cwd: str, id: u64, timeout_ms: u64, max: u64 }
+
+/// `stops` cancels each call; the last one also cancels the calls after it.
+pub fn Server.send_all(mut s: Server, calls: Vec<Outgoing>, stops: Vec<std.tasks.CancelSource>) -> Vec<Result<u64, Failure>> needs { pi.World, std.tasks.Tasks } {
+    let ids: Vec<u64> = []
+    let requests: Vec<Request> = []
+    let began = std.sys.Clock.now()
+    if !s.config.auth_provider.is_empty() { s.bearer = provider_token(s.dir, s.config.auth_provider) }
+    for c in calls {
+        let id = s.next_id
+        s.next_id += 1
+        ids.push(id)
+        let body = s.body(id, "tools/call", c.params, "")
+        s.asked.insert(id, Sent { method: "tools/call", params: c.params.clone() })
+        let headers: Vec<(str, str)> = []
+        for (name, value) in s.sent { headers.push((name.clone(), value.clone())) }
+        if !s.bearer.is_empty() { headers.push(("authorization", "Bearer ${s.bearer}")) }
+        headers.push(("accept", "application/json, text/event-stream"))
+        if !s.version.is_empty() { headers.push(("mcp-protocol-version", s.version.clone())) }
+        if !s.session.is_empty() { headers.push(("mcp-session-id", s.session.clone())) }
+        for (name, value) in s.mirrored("tools/call", c.params) { headers.push((name.clone(), value.clone())) }
+        requests.push(Request { url: s.config.url.clone(), body, headers, cwd: s.cwd.clone(), id, timeout_ms: s.config.timeout_ms, max: s.max_message })
+    }
+    let replies: Vec<Reply> = []
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<Reply, std.tasks.NoError>>()
+        for i in 0..requests.len() {
+            let at = std.num.min<u64>(i, stops.len_linear() - 1)
+            tasks.push_linear(fork { exchange(requests[i], stops[at].token()) })
+        }
+        tasks.drain_with { move t => replies.push(std.tasks.Task.join_ok(move t)) }
+    }
+    let out: Vec<Result<u64, Failure>> = []
+    for i in 0..calls.len() {
+        let at = std.num.min<u64>(i, stops.len_linear() - 1)
+        let done = try s.settle(replies[i].clone(), ids[i], calls[i], stops[at].token(), began + calls[i].limit_ms * 1000000)
+        out.push(match done { .Ok(_) => .Ok(ids[i]), .Err(e) => .Err(e.clone()) })
+    }
+    out
+}
+
+/// Takes in one reply, or sends the request again when it was refused without being run.
+fn Server.settle(mut s: Server, move reply: Reply, id: u64, call: Outgoing, stop: std.tasks.CancelToken, until: u64) needs { pi.World, std.tasks.Tasks } fails { Failure } {
+    if stop.is_cancelled() { fail Failure { text: "MCP request aborted" } }
+    if !reply.error.is_empty() { fail Failure { text: reply.error.clone(), network: true } }
+    if !reply.challenge.is_empty() { s.challenge = reply.challenge.clone() }
+    let status = reply.status
+    if status == 401 || status == 403 || (status == 404 && !s.session.is_empty()) {
+        let body = s.body(id, "tools/call", call.params, "")
+        if std.sys.Clock.now() >= until { fail Failure { text: "MCP request timed out after ${call.limit_ms}ms", timeout: true } }
+        s.post_until(body, id, s.mirrored("tools/call", call.params), .Some(stop), until)?
+        return
+    }
+    if s.version != STATELESS && !reply.session.is_empty() { s.session = reply.session.clone() }
+    for m in reply.messages { let _ = s.take(m) }
+    if s.replies.contains(id) { return }
+    if status >= 300 {
+        let text = std.text.join(reply.messages, "")
+        fail Failure { text: if text.is_empty() { "MCP HTTP request failed with status $status" } else { "MCP HTTP request failed with status $status: $text" }, status: status.to_u16() }
+    }
+    let events = Events { last_id: reply.last_id.clone(), retry_ms: reply.retry_ms }
+    s.resume(id, mut events, .Some(stop))?
+    if !s.replies.contains(id) { fail Failure { text: "MCP response stream failed: stream ended without a response" } }
+}
+
+fn post_request(url: str, body: str, headers: Vec<(str, str)>, timeout_ms: u64) -> Option<http.ClientRequest> {
+    let r = http.ClientRequest.post(url).with_json_body(body)
+    try {
+        for (name, value) in headers { r = r.with_header(name, value)? }
+        .Some(r.with_timeout(http.ClientTimeout { headers_ms: timeout_ms, total_ms: 0, idle_ms: timeout_ms }))
+    } catch { _ => Option.None }
+}
+
+fn exchange(q: Request, stop: std.tasks.CancelToken) -> Reply needs { pi.Crew, std.sys.Net, std.sys.Dns, std.sys.TlsRoots, std.tasks.Tasks } {
+    let out = Reply { messages: [] }
+    provide { http.DnsLookup, http.tls.Live } {
+        let .Some(req) = post_request(q.url, q.body, q.headers, q.timeout_ms) else {
+            out.error = "a configured header is not valid"
+            return out
+        }
+        let opened = try http.HttpStream.open_with_cancel(req, policy(q.url), stop)
+        match move opened {
+            .Ok(response) => {
+                let r = response
+                defer http.HttpStream.close(move r)
+                out.status = r.status().to_u64()
+                out.session = (r.header("mcp-session-id") ?? "").clone()
+                out.challenge = (r.header("www-authenticate") ?? "").clone()
+                let kind = std.text.lower(r.header("content-type") ?? "")
+                let stream = r.is_ok() && kind.starts_with("text/event-stream")
+                let parsed = Events {}
+                let whole = std.bytes.Bytes.new()
+                let answered = false
+                while !answered {
+                    let next = try r.next_chunk_with_cancel(stop)
+                    let found = match next { .Ok(c) => c, .Err(e) => { out.error = e.describe(); break } }
+                    let .Some(chunk) = found else { break }
+                    if stream {
+                        let fed = try parsed.feed(chunk)
+                        let events = match fed { .Ok(list) => list, .Err(e) => { out.error = e.text.clone(); break } }
+                        for ev in events {
+                            if ev.data.is_empty() { continue }
+                            let v = std.json.Value.parse(ev.data) ?? { out.messages.push(ev.data.clone()); continue }
+                            let asked = pi.tool.text_at(v, "method")
+                            let from = pi.tool.raw_at(v, "id")
+                            if !asked.is_empty() && !from.is_empty() {
+                                if post_request(q.url, response_to(q.cwd, asked, from), q.headers, q.timeout_ms) is .Some(back) {
+                                    if (try http.HttpStream.open_with_cancel(back, policy(q.url), stop)) is .Ok(sent) { http.HttpStream.close(move sent) }
+                                }
+                                continue
+                            }
+                            if asked.is_empty() && (from == "${q.id}" || from == "\"${q.id}\"") { answered = true }
+                            out.messages.push(ev.data.clone())
+                        }
+                    } else {
+                        whole.push_bytes(chunk)
+                        if whole.len() > q.max { out.error = "MCP JSON response exceeds ${q.max} bytes"; break }
+                    }
+                }
+                out.last_id = parsed.last_id.clone()
+                out.retry_ms = parsed.retry_ms
+                if !stream && whole.len() > 0 {
+                    let text = std.text.from_utf8_lossy(whole)
+                    out.messages.push(if text.starts_with("\u{feff}") { text["\u{feff}".len()..].clone() } else { text })
+                }
+            }
+            .Err(e) => out.error = e.describe(),
+        }
+    }
+    out
+}

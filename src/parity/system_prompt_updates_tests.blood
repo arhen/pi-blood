@@ -1,0 +1,198 @@
+namespace pi.parity.system_prompt_updates
+
+// `coding-agent/test/system-prompt-updates.test.ts`, on the agent loop against a local model server.
+
+fn run(p: pi.parity.loop_kit.Play) -> pi.parity.loop_kit.Ran needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let got = try pi.parity.loop_kit.play(p)
+    match move got {
+        .Ok(r) => r,
+        .Err(_) => {
+            std.test.fail_msg("no run")
+            pi.parity.loop_kit.Ran { events: [], requests: [], heads: [], messages: [], entries: [], problem: "", moved: pi.branch.Moved {}, leaf: "", stats: "", pending: 0 }
+        }
+    }
+}
+
+fn replies(texts: Vec<str>) -> Vec<pi.parity.ai_mock.Turn> {
+    let out: Vec<pi.parity.ai_mock.Turn> = []
+    for t in texts { out.push(pi.parity.loop_kit.text(t)) }
+    out
+}
+
+fn system(r: pi.parity.loop_kit.Ran) -> Vec<pi.transcript.Change> { pi.transcript.changes(r.messages) }
+
+fn roles(r: pi.parity.loop_kit.Ran) -> str {
+    let out: Vec<str> = []
+    for m in r.messages {
+        out.push(match m {
+            .System { .. } => "system",
+            .User { .. } => "user",
+            .Assistant { .. } => "assistant",
+            .Result { .. } => "toolResult",
+        })
+    }
+    std.text.join(out, " ")
+}
+
+fn names(tools: Vec<pi.tool.Def>) -> str {
+    let out: Vec<str> = []
+    for t in tools { out.push(t.name.clone()) }
+    std.text.join(out, " ")
+}
+
+/// The system text of an Anthropic request.
+fn asked(body: str) -> str {
+    let v = std.json.Value.parse(body) ?? return ""
+    let out: Vec<str> = []
+    if v.get_view("system") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(b) { out.push(pi.tool.text_at(b, "text")) } } }
+    std.text.join(out, "\n")
+}
+
+fn tools_extension(more: str) -> str {
+    "export default function (pi) { for (const name of ['first', 'second']) pi.registerTool({ name, description: name + ' description', promptSnippet: name + ' prompt snippet', promptGuidelines: ['Use ' + name + ' carefully.'], parameters: { type: 'object', properties: {} }, execute: () => name }); pi.on('session_start', () => pi.setActiveTools(['first', 'second'])); let turn = 0; $more }"
+}
+
+test "declares the prompt and tools once and reuses them across resume" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: replies(["first", "second"]), prompts: ["one", "two"], between: "replay" })
+        assert system(r).len() == 1
+        assert roles(r) == "system user assistant user assistant"
+        let head = system(r)[0].clone()
+        assert head.text == ""
+        // pi-blood turns codemode on by default, which adds its tool and section.
+        assert std.text.join(head.sections.names, " ") == "preamble tools rules docs codemode model cwd"
+        assert names(head.added) == "read bash edit write codemode"
+    }
+}
+
+test "names the request's model and patches only that section after a model switch" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: replies(["first", "second"]), prompts: ["one", "two"], between: "faux-2" })
+        let all = system(r)
+        assert all.len() == 2
+        assert all[0].sections.get("model") == .Some("<model>\nYou are powered by the model mock-model (provider: mock).\n</model>")
+        assert std.text.join(all[1].sections.names, " ") == "model"
+        assert (all[1].sections.get("model") ?? "").contains("faux-2")
+        assert all[1].added.len() == 0 && all[1].removed.len() == 0
+        assert pi.transcript.prompt(r.messages).contains("faux-2") && !pi.transcript.prompt(r.messages).contains("mock-model")
+    }
+}
+
+test "before_agent_start sees the model of the request after a model switch" {
+    provide { pi.World } {
+        let ext = "export default function (pi) { pi.on('before_agent_start', (event, ctx) => ({ systemPrompt: event.systemPrompt + '\\nextended options=' + event.systemPromptOptions.model?.id + ' ctx=' + ctx.getSystemPrompt().includes('faux-2') })); }"
+        let r = run(pi.parity.loop_kit.Play { turns: replies(["zero", "ok"]), prompts: ["one", "which model?"], between: "faux-2", extension: ext })
+        let sent = asked(r.requests[1])
+        assert sent.contains("faux-2") && !sent.contains("mock-model")
+        assert sent.contains("extended options=faux-2 ctx=true")
+    }
+}
+
+test "does not patch the prompt when the active tools are only reordered" {
+    provide { pi.World } {
+        let ext = tools_extension("pi.on('agent_end', () => pi.setActiveTools([...pi.getActiveTools()].reverse()));")
+        let r = run(pi.parity.loop_kit.Play { turns: replies(["first", "second"]), prompts: ["one", "two"], extension: ext })
+        assert system(r).len() == 1
+    }
+}
+
+test "opens a transcript without a system message and declares the prompt on the first request" {
+    provide { pi.World } {
+        let session = "{\"type\":\"session\",\"version\":3,\"id\":\"s\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"cwd\":\"/tmp\"}\n{\"type\":\"message\",\"id\":\"a1\",\"parentId\":null,\"timestamp\":\"2026-01-01T00:00:01.000Z\",\"message\":{\"role\":\"user\",\"content\":\"existing\",\"timestamp\":1}}"
+        let r = run(pi.parity.loop_kit.Play { turns: [], prompts: [], session: session.clone() })
+        assert roles(r) == "user" && r.entries.len() == 1
+        let asked_once = run(pi.parity.loop_kit.Play { turns: replies(["ok"]), prompts: ["next"], session })
+        assert roles(asked_once) == "user system user assistant"
+    }
+}
+
+test "diffs sections into a patch" {
+    let previous = built("", [("plan_mode", "Plan only.")])
+    let current = built("", [("plan_mode", "Implementation allowed.")])
+    let patch = previous.diff(current)
+    assert std.text.join(patch.names, " ") == "plan_mode" && patch.get("plan_mode") == .Some("<plan_mode>\nImplementation allowed.\n</plan_mode>")
+    assert previous.diff(previous).len() == 0
+    let gone = previous.diff(built("", []))
+    assert std.text.join(gone.names, " ") == "plan_mode" && gone.get("plan_mode").is_none()
+}
+
+fn built(custom: str, extra: Vec<(str, str)>) -> pi.transcript.Sections {
+    let p = pi.context.Prompt { custom: custom.clone(), cwd: "/tmp" }
+    for (name, content) in extra { p.sections.push((name.clone(), content.clone())) }
+    pi.transcript.Sections.of(pi.context.sections(p))
+}
+
+test "keeps the preamble untagged and replaces it like any section" {
+    provide { pi.World } {
+        let previous = built("You are A.", [])
+        let current = built("You are B.", [])
+        assert previous.get("preamble") == .Some("You are A.")
+        let patch = previous.diff(current)
+        assert std.text.join(patch.names, " ") == "preamble" && patch.get("preamble") == .Some("You are B.")
+        assert pi.context.named_section("plan_mode") && !pi.context.named_section("preamble")
+        let ext = "export default function (pi) { pi.on('before_agent_start', (event) => { event.systemPromptOptions.sections.preamble = 'x'; }); }"
+        let r = run(pi.parity.loop_kit.Play { turns: replies(["ok"]), extension: ext })
+        assert pi.parity.loop_kit.field(r, "extension_error", "error") == "\"Invalid system prompt section name: preamble\""
+        assert system(r)[0].sections.get("preamble") != .Some("x")
+    }
+}
+
+test "a forced prompt is sent as the leading prompt for the run and never recorded" {
+    provide { pi.World } {
+        let ext = "export default function (pi) { let turn = 0; pi.on('before_agent_start', (event) => { if (++turn === 3) event.systemPromptOptions.sections.plan_mode = 'Plan only.'; return turn === 2 || turn === 3 ? { systemPrompt: 'Exact prompt.' } : undefined; }); }"
+        let r = run(pi.parity.loop_kit.Play { turns: replies(["one", "two", "three", "four"]), prompts: ["one", "two", "three", "four"], extension: ext })
+        assert r.requests.len() == 4
+        assert asked(r.requests[1]) == "Exact prompt." && asked(r.requests[2]) == "Exact prompt."
+        assert roles(r) == "system user assistant user assistant system user assistant system user assistant"
+        let all = system(r)
+        assert all[1].sections.get("plan_mode") == .Some("<plan_mode>\nPlan only.\n</plan_mode>") && all[1].sections.len() == 1
+        assert all[2].sections.len() == 1 && all[2].sections.get("plan_mode").is_none()
+        for c in all { assert c.text == "" }
+        let last = asked(r.requests[3])
+        assert last.contains("coding assistant") && !last.contains("Exact prompt.")
+    }
+}
+
+test "setActiveTools emits prompt sections and tool changes before the next request" {
+    provide { pi.World } {
+        let ext = tools_extension("pi.on('agent_end', () => { if (turn++ === 0) pi.setActiveTools(['second']); });")
+        let call = pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("c1", "first", "{}")] })
+        let r = run(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.text("first"), call, pi.parity.loop_kit.text("second")], prompts: ["first", "second"], extension: ext })
+        assert r.requests.len() == 3
+        let all = system(r)
+        assert all.len() == 2
+        assert names(all[0].added) == "first second"
+        assert (all[0].sections.get("tools") ?? "").contains("first prompt snippet")
+        assert all[1].text == "" && std.text.join(all[1].sections.names, " ") == "tools rules"
+        assert std.text.join(all[1].removed, " ") == "first" && all[1].added.len() == 0
+        let listed = all[1].sections.get("tools") ?? ""
+        assert listed.contains("second prompt snippet") && !listed.contains("first prompt snippet")
+        assert !(all[1].sections.get("rules") ?? "").contains("Use first carefully.")
+        let failed = false
+        for m in r.messages { if m is .Result { tool, failed: f, .. } && tool == "first" { failed = f } }
+        assert failed
+        assert names(pi.transcript.tools(r.messages)) == "second"
+    }
+}
+
+test "setActiveTools in before_agent_start controls the same request" {
+    provide { pi.World } {
+        let ext = tools_extension("pi.on('before_agent_start', () => { if (turn++ === 1) pi.setActiveTools(['second']); });")
+        let r = run(pi.parity.loop_kit.Play { turns: replies(["first", "second"]), prompts: ["first", "second"], extension: ext })
+        assert r.requests.len() == 2
+        let all = system(r)
+        assert all.len() == 2 && std.text.join(all[1].removed, " ") == "first" && all[1].added.len() == 0
+        assert names(pi.transcript.tools(r.messages)) == "second"
+    }
+}
+
+test "keeps tool declarations stable across a session JSON round-trip" {
+    provide { pi.World } {
+        let r = run(pi.parity.loop_kit.Play { turns: replies(["first", "second"]), prompts: ["one", "two"], between: "replay" })
+        assert system(r).len() == 1
+        let declared = pi.transcript.declaration(system(r)[0].added[0])
+        assert !declared.contains("constrainedSampling\":null") && !declared.contains("\"execute\"")
+        let back = std.json.Value.parse(declared) ?? std.json.Value.Null
+        assert pi.transcript.declaration(pi.transcript.read_declaration(back)) == declared
+    }
+}
