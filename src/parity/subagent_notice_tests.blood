@@ -3,8 +3,26 @@
 /// runs here against a local model server.
 namespace pi.parity.subagent_notice
 
-/// What happens while request `at` is answered: a notice arrives, and with `abort` the run is stopped.
-struct During { at: u64 = 99, notice: str = "", abort: bool = false }
+/// What happens while request `at` is answered: a notice arrives, or what `does` names happens to the task, and with
+/// `abort` the run is stopped.
+struct During { at: u64 = 99, notice: str = "", does: Vec<str> = [], abort: bool = false }
+
+/// "quiet" turns task notices off; "warn X" and "final X" are the child's reports; "completed X" and "aborted X" end the
+/// task with the output X, and the run with it.
+fn happen(mut b: pi.subagent.Board, event: str) {
+    let cut = event.find(" ") ?? event.len()
+    let kind = event[..cut].clone()
+    let text: str = if cut < event.len() { event[cut + 1..].clone() } else { "" }
+    if kind == "quiet" { b.runs[0].notify_per_task = false }
+    else if kind == "warn" { let _ = b.report("run_x", "task_1", text, "warning", false) }
+    else if kind == "final" { let _ = b.report("run_x", "task_1", text, "info", true) }
+    else {
+        b.runs[0].tasks[0].status = kind
+        b.runs[0].tasks[0].final_text = text
+        b.task_settled(0, 0)
+        b.end_runs(9)
+    }
+}
 
 struct Ran { requests: Vec<str> = [], messages: Vec<str> = [] }
 
@@ -23,7 +41,10 @@ fn serve(listener: std.os.Fd, turns: Vec<pi.parity.ai_mock.Turn>, during: Vec<Du
         let abort = false
         for d in during {
             if d.at != n { continue }
-            std.sync.Shared.with_mutex(board, { mut b => { let _ = b.report("run_x", "task_1", d.notice, "info", false) } })
+            std.sync.Shared.with_mutex(board, { mut b =>
+                if !d.notice.is_empty() { let _ = b.report("run_x", "task_1", d.notice, "info", false) }
+                for event in d.does { happen(mut b, event) }
+            })
             if d.abort { abort = true; stop.cancel() }
         }
         if abort { continue }
@@ -143,6 +164,44 @@ test "a notice that arrives as the leader is aborted is kept and told once" {
         let r = lead([reply("unused"), reply("noted"), reply("after")], [prompt("go"), Step { kind: "idle" }, Step { kind: "idle" }, prompt("more")], [During { at: 0, notice: "MARK_ABORT", abort: true }])?
         assert r.requests.len() == 3
         assert times(r.requests[1], "MARK_ABORT") == 1 && told(r, "MARK_ABORT") == 1
+    }
+}
+
+/// The leader is aborted while `does` happens to its task, then works on.
+fn interrupted(does: Vec<str>) -> Ran needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    lead([reply("unused"), reply("noted"), reply("after")], [prompt("go"), Step { kind: "idle" }, Step { kind: "idle" }, prompt("more")], [During { at: 0, does: does.clone(), abort: true }])?
+}
+
+test "the same progress update sent twice while the first is held is told once" {
+    provide { pi.World } {
+        let r = interrupted(["warn PROGRESS_1", "warn PROGRESS_1"])?
+        assert r.requests.len() == 3 && told(r, "PROGRESS_1") == 1 && told(r, "[warning] PROGRESS_1") == 1
+    }
+}
+
+test "a final report held through an abort reaches the leader with its result" {
+    provide { pi.World } {
+        let r = interrupted(["final RESULT_OK", "completed RESULT_OK"])?
+        assert r.requests.len() == 3 && told(r, "Final result: RESULT_OK") == 1 && told(r, "RESULT_OK") == 1
+    }
+}
+
+test "without task notices, the result still reaches the leader after an abort" {
+    provide { pi.World } {
+        let reported = interrupted(["quiet", "final RESULT_OK", "completed RESULT_OK"])?
+        assert reported.requests.len() == 3 && told(reported, "Final result: RESULT_OK") == 1 && told(reported, "RESULT_OK") == 1
+        // With no report, only the run's own notice is left. It names the run, as upstream's does, not the output.
+        let silent = interrupted(["quiet", "completed RESULT_OK"])?
+        assert silent.requests.len() == 3 && told(silent, "Background subagent run run_x completed: 1/1 succeeded.") == 1 && told(silent, "RESULT_OK") == 0
+    }
+}
+
+test "the notice of an aborted run and its partial output survive an abort of the leader" {
+    provide { pi.World } {
+        let task = interrupted(["aborted PARTIAL"])?
+        assert task.requests.len() == 3 && told(task, "aborted in run run_x: PARTIAL") == 1 && told(task, "PARTIAL") == 1
+        let run = interrupted(["quiet", "aborted PARTIAL"])?
+        assert run.requests.len() == 3 && told(run, "Background subagent run run_x aborted: 0/1 succeeded.") == 1
     }
 }
 
