@@ -142,7 +142,6 @@ fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World
             .Err(why) => (false, why),
         }
     }
-    if op == "ui" { return (true, h.dialog(raw, pi.tool.count_at(v, "timeout", 0))) }
     if op == "run" {
         let got = run_program(h, v)
         return (true, "{\"stdout\":${pi.tool.quoted(got.stdout)},\"stderr\":${pi.tool.quoted(got.stderr)},\"code\":${got.code},\"killed\":${got.killed},\"truncated\":${got.truncated}}")
@@ -161,8 +160,11 @@ fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World
 /// Pumps the VM until call `id` finishes, serving what extensions ask for on the way.
 fn drive(mut h: pi.host.Host, vm: pi.js.Vm, id: u64) -> Done needs { pi.World, std.tasks.Tasks } {
     let procs: Vec<Proc> = Vec.new_linear<Proc>()
-    let d = pump(mut h, vm, id, mut procs)
+    let asks: Vec<Ask> = []
+    let d = pump(mut h, vm, id, mut procs, mut asks)
     procs.drain_with { move p => p.close() }
+    // What the handler did not wait for is gone with it.
+    for a in asks { h.cancel_ui(a.id) }
     d
 }
 
@@ -205,7 +207,7 @@ fn attend(mut h: pi.host.Host, vm: pi.js.Vm, mut procs: Vec<Proc>) -> Option<Don
     failed
 }
 
-fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>) -> Done needs { pi.World, std.tasks.Tasks } {
+fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>, mut asks: Vec<Ask>) -> Done needs { pi.World, std.tasks.Tasks } {
     let told = h.stop.is_cancelled()
     loop {
         if !told && h.stop.is_cancelled() {
@@ -273,8 +275,15 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>) -> Don
             }
         }
         if move done is .Some(d) { return d }
-        if !any && procs.len_linear() == 0 { return Done { ok: false, text: "The extension is waiting on a promise that can never settle." } }
+        if !any && procs.len_linear() == 0 && asks.len() == 0 { return Done { ok: false, text: "The extension is waiting on a promise that can never settle." } }
+        // The screen comes first: a component must show before what it waits for is served.
         for (n, op, raw) in asked {
+            if op == "ui" { if h.open_ui(vm, n, raw, mut asks) is .Some(d) { return d } }
+            else if op == "ui_paint" { h.paint_ui(n, raw, asks) }
+            else if op == "ui_close" { if h.close_ui(vm, n, mut asks) is .Some(d) { return d } }
+        }
+        for (n, op, raw) in asked {
+            if op.starts_with("ui") { continue }
             if op == "spawn" {
                 if start(mut h, vm, n, raw, mut procs) is .Some(d) { return d }
                 continue
@@ -284,6 +293,7 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, id: u64, mut procs: Vec<Proc>) -> Don
             if settle(vm, n, ok, if ok { text } else { pi.tool.quoted(text) }) is .Some(d) { return d }
         }
         if attend(mut h, vm, mut procs) is .Some(d) { return d }
+        if asks.len() > 0 && h.answer_ui(vm, mut asks) is .Some(d) { return d }
     }
 }
 
@@ -313,27 +323,74 @@ fn pi.host.Host.show(mut h: pi.host.Host, raw: str) needs { pi.World, std.tasks.
 /// What arrives among the answers once the input ended.
 pub const GONE: str = "\x00closed";
 
-/// Asks whoever is at the screen and waits. "null" when there is nobody, or the run was stopped.
-fn pi.host.Host.dialog(mut h: pi.host.Host, raw: str, timeout_ms: u64) -> str needs { pi.World, std.tasks.Tasks } {
-    if h.screen.len() == 0 { return "null" }
+/// An open dialog or component: the request of the extension, its id on the screen, and when it times out (0: never).
+struct Ask { n: u64, id: u64, until: u64 }
+
+fn pi.host.Host.cancel_ui(mut h: pi.host.Host, id: u64) needs { pi.World, std.tasks.Tasks } {
+    if h.screen.len() > 0 { h.screen[0].emit(ui_request(id, "{\"method\":\"cancel\"}")) }
+}
+
+/// Shows what an extension asks. It settles with "null" at once when there is nobody to answer.
+fn pi.host.Host.open_ui(mut h: pi.host.Host, vm: pi.js.Vm, n: u64, raw: str, mut asks: Vec<Ask>) -> Option<Done> needs { pi.World, std.tasks.Tasks } {
+    if h.screen.len() == 0 { return settle(vm, n, true, "null") }
+    // An answer to an earlier, abandoned question is not one to this.
+    if asks.len() == 0 { while h.answers.try_recv() is .Ok(old) { if old == GONE { h.ext.closed = true } } }
+    if h.ext.closed { return settle(vm, n, true, "null") }
     let id = h.ext.next
     h.ext.next += 1
-    // An answer to an earlier, abandoned question is not one to this.
-    while h.answers.try_recv() is .Ok(old) { if old == GONE { h.ext.closed = true } }
-    if h.ext.closed { return "null" }
     h.screen[0].emit(ui_request(id, raw))
-    let began = std.sys.Clock.now()
-    loop {
-        if h.answers.recv_timeout(20000000) is .Ok(line) {
-            if line == GONE { h.ext.closed = true; return "null" }
-            let v = std.json.Value.parse(line) ?? continue
-            if pi.tool.text_at(v, "id") == "ui-$id" { return line.clone() }
-        }
-        if h.screen[0].stop.is_cancelled() || timeout_ms > 0 && std.sys.Clock.now() - began > timeout_ms * 1000000 {
-            h.screen[0].emit(ui_request(id, "{\"method\":\"cancel\"}"))
-            return "null"
+    let v = std.json.Value.parse(raw) ?? std.json.Value.Null
+    let timeout = pi.tool.count_at(v, "timeout", 0)
+    asks.push(Ask { n, id, until: if timeout > 0 { std.sys.Clock.now() + timeout * 1000000 } else { 0 } })
+    .None
+}
+
+/// A component drew itself again.
+fn pi.host.Host.paint_ui(mut h: pi.host.Host, n: u64, raw: str, asks: Vec<Ask>) needs { pi.World, std.tasks.Tasks } {
+    for a in asks { if a.n == n && h.screen.len() > 0 { h.screen[0].emit(ui_request(a.id, raw)) } }
+}
+
+fn pi.host.Host.close_ui(mut h: pi.host.Host, vm: pi.js.Vm, n: u64, mut asks: Vec<Ask>) -> Option<Done> needs { pi.World, std.tasks.Tasks } {
+    for i in 0..asks.len() {
+        if asks[i].n != n { continue }
+        h.cancel_ui(asks[i].id)
+        let _ = try asks.remove(i)
+        return settle(vm, n, true, "null")
+    }
+    .None
+}
+
+/// Takes one answer from the screen, and ends what was stopped or waited too long.
+fn pi.host.Host.answer_ui(mut h: pi.host.Host, vm: pi.js.Vm, mut asks: Vec<Ask>) -> Option<Done> needs { pi.World, std.tasks.Tasks } {
+    if h.answers.recv_timeout(20000000) is .Ok(line) {
+        if line == GONE { h.ext.closed = true }
+        else {
+            let v = std.json.Value.parse(line) ?? std.json.Value.Null
+            for i in 0..asks.len() {
+                if pi.tool.text_at(v, "id") != "ui-${asks[i].id}" { continue }
+                let n = asks[i].n
+                // A key is not an answer: the component stays.
+                if v.get_view("key").is_some() {
+                    vm.deadline(SLICE_MS)
+                    if (try vm.recv("[\"chunk\",$n,\"key\",${pi.tool.quoted(line)}]")) is .Err(e) { return .Some(Done { ok: false, text: e.text.clone() }) }
+                } else {
+                    let _ = try asks.remove(i)
+                    return settle(vm, n, true, line)
+                }
+                break
+            }
         }
     }
+    let now = std.sys.Clock.now()
+    let i: u64 = 0
+    while i < asks.len() {
+        if !h.ext.closed && !h.screen[0].stop.is_cancelled() && (asks[i].until == 0 || now <= asks[i].until) { i += 1; continue }
+        let n = asks[i].n
+        h.cancel_ui(asks[i].id)
+        let _ = try asks.remove(i)
+        if settle(vm, n, true, "null") is .Some(d) { return .Some(d) }
+    }
+    .None
 }
 
 /// Brings `ctx` up to date before extensions run.
@@ -342,7 +399,7 @@ fn update(mut h: pi.host.Host, vm: pi.js.Vm) needs { pi.World, std.tasks.Tasks }
     for d in h.defs { tools.push("{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"active\":${d.reach == pi.tool.Reach.Direct && !h.ext.inactive.contains(d.name)}${if d.annotations.is_empty() { "" } else { ",\"annotations\":${d.annotations}" }}}") }
     let servers: Vec<str> = []
     for i in 0..h.servers.len_linear() { servers.push("{\"name\":${pi.tool.quoted(h.servers[i].config.name)}}") }
-    let mine = "\"stopped\":${h.stop.is_cancelled()},\"hasUI\":${if h.screen.len() > 0 { "true" } else { "false" }},\"tools\":[${std.text.join(tools, ",")}],\"mcpServers\":[${std.text.join(servers, ",")}],\"trusted\":${if h.trusted { "true" } else { "false" }}"
+    let mine = "\"columns\":${h.columns},\"stopped\":${h.stop.is_cancelled()},\"hasUI\":${if h.screen.len() > 0 { "true" } else { "false" }},\"tools\":[${std.text.join(tools, ",")}],\"mcpServers\":[${std.text.join(servers, ",")}],\"trusted\":${if h.trusted { "true" } else { "false" }}"
     let rest = if h.ext.stale && h.ext.state.len() > 2 { ",${h.ext.state[1..h.ext.state.len() - 1]}" } else { "" }
     h.ext.stale = false
     let _ = try vm.recv("[\"state\",0,\"\",{$mine$rest}]")
@@ -466,6 +523,9 @@ pub fn pi.host.Host.load_extension_files(mut h: pi.host.Host, paths: Vec<str>) n
     for (name, value) in h.flags { given.push("${pi.tool.quoted(name)}:${if value.is_empty() { "true" } else { pi.tool.quoted(value) }}") }
     let keys: Vec<str> = []
     h.ext.keys = pi.ext.bindings(h.dir)
+    // A component asks about any action of `tui.`; those of `h.ext.keys` come after and win.
+    let typed = pi.keybindings.Bindings.parse(std.sys.Fs.read_text("${h.dir}/keybindings.json") ?? "{}")
+    for id in pi.keybindings.ids() { if id.starts_with("tui.") { keys.push("\"$id\":${pi.tool.quoted(std.text.join(typed.keys(id), " "))}") } }
     for (action, bound) in h.ext.keys { keys.push("\"$action\":\"$bound\"") }
     if h.exe.is_empty() { h.exe = pi.host.own(h.cwd) }
     let info = "{\"execPath\":${pi.tool.quoted(h.exe)},\"flags\":{${std.text.join(given, ",")}},\"keys\":{${std.text.join(keys, ",")}},\"cwd\":${pi.tool.quoted(h.cwd)},\"home\":${pi.tool.quoted(h.home)},\"dir\":${pi.tool.quoted(h.dir)},\"version\":\"${pi.VERSION}\"}"
