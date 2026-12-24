@@ -22,6 +22,12 @@ test "decodes multi-byte characters split across chunks and invalid UTF-8 like B
 
 const NAME: str = "file.txt"
 
+fn append(path: str, text: str) needs { pi.World, std.tasks.Tasks } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) ?? return
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = try std.sys.Fs.write_all(fd, text)
+}
+
 fn repeat(count: u64, make: |u64| -> str) -> str {
     let out: Vec<str> = []
     for i in 0..count { out.push(make(i)) }
@@ -106,5 +112,64 @@ test "reads local files through the default stream" {
         assert outcome(path, .Some(1500), .Some(10)) == reference(text, .Some(1500), .Some(10))
         let dir = pi.tools.read("/tmp")
         assert dir.failed && dir.text.contains("EISDIR")
+    }
+}
+
+test "reads a local file up to its size when opened, like fs.readFile" {
+    provide { pi.World } {
+        let path = file([])?
+        defer { let _ = try std.sys.Fs.remove(path) }
+        // Longer than one piece, so the append is there before the read reaches the end.
+        std.sys.Fs.write_atomic(path, "head\n${"x".repeat(200000)}")?
+        // The second question comes with the file open and its first piece read.
+        let asked = std.sync.Atomic.new<u64>(0)
+        let got = pi.read_stream.read(path, 0, .Some(1), NAME, true, pi.images.Limits {}, { =>
+            if asked.fetch_add(1, .SeqCst) == 1 { append(path, "\nadded") }
+            false
+        })
+        assert std.sys.Fs.read_text(path)?.ends_with("\nadded")
+        assert got.text == "head\n\n[1 more lines in file. Use offset=2 to continue.]"
+    }
+}
+
+test "rejects without an unhandled stream error when aborted while opening a local file" {
+    provide { pi.World } {
+        let path = file(['l', '\n'])?
+        defer { let _ = try std.sys.Fs.remove(path) }
+        let got = pi.read_stream.read(path, 0, .None, NAME, true, pi.images.Limits {}, { => true })
+        assert got.failed && got.text == "Operation aborted"
+    }
+}
+
+test "stops reading a local file when aborted mid-read" {
+    provide { pi.World } {
+        let path = file([])?
+        defer { let _ = try std.sys.Fs.remove(path) }
+        std.sys.Fs.write_atomic(path, "x".repeat(1048576))?
+        // The tool asks once before it opens the file and once before each piece.
+        let asked = std.sync.Atomic.new<u64>(0)
+        let got = pi.read_stream.read(path, 0, .None, NAME, true, pi.images.Limits {}, { => asked.fetch_add(1, .SeqCst) >= 2 })
+        assert got.failed && got.text == "Operation aborted"
+        assert asked.load(.SeqCst) == 3
+    }
+}
+
+test "reads a 200 MB line with a 64 MB heap" {
+    provide { pi.World } {
+        let path = "/tmp/pi-read-${pi.random_hex(8)}"
+        defer { let _ = try std.sys.Fs.remove(path) }
+        std.sys.Fs.write(path, [])?
+        let block = "x".repeat(1048576)
+        for _ in 0..200 { append(path, block) }
+        let before = std.perf.rss_bytes() ?? 0
+        let peak = std.sync.Atomic.new<u64>(before)
+        let got = pi.read_stream.read(path, 0, .None, "big.log", true, pi.images.Limits {}, { =>
+            let now = std.perf.rss_bytes() ?? 0
+            if now > peak.load(.SeqCst) { peak.store(now, .SeqCst) }
+            false
+        })
+        assert got.text == "[Line 1 is 200.0MB, exceeds 50.0KB limit. Use bash: sed -n '1p' big.log | head -c 51200]"
+        // A read that holds the line grows by more than its 200 MB.
+        assert peak.load(.SeqCst) - before < 134217728
     }
 }

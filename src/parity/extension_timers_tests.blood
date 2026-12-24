@@ -1,0 +1,73 @@
+/// Timers of extensions, and work they start while nothing runs.
+namespace pi.parity.extension_timers
+
+fn kinds(h: pi.parity.rpc_kit.Heard, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in h.lines {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "id") == id && pi.tool.text_at(v, "type") == "response" { out.push("response") }
+        else if pi.tool.text_at(v, "type") == "extension_notice" { out.push(pi.tool.text_at(v, "text")) }
+    }
+    out
+}
+
+// `coding-agent/test/rpc-prompt-response-semantics.test.ts`
+test "shuts down an idle session when an extension requests shutdown asynchronously" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) { pi.on("session_start", (event, ctx) => { setTimeout(() => ctx.shutdown(), 20); }); }"#
+        // The input stays open: only the request can end the run.
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { open: true, extensions: [ext] })?
+        assert !h.lines.contains("given up")
+    }
+}
+
+test "waits for a command that arrives before an idle shutdown request is processed" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            pi.on("session_start", (event, ctx) => { setTimeout(() => ctx.shutdown(), 0); });
+            pi.registerCommand("slow", { handler: async () => { await new Promise((done) => setTimeout(done, 50)); return "slept"; } });
+        }"#
+        let steps: Vec<(str, str)> = [("", pi.parity.rpc_kit.prompt("s", "/slow"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { open: true, steps, extensions: [ext] })?
+        assert !h.lines.contains("given up")
+        assert kinds(h, "s") == ["response"]
+        assert h.lines.any({ l => l.contains("\"command_result\"") && l.contains("slept") })
+    }
+}
+
+// `coding-agent/test/suite/regressions/6363-agent-settled-event.test.ts`
+test "extension command waitForIdle waits for session-level settlement" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            pi.registerTool({ name: "wait", description: "Wait", parameters: { type: "object" }, execute: () => new Promise((done) => setTimeout(() => done("waited"), 200)) });
+            pi.on("agent_settled", () => pi.notify("settled"));
+            pi.registerCommand("after-idle", { handler: async (args, ctx) => { await ctx.waitForIdle(); pi.notify("idle " + ctx.isIdle()); } });
+        }"#
+        let steps: Vec<(str, str)> = [("", pi.parity.rpc_kit.prompt("p", "start")), ("\"tool_execution_start\"", pi.parity.rpc_kit.prompt("c", "/after-idle"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk {
+            turns: [pi.parity.ext_kit.calls([("wait", "{}")]), pi.parity.ext_kit.reply("done")], steps, until: "idle ", extensions: [ext],
+        })?
+        assert h.lines.filter({ l => l.contains("\"extension_notice\"") && (l.contains("settled") || l.contains("idle ")) }).map({ l => pi.tool.text_at(std.json.Value.parse(l) ?? std.json.Value.Null, "text") }) == ["settled", "idle true"]
+        assert pi.parity.rpc_kit.count(h, "agent_settled") == 1
+    }
+}
+
+test "a timer runs while the session is idle, and a cleared one does not" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            let n = 0;
+            pi.on("session_start", (event, ctx) => {
+                clearTimeout(setTimeout(() => pi.notify("cleared"), 0));
+                const every = setInterval(() => { pi.notify("tick " + ++n); if (n === 2) { clearInterval(every); ctx.shutdown(); } }, 5);
+            });
+        }"#
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { open: true, extensions: [ext] })?
+        assert !h.lines.contains("given up")
+        let told: Vec<str> = []
+        for line in h.lines {
+            let v = std.json.Value.parse(line) ?? continue
+            if pi.tool.text_at(v, "type") == "extension_notice" { told.push(pi.tool.text_at(v, "text")) }
+        }
+        assert told == ["tick 1", "tick 2"]
+    }
+}

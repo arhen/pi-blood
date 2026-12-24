@@ -40,6 +40,10 @@ pub struct Extensions {
     reason: str,
     /// An extension called `ctx.shutdown()`.
     quit: bool,
+    /// The providers extensions registered, as the registry keeps them, for what runs without it.
+    provided: Vec<(str, str)>,
+    /// Timers of `setTimeout` and `setInterval`: id, when it is due, and the interval (0: once), in ns.
+    timers: Vec<(u64, u64, u64)>,
     /// Prompts extensions want sent once the agent is idle.
     say: Vec<str>,
     notices: Vec<str>,
@@ -58,7 +62,7 @@ pub struct Extensions {
 pub fn Extensions.none() -> Extensions {
     Extensions {
         closed: false, vm: .None, files: [], hears: [], commands: [], shortcuts: [], flags: [], inactive: [], pending: [], draws: false, markdown: 0, keys: [], actions: [],
-        state: "", stale: false, reads_session: false, reason: "startup", quit: false, say: [], notices: [], errors: [], next: 1, done: [], direct: false, loadout: false, depth: 0,
+        state: "", stale: false, reads_session: false, reason: "startup", quit: false, timers: [], provided: [], say: [], notices: [], errors: [], next: 1, done: [], direct: false, loadout: false, depth: 0,
     }
 }
 
@@ -69,6 +73,41 @@ pub fn Extensions.free(x: Extensions) needs { pi.World, std.tasks.Tasks } {
 pub fn Extensions.hears(x: Extensions, event: str) -> bool { x.depth == 0 && x.hears.contains(event) }
 
 struct Done { ok: bool, text: str, ended: u64 = 0 }
+
+/// Milliseconds until the next timer of an extension is due.
+pub fn Extensions.due(x: Extensions) -> Option<u64> needs { pi.World } {
+    let now = std.sys.Clock.now()
+    let next: Option<u64> = .None
+    for (_, at, _) in x.timers {
+        let left = if at > now { (at - now + 999999) / 1000000 } else { 0 }
+        next = .Some(std.num.min<u64>(left, next ?? left))
+    }
+    next
+}
+
+/// Takes the ids of the timers that are due; an interval is armed again.
+fn expired(mut h: pi.host.Host) -> Vec<u64> needs { pi.World } {
+    let now = std.sys.Clock.now()
+    let out: Vec<u64> = []
+    let kept: Vec<(u64, u64, u64)> = []
+    for (id, at, every) in h.ext.timers {
+        if at > now { kept.push((id, at, every)); continue }
+        out.push(id)
+        if every > 0 { kept.push((id, now + every, every)) }
+    }
+    h.ext.timers = move kept
+    out
+}
+
+/// Runs the timers that are due while nothing else calls into the extensions.
+pub fn pi.host.Host.tick(mut h: pi.host.Host) -> bool needs { pi.World, std.tasks.Tasks } {
+    let ready = expired(mut h)
+    for id in ready {
+        let d = call(mut h, "timer", "$id", "null")
+        if !d.ok { h.ext.notices.push("timer: ${d.text}") }
+    }
+    !ready.is_empty()
+}
 
 fn at(v: std.json.Value, i: u64) -> str {
     let .Some(x) = v.at_view(i) else { return "" }
@@ -220,6 +259,8 @@ fn attend(mut h: pi.host.Host, vm: pi.js.Vm, mut procs: Vec<Proc>) -> Option<Don
             if (try vm.recv("[\"chunk\",${p.id},\"$stream\",${pi.tool.quoted(text)}]")) is .Err(e) { failed = .Some(Done { ok: false, text: e.text.clone() }) }
         }
         if p.ended() {
+            // What runs when this settles must see an abort that came during this pass, or it starts queued work.
+            if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
             if settle(vm, p.id, true, p.result(p.stopped_at > 0)) is .Some(d) { failed = .Some(d) }
             p.close()
         } else { kept.push_linear(move p) }
@@ -232,6 +273,7 @@ fn attend(mut h: pi.host.Host, vm: pi.js.Vm, mut procs: Vec<Proc>) -> Option<Don
 /// `.Some` when the VM cannot finish the calls that are left.
 fn pump(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, mut asks: Vec<Ask>) -> Option<Done> needs { pi.World, std.tasks.Tasks } {
     let told = h.stop.is_cancelled()
+    let stopped = told
     loop {
         if !told && h.stop.is_cancelled() {
             told = true
@@ -292,14 +334,32 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, 
                 h.ext.errors.push("{\"type\":\"extension_error\",\"extensionPath\":${pi.tool.quoted(at(v, 1))},\"event\":${pi.tool.quoted(at(v, 2))},\"error\":${pi.tool.quoted(at(v, 3))}}")
             }
             else if kind == "say" { h.ext.say.push(at(v, 1)) }
+            else if kind == "timer" {
+                let ms: u64 = 0
+                if v.at_view(2) is .Some(x) { ms = x.as_u64() ?? 0 }
+                let repeats = false
+                if v.at_view(3) is .Some(x) { repeats = x.as_bool() ?? false }
+                let wait = ms * 1000000
+                h.ext.timers.push((n, std.sys.Clock.now() + wait, if repeats { std.num.max<u64>(wait, 1000000) } else { 0 }))
+            }
+            else if kind == "untimer" { h.ext.timers.retain({ t => t.0 != n }) }
             else if kind == "result" {
                 let ok = false
                 if v.at_view(2) is .Some(x) { ok = x.as_bool() ?? false }
                 h.ext.done.push((n, ok, at(v, 3), std.sys.Clock.now()))
             }
         }
-        if ids.all({ id => h.ext.done.any({ d => d.0 == id }) }) { return .None }
-        if !any && procs.len_linear() == 0 && asks.len() == 0 { return .Some(Done { ok: false, text: "The extension is waiting on a promise that can never settle." }) }
+        // What a handler asked for without waiting is still served.
+        if ids.all({ id => h.ext.done.any({ d => d.0 == id }) }) && asked.all({ a => a.1.starts_with("ui") }) { return .None }
+        if !any && procs.len_linear() == 0 && asks.len() == 0 {
+            let left = h.ext.due() ?? return .Some(Done { ok: false, text: "The extension is waiting on a promise that can never settle." })
+            if !stopped && h.stop.is_cancelled() { return .Some(Done { ok: false, text: "The run was stopped." }) }
+            std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(left, 20).to_i64()))
+        }
+        for id in expired(mut h) {
+            vm.deadline(SLICE_MS)
+            if (try vm.recv("[\"tick\",0,$id]")) is .Err(e) { return .Some(Done { ok: false, text: e.text.clone() }) }
+        }
         // The screen comes first: a component must show before what it waits for is served.
         for (n, op, raw) in asked {
             if op == "ui" { if h.open_ui(vm, n, raw, mut asks) is .Some(d) { return .Some(d) } }
