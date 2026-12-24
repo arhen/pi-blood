@@ -1,0 +1,100 @@
+/// SIGTERM and SIGHUP in print and RPC mode: `coding-agent/test/print-mode.test.ts` and
+/// `coding-agent/test/rpc-prompt-response-semantics.test.ts` ("RPC shutdown triggers").
+namespace pi.parity.signals
+
+/// Raises `first`, then `second`, once a watcher is open and `ready` exists.
+fn raise(ready: str, first: std.sys.Signal, second: Option<std.sys.Signal>, seen: std.sync.Atomic<u64>) needs { pi.Crew, std.sys.Fs, std.sys.Signals.TestControl } {
+    while !std.sys.Signals.Test.is_watching(first) || !ready.is_empty() && !(std.sys.Fs.exists(ready) ?? false) { std.sys.Clock.sleep(std.time.millis(1)) }
+    std.sys.Signals.Test.inject(first)
+    if second is .Some(s) {
+        while seen.load(std.sync.Ordering.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        std.sys.Signals.Test.inject(s)
+    }
+}
+
+/// The statuses that the first and the repeated signal gave, with `already` the status of a shutdown under way.
+fn heard(first: std.sys.Signal, second: Option<std.sys.Signal>, already: u64 = 0) -> (u64, u64, u64) needs { pi.World, std.tasks.Tasks } {
+    provide { std.sys.Signals.Test } {
+        let over = std.sync.Atomic.new(false)
+        let code = std.sync.Atomic.new(already)
+        let ordered = std.sync.Atomic.new(0)
+        let forced = std.sync.Atomic.new(0)
+        let seen = std.sync.Atomic.new(0)
+        scope {
+            let watcher = fork { pi.signals.watch(over, code, { () -> () => ordered.store(1, std.sync.Ordering.Release); seen.store(1, std.sync.Ordering.Release) }, { (c: u8) -> () => forced.store(c.to_u64(), std.sync.Ordering.Release) }) }
+            raise("", first, .None, seen)
+            // A shutdown under way calls nothing for its first signal.
+            while already == 0 && seen.load(std.sync.Ordering.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            if second is .Some(s) {
+                std.sys.Signals.Test.inject(s)
+                while forced.load(std.sync.Ordering.Acquire) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+            }
+            over.store(true, std.sync.Ordering.Release)
+            std.tasks.Task.join_ok(move watcher)
+        }
+        (code.load(std.sync.Ordering.Acquire), ordered.load(std.sync.Ordering.Acquire), forced.load(std.sync.Ordering.Acquire))
+    }
+}
+
+test "waits for the final disposal when SIGTERM arrives during it, and exits on a repeated SIGTERM" {
+    provide { pi.World } {
+        assert heard(.Term, .None, 1) == (1, 0, 0)
+        assert heard(.Term, .Some(.Term), 1) == (1, 0, 143)
+    }
+}
+
+test "lets a shutdown started by stdin EOF finish when one SIGTERM follows" {
+    provide { pi.World } { assert heard(.Term, .None, 1) == (1, 0, 0) }
+}
+
+test "exits at once on a repeated signal during shutdown" {
+    provide { pi.World } { assert heard(.Term, .Some(.Term), 1) == (1, 0, 143) }
+}
+
+test "the first SIGHUP or SIGTERM starts an orderly shutdown with its status" {
+    provide { pi.World } {
+        assert heard(.Hup, .None) == (129, 1, 0)
+        assert heard(.Term, .None) == (143, 1, 0)
+    }
+}
+
+const HEARS_END: str = "export default (pi) => pi.on('session_shutdown', async () => { await pi.exec('sh', ['-c', 'echo quit >> bye']) })";
+
+fn killed(dir: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    let talk = pi.parity.rpc_kit.Talk { dir: dir.clone(), extension: HEARS_END.clone(), steps: [("", "{\"type\":\"bash\",\"command\":\"touch started; sleep 60\"}")], until: "\"command\":\"bash\"" }
+    let h = pi.parity.rpc_kit.talk(talk) ?? return false
+    h.status == 143 && h.lines.any({ l => l.contains("\"cancelled\":true") })
+}
+
+test "lets a shutdown started by SIGTERM finish when stdin EOF follows" {
+    provide { pi.World } {
+        provide { std.sys.Signals.Test } {
+            let tmp = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir = tmp.path().clone()
+            let seen = std.sync.Atomic.new(0)
+            let cancelled = scope {
+                let signal = fork { raise("$dir/started", .Term, .None, seen) }
+                let cancelled = killed(dir)
+                std.tasks.Task.join_ok(move signal)
+                cancelled
+            }
+            assert cancelled
+            assert std.sys.Fs.read_text("$dir/bye")? == "quit\n"
+        }
+    }
+}
+
+test "kills tracked shell trees after dispose on stdin EOF" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        // The input ends with the first streamed piece, while the command and what it started still run.
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { dir: dir.clone(), steps: [("", "{\"type\":\"bash\",\"command\":\"(sleep 2; touch late) & echo up; sleep 60\"}")], until: "bash_execution_update" })?
+        assert h.lines.any({ l => l.contains("\"cancelled\":true") })
+        std.sys.Clock.sleep(std.time.millis(3000))
+        assert !(std.sys.Fs.exists("$dir/late")?)
+    }
+}
