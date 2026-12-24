@@ -62,6 +62,78 @@ pub fn pi.host.Host.own_outcome(mut h: pi.host.Host, c: pi.codemode_models.Check
     out
 }
 
+/// `ctx.modelRegistry.classify` and `generateImages`, with the usage recorded in the session.
+pub fn request_media(mut h: pi.host.Host, op: str, v: std.json.Value) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    let model = pi.tool.raw_at(v, "model")
+    let context = pi.tool.raw_at(v, "context")
+    let options = pi.tool.raw_at(v, "options")
+    let args = "[${if model.is_empty() { "null" } else { model }},${if context.is_empty() { "null" } else { context }},${if options.is_empty() { "null" } else { options }}]"
+    let name = if op == "classify" { "models.classify" } else { "models.generateImages" }
+    let c = match pi.codemode_models.check(h.dir, h.session, name, args, h.stop, h.label_tokens, h.ext.provided) {
+        .Ok(c) => c.clone()
+        .Err(why) => return (true, "{\"stopReason\":\"error\",\"errorMessage\":${pi.tool.quoted(why)}}")
+    }
+    let (outcome, ms) = c.run(h.stop)
+    let done = c.done(outcome, ms)
+    if done.ran is .Some(ran) {
+        if !ran.usage_json.is_empty() { h.ext.actions.push(("usage", "{\"kind\":\"extension\",\"provider\":${pi.tool.quoted(ran.provider)},\"model\":${pi.tool.quoted(ran.model)},\"usage\":${ran.usage_json}}")) }
+    }
+    (true, done.value.clone())
+}
+
+/// `ctx.modelRegistry`'s `getApiKeyAndHeaders` and `complete` for a model pi-blood itself serves.
+pub fn request_model(h: pi.host.Host, op: str, v: std.json.Value) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    let r = pi.model.Registry.load(h.dir)
+    r.override_key = h.ext.api_key.0.clone()
+    r.override_provider = h.ext.api_key.1.clone()
+    for (name, config) in h.ext.provided { pi.model.add_provider(mut r, name, std.json.Value.parse(config) ?? continue) }
+    let provider = pi.tool.text_at(v, "provider")
+    let id = pi.tool.text_at(v, "id")
+    let all = r.all()
+    if op == "model_auth" { for kind in ["classifier", "image"] { for m in pi.classify.listed(r, kind, provider) { all.push(m.clone()) } } }
+    let .Some(found) = all.find_index({ m => m.provider == provider && m.id == id }) else { return (false, "Unknown model \"$provider/$id\"") }
+    let m = all[found].clone()
+    let auth = r.request_auth(m)
+    if op == "model_auth" {
+        return match auth {
+            .Ok(a) => {
+                let headers: Vec<str> = []
+                for (name, value) in a.headers { headers.push("${pi.tool.quoted(name)}:${pi.tool.quoted(value)}") }
+                (true, "{\"ok\":true,\"apiKey\":${pi.tool.quoted(a.key)},\"headers\":{${std.text.join(headers, ",")}}}")
+            }
+            .Err(why) => (true, "{\"ok\":false,\"error\":${pi.tool.quoted(why)}}"),
+        }
+    }
+    let context = v.get_view("context").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+    let options = v.get_view("options").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+    let messages: Vec<pi.message.Message> = []
+    if context.get_view("messages") is .Some(list) {
+        for i in 0..list.len() {
+            let x = list.at_view(i).map({ move x => x.to_owned() }) ?? break
+            if pi.message.Message.read(x) is .Some(said) { messages.push(said) }
+        }
+    }
+    let tools: Vec<pi.tool.Def> = []
+    if context.get_view("tools") is .Some(list) {
+        for i in 0..list.len() {
+            let x = list.at_view(i).map({ move x => x.to_owned() }) ?? break
+            tools.push(pi.tool.Def { name: pi.tool.text_at(x, "name"), about: pi.tool.text_at(x, "description"), schema: pi.tool.raw_at(x, "parameters"), reach: pi.tool.Reach.Direct, runner: pi.tool.Runner.Extension })
+        }
+    }
+    let q = pi.provider.Ask {
+        system: pi.tool.text_at(context, "systemPrompt"), tools, messages,
+        max_tokens: pi.tool.count_at(options, "maxTokens", m.max_output),
+        session: pi.tool.text_at(options, "sessionId"), cache: pi.tool.text_at(options, "cacheRetention"),
+    }
+    if !pi.tool.text_at(options, "reasoning").is_empty() { q.thinking = pi.tool.text_at(options, "reasoning") }
+    let io = pi.agent.Io.new(pi.agent.Out.None, h.stop)
+    let (reply, _) = pi.login.stream(r, m, q, io)
+    io.close()
+    let out = std.bytes.Bytes.new()
+    pi.message.Message.Assistant { reply }.put(mut out)
+    (true, out.to_str() ?? "null")
+}
+
 /// Providers `/login` offers for extensions, as (id, name of the sign-in).
 pub fn sign_ins(models: pi.model.Registry) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []

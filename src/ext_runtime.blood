@@ -23,7 +23,7 @@ const RUNTIME: str = r#"(function (send, info) {
 	const describe = (error) => error instanceof Error ? error.name + ": " + error.message + "\n" + (error.stack ?? "") : String(error);
 	const need = (ok, text) => { if (!ok) throw new TypeError(text); };
 	const textOf = (content) => typeof content === "string" ? content : (content ?? []).filter((c) => c?.type === "text").map((c) => c.text).join("\n");
-	const state = { model: undefined, models: [], thinking: "off", sessionId: "", sessionFile: undefined, sessionName: undefined, systemPrompt: "", mode: "print", hasUI: false, trusted: false, scopedModels: [], idle: true, pending: false, aborted: false, contextUsage: undefined, entries: [], leaf: null, tools: [], mcpServers: [], columns: 0 };
+	const state = { model: undefined, models: [], thinking: "off", sessionId: "", sessionFile: undefined, sessionName: undefined, systemPrompt: "", mode: "print", hasUI: false, trusted: false, scopedModels: [], idle: true, pending: false, aborted: false, contextUsage: undefined, entries: [], leaf: null, tools: [], mcpServers: [], columns: 0, media: [] };
 	const keys = info.keys ?? {};
 	const keyText = (name) => (keys[name] ?? "").split(" ").filter(Boolean).join("/");
 	const keyHint = (name, description) => keyText(name) + " " + description;
@@ -138,10 +138,56 @@ const RUNTIME: str = r#"(function (send, info) {
 		getLeafId: () => state.leaf,
 		getCwd: () => info.cwd,
 	});
+	const modelAuth = (model) => host("model_auth", { provider: model?.provider, id: model?.id });
+	// One request outside the conversation. An extension's own `streamSimple` serves its provider.
+	const complete = async (model, context, options = {}) => {
+		const { signal, ...rest } = options;
+		const own = providers.get(model?.provider)?.streamSimple;
+		if (!own) return host("complete", { provider: model?.provider, id: model?.id, context, options: rest });
+		const auth = await modelAuth(model);
+		need(auth.ok, auth.error);
+		return streamed(await own(model, context, { ...options, apiKey: auth.apiKey, headers: { ...auth.headers, ...options.headers } }), model);
+	};
+	// pi's event stream of a reply that is already complete.
+	const stream = (model, context, options) => {
+		const result = complete(model, context, options);
+		result.catch(() => {});
+		return {
+			result: () => result,
+			async *[Symbol.asyncIterator]() {
+				const message = await result;
+				for (const [contentIndex, block] of (message.content ?? []).entries()) {
+					if (block.type === "text") yield { type: "text_delta", contentIndex, delta: block.text, partial: message };
+					if (block.type === "thinking") yield { type: "thinking_delta", contentIndex, delta: block.thinking, partial: message };
+					if (block.type === "toolCall") yield { type: "toolcall_end", contentIndex, toolCall: block, partial: message };
+				}
+				const failed = message.stopReason === "error" || message.stopReason === "aborted";
+				yield failed ? { type: "error", reason: message.stopReason, error: message } : { type: "done", reason: message.stopReason, message };
+			},
+		};
+	};
+	// Classifier and image models: an extension's implementation, else pi-blood's. Neither call rejects.
+	const run_media = (op, method, map) => async (model, context, options) => {
+		const { signal, ...rest } = options ?? {};
+		const own = providers.get(model?.provider)?.[map]?.[model?.api];
+		if (!own) return host(op, { model: { provider: model?.provider, id: model?.id }, context, options: rest });
+		try {
+			const auth = await modelAuth(model);
+			need(auth.ok, auth.error);
+			return { stopReason: "stop", ...await own[method](model, context, { ...options, apiKey: auth.apiKey, headers: auth.headers }) };
+		} catch (error) { return { api: model.api, provider: model.provider, model: model.id, stopReason: "error", errorMessage: error.message }; }
+	};
+	const ofType = (type, provider) => (type === "chat" ? state.models : state.media.filter((m) => m.type === type)).filter((m) => !provider || m.provider === provider);
 	const modelRegistry = Object.freeze({
+		getModelsOfType: (type, provider) => ofType(type, provider),
+		findOfType: (type, provider, id) => ofType(type, provider).find((m) => m.id === id),
+		classify: run_media("classify", "classify", "classifiers"),
+		generateImages: run_media("generate_images", "generateImages", "images"),
 		find: (provider, id) => state.models.find((m) => m.provider === provider && m.id === id),
 		getAvailable: () => state.models.slice(),
 		getAll: () => state.models.slice(),
+		getApiKeyAndHeaders: modelAuth,
+		complete, completeSimple: complete, stream, streamSimple: stream,
 	});
 	const context = () => {
 		const ctx = {
@@ -620,6 +666,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		}
 		return last ?? { content: blocks.filter(Boolean), stopReason: blocks.some((b) => b?.type === "toolCall") ? "toolUse" : "stop" };
 	};
+	const drawStates = new Map();
 	const run = {
 		async markdown(messageType, { text, width, messageId, timestamp }) {
 			const context = { messageType, isStreaming: false, availableWidth: width, messageId, timestamp };
@@ -631,10 +678,13 @@ const RUNTIME: str = r#"(function (send, info) {
 				} catch { return markdown; }
 			}, text);
 		},
-		async draw(kind, { name, value, expanded }) {
+		async draw(kind, { name, value, expanded, id, args }) {
 			const render = renderers(name)?.[kind === "call" ? "renderCall" : "renderResult"];
-			const lines = await render?.(value, { expanded, keyText, keyHint, toolName: name, theme });
-			return lines === undefined || lines === null ? "" : [lines].flat().join("\n");
+			if (id && !drawStates.has(id)) drawStates.set(id, {});
+			const lines = await render?.(value, { expanded, keyText, keyHint, toolName: name, theme, toolCallId: id, state: drawStates.get(id) ?? {}, args: args ?? (kind === "call" ? value : undefined) });
+			if (lines === undefined || lines === null) return "";
+			const text = [lines].flat().join("\n");
+			return text === "" ? "\0" : text;
 		},
 		// `callable` names the tools other tools may call.
 		direct(name, callable) {

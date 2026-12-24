@@ -1,0 +1,111 @@
+/// Model requests extensions make through `ctx.modelRegistry`, and the examples that use it.
+namespace pi.parity.extension_models
+
+/// An `openai-codex` and a `typesafe` of the test's own. `replies` are JavaScript values for the replies in turn.
+fn stubs(complex: str, replies: str, tools: str) -> str {
+    let head = r#"export default function (pi) {
+        const call = (name) => ({ content: [{ type: "toolCall", id: "c" + Math.random(), name, arguments: { path: "a.ts" } }], stopReason: "toolUse" });
+        const text = (t) => ({ content: [{ type: "text", text: t }], stopReason: "stop" });
+        const tool = (name, fails) => pi.registerTool({ name, description: "Fake " + name, parameters: { type: "object", properties: { path: { type: "string" } } }, execute: async () => { if (fails) throw new Error(name + " failed"); return name + " ok"; } });
+    "#
+    let rest = r#"    const queue = [REPLIES];
+        pi.registerProvider("openai-codex", { api: "test-codex", baseUrl: "https://codex.test", apiKey: "k", models: ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"].map((id) => ({ id, reasoning: true })), streamSimple: async () => queue.shift() });
+        pi.registerProvider("typesafe", { apiKey: "k", models: [{ type: "classifier", id: "jev-latest", api: "typesafe-system-one", baseUrl: "https://jev.test", input: ["text"], contextWindow: 64000 }],
+            classifiers: { "typesafe-system-one": { classify: async (model) => ({ api: model.api, provider: model.provider, model: model.id, answers: { complexity: { type: "choice", probabilities: { standard: 1 - COMPLEX, complex: COMPLEX } } } }) } } });
+    }"#
+    "$head $tools ${std.text.replace(std.text.replace(rest, "REPLIES", replies), "COMPLEX", complex)}"
+}
+
+struct Routed { dispatched: Vec<str>, phases: Vec<str> }
+
+fn routed(complex: str, replies: str, tools: str, prompts: Vec<str>) -> Routed needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let said: Vec<str> = ["/model jev/auto"]
+    for p in prompts { said.push(p.clone()) }
+    let r = pi.parity.ext_kit.play([stubs(complex, replies, tools), pi.parity.examples.source("jev-router.js")], [], said)?
+    let out = Routed { dispatched: [], phases: [] }
+    for raw in r.entries {
+        let v = std.json.Value.parse(raw) ?? continue
+        if pi.tool.text_at(v, "customType") == pi.virtual_models.STATE {
+            let data = v.get_view("data") ?? continue
+            let state = data.get_view("state") ?? continue
+            out.phases.push(pi.tool.text_at(state.to_owned(), "phase"))
+        }
+        let message = v.get_view("message") ?? continue
+        if pi.tool.text_at(message.to_owned(), "role") == "assistant" { out.dispatched.push(std.text.replace(pi.tool.text_at(message.to_owned(), "model"), "gpt-5.6-", "").concat(pi.tool.text_at(message.to_owned(), "errorMessage"))) }
+    }
+    out
+}
+
+// `coding-agent/test/jev-router-example.test.ts`
+test "lets Sol make the first edit and switches to Luna for the rest" {
+    provide { pi.World } {
+        let got = routed("0.8", r#"call("read"), call("edit"), text("done"), text("added")"#, r#"tool("read"); tool("edit");"#, ["Refactor the cache layer.", "Also add tests."])?
+        assert std.text.join(got.dispatched.clone(), " ") == "sol sol luna luna"
+        assert got.phases == ["planning", "implementation"]
+    }
+}
+
+test "plans on Terra and ignores failed edits" {
+    provide { pi.World } {
+        let got = routed("0.2", r#"call("edit"), call("write"), text("done")"#, r#"tool("edit", true); tool("write");"#, ["Add a verbose flag."])?
+        assert std.text.join(got.dispatched.clone(), " ") == "terra terra luna"
+        assert got.phases == ["planning", "implementation"]
+    }
+}
+
+// `coding-agent/test/compaction-extensions-example.test.ts`
+test "custom compaction example dispatches through modelRegistry.complete" {
+    provide { pi.World } {
+        let provider = r#"export default function (pi) {
+            pi.registerProvider("openai", { api: "example-custom-api", baseUrl: "https://custom.test", apiKey: "k", models: [{ id: "gpt-5-mini" }],
+                streamSimple: async (model, context, options) => ({ content: [{ type: "text", text: options.maxTokens === 8192 && context.messages.length === 1 ? "custom provider summary" : "wrong call" }], stopReason: "stop" }) });
+        }"#
+        let squeeze = r#"export default function (pi) { pi.registerCommand("squeeze", { handler: (args, ctx) => ctx.compact() }); }"#
+        let lines: Vec<str> = []
+        for _ in 0..100 { lines.push("please remember this") }
+        let long = std.text.join(lines, " ")
+        let r = pi.parity.ext_kit.play([provider, pi.parity.examples.source("custom-compaction.js"), squeeze], [pi.parity.ext_kit.reply("one"), pi.parity.ext_kit.reply("two")], [long.clone(), long, "/squeeze"], "print", [], r#"{"compaction":{"keepRecentTokens":100}}"#)?
+        let summaries: Vec<str> = []
+        for raw in r.entries {
+            let v = std.json.Value.parse(raw) ?? continue
+            if pi.tool.text_at(v, "type") == "compaction" { summaries.push(pi.tool.text_at(v, "summary")) }
+        }
+        assert summaries == ["custom provider summary"]
+    }
+}
+
+// `coding-agent/test/suite/regressions/8964-extension-provider-streaming.test.ts`
+test "allows an extension command to use ctx.modelRegistry.%s" {
+    provide { pi.World } {
+        let provider = r#"export default function (pi) {
+            pi.registerProvider("extension-provider", { api: "issue-8964-extension-api", baseUrl: "https://faux.test", apiKey: "extension-key", models: [{ id: "faux-1" }],
+                streamSimple: async (model, context, options) => ({ content: [{ type: "text", text: "custom provider response" }], stopReason: "stop", key: options.apiKey }) });
+        }"#
+        let command = r#"export default function (pi) {
+            for (const method of ["stream", "streamSimple"]) pi.registerCommand(method, { handler: async (args, ctx) => {
+                const model = ctx.modelRegistry.find("extension-provider", "faux-1");
+                const stream = ctx.modelRegistry[method](model, { messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] });
+                let streamed = "";
+                for await (const event of stream) if (event.type === "text_delta") streamed += event.delta;
+                const result = await stream.result();
+                return [result.key, streamed, result.stopReason, result.content[0].text].join("|");
+            } });
+        }"#
+        let r = pi.parity.ext_kit.play([provider, command], [], ["/stream", "/streamSimple"])?
+        assert std.text.join(r.answers.clone(), " / ") == "extension-key|custom provider response|stop|custom provider response / extension-key|custom provider response|stop|custom provider response"
+    }
+}
+
+test "modelRegistry.complete asks a model of pi-blood's own providers" {
+    provide { pi.World } {
+        let ext = r#"export default function (pi) {
+            pi.registerCommand("ask", { handler: async (args, ctx) => {
+                const got = await ctx.modelRegistry.complete(ctx.model, { systemPrompt: "Be brief", messages: [{ role: "user", content: "Hi" }] });
+                return got.stopReason + " " + got.content[0].text;
+            } });
+        }"#
+        let r = pi.parity.ext_kit.play([ext.replace("ctx.model,", "ctx.modelRegistry.find(\"mine\", \"m\"),"), r#"export default function (pi) { pi.registerProvider("mine", { api: "anthropic-messages", baseUrl: "__SERVER__", apiKey: "k", models: [{ id: "m" }] }); }"#], [pi.parity.ext_kit.reply("hello")], ["/ask"])?
+        assert r.answers == ["stop hello"]
+        assert r.seen.len() == 1 && r.seen[0].body.contains("Be brief")
+    }
+}
