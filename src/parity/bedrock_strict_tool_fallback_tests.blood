@@ -1,0 +1,139 @@
+namespace pi.parity.bedrock_strict_tool_fallback
+
+const UNION: str = "The model returned the following errors: Schemas contains too many parameters with union types (20 parameters with type arrays or anyOf). This causes exponential compilation cost. Reduce the number of nullable or union-typed parameters (limit: 16 parameters with unions).";
+
+const SCHEMA: str = r#"{"type":"object","properties":{"value":{"type":"string"},"optional":{"type":"number"}},"required":["value"]}"#;
+
+fn model() -> pi.model.Model {
+    pi.model.Model {
+        provider: "amazon-bedrock", id: "us.anthropic.claude-opus-5-5", name: "Claude Opus 5.5 (US)", api: "bedrock-converse-stream",
+        base: "https://bedrock-runtime.us-east-1.amazonaws.com", context: 200000, max_output: 100, compat: r#"{"supportsStrictMode":true}"#,
+    }
+}
+
+fn tool(name: str, sampling: str) -> pi.tool.Def { pi.tool.Def { name: name.clone(), about: "Look up a value", schema: SCHEMA, sampling: sampling.clone() } }
+
+fn ask(tools: Vec<pi.tool.Def>) -> pi.provider.Ask {
+    let q = pi.parity.bedrock_kit.hello()
+    q.tools = tools.clone()
+    q
+}
+
+fn limit() -> pi.parity.bedrock_kit.Turn { pi.parity.bedrock_kit.refusal(400, "ValidationException", "{\"message\":${pi.tool.quoted(UNION)}}") }
+
+fn good() -> pi.parity.bedrock_kit.Turn { pi.parity.bedrock_kit.saying("ok") }
+
+fn run(q: pi.provider.Ask, turns: Vec<pi.parity.bedrock_kit.Turn>) -> pi.parity.bedrock_kit.Run needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.bedrock_kit.run(model(), q, "token", 1, turns.clone())?
+}
+
+fn spec(body: str, i: u64) -> str { pi.parity.bedrock_kit.at(body, "toolConfig.tools.$i.toolSpec") }
+
+fn strict(body: str, i: u64) -> str { pi.parity.bedrock_kit.at(body, "toolConfig.tools.$i.toolSpec.strict") }
+
+test "retries a strict tool limit rejection with preferred tools non-strict and keeps required tools strict" {
+    provide { pi.World } {
+        let q = ask([tool("preferred", "prefer"), tool("required", "require"), tool("ordinary", "")])
+        q.request_metadata = r#"{"team":"a"}"#
+        let got = run(q, [limit(), good()])?
+        let r = got.replies[0].clone()
+        assert r.stop == pi.message.Stop.Stop && got.seen.len() == 2
+        let first = got.seen[0].body.clone()
+        let second = got.seen[1].body.clone()
+        assert strict(first, 0) == "true"
+        assert pi.parity.bedrock_kit.at(first, "toolConfig.tools.0.toolSpec.inputSchema.json.required") == r#"["value","optional"]"#
+        assert pi.parity.bedrock_kit.at(first, "toolConfig.tools.0.toolSpec.inputSchema.json.properties.optional") == r#"{"anyOf":[{"type":"number"},{"type":"null"}]}"#
+        assert strict(second, 0) == "" && pi.parity.bedrock_kit.at(second, "toolConfig.tools.0.toolSpec.inputSchema.json") == SCHEMA
+        assert spec(second, 1) == spec(first, 1) && strict(second, 1) == "true" && spec(second, 2) == spec(first, 2)
+        assert pi.parity.bedrock_kit.at(second, "requestMetadata") == r#"{"team":"a"}"#
+        assert r.diagnostics.len() == 1 && pi.parity.bedrock_kit.at(r.diagnostics[0], "type") == "\"bedrock_strict_tools_fallback\""
+        assert pi.parity.bedrock_kit.at(r.diagnostics[0], "error.message") == pi.tool.quoted(UNION)
+        assert pi.parity.bedrock_kit.at(r.diagnostics[0], "details") == r#"{"reason":"strict_tool_limits_exceeded"}"#
+    }
+}
+
+test "does not retry without preferred strict tools" {
+    provide { pi.World } {
+        let got = run(ask([tool("required", "require"), tool("ordinary", "")]), [limit()])?
+        assert got.replies[0].stop == pi.message.Stop.Error && got.replies[0].error == "Validation error: $UNION" && got.seen.len() == 1
+    }
+}
+
+test "does not retry other validation errors" {
+    provide { pi.World } {
+        let got = run(ask([tool("preferred", "prefer")]), [pi.parity.bedrock_kit.refusal(400, "ValidationException", r#"{"message":"messages: field required"}"#)])?
+        assert got.replies[0].stop == pi.message.Stop.Error && got.seen.len() == 1
+    }
+}
+
+test "retries only once" {
+    provide { pi.World } {
+        // A third turn waits for a request that must not come.
+        let got = run(ask([tool("preferred", "prefer")]), [limit(), limit()])?
+        assert got.replies[0].stop == pi.message.Stop.Error && got.seen.len() == 2 && got.replies[0].diagnostics.len() == 2
+    }
+}
+
+fn flags(seen: Vec<pi.parity.ai_mock.Seen>, tools: u64) -> str {
+    let out: Vec<str> = []
+    for s in seen {
+        let one: Vec<str> = []
+        for i in 0..tools { one.push(if strict(s.body, i) == "true" { "strict" } else { "loose" }) }
+        out.push(std.text.join(one, "+"))
+    }
+    std.text.join(out, " ")
+}
+
+test "does not remember a rejection without a session" {
+    provide { pi.World } {
+        let got = pi.parity.bedrock_kit.run(model(), ask([tool("preferred", "prefer")]), "token", 2, [limit(), good(), good()])?
+        assert flags(got.seen, 1) == "strict loose strict"
+    }
+}
+
+/// The request bodies of one agent's turns; a new session starts before turn `fresh`.
+fn turns(prompts: u64, fresh: u64, replies: Vec<pi.parity.bedrock_kit.Turn>) -> Vec<pi.parity.ai_mock.Seen> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let tmp = std.r#test.TempDir.new()?
+    defer { let _ = try std.r#test.TempDir.close(move tmp) }
+    let dir = tmp.path()
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    let registry = pi.model.Registry.load(dir)
+    registry.override_key = "token"
+    let host = pi.host.Host.new(dir, dir, dir)
+    host.no_builtin = true
+    host.defs = [tool("preferred", "prefer"), tool("required", "require")]
+    let m = model()
+    m.base = base.clone()
+    let agent = pi.agent.Agent.new(move host, registry, m, "off", pi.session.Session.new("", "/project", "one", ""))
+    defer agent.close()
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let steer = std.sync.Channel.new<str>(1)
+    defer steer.release()
+    scope {
+        let server = fork { pi.parity.bedrock_kit.serve(listener, replies) }
+        for i in 0..prompts {
+            if i == fresh { agent.session = pi.session.Session.new("", "/project", "two", "") }
+            agent.run("Hello", [], io, steer)
+        }
+        std.tasks.Task.join_ok(move server)
+    }
+}
+
+test "sends preferred tools non-strict right away on later requests of a rejected session" {
+    provide { pi.World } {
+        let seen = turns(3, 2, [limit(), good(), good(), good()])?
+        assert flags(seen, 2) == "strict+strict loose+strict loose+strict strict+strict"
+    }
+}
+
+test "tries strict sampling again after the session's resources are cleaned up" {
+    provide { pi.World } {
+        // pi-blood keeps the rejection with the agent's session; the next session has none.
+        let seen = turns(2, 1, [limit(), good(), good()])?
+        assert flags(seen, 2) == "strict+strict loose+strict strict+strict"
+    }
+}

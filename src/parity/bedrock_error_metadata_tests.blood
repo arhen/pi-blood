@@ -1,0 +1,125 @@
+/// Upstream's bedrock-error-metadata and the Bedrock cases of provider-error-body-regression.
+namespace pi.parity.bedrock_error_metadata
+
+const MESSAGE: str = "The provided model identifier is invalid.";
+const BODY: str = r#"{"message":"The provided model identifier is invalid."}"#;
+
+fn ran(turn: pi.parity.bedrock_kit.Turn) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    pi.parity.bedrock_kit.reply(pi.parity.bedrock_kit.hello(), turn)?
+}
+
+/// The `details` of the failure diagnostic, "" when there is none.
+fn details(r: pi.message.Reply) -> str {
+    for d in r.diagnostics { if pi.parity.bedrock_kit.at(d, "type") == "\"bedrock_response_failure\"" { return pi.parity.bedrock_kit.at(d, "details") } }
+    ""
+}
+
+fn midstream(last: Vec<(str, str, str)>) -> pi.parity.bedrock_kit.Turn {
+    let items: Vec<(str, str, str)> = [pi.parity.bedrock_kit.start()]
+    for i in last { items.push(i.clone()) }
+    pi.parity.bedrock_kit.events(items)
+}
+
+test "records status, error code and request id for a non-2xx from client.send()" {
+    provide { pi.World } {
+        let r = ran(pi.parity.bedrock_kit.refusal(400, "ValidationException", BODY))?
+        assert r.stop == pi.message.Stop.Error && details(r) == r#"{"status":400,"errorCode":"ValidationException","requestId":"req-1"}"#
+        assert pi.parity.bedrock_kit.at(r.diagnostics[0], "error") == "" && pi.parity.bedrock_kit.at(r.diagnostics[0], "timestamp") != ""
+    }
+}
+
+test "leaves errorMessage untouched so retry classification is unaffected" {
+    provide { pi.World } {
+        assert ran(pi.parity.bedrock_kit.refusal(400, "ValidationException", BODY))?.error == "Validation error: $MESSAGE"
+    }
+}
+
+test "reports only the request id for a modeled mid-stream exception" {
+    provide { pi.World } {
+        let r = ran(midstream([pi.parity.bedrock_kit.thrown("throttlingException", r#"{"message":"Too many requests, please wait."}"#)]))?
+        assert r.stop == pi.message.Stop.Error && details(r) == r#"{"requestId":"req-1"}"# && pi.retry.retryable(r.error)
+    }
+}
+
+/// An unmodeled error frame: only `:error-code` and `:error-message` say what happened.
+fn unmodeled() -> pi.parity.bedrock_kit.Turn {
+    let turn = midstream([])
+    let frame = pi.eventstream.encode([(":message-type", "error"), (":error-code", "ModelStreamErrorException"), (":error-message", "Model stream terminated unexpectedly.")], "")
+    let view = frame.view_of()
+    for i in 0..view.len() { turn.body.push(view[i]) }
+    turn
+}
+
+test "captures the error code for an unmodeled mid-stream error" {
+    provide { pi.World } {
+        let r = ran(unmodeled())?
+        assert details(r) == r#"{"errorCode":"ModelStreamErrorException","requestId":"req-1"}"# && r.error == "Model stream terminated unexpectedly."
+    }
+}
+
+test "does not report a transport failure name as a provider error code" {
+    provide { pi.World } {
+        // The connection ends in the middle of a message.
+        let turn = midstream([pi.parity.bedrock_kit.done("end_turn")])
+        turn.body = turn.body[0..turn.body.len() - 5].to_vec()
+        let r = ran(turn)?
+        assert r.stop == pi.message.Stop.Error && details(r) == r#"{"requestId":"req-1"}"#
+    }
+}
+
+test "emits no diagnostic when the failure carries no provider metadata" {
+    provide { pi.World } {
+        let m = pi.parity.bedrock_kit.sonnet()
+        // Nothing listens on port 1.
+        m.base = "http://127.0.0.1:1"
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let (r, _) = pi.provider.stream(m, pi.parity.bedrock_kit.hello(), "token", io)
+        assert r.stop == pi.message.Stop.Error && r.error.starts_with("Connection error") && r.diagnostics.is_empty()
+    }
+}
+
+test "emits no diagnostic for an aborted turn" {
+    provide { pi.World } {
+        let stop = std.tasks.CancelSource.new()
+        stop.cancel()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let (r, _) = pi.provider.stream(pi.parity.bedrock_kit.sonnet(), pi.parity.bedrock_kit.hello(), "token", io)
+        assert r.stop == pi.message.Stop.Aborted && r.diagnostics.is_empty()
+    }
+}
+
+test "drops header-derived values that exceed the length bound" {
+    provide { pi.World } {
+        let turn = pi.parity.bedrock_kit.refusal(400, "", BODY)
+        let long = ""
+        for _ in 0..500 { long.push("RRRRRRRRRR") }
+        turn.headers = "x-amzn-requestid: $long\r\nx-amzn-errortype: ${long}Exception\r\n"
+        assert details(ran(turn)?) == r#"{"status":400}"#
+    }
+}
+
+test "omits the SDK's Unknown placeholder instead of reporting it as a code" {
+    provide { pi.World } {
+        assert details(ran(pi.parity.bedrock_kit.refusal(403, "", BODY))?) == r#"{"status":403,"requestId":"req-1"}"#
+    }
+}
+
+test "bedrock (body-blind) surfaces the gateway body instead of Unknown: UnknownError" {
+    provide { pi.World } {
+        let r = ran(pi.parity.bedrock_kit.refusal(403, "", r#"{"message":"blocked by gateway WAF"}"#))?
+        assert r.stop == pi.message.Stop.Error && r.error.contains("403") && r.error.contains("blocked by gateway WAF") && !r.error.contains("Unknown: UnknownError")
+    }
+}
+
+test "bedrock preserves the SDK validation message when the response body is a stream" {
+    provide { pi.World } {
+        let said = "Invocation of model ID anthropic.claude-opus-5 with on-demand throughput isn't supported. Retry with an inference profile."
+        let r = ran(pi.parity.bedrock_kit.refusal(400, "ValidationException", "{\"message\":${pi.tool.quoted(said)}}"))?
+        assert r.stop == pi.message.Stop.Error && r.error == "Validation error: $said"
+    }
+}
