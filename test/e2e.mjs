@@ -642,6 +642,73 @@ export default function (pi) {
 		child.stdin.end();
 		assert.equal(await new Promise((ok) => child.on("close", ok)), 0);
 	},
+	async "extensions: every upstream event fires with upstream's fields"() {
+		const names = ["project_trust", "resources_discover", "mcp_servers_change", "session_start", "session_info_changed", "session_before_switch", "session_before_fork", "session_before_compact", "session_compact", "session_compact_failed", "session_shutdown", "session_before_tree", "session_tree", "context", "context_with_system", "before_provider_request", "before_provider_headers", "after_provider_response", "provider_stream_event", "before_agent_start", "agent_start", "agent_end", "agent_before_settle", "agent_settled", "ui_prompt_start", "ui_prompt_end", "turn_start", "turn_end", "message_start", "message_update", "message_end", "tool_execution_start", "tool_execution_update", "tool_execution_end", "model_select", "thinking_level_select", "user_bash", "input", "tool_call", "tool_result"];
+		const at = setup({ ".pi-blood/extensions/ev.js": `export default (pi) => {
+  for (const name of ${JSON.stringify(names)}) pi.on(name, (e) => { console.log("EV " + JSON.stringify([name, Object.keys(e).filter((k) => e[k] !== undefined).sort()])); });
+  pi.registerCommand("ask", { handler: async (args, ctx) => { await ctx.ui.confirm("Sure?", "really"); pi.registerMcpServer("gone", { command: "true" }); pi.unregisterMcpServer("gone"); } });
+  pi.registerCommand("jump", { handler: async (args, ctx) => ctx.navigateTree(ctx.sessionManager.getEntries()[0].id) });
+  pi.registerCommand("again", { handler: async (args, ctx) => ctx.reload() });
+}`, "work/.pi-blood/settings.json": {}, ".pi-blood/settings.json": { compaction: { keepRecentTokens: 1 } } });
+		plays({ calls: [["bash", { command: "echo hi; sleep 0.5; echo there" }]] }, { text: "done" }, { text: "summary" }, { text: "summary" }, { text: "summary" });
+		const child = start(at, ["--mode", "rpc", ...M]);
+		const lines = [];
+		let held = "";
+		child.stdout.on("data", (d) => { held += d; const all = held.split("\n"); held = all.pop(); for (const l of all) lines.push(JSON.parse(l)); });
+		const until = async (test) => { const end = Date.now() + 10000 * SLOW; for (;;) { const hit = lines.find(test); if (hit) return hit; assert.ok(Date.now() < end, "timed out: " + JSON.stringify(lines.slice(-4))); await new Promise((r) => setTimeout(r, 20)); } };
+		let n = 0;
+		const send = async (m) => { const id = String(++n); child.stdin.write(JSON.stringify({ id, ...m }) + "\n"); return until((l) => l.id === id && l.type === "response"); };
+		await send({ type: "prompt", message: "go" });
+		await until((l) => l.type === "agent_settled");
+		child.stdin.write(JSON.stringify({ type: "prompt", message: "/ask" }) + "\n");
+		const asked = await until((l) => l.type === "extension_ui_request" && l.method === "confirm");
+		child.stdin.write(JSON.stringify({ type: "extension_ui_response", id: asked.id, confirmed: true }) + "\n");
+		await send({ type: "set_thinking_level", level: "high" });
+		await send({ type: "set_model", provider: "anthropic", modelId: "claude-sonnet-5-6" });
+		await send({ type: "set_session_name", name: "named" });
+		await send({ type: "bash", command: "true" });
+		await send({ type: "compact" });
+		await send({ type: "compact" });
+		await send({ type: "prompt", message: "/jump" });
+		const file = (await send({ type: "get_state" })).data.sessionFile;
+		const fork = (await send({ type: "get_fork_messages" })).data.messages;
+		await send({ type: "fork", entryId: fork[0].entryId });
+		await send({ type: "new_session" });
+		await send({ type: "switch_session", sessionPath: file });
+		await send({ type: "prompt", message: "/again" });
+		await send({ type: "get_state" });
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		const seenEvents = new Map();
+		for (const l of lines) {
+			const at = JSON.stringify(l).indexOf("EV ");
+			const text = at < 0 ? undefined : (l.message ?? l.text ?? "");
+			if (typeof text === "string" && text.startsWith("EV ")) { const [name, keys] = JSON.parse(text.slice(3)); seenEvents.set(name, new Set([...(seenEvents.get(name) ?? []), ...keys])); }
+		}
+		// The members types.ts requires of each event, besides `type`.
+		const fields = {
+			project_trust: "cwd", resources_discover: "cwd reason", mcp_servers_change: "servers", session_start: "reason previousSessionFile",
+			session_info_changed: "name", session_before_switch: "reason targetSessionFile", session_before_fork: "entryId position",
+			session_before_compact: "preparation branchEntries reason willRetry signal", session_compact: "compactionEntry fromExtension reason willRetry",
+			session_compact_failed: "reason errorMessage aborted willRetry fromExtension", session_shutdown: "reason targetSessionFile",
+			session_before_tree: "preparation signal", session_tree: "newLeafId oldLeafId", context: "messages", context_with_system: "messages",
+			before_provider_request: "payload", before_provider_headers: "headers", after_provider_response: "status headers",
+			provider_stream_event: "provider api model data", before_agent_start: "messageType prompt systemPrompt systemPromptOptions",
+			agent_start: "", agent_end: "messages", agent_before_settle: "outcome entries continue context", agent_settled: "aborted",
+			ui_prompt_start: "reason kind title", ui_prompt_end: "reason kind title", turn_start: "turnIndex timestamp",
+			turn_end: "turnIndex message toolResults messageEntryId toolResultEntryIds outcome entries continue context",
+			message_start: "message", message_update: "message assistantMessageEvent", message_end: "message",
+			tool_execution_start: "toolCallId toolName args", tool_execution_update: "toolCallId toolName args partialResult",
+			tool_execution_end: "toolCallId toolName result isError durationMs", model_select: "model previousModel source",
+			thinking_level_select: "level previousLevel", user_bash: "command excludeFromContext cwd", input: "text source",
+			tool_call: "toolCallId toolName input", tool_result: "toolCallId toolName input content isError",
+		};
+		assert.deepEqual(Object.keys(fields).sort(), [...names].sort());
+		for (const [name, want] of Object.entries(fields)) {
+			assert.ok(seenEvents.has(name), name + " never fired");
+			assert.deepEqual((want ? want.split(" ") : []).filter((k) => !seenEvents.get(name).has(k)), [], name);
+		}
+	},
 	async "extension dialogs, user_bash and shutdown over rpc"() {
 		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
   pi.on("session_start", async (e, ctx) => pi.appendEntry("started", await ctx.ui.input("name?")));

@@ -4,7 +4,7 @@ namespace pi.ext
 const RUNTIME: str = r#"(function (send, info) {
 	"use strict";
 	const post = (...message) => send(JSON.stringify(message));
-	const routers = new Map(), providers = new Map(), waiting = new Map();
+	const routers = new Map(), providers = new Map(), waiting = new Map(), registered = new Map();
 	const tools = new Map(), handlers = new Map(), pending = new Map(), flags = new Map(), bus = new Map(), servers = new Map();
 	// Names that differ only in - and _ share a namespace.
 	const spaceOf = (name) => String(name).replace(/-/g, "_");
@@ -36,9 +36,19 @@ const RUNTIME: str = r#"(function (send, info) {
 		signal?.addEventListener?.("abort", abort);
 		return { id, answer: answer.finally(() => signal?.removeEventListener?.("abort", abort)) };
 	};
+	// `ui_prompt_start` and `_end` around the outermost question that waits; nobody waits for their handlers.
+	let prompting = 0;
+	const tellAll = (name, event) => { if (handlers.has(name)) void dispatch(name, { type: name, ...event }, context(), () => {}); };
+	const blocking = async (kind, title, run) => {
+		const about = { reason: "ui_prompt", kind, ...(title ? { title } : {}) };
+		const outer = prompting++ === 0;
+		if (outer) tellAll("ui_prompt_start", about);
+		try { return await run(); }
+		finally { if (--prompting === 0) tellAll("ui_prompt_end", about); }
+	};
 	const ask = async (method, request, options) => {
 		if (!state.hasUI || options?.signal?.aborted) return undefined;
-		const answer = await opened({ method, ...request, blockedKind: options?.blockedKind, timeout: options?.timeout }, options?.signal).answer;
+		const answer = await blocking(method, request.title, () => opened({ method, ...request, blockedKind: options?.blockedKind, timeout: options?.timeout }, options?.signal).answer);
 		return answer?.cancelled ? undefined : answer;
 	};
 	if (!globalThis.AbortController) {
@@ -95,7 +105,7 @@ const RUNTIME: str = r#"(function (send, info) {
 				isHidden: () => hidden,
 				hide: () => done(),
 			}));
-			await answer;
+			await blocking("custom", undefined, () => answer);
 			finished = true;
 		}
 		try { component?.dispose?.(); } catch {}
@@ -454,7 +464,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		getApiKeyAndHeaders: modelAuth,
 		complete, completeSimple: complete, stream, streamSimple: stream,
 	});
-	let promptOptions = {};
+	let promptOptions = {}, turn = 0;
 	const context = () => {
 		const ctx = {
 			cwd: info.cwd, home: info.home, dir: info.dir, version: info.version, ui, sessionManager, modelRegistry,
@@ -597,6 +607,8 @@ const RUNTIME: str = r#"(function (send, info) {
 			const entry = { file, handler };
 			handlers.set(event, [...(handlers.get(event) ?? []), entry]);
 			tell("hears", event);
+			// The turns are counted here, so their count needs both ends of each.
+			if (event === "turn_start" || event === "turn_end") for (const also of ["agent_start", "turn_end"]) tell("hears", also);
 			return () => {
 				const rest = (handlers.get(event) ?? []).filter((e) => e !== entry);
 				if (rest.length) handlers.set(event, rest);
@@ -727,12 +739,16 @@ const RUNTIME: str = r#"(function (send, info) {
 				if (owner !== file && spaceOf(other) === spaceOf(name)) throw new Error(other === name ? "MCP server \"" + name + "\" is already registered by extension " + owner : "MCP server \"" + name + "\" conflicts with registered server \"" + other + "\"");
 			}
 			servers.set(name, file);
+			registered.set(name, { name, config, extensionPath: file });
 			action("mcp", { name, config });
+			tellAll("mcp_servers_change", { servers: [...registered.values()] });
 		},
 		unregisterMcpServer: (name) => {
 			if (servers.get(name) !== file) return;
 			servers.delete(name);
+			registered.delete(name);
 			action("mcp", { name });
+			tellAll("mcp_servers_change", { servers: [...registered.values()] });
 		},
 		getMcpServers: () => state.mcpServers.slice(),
 	});
@@ -901,7 +917,10 @@ const RUNTIME: str = r#"(function (send, info) {
 			await dispatch("context_with_system", event, ctx, (got) => { if (got.messages) event.messages = got.messages; });
 			return JSON.stringify(event.messages) === before ? {} : { messages: event.messages };
 		},
-		async turn_end(event, ctx) { return boundary("turn_end", event, ctx); },
+		async turn_end(event, ctx) {
+			event.turnIndex = turn++;
+			return boundary("turn_end", event, ctx);
+		},
 		async message_end(event, ctx) {
 			let changed;
 			await dispatch("message_end", event, ctx, (got) => {
@@ -936,6 +955,11 @@ const RUNTIME: str = r#"(function (send, info) {
 			return answer;
 		},
 		async other(name, event, ctx) {
+			// What upstream leaves out when there is nothing to name, and the signal of the work to be.
+			for (const key of ["name", "customInstructions"]) if (event[key] === "") delete event[key];
+			if (name === "session_before_compact" || name === "session_before_tree") event.signal = signal;
+			if (name === "agent_start") turn = 0;
+			if (name === "turn_start") Object.assign(event, { turnIndex: turn, timestamp: Date.now() });
 			const answer = {};
 			await dispatch(name, event, ctx, (got) => {
 				if (typeof got !== "object") return;
