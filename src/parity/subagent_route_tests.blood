@@ -656,3 +656,56 @@ test "a run still going when the session ends is saved, and reads as interrupted
         assert !result.failed && result.text.starts_with("Run $run — aborted") && result.text.contains("Error: Interrupted by session reload")
     }
 }
+
+test "canceling a run releases the wait parked on it, with every task aborted, the gated one too" {
+    provide { pi.World } {
+        let h = host("/tmp")
+        let run = waiting_run()
+        run.tasks.push(pi.subagent.Task { id: "task_2", agent: "b", task: "t2", cwd: "/tmp", needs: ["task_1"], status: "queued", wave: 2 })
+        put(h, run)
+        let board = h.agents[0].share()
+        let stop = h.stop.share()
+        scope {
+            let a = fork { waited(board, stop) }
+            assert parked(h, 1)
+            assert call(mut h, "subagent_cancel", r#"{"runId":"run_w"}"#).text == "Canceled 2 tasks in run run_w."
+            settle(h)
+            let got: Option<pi.subagent.Waited> = std.tasks.Task.join_ok(move a)
+            let .Some(w) = got else { assert false; return }
+            let r = w.run.clone()
+            assert r.status == "aborted" && r.tasks[0].status == "aborted" && r.tasks[1].status == "aborted" && r.tasks[0].error == "Canceled by subagent_cancel"
+        }
+        std.sync.Shared.release_mutex(move board)
+        std.tasks.CancelSource.close(move stop)
+        h.close()
+    }
+}
+
+test "an unknown, a completed and a never started task are not resumed" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = host(tmp.path())
+        put(h, seeded(tmp.path()))
+        put(h, pi.subagent.Run { id: "run_never", mode: "single", status: "failed", ended: true, tasks: [pi.subagent.Task { id: "task_1", agent: "a", task: "t", cwd: "/tmp", status: "failed", settled: true, error: "died at spawn" }] })
+        assert refused(call(mut h, "resume_subagent", r#"{"runId":"run_done","taskId":"task_9"}"#), "Unknown run_done/task_9.")
+        assert refused(call(mut h, "resume_subagent", r#"{"runId":"run_done","taskId":"task_1"}"#), "task_1 completed — spawn a new task instead.")
+        let never = call(mut h, "resume_subagent", r#"{"runId":"run_never","taskId":"task_1"}"#)
+        assert refused(never, "no session file to resume") && never.text.contains("respawn")
+        h.close()
+    }
+}
+
+test "a broken preferences file in the agent directory is named in the model list" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        std.sys.Fs.write_atomic("$dir/subagent-models.json", "{ broken")?
+        let h = host(dir)
+        h.leader = pi.subagent.Leader { model: model("p", "lead"), models: [registry(dir, [("p", "lead")])] }
+        let got = call(mut h, "subagent_models", "{}")
+        assert got.text.contains("WARNING") && got.text.contains("not valid JSON")
+        h.close()
+    }
+}
