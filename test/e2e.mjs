@@ -1473,7 +1473,7 @@ export default function (pi) {
 		running.delete(child);
 		assert.match(out, /Subagents \(0\/1\)/, out);
 		assert.match(out, /digger \[anthropic/, out);
-		assert.match(out, /╭ Subagents/, out);
+		assert.match(out, /│ Subagents 1\/1/, out);
 		assert.match(out, /◀ Leader/, out);
 		assert.match(out, /digger is working/, out);
 		await until(() => seen.some((q) => isChild(q.body) && texts(q.body).includes("look deeper")), () => "the child never heard it: " + out);
