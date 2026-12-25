@@ -25,7 +25,7 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 |---|---|---|
 | `PI_CODING_AGENT=true` in child processes | src/cli/setup.ts:6 | Fixed: "child processes see PI_CODING_AGENT" |
 | `PI_TUI_WRITE_LOG` | ../tui/src/terminal.ts:184 | Fixed: "PI_TUI_WRITE_LOG receives what is drawn"; frames only, not the setup codes |
-| `PI_CODEMODE_MAX_WORKERS` | src/extensions/codemode/execute.ts:69 | Differs: it has no effect. One process runs one agent (`src/main.blood`, the only `Agent.new`), its `codemode` calls run one after another (`Host.batch` runs `.Meta` tools in turn with `mut h`), a script cannot start a script, and subagents are processes of their own. So at most one script runs at a time in a process |
+| `PI_CODEMODE_MAX_WORKERS` | src/extensions/codemode/execute.ts:69 | Differs: default 4, not 2. How many of the `codemode` calls of one reply run at once; the rest wait in order (`src/codemode_run.blood`) |
 | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` | docs/environment-variables.md | Differs: `PI_BLOOD_DIR`, `PI_BLOOD_SESSION_DIR` |
 
 ## json.md, rpc-commands.md, rpc-extension-ui.md

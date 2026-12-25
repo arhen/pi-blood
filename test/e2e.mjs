@@ -656,6 +656,84 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 			assert.deepEqual(declaredNames(seen.find((q) => isChild(q.body)).body), expected, "mode " + mode);
 		}
 	},
+	async "parallel scripts: the codemode calls of one reply meet, and each keeps its own output, errors, store and calls"() {
+		const at = setup({}, "");
+		// Each leaves a mark and waits for the others': only scripts that run at the same time get through.
+		const meet = (me, other) => "await tools.bash({ command: 'touch " + me + "; for i in $(seq 200); do [ -e " + other + " ] && exit 0; sleep 0.05; done; exit 1' }).then((r) => { if (r.exit_code) throw new Error('alone " + me + "') })";
+		const one = meet("a", "b") + "; const seen = load('k'); store('k', 'one'); store('only', 1); return ['one', seen]";
+		const two = meet("b", "c") + "; const seen = load('k'); store('k', 'two'); return ['two', seen]";
+		const three = meet("c", "a") + "; store('k', 'three'); store('lost', 1); throw new Error('boom')";
+		plays(script_of("store('k', 'zero')"), { calls: [one, two, three].map((code) => ["codemode", { code }]) }, script_of("return [load('k'), load('only'), load('lost') ?? null]"), { text: "done" });
+		const r = await run(at, ["--mode", "json", ...M, "go"]);
+		assert.equal(r.code, 0, r.err);
+		const [first, second, third] = lastResult(2);
+		assert.match(first, /^Script completed[\s\S]*\["one","zero"\]$/);
+		assert.match(second, /^Script completed[\s\S]*\["two","zero"\]$/);
+		assert.match(third, /^Script failed[\s\S]*boom/);
+		assert.match(lastResult(3)[0], /\["two",1,null\]/);
+		const events = r.out.trim().split("\n").map((l) => JSON.parse(l));
+		const nested = events.filter((e) => e.type === "tool_execution_end" && e.parentToolCallId);
+		assert.deepEqual(nested.map((e) => e.toolCallId.replace(e.parentToolCallId, "")), ["/1", "/1", "/1"]);
+		assert.equal(new Set(nested.map((e) => e.parentToolCallId)).size, 3);
+	},
+	async "parallel scripts: PI_CODEMODE_MAX_WORKERS limits how many run at once, and the rest wait in order"() {
+		const at = setup({}, "");
+		const code = (command) => "return (await tools.bash({ command: '" + command + "' })).exit_code";
+		plays({ calls: ["sleep 0.3; test ! -e two && echo 1 >> log", "touch two; echo 2 >> log", "echo 3 >> log"].map((c) => ["codemode", { code: code(c) }]) }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"], { env: { PI_CODEMODE_MAX_WORKERS: "1" } })).code, 0);
+		assert.equal(readFileSync(join(at.cwd, "log"), "utf8"), "1\n2\n3\n");
+		for (const text of lastResult()) assert.match(text, /\n0$/);
+	},
+	async "parallel scripts: a script that computes, hangs or times out does not stop the others"() {
+		const at = setup({}, "");
+		const wait = "return (await tools.bash({ command: 'for i in $(seq 200); do [ -e spinning ] && break; sleep 0.05; done; cat spinning' })).output";
+		const spin = '// @options: {"timeout_ms": 4000}\nawait tools.bash({ command: "echo met > spinning" }); for (;;) {}';
+		const never = "await new Promise(() => {})";
+		plays({ calls: [wait, spin, never].map((code) => ["codemode", { code }]) }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).code, 0);
+		const [met, spun, hung] = lastResult();
+		assert.match(met, /^Script completed[\s\S]*met/);
+		assert.match(spun, /Script timed out/);
+		assert.match(hung, /Script failed/);
+	},
+	async "parallel scripts: a change behind one script's command does not hold up another's, and one file's changes keep their order"() {
+		const at = setup({}, "");
+		const until = (file) => "for i in $(seq 200); do [ -e " + file + " ] && exit 0; sleep 0.05; done; exit 1";
+		// The first script's write of a.txt waits for its command, which waits for the second script's write of b.
+		const first = "const [r] = await Promise.all([tools.bash({ command: 'touch s; " + until("b") + "' }), tools.write({ path: 'a.txt', content: 'first' })]); return r.exit_code";
+		const second = "await tools.bash({ command: '" + until("s") + "' }); await tools.write({ path: 'b', content: '' }); await tools.write({ path: 'a.txt', content: 'second' })";
+		plays({ calls: [first, second].map((code) => ["codemode", { code }]) }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).code, 0);
+		assert.match(lastResult()[0], /\n0$/);
+		assert.equal(readFileSync(join(at.cwd, "a.txt"), "utf8"), "second");
+	},
+	async "parallel scripts: a sequential tool runs one call at a time across all of them"() {
+		const one = `export default (pi) => { let busy = false; pi.registerTool({ name: "one", description: "One at a time", executionMode: "sequential", parameters: { type: "object", properties: {} },
+			execute: async () => { if (busy) return "overlap"; busy = true; await pi.exec("sleep", ["0.2"]); busy = false; return "alone"; } }); };`;
+		const at = setup({ ".pi-blood/extensions/one.js": one }, "");
+		const code = "return await Promise.all([tools.one({}), tools.one({})])";
+		plays({ calls: [code, code, code].map((c) => ["codemode", { code: c }]) }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).code, 0);
+		for (const text of lastResult()) assert.match(text, /\["alone","alone"\]$/);
+	},
+	async "parallel scripts: abort stops all of them"() {
+		const at = setup({}, "");
+		const sleeping = "await tools.bash({ command: 'echo $$ > a; sleep 30' })";
+		plays({ calls: [sleeping, "await tools.bash({ command: 'touch b' }); for (;;) {}"].map((code) => ["codemode", { code }]) }, { text: "done" });
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write('{"type":"prompt","message":"go"}\n');
+		await until(() => existsSync(join(at.cwd, "a")) && existsSync(join(at.cwd, "b")), () => out);
+		child.stdin.write('{"type":"abort"}\n');
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		const ends = out.trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "tool_execution_end" && e.toolName === "codemode");
+		assert.equal(ends.length, 2);
+		for (const e of ends) assert.match(JSON.stringify(e.result), /aborted/i);
+		await until(() => !alive(Number(readFileSync(join(at.cwd, "a"), "utf8"))), () => "bash survived");
+	},
 	async "every provider API carries text, tools and results"() {
 		for (const [api, id] of [["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
 			const at = setup({ ".pi-blood/models.json": { providers: { mine: { baseUrl: base + "/v1", api, apiKey: "secret", models: [{ id, reasoning: true, cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 } }] } } } });
