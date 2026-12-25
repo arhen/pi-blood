@@ -18,3 +18,15 @@ process).
   - a line from a server that is JSON but not JSON-RPC 2.0 was dropped without a report;
   - MCP tool results carried no `details` (`server`, `tool`, `fullOutputPath`);
   - an empty error result named the tool `mcp__server__tool` instead of the server's name for it.
+
+## parity/codemode.tsv
+
+- Rows read: all 413 `ported` rows.
+- Rows weaker: 29. Strengthened: 23. Set to pending: 0.
+- 6 rows were `ported` although no test had their input: `coerce-typebox.test.ts` 389, 394, 399, 419, 925, 930 convert
+  a bigint or `undefined`, which have no JSON form. They are now `na` (`js-runtime`), like the file's other such cases.
+- Behaviors that were wrong, now fixed:
+  - calls a script made together to a tool with `executionMode: "sequential"` ran side by side;
+  - a script's `store()` added its session entry without an `entry_appended` event.
+- Also not counted here: usage of `models` calls is a session entry of its own, not `usage` on the tool result;
+  the tool description lists the `models` API instead of naming a documentation file.
