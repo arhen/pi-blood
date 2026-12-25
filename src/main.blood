@@ -282,7 +282,11 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>, board: std.sync
     for d in a.diagnostics { if d.kind == "warning" { std.sys.Stdio.eprintln("Warning: ${d.message}") } }
     let wrong = usage(a)
     if !wrong.is_empty() { return refuse(wrong) }
-    let models = if a.offline { pi.model.Registry.offline(dir) } else { pi.model.Registry.load(dir) }
+    // The screen does not wait for 9router unless the start needs one of its models.
+    let screen = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) && !a.print && (a.mode.is_empty() || a.mode == "text") && a.list_models is .None
+    let named = pi.ninerouter.configured(dir) && (a.provider == pi.ninerouter.ID || a.model.starts_with("${pi.ninerouter.ID}/") || pi.settings.Settings.load(dir).provider == pi.ninerouter.ID)
+    let router = if screen && !named { pi.ninerouter.State {} } else { pi.ninerouter.cold_start(dir, a.offline) }
+    let models = if a.offline { pi.model.Registry.offline(dir) } else { pi.model.Registry.start(dir) }
     models.override_key = a.api_key.clone()
     if !a.export_from.is_empty() {
         let out = if a.messages.len() > 0 { a.messages[0].clone() } else { "" }
@@ -312,6 +316,8 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>, board: std.sync
     let work = if !session.cwd.is_empty() && (std.sys.Fs.exists(session.cwd) ?? false) { session.cwd.clone() } else { cwd.clone() }
     let past = session.context()
 
+    let unlisted: Vec<str> = []
+    if !a.offline && a.model.is_empty() { unlisted = models.discover([(past.provider.clone(), past.model.clone()), (set.provider.clone(), set.model.clone())]) }
     let all = models.all()
     let ready = models.usable(all)
     let cli = pi.resolve.cli(a.provider, a.model, a.thinking, !a.api_key.is_empty(), all, ready)
@@ -329,10 +335,17 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>, board: std.sync
         saved_provider: set.provider.clone(), saved_id: set.model.clone(), thinking: set.thinking.clone(), per_model: set.model_levels(),
     }, all, available)
     if cli.model is .None && !first_choice.message.is_empty() { std.sys.Stdio.eprintln("Warning: ${first_choice.message}") }
-    let picked = if cli.model is .Some(m) { Option<pi.model.Model>.Some(m.clone()) } else if first_choice.defaulted { models.first() } else { first_choice.model.clone() }
+    let picked = if cli.model is .Some(m) { Option<pi.model.Model>.Some(m.clone()) } else if first_choice.defaulted {
+        let (found, why) = models.first_told()
+        if !why.is_empty() { unlisted.push(why) }
+        found
+    } else { first_choice.model.clone() }
+    if !unlisted.is_empty() { warnings.push(std.text.join(unlisted, " ")) }
     let tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
     let mode = if a.mode.is_empty() { "text" } else { a.mode.clone() }
     let ui = tty && !a.print && mode == "text"
+    // The screen says this itself, once it is up.
+    if !ui && !router.error.is_empty() { std.sys.Stdio.eprintln("Warning: 9router ${pi.ninerouter.status_line(dir, router)}") }
     // The terminal asks what to do; without one the run cannot go on somewhere else unasked.
     if !ui && pi.session.missing_cwd(session, cwd) is .Some(why) { return refuse(why) }
     let model = match picked {
@@ -361,6 +374,7 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>, board: std.sync
         extensions: a.extensions.clone(), skills: a.skills.clone(), templates: a.templates.clone(), themes: a.themes.clone(),
         no_extensions: a.no_extensions, no_skills: a.no_skills, no_templates: a.no_templates, no_themes: a.no_themes,
     } }
+    agent.router = router.clone()
     agent.custom = text_or_file(a.system_prompt)
     let appended: Vec<str> = []
     for text in a.append { appended.push(text_or_file(text)) }
@@ -412,6 +426,10 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>, board: std.sync
     if decided.is_none() && !ui { agent.host.notes.push("This project has its own settings or resources, which are not loaded. --approve loads them.") }
     if mode == "rpc" {
         if !pi.subagent.is_child() { pi.remote_catalog.in_background(std.sys.Process.self_path() ?? "", dir) }
+        // A child uses what its parent found.
+        if !pi.subagent.is_child() && agent.router_start() is .Some(r) {
+            std.sys.Stdio.write_out("{\"type\":\"extension_ui_request\",\"id\":\"9router-notify\",\"method\":\"notify\",\"message\":${pi.tool.quoted(r.text)},\"notifyType\":\"${r.level}\"}\n")?
+        }
         return pi.rpc.serve(mut agent)?
     }
 
@@ -442,12 +460,15 @@ fn launch(args: Vec<str>, listener: std.sync.Sink<pi.mcp.Order>, board: std.sync
     if done.signal != 0 { return done.signal.to_u8() }
     if !done.out.is_empty() { std.sys.Stdio.write_out(done.out)? }
     if !done.error.is_empty() { return refuse(done.error) }
+    let after = pi.ninerouter.keep_fresh(dir, router, a.offline)
+    if !after.error.is_empty() { std.sys.Stdio.eprintln("Warning: 9router ${pi.ninerouter.status_line(dir, after)}") }
     pi.radius.keep_fresh(dir)
     0
 }
 
 pub fn main() -> u8 fails { std.sys.IoError } {
     provide { World } {
+        let _ = pi.terminal.Environment.quiet_broken_pipe()
         let ran = try start(std.os.args())
         match ran {
             .Ok(code) => code,

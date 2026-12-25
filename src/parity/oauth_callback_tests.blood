@@ -140,3 +140,88 @@ test "closes a browser's unused connection so a later login on the same port get
         assert std.text.from_utf8_lossy(b).starts_with("HTTP/1.1 400")
     }
 }
+
+/// Opens a callback request and leaves it unread.
+fn asked(port: u16, target: str) -> std.os.Fd needs { pi.Crew, std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    let _ = try std.sys.Net.send(fd, "GET $target HTTP/1.1\r\nhost: localhost\r\n\r\n")
+    fd
+}
+
+/// What the browser reads on `fd` once the server closed it.
+fn page_of(move fd: std.os.Fd) -> str needs { pi.Crew, std.sys.Net } {
+    defer std.sys.Net.close_quiet(move fd)
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+    let b = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + 5000000000
+    while std.sys.Clock.now() < deadline {
+        let n = try std.sys.Net.recv_upto(fd, mut b, 4096)
+        if n is .Ok(count) { if count == 0 { break } } else { std.sys.Clock.sleep(std.time.millis(5)) }
+    }
+    std.text.from_utf8_lossy(b)
+}
+
+test "completes only the first callback" {
+    provide { pi.World } {
+        let (listener, _) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener) ?? 0
+        let first = asked(port, "/callback?code=c&state=expected-state") ?? return
+        let second = asked(port, "/callback?code=c&state=expected-state") ?? { std.sys.Net.close_quiet(move first); return }
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let got = try pi.oauth.arrived(listener, "/callback", "expected-state", 6, stop)
+        assert got is .Ok(_)
+        if move got is .Ok(came) {
+            let pi.oauth.Arrival { target, fd } = move came
+            pi.oauth.answer_page(move fd, "Example", target, "")
+        }
+        pi.oauth.turn_away(listener)
+        assert page_of(move first).starts_with("HTTP/1.1 200")
+        assert page_of(move second).starts_with("HTTP/1.1 409")
+    }
+}
+
+test "resolves with undefined after cancel" {
+    provide { pi.World } {
+        let (listener, _) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        let late = asked(std.sys.Net.local_port(listener) ?? 0, "/callback?code=c&state=expected-state")?
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        stop.cancel()
+        assert gave_up(listener, 6, stop)
+        pi.oauth.turn_away(listener)
+        assert page_of(move late).starts_with("HTTP/1.1 409")
+    }
+}
+
+test "uses only the manual prompt without a callback server" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            let .Some(p) = pi.login.provider_in(tmp.path(), "anthropic") else { return }
+            p.open = false
+            p.token = "$base/token"
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let shown = ""
+            let (got, sent) = scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("access", "refresh"))]) }
+                let got: Result<str, str> = match pi.login.pkce() {
+                    .Ok(secret) => pi.login.unheard(p, secret, "st", stop, { text => shown = text.clone() }, { => .Some("pasted#st") })
+                    .Err(why) => .Err(why.clone())
+                }
+                (got, std.tasks.Task.join_ok(move server))
+            }
+            assert shown.starts_with("Open this URL to sign in:")
+            assert got is .Ok(_)
+            if got is .Ok(text) { assert text.contains("access") }
+            assert sent.len() == 1 && sent[0].body.contains("pasted")
+        }
+    }
+}

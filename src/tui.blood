@@ -1432,6 +1432,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         // An open menu completes first; only a command is then sent.
         if u.editor.showing_menu() {
             u.editor.keys = keys.clone()
+            u.editor.breaks = pi.segment.breaks(u.editor.lines[u.editor.line])
             let _ = u.editor.input("\t")
             if !u.editor.text().starts_with("/") { return Act.None }
         }
@@ -1445,6 +1446,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     }
     if keys.matches(data, "app.message.dequeue") { return Act.Command { line: "/dequeue" } }
     u.editor.keys = keys.clone()
+    u.editor.breaks = pi.segment.breaks(u.editor.lines[u.editor.line])
     match u.editor.input(data) {
         .Submit { text } => {
             if text.is_empty() { return Act.None }
@@ -1669,7 +1671,7 @@ fn Ui.screen_input(mut u: Ui, data: str) -> bool needs { pi.Crew } {
 }
 
 /// Waits up to `ms` for input and applies it until something needs the caller.
-fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
+fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew, std.tasks.Tasks } {
     loop {
         while u.queue.len() > 0 {
             let next = u.queue.remove(0) ?? break
@@ -1682,7 +1684,11 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew } {
                 .Paste { s } => u.press("\x1b[200~$s\x1b[201~"),
             }
             u.typed = true
-            if act is .Paste { u.paste(); continue }
+            if act is .Paste {
+                let typed = u.paste(mut p)
+                if !(typed is .None) { return typed }
+                continue
+            }
             if !(act is .None) { return act }
         }
         let paced = if u.dirty && u.busy { u.pacer.wait(u.why(), pi.now_ms()) } else { 0 }
@@ -1744,20 +1750,31 @@ fn Ui.paste_files(mut u: Ui, files: Vec<str>) {
     u.editor.insert("$lead${std.text.join(quoted, if bash { " " } else { "\n" })}$trail")
 }
 
-/// Ctrl+V: copied files go in by name, an image as the path of a file, else the text.
-fn Ui.paste(mut u: Ui) needs { pi.Crew } {
-    if u.clipboard.clone() is .Some(m) {
-        match pi.clipboard.file_paths(m) {
-            .Ok(files) => if files.len() > 0 { u.paste_files(files) } else {
-                match pi.clipboard.paste(m) {
-                    .Ok(text) => if !text.is_empty() { u.editor.insert(text) },
-                    .Err(why) => u.note(why, "error"),
-                }
-            },
-            .Err(why) => u.note(why, "error"),
+/// Ctrl+V: copied files go in by name, an image as the path of a file, else the text. The clipboard program runs
+/// beside the keys, which work meanwhile; what one of them asked of the caller is returned, ahead of the paste.
+fn Ui.paste(mut u: Ui, mut p: std.sys.Poller) -> Act needs { pi.Crew, std.tasks.Tasks } {
+    let m = u.clipboard.clone() ?? return Act.None
+    let done = std.sync.Atomic.new(false)
+    let asked = Act.None
+    let found = scope {
+        let work = fork {
+            let found = pi.clipboard.contents(m)
+            done.store(true, std.sync.Ordering.Release)
+            found
         }
+        while !done.load(std.sync.Ordering.Acquire) && asked is .None {
+            if u.dirty { u.draw() }
+            asked = u.step(mut p, 10)
+        }
+        std.tasks.Task.join_ok(move work)
+    }
+    match found {
+        .Files { paths } => u.paste_files(paths.clone()),
+        .Text { text } => if !text.is_empty() { u.editor.insert(text) },
+        .Failed { why } => u.note(why, "error"),
     }
     u.dirty = true
+    asked
 }
 
 fn poller() -> std.sys.Poller needs { pi.Crew } fails { std.sys.IoError } {
@@ -1880,7 +1897,7 @@ fn Ui.arrive(mut u: Ui) {
 }
 
 /// `/tree` opened during a run. The run keeps the session, so the view shows what is saved of it.
-fn Ui.tree_busy(mut u: Ui, mut p: std.sys.Poller, events: std.sync.Channel<str>, stop: std.tasks.CancelSource, quit: std.sync.Atomic<bool>) needs { pi.Crew } {
+fn Ui.tree_busy(mut u: Ui, mut p: std.sys.Poller, events: std.sync.Channel<str>, stop: std.tasks.CancelSource, quit: std.sync.Atomic<bool>) needs { pi.Crew, std.tasks.Tasks } {
     let text = if u.session_file.is_empty() { u.session_text.clone() } else { std.sys.Fs.read_text(u.session_file) ?? u.session_text.clone() }
     let session = pi.session.Session.parse(text) ?? return
     let at = ""
@@ -2016,7 +2033,14 @@ fn perform(mut a: pi.agent.Agent, job: Job, io: pi.agent.Io, steer: std.sync.Cha
             a.flush(io)
             if moved.aborted { "a" } else if moved.cancelled { "c" } else if !moved.error.is_empty() { "e${moved.error}" } else { "o${moved.editor}" }
         }
-        .Start => { a.started(); a.begin_mode(); a.flush(io); "" }
+        .Start => {
+            a.started()
+            // Before the mode, which may name one of its models.
+            let said = if a.router_start() is .Some(r) { r.text } else { "" }
+            a.begin_mode()
+            a.flush(io)
+            said
+        }
         .Shortcut { key } => { a.shortcut(key, io); "" }
         .Shell { command, keep } => {
             let o = a.user_bash(command, !keep, { (_: str) -> () => () }) ?? a.host.run_shell(command, 0, io.stop, { (_: str) -> () => () })
@@ -2305,7 +2329,7 @@ fn Ui.blocked_on_trust(mut u: Ui, open: bool) needs { pi.Crew } {
     u.tell(status)
 }
 
-fn Ui.ask(mut u: Ui, mut p: std.sys.Poller, move s: pi.selector.Selector) -> (pi.selector.Picked, pi.selector.Selector) needs { pi.Crew } {
+fn Ui.ask(mut u: Ui, mut p: std.sys.Poller, move s: pi.selector.Selector) -> (pi.selector.Picked, pi.selector.Selector) needs { pi.Crew, std.tasks.Tasks } {
     u.sel = .Some(move s)
     u.dirty = true
     let what = pi.selector.Picked.Cancel
@@ -2365,7 +2389,7 @@ fn Ui.ask_models(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, move s
 }
 
 /// The index of the chosen row, or `.None` when the user backs out.
-fn Ui.choose(mut u: Ui, mut p: std.sys.Poller, title: str, move rows: Vec<pi.selector.Row>) -> Option<u64> needs { pi.Crew } {
+fn Ui.choose(mut u: Ui, mut p: std.sys.Poller, title: str, move rows: Vec<pi.selector.Row>) -> Option<u64> needs { pi.Crew, std.tasks.Tasks } {
     let (what, _) = u.ask(mut p, pi.selector.Selector.new(title, move rows))
     if what is .Chosen { at } { .Some(at) } else { .None }
 }
@@ -2399,13 +2423,13 @@ fn Ui.bug(mut u: Ui, a: pi.agent.Agent, mut p: std.sys.Poller, description: str)
 }
 
 /// Reads one line shown as dots; `.None` when the user backs out.
-fn Ui.hidden_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> needs { pi.Crew } {
+fn Ui.hidden_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> needs { pi.Crew, std.tasks.Tasks } {
     let (what, _) = u.ask(mut p, pi.selector.Selector { title: title.clone(), rows: [], secret: true })
     if what is .Submit { text } { .Some(text.clone()) } else { .None }
 }
 
 /// A line the user types, or `.None` when backed out of.
-fn Ui.typed_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> needs { pi.Crew } {
+fn Ui.typed_line(mut u: Ui, mut p: std.sys.Poller, title: str) -> Option<str> needs { pi.Crew, std.tasks.Tasks } {
     let (what, _) = u.ask(mut p, pi.selector.Selector { title: title.clone(), rows: [], secret: true, shown: true })
     if what is .Submit { text } { .Some(text) } else { .None }
 }
@@ -2603,12 +2627,12 @@ fn Ui.login_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller, given:
     if !problem.is_empty() { u.note(problem, "error"); return "" }
     let stop = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move stop)
-    let late = pi.login_refresh.warning(a.models.dir, id, "Saved API key for ${a.models.display_name(id)}", stop)
-    pi.commands.refresh(mut a, false)
-    let (said, bad) = pi.commands.after_login(mut a, id, "Saved the key of $id", true)
+    pi.commands.signed_in(mut a, id, "Saved API key for ${a.models.display_name(id)}", "Saved the key of $id", stop, { (said: str, look: str) -> () =>
+        u.note(said, look)
+        u.dirty = true
+        u.draw()
+    })
     u.account(a)
-    u.note(said, if bad { "error" } else { "muted" })
-    if !late.is_empty() { u.note(late, "warning") }
     if id == "radius" && u.offer_radius_mcp(mut p, a.models.dir) { "/reload" } else { "" }
 }
 
@@ -2949,7 +2973,7 @@ fn Ui.thinking_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
 }
 
 /// Waits for the answer to a dialog of the screen's own. `.None` when the user backs out.
-fn Ui.typed(mut u: Ui, mut p: std.sys.Poller, title: str, kind: str = "editor", prefill: str = "") -> Option<str> needs { pi.Crew } {
+fn Ui.typed(mut u: Ui, mut p: std.sys.Poller, title: str, kind: str = "editor", prefill: str = "") -> Option<str> needs { pi.Crew, std.tasks.Tasks } {
     let dialog = pi.ext_ui.Dialog { id: "own", kind: kind.clone(), title: title.clone() }
     dialog.field.set(prefill)
     let v = u.dialog(mut p, move dialog) ?? return .None
@@ -2957,7 +2981,7 @@ fn Ui.typed(mut u: Ui, mut p: std.sys.Poller, title: str, kind: str = "editor", 
 }
 
 /// Shows a dialog of pi's own and returns the answer to it.
-fn Ui.dialog(mut u: Ui, mut p: std.sys.Poller, move d: pi.ext_ui.Dialog) -> Option<std.json.Value> needs { pi.Crew } {
+fn Ui.dialog(mut u: Ui, mut p: std.sys.Poller, move d: pi.ext_ui.Dialog) -> Option<std.json.Value> needs { pi.Crew, std.tasks.Tasks } {
     u.ext.dialogs.push(move d)
     u.dirty = true
     loop {
@@ -2971,7 +2995,7 @@ fn Ui.dialog(mut u: Ui, mut p: std.sys.Poller, move d: pi.ext_ui.Dialog) -> Opti
 }
 
 /// What the goal asks: the new text of an edit, or "yes" or "no".
-fn Ui.ask_goal(mut u: Ui, mut p: std.sys.Poller, q: pi.goal.Question) -> Option<str> needs { pi.Crew } {
+fn Ui.ask_goal(mut u: Ui, mut p: std.sys.Poller, q: pi.goal.Question) -> Option<str> needs { pi.Crew, std.tasks.Tasks } {
     let edit = q.kind == "edit"
     if edit { return u.typed(mut p, q.title, "editor", q.value) }
     let d = pi.ext_ui.Dialog { id: "own", kind: "confirm", title: "${q.title}\n${q.message}", options: ["Yes", "No"] }
@@ -3004,7 +3028,7 @@ fn Ui.tree_settings(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Ta
 
 /// Shows the tree until an entry is chosen or it is closed. Returns the entry, or "", and whether the
 /// user wants to leave.
-fn Ui.tree_pick(mut u: Ui, session: pi.session.Session, mut p: std.sys.Poller, initial: str) -> (str, bool) needs { pi.Crew } {
+fn Ui.tree_pick(mut u: Ui, session: pi.session.Session, mut p: std.sys.Poller, initial: str) -> (str, bool) needs { pi.Crew, std.tasks.Tasks } {
     if session.entries.len() == 0 { u.note("No entries in session", "muted"); return ("", false) }
     let mode = u.tree_filter.clone()
     let filter = if mode == "no-tools" { pi.tree_selector.Filter.NoTools } else if mode == "user-only" { pi.tree_selector.Filter.UserOnly }
@@ -3045,7 +3069,7 @@ fn Ui.tree_pick(mut u: Ui, session: pi.session.Session, mut p: std.sys.Poller, i
 }
 
 /// Whether to summarize the branch left behind, and with what focus. `.None` goes back to the tree.
-fn Ui.ask_summary(mut u: Ui, mut p: std.sys.Poller) -> Option<(bool, str)> needs { pi.Crew } {
+fn Ui.ask_summary(mut u: Ui, mut p: std.sys.Poller) -> Option<(bool, str)> needs { pi.Crew, std.tasks.Tasks } {
     if u.skip_summary { return .Some((false, "")) }
     loop {
         let choice = u.choose(mut p, "Summarize branch?", [row("No summary"), row("Summarize"), row("Summarize with custom prompt")]) ?? return .None
@@ -3341,8 +3365,9 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
     u.say("")
     let moved = pi.session.missing_cwd(a.session, a.host.cwd) is .Some(_)
     if !resume && !moved && a.messages.len() > 0 { u.replay(a) }
-    let (greeted, _, _) = during(mut a, move u, Job.Start, "Starting")
+    let (greeted, router, _) = during(mut a, move u, Job.Start, "Starting")
     u = move greeted
+    if !router.is_empty() { u.note(router, if router.starts_with("9router connected") { "muted" } else { "warning" }) }
     let back = pi.program.Resume { token: take_resume_token(), pid: std.sys.Process.pid().to_u64() }
     let flags = pi.app.resume_flags(std.os.args())
     if moved { let path = a.session.path.clone(); u.open_session(mut a, mut p, path) }
@@ -3458,6 +3483,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
         if line == "/llama" {
             line = u.llama_menu(a, mut p)
         }
+        if line.starts_with("/9router-") { line = u.router_menu(mut a, mut p, line) }
         if line == "/logout" {
             let names: Vec<str> = []
             for (name, _) in pi.login.list(a.models.dir) { names.push(name.clone()) }

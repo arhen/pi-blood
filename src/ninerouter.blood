@@ -1,0 +1,413 @@
+/// The user's 9router provider, after the extension `pi-add-9router`. The discovery cache is the registration: a
+/// [[pi.model.Registry]] only reads it, and [[discover]] writes it.
+namespace pi.ninerouter
+
+pub const ID: str = "9router";
+const DEFAULT_URL: str = "http://localhost:20128";
+const NO_KEY: str = "9router-no-api-key";
+/// `--api-key` of a parent run, which a child must not get as an argument.
+pub const RUN_KEY: str = "PI_BLOOD_NINE_ROUTER_RUN_KEY";
+pub const START_MS: u64 = 5000;
+pub const REQUEST_MS: u64 = 30000;
+const METADATA_TTL_MS: u64 = 86400000;
+const FALLBACK_CONTEXT: u64 = 128000;
+const FALLBACK_OUTPUT: u64 = 4096;
+const MIMO_OUTPUT: u64 = 131072;
+
+pub struct Config { base: str, key: str = "", reasoning: bool = false }
+
+/// What this session knows of the last discovery: `asked` once one ran, `error` "" when it worked.
+pub struct State { asked: bool = false, error: str = "", auth: bool = false }
+
+pub fn config_path(dir: str) -> str { "$dir/9router-config.json" }
+pub fn cache_path(dir: str) -> str { "$dir/9router-discovery-cache.json" }
+pub fn metadata_path(dir: str) -> str { "$dir/9router-model-metadata.json" }
+
+pub fn normalize_url(url: str) -> str { if url.ends_with("/") { url[0..url.len() - 1].clone() } else { url.clone() } }
+
+pub fn mask(key: str) -> str {
+    // Keys are ASCII, as header values are.
+    let n = key.len()
+    if n <= 8 { return "\u{25cf}".repeat(n) }
+    "${key[0..4]}${"\u{25cf}".repeat(n - 8)}${key[n - 4..]}"
+}
+
+pub fn boolean_flag(value: Option<str>) -> Option<bool> {
+    let v = std.text.lower((value ?? return .None).trim())
+    if "1 true yes on enabled".split(" ").contains(v) { return .Some(true) }
+    if "0 false no off disabled".split(" ").contains(v) { return .Some(false) }
+    .None
+}
+
+fn disk(dir: str) -> Option<Config> needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(config_path(dir)) ?? return .None
+    let v = std.json.Value.parse(text) ?? return .None
+    let base = pi.tool.text_at(v, "baseUrl")
+    if base.is_empty() { return .None }
+    .Some(Config { base: normalize_url(base), key: pi.tool.text_at(v, "apiKey").trim().clone(), reasoning: pi.tool.flag_at(v, "enableReasoning", false) })
+}
+
+/// The config file with the environment over it.
+pub fn config(dir: str) -> Config needs { pi.World, std.tasks.Tasks } {
+    let c = disk(dir) ?? Config { base: DEFAULT_URL }
+    if std.sys.Env.var_non_empty("NINE_ROUTER_BASE_URL") is .Some(u) { c.base = normalize_url(u) }
+    if std.sys.Env.var_non_empty("NINE_ROUTER_API_KEY") is .Some(k) { c.key = k.clone() }
+    c.reasoning = boolean_flag(std.sys.Env.var("NINE_ROUTER_ENABLE_REASONING")) ?? c.reasoning
+    c
+}
+
+/// Whether the user set 9router up. Without that nothing is requested or listed.
+pub fn configured(dir: str) -> bool needs { pi.World, std.tasks.Tasks } {
+    std.sys.Env.var_non_empty("NINE_ROUTER_BASE_URL").is_some() || std.sys.Env.var_non_empty("NINE_ROUTER_API_KEY").is_some()
+        || ((std.sys.Fs.exists(config_path(dir)) ?? false) && disk(dir).is_some())
+}
+
+/// The key of a request.
+pub fn key(dir: str) -> str needs { pi.World, std.tasks.Tasks } {
+    if std.sys.Env.var_non_empty(RUN_KEY) is .Some(k) { return k.clone() }
+    let c = config(dir)
+    if c.key.is_empty() { NO_KEY } else { c.key.clone() }
+}
+
+/// Writes a file only its owner can read, whatever was there before.
+fn write(path: str, text: str) -> str needs { pi.World, std.tasks.Tasks } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        let part = "$path.${pi.random_hex(4)}"
+        pi.write_private(part, text)?
+        std.sys.Fs.rename(part, path)?
+        ""
+    } catch { std.sys.IoError { kind, path: p } => pi.tools.why(std.sys.IoError { kind, path: p }) }
+}
+
+/// Returns "" or why the file could not be written.
+pub fn save(dir: str, c: Config) -> str needs { pi.World, std.tasks.Tasks } {
+    let fields: Vec<str> = ["  \"baseUrl\": ${pi.tool.quoted(c.base)}"]
+    if !c.key.is_empty() { fields.push("  \"apiKey\": ${pi.tool.quoted(c.key)}") }
+    fields.push("  \"enableReasoning\": ${c.reasoning}")
+    write(config_path(dir), "{\n${std.text.join(fields, ",\n")}\n}\n")
+}
+
+// ---- token limits ----
+
+/// A positive number, or a string as `128k`, `1.5M` or `1,048,576`.
+pub fn token_count(value: std.json.Value) -> Option<u64> {
+    if value is .Number { .. } {
+        let n = value.as_f64() ?? return .None
+        return if n > 0.0 && n - n == 0.0 { .Some(n.to_u64()) } else { .None }
+    }
+    let text = std.text.lower(std.text.replace((value.as_str() ?? return .None).trim(), ",", ""))
+    let scale: f64 = if text.ends_with("m") { 1000000.0 } else if text.ends_with("k") { 1000.0 } else { 1.0 }
+    let digits = if scale == 1.0 { text.clone() } else { text[0..text.len() - 1].clone() }
+    let parts = digits.split(".")
+    if parts.len() > 2 || parts.any({ p => !digits_only(p) }) { return .None }
+    let amount = (std.json.Value.parse(trimmed_zeros(digits)) ?? return .None).as_f64() ?? return .None
+    if amount > 0.0 && amount - amount == 0.0 { .Some((amount * scale).to_u64()) } else { .None }
+}
+
+fn digits_only(s: str) -> bool {
+    for i in 0..s.len() { if s.byte(i) < '0' || s.byte(i) > '9' { return false } }
+    !s.is_empty()
+}
+
+/// JSON refuses a leading zero.
+fn trimmed_zeros(digits: str) -> str {
+    let s = digits.clone()
+    while s.len() > 1 && s.starts_with("0") && !s.starts_with("0.") { s = s[1..].clone() }
+    s
+}
+
+const ROUTER_CONTEXT: str = "contextWindow context_window contextLength context_length maxContextWindow max_context_window maxContextLength max_context_length maxInputTokens max_input_tokens maxModelLen max_model_len inputTokenLimit input_token_limit totalTokenLimit total_token_limit tokenLimit token_limit n_ctx ctx_size top_provider.context_length metadata.contextWindow metadata.context_window metadata.context_length metadata.maxInputTokens metadata.max_input_tokens metadata.maxModelLen metadata.max_model_len limits.contextWindow limits.context_window limits.context_length limits.maxInputTokens limits.max_input_tokens limits.maxModelLen limits.max_model_len capabilities.contextWindow capabilities.context_window capabilities.context_length capabilities.maxInputTokens capabilities.max_input_tokens capabilities.maxModelLen capabilities.max_model_len";
+const ROUTER_OUTPUT: str = "maxOutputTokens max_output_tokens maxCompletionTokens max_completion_tokens outputTokenLimit output_token_limit maxNewTokens max_new_tokens n_predict top_provider.max_completion_tokens metadata.maxOutputTokens metadata.max_output_tokens metadata.maxCompletionTokens metadata.max_completion_tokens metadata.maxNewTokens metadata.max_new_tokens limits.maxOutputTokens limits.max_output_tokens limits.maxCompletionTokens limits.max_completion_tokens limits.maxNewTokens limits.max_new_tokens capabilities.maxOutputTokens capabilities.max_output_tokens capabilities.maxCompletionTokens capabilities.max_completion_tokens capabilities.maxNewTokens capabilities.max_new_tokens maxTokens max_tokens metadata.maxTokens metadata.max_tokens limits.maxTokens limits.max_tokens capabilities.maxTokens capabilities.max_tokens";
+const META_CONTEXT: str = "limit.context limits.context contextWindow context_window contextLength context_length maxInputTokens max_input_tokens";
+const META_OUTPUT: str = "limit.output limits.output maxOutputTokens max_output_tokens maxCompletionTokens max_completion_tokens maxTokens max_tokens";
+
+fn at(v: std.json.Value, key: str) -> std.json.Value {
+    let found = v.get_view(key) ?? return std.json.Value.Null
+    found.to_owned()
+}
+
+fn first(v: std.json.Value, paths: str) -> Option<u64> {
+    for path in paths.split(" ") {
+        let x = v.clone()
+        for part in path.split(".") { x = at(x, part) }
+        if token_count(x) is .Some(n) { return .Some(n) }
+    }
+    .None
+}
+
+pub struct Limit { value: u64, source: str }
+
+pub fn context_window(model: std.json.Value, meta: std.json.Value) -> Limit {
+    if first(model, ROUTER_CONTEXT) is .Some(n) { return Limit { value: n, source: "router" } }
+    if first(meta, META_CONTEXT) is .Some(n) { return Limit { value: n, source: "metadata" } }
+    Limit { value: FALLBACK_CONTEXT, source: "fallback" }
+}
+
+pub fn max_tokens(model: std.json.Value, meta: std.json.Value, context: u64) -> Limit {
+    let cap = if std.text.lower(pi.tool.text_at(model, "id")).contains("mimo") { std.num.min<u64>(context, MIMO_OUTPUT) } else { context }
+    if first(model, ROUTER_OUTPUT) is .Some(n) { return Limit { value: std.num.min<u64>(n, cap), source: "router" } }
+    if first(meta, META_OUTPUT) is .Some(n) { return Limit { value: std.num.min<u64>(n, cap), source: "metadata" } }
+    Limit { value: std.num.min<u64>(FALLBACK_OUTPUT, cap), source: "fallback" }
+}
+
+fn count_text(n: u64) -> str { if n >= 1000 && n % 1000 == 0 { "${n / 1000}k" } else { "$n" } }
+
+pub fn limit_summary(model: std.json.Value, meta: std.json.Value) -> str {
+    let c = context_window(model, meta)
+    let o = max_tokens(model, meta, c.value)
+    "${count_text(c.value)} ctx / ${count_text(o.value)} out (${c.source}/${o.source})"
+}
+
+// ---- models ----
+
+fn is_combo(model: std.json.Value) -> bool { pi.tool.text_at(model, "owned_by") == "combo" }
+
+pub fn shown_name(model: std.json.Value) -> str {
+    let id = pi.tool.text_at(model, "id")
+    if is_combo(model) { "\u{1f500} $id" } else { id }
+}
+
+/// A `models` entry as `models.json` writes it.
+fn entry(model: std.json.Value, reasoning: bool, meta: std.json.Value) -> str {
+    let context = context_window(model, meta).value
+    let input = pi.tool.strings_at(at(meta, "modalities"), "input")
+    input.retain({ i => i == "text" || i == "image" })
+    if input.is_empty() { input.push("text") }
+    let quoted: Vec<str> = []
+    for i in input { quoted.push(pi.tool.quoted(i)) }
+    let levels = if reasoning { ",\"thinkingLevelMap\":{\"off\":\"none\",\"minimal\":null,\"low\":\"low\",\"medium\":\"medium\",\"high\":\"high\",\"xhigh\":\"xhigh\"}" } else { "" }
+    "{\"id\":${pi.tool.quoted(pi.tool.text_at(model, "id"))},\"name\":${pi.tool.quoted(shown_name(model))},\"reasoning\":$reasoning$levels,\"input\":[${std.text.join(quoted, ",")}],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":$context,\"maxTokens\":${max_tokens(model, meta, context).value},\"compat\":{\"supportsStore\":false,\"supportsDeveloperRole\":false,\"supportsReasoningEffort\":$reasoning,\"maxTokensField\":\"max_tokens\",\"thinkingFormat\":\"openai\"}}"
+}
+
+/// `found` as the provider's models; each comes with its models.dev entry or `Null`.
+pub fn mapped(c: Config, found: Vec<(std.json.Value, std.json.Value)>) -> Vec<pi.model.Model> {
+    let entries: Vec<str> = []
+    for (model, meta) in found { entries.push(entry(model, c.reasoning, meta)) }
+    let none: Vec<pi.model.Model> = []
+    let cfg = std.json.Value.parse("{\"baseUrl\":${pi.tool.quoted("${c.base}/v1")},\"api\":\"openai-completions\",\"models\":[${std.text.join(entries, ",")}]}") ?? return none
+    match pi.models_config.compose(ID, cfg, none) {
+        .Ok(models) => models.clone()
+        .Err(_) => []
+    }
+}
+
+fn fingerprint(key: str) -> str { if key.is_empty() { "none" } else { "sha256:${std.enc.hex_32(std.crypto.sha256(key))}" } }
+
+fn cache_matches(v: std.json.Value, c: Config) -> bool {
+    if normalize_url(pi.tool.text_at(v, "baseUrl")) != c.base { return false }
+    // A cache without a fingerprint is trusted only without a key.
+    let Some(hash) = v.get_view("apiKeyHash") else { return c.key.is_empty() }
+    (hash.as_str() ?? "") == fingerprint(c.key)
+}
+
+/// The models of the last discovery for `c`, each with its metadata.
+pub fn cached(dir: str, c: Config) -> Vec<(std.json.Value, std.json.Value)> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<(std.json.Value, std.json.Value)> = []
+    let text = std.sys.Fs.read_text(cache_path(dir)) ?? return out
+    let v = std.json.Value.parse(text) ?? return out
+    if !cache_matches(v, c) { return out }
+    let list = at(v, "models")
+    let meta = at(v, "metadata")
+    for i in 0..list.len() {
+        let model = (list.at_view(i) ?? break).to_owned()
+        let id = pi.tool.text_at(model, "id")
+        if !id.trim().is_empty() { out.push((model, at(meta, id))) }
+    }
+    out
+}
+
+fn clear(dir: str, c: Config) needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(cache_path(dir)) ?? return
+    let v = std.json.Value.parse(text) ?? return
+    if cache_matches(v, c) { let _ = try std.sys.Fs.remove(cache_path(dir)) }
+}
+
+/// Puts the discovered models in the registry, over whatever `models.json` lists for the provider.
+pub fn list(mut r: pi.model.Registry) needs { pi.World, std.tasks.Tasks } {
+    if !configured(r.dir) { return }
+    let c = config(r.dir)
+    let models = mapped(c, cached(r.dir, c))
+    if models.is_empty() { return }
+    for (name, cfg) in pi.models_config.load(r.dir).providers {
+        if name != ID { continue }
+        let over = cfg.get_view("modelOverrides") ?? continue
+        let only = std.json.Value.parse("{\"modelOverrides\":${over.to_owned().encode()}}") ?? continue
+        if pi.models_config.compose(ID, only, models) is .Ok(changed) { models = changed.clone() }
+    }
+    r.custom.retain({ m => m.provider != ID })
+    for m in models { r.custom.push(m.clone()) }
+}
+
+// ---- model metadata (models.dev) ----
+
+pub struct Index { keys: Vec<(str, u64)>, exact: Map<str, u64>, models: Vec<std.json.Value> }
+
+fn normalize_id(id: str) -> str {
+    let s = std.text.lower(id)
+    if s.ends_with(":free") { s = s[0..s.len() - 5].clone() }
+    if s.len() > 9 && s.byte(s.len() - 9) == '-' && digits_only(s[s.len() - 8..]) { s = s[0..s.len() - 9].clone() }
+    s
+}
+
+/// The id without provider prefixes, unless a `:` namespace comes before the first `/`.
+fn bare(id: str) -> str {
+    if id.contains(":") && id.split(":")[0].len() < id.split("/")[0].len() { return id.clone() }
+    let parts = id.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+fn add(mut index: Index, key: str, model: u64) {
+    if key.is_empty() { return }
+    for k in [key.clone(), normalize_id(key)] {
+        if index.exact.contains_str(k) { continue }
+        index.exact.insert(k.clone(), model)
+        index.keys.push((k.clone(), model))
+    }
+}
+
+pub fn index_of(api: std.json.Value) -> Index {
+    let index = Index { keys: [], exact: Map.new<str, u64>(), models: [] }
+    if api is .Object { values, .. } {
+        for i in 0..values.len() {
+            let models = at(values[i], "models")
+            if models is .Object { keys: ids, values: found } {
+                for j in 0..found.len() {
+                    let id = pi.tool.text_at(found[j], "id")
+                    if id.is_empty() { id = ids[j].clone() }
+                    let fields: Vec<str> = ["\"id\":${pi.tool.quoted(id)}"]
+                    if found[j] is .Object { keys, values: own } {
+                        for k in 0..own.len() { if keys[k] != "id" { fields.push("${pi.tool.quoted(keys[k])}:${own[k].encode()}") } }
+                    }
+                    let n = index.models.len()
+                    index.models.push(std.json.Value.parse("{${std.text.join(fields, ",")}}") ?? std.json.Value.Null)
+                    add(mut index, ids[j], n)
+                    add(mut index, id, n)
+                    add(mut index, bare(ids[j]), n)
+                    add(mut index, bare(id), n)
+                }
+            }
+        }
+    }
+    index
+}
+
+/// The entry for `id`, `Null` when there is none.
+pub fn lookup(index: Index, id: str) -> std.json.Value {
+    let stripped = bare(id)
+    for key in [id.clone(), stripped.clone(), normalize_id(id), normalize_id(stripped)] {
+        if index.exact.contains_str(key) { return index.models[index.exact.get(key) ?? 0].clone() }
+    }
+    let wanted = normalize_id(stripped)
+    for (key, n) in index.keys {
+        let other = normalize_id(key)
+        if other.starts_with(wanted) || wanted.starts_with(other) { return index.models[n].clone() }
+    }
+    std.json.Value.Null
+}
+
+fn saved_metadata(dir: str) -> (u64, std.json.Value) needs { pi.World, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(metadata_path(dir)) ?? return (0, std.json.Value.Null)
+    let v = std.json.Value.parse(text) ?? return (0, std.json.Value.Null)
+    (pi.tool.count_at(v, "ts", 0), at(v, "data"))
+}
+
+pub fn metadata_keys(dir: str) -> u64 needs { pi.World, std.tasks.Tasks } { index_of(saved_metadata(dir).1).keys.len() }
+
+/// models.dev, asked at most once a day; a failed request leaves the old copy in use.
+fn metadata(dir: str, timeout: u64) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
+    let (ts, data) = saved_metadata(dir)
+    if ts > 0 && pi.now_ms() < ts + METADATA_TTL_MS { return data }
+    let (status, text) = match get("https://models.dev/api.json", "", timeout) { .Ok(x) => x.clone(), .Err(_) => return data }
+    if status >= 300 { return data }
+    let fresh = std.json.Value.parse(text) ?? return data
+    let _ = write(metadata_path(dir), "{\"ts\":${pi.now_ms()},\"data\":$text}")
+    fresh
+}
+
+// ---- the router ----
+
+fn get(url: str, key: str, timeout: u64) -> Result<(u16, str), str> needs { pi.World, std.tasks.Tasks } {
+    let ms = timeout
+    let got: Option<(u16, str)> = try {
+        let r = http.ClientRequest.get(url)
+        if !key.is_empty() { r = r.with_bearer(key)? }
+        let open = http.HttpStream.open(r.with_timeout(http.ClientTimeout { headers_ms: ms, total_ms: ms, idle_ms: ms }), http.StreamConfig { allow_http: true, allow_private_ips: true })?
+        defer http.HttpStream.close(move open)
+        Option.Some((open.status(), open.read_all_text()?))
+    } catch {
+        http.ClientError.Request { .. } => Option.None
+        http.ClientError.Response { .. } => Option.None
+        _ => Option.None
+    }
+    // No address in the text: a port such as 4013 must not read as a refused key.
+    let found = got ?? return .Err("Unable to connect. Is 9router running?")
+    .Ok(found)
+}
+
+/// Why `/v1/models` cannot be read, "" when it can.
+pub fn test_connection(c: Config, timeout: u64) -> str needs { pi.World, std.tasks.Tasks } {
+    match get("${c.base}/v1/models", c.key, timeout) {
+        .Ok(answer) => if answer.0 < 300 { "" } else { "HTTP ${answer.0}: ${pi.ansi.clean(answer.1)}" }
+        .Err(why) => why.clone()
+    }
+}
+
+pub fn is_auth(why: str) -> bool {
+    let w = std.text.lower(why)
+    ["401", "403", "unauthorized", "forbidden", "api key", "auth"].any({ mark => w.contains(mark) })
+}
+
+fn fetch(dir: str, c: Config, timeout: u64) -> Result<u64, str> needs { pi.World, std.tasks.Tasks } {
+    let (status, text) = match get("${c.base}/v1/models", c.key, timeout) { .Ok(x) => x.clone(), .Err(why) => return .Err(why.clone()) }
+    if status >= 300 { return .Err("9router returned $status: ${pi.ansi.clean(text)}") }
+    let payload = std.json.Value.parse(text) ?? return .Err("9router sent a list that is not JSON")
+    let list = at(payload, "data")
+    if list.len() == 0 { return .Err("no models returned by /v1/models") }
+    let index = index_of(metadata(dir, timeout))
+    let models: Vec<str> = []
+    let found: Vec<str> = []
+    for i in 0..list.len() {
+        let model = (list.at_view(i) ?? break).to_owned()
+        let id = pi.tool.text_at(model, "id")
+        models.push(model.encode())
+        let meta = lookup(index, id)
+        if !meta.is_null() { found.push("${pi.tool.quoted(id)}:${meta.encode()}") }
+    }
+    let wrong = write(cache_path(dir), "{\"baseUrl\":${pi.tool.quoted(c.base)},\"apiKeyHash\":\"${fingerprint(c.key)}\",\"ts\":${pi.now_ms()},\"models\":[${std.text.join(models, ",")}],\"metadata\":{${std.text.join(found, ",")}}}\n")
+    if wrong.is_empty() { .Ok(models.len()) } else { .Err(wrong) }
+}
+
+/// Asks the router for its models and keeps them. A refused key forgets the kept ones; any other failure leaves
+/// them in use.
+pub fn discover(dir: str, c: Config, timeout: u64) -> State needs { pi.World, std.tasks.Tasks } {
+    match fetch(dir, c, timeout) {
+        .Ok(_) => State { asked: true }
+        .Err(why) => {
+            let auth = is_auth(why)
+            if auth { clear(dir, c) }
+            State { asked: true, error: if auth { "auth required ($why)" } else { why.clone() }, auth }
+        }
+    }
+}
+
+fn wanted(dir: str) -> bool needs { pi.World, std.tasks.Tasks } { std.sys.Env.var("PI_OFFLINE").is_none() && configured(dir) }
+
+/// Before the first registry: without kept models the run has to wait for the list, `START_MS` at most.
+pub fn cold_start(dir: str, offline: bool) -> State needs { pi.World, std.tasks.Tasks } {
+    if offline || !wanted(dir) { return State {} }
+    let c = config(dir)
+    if cached(dir, c).is_empty() { discover(dir, c, START_MS) } else { State {} }
+}
+
+/// The refresh of a run that has no screen to do it beside, unless the start just asked.
+pub fn keep_fresh(dir: str, state: State, offline: bool) -> State needs { pi.World, std.tasks.Tasks } {
+    if state.asked || offline || !wanted(dir) { return State {} }
+    discover(dir, config(dir), START_MS)
+}
+
+/// The one line about the connection; "" and no level for a router that is not set up.
+pub fn status_line(dir: str, state: State) -> str needs { pi.World, std.tasks.Tasks } {
+    if state.error.is_empty() { return if cached(dir, config(dir)).is_empty() { "idle" } else { "connected" } }
+    "${if state.auth { "not configured" } else { "disconnected" }} \u{2014} ${state.error}"
+}
