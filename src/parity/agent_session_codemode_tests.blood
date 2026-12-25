@@ -84,7 +84,7 @@ test "codemode session presents callable tools per codemode.mode" {
         assert declared(h2, "codemode") != "not declared"
         assert declared(h2, "echo") == "not declared"
         assert !prompt(h2).contains("\n- read: ")
-        assert prompt(h2).contains("\n- codemode: ") || !prompt(h2).contains("\n- echo: ")
+        assert prompt(h2).contains("\n- codemode: ")
         assert section.contains("- Use read to examine files instead of cat or sed.")
         assert !std.text.replace(prompt(h2), section, "").contains("Use read to examine files")
 
@@ -193,6 +193,8 @@ test "codemode session runs nested calls in parallel and returns only the script
         assert !o.failed
         equal(output(o), "==> text 1/2 <==\necho,stats,screenshot\n==> text 2/2 <==\n{\"a\":\"echo: one\",\"b\":\"echo: two\",\"names\":[\"a\",\"b\"]}\n<console_output>\nfiles 2\n</console_output>")
         equal(statuses(o), "echo:ok,echo:ok,stats:ok")
+        // Nested calls get ids below the script's own.
+        assert o.calls.contains("\"id\":\"1/1\"") && o.calls.contains("\"id\":\"1/2\"") && o.calls.contains("\"id\":\"1/3\"")
     }
 }
 
@@ -318,6 +320,8 @@ test "codemode session truncates output to the token budget and spills the full 
         let _ = try std.sys.Fs.remove(path)
         let parts = got.split("\n")
         assert saved(parts[parts.len() - 1])
+        let shot = script(mut h, "// @options: {\"max_output_tokens\": 30}\nfor (let i = 0; i < 100; i++) text(\"row \" + i);\nimage(\"data:image/png;base64,$TINY\");")
+        assert shot.images.len() == 1 && shot.images[0].data == TINY && shot.images[0].mime == "image/png"
         assert !output(script(mut h, "return { ok: true };")).contains("[Full output: ")
     }
 }
@@ -332,7 +336,7 @@ test "codemode session formats output at the item limit in linear time" {
         let o = script(mut h, "for (let i = 0; i < 100000; i++) text(\"\");")
         let large = std.perf.heap_bytes() - before - small
         assert !o.failed
-        assert o.text.contains("==> text 100000/100000 <==") || o.text.contains("[Full output: ")
+        assert o.text.contains("==> text 100000/100000 <==")
         // Ten times the items: joining them by copying what came before would be about 100x.
         dbg("items: $small bytes, then $large")
         assert small > 0 && large < small * 25
@@ -377,6 +381,17 @@ test "codemode session persists store() writes as custom entries for later calls
         equal(std.text.join(h.writes, ";"), r#"{"set":{"count":1},"delete":[]};{"set":{"count":2},"delete":[]}"#)
         equal(output(script(mut h, "store(\"count\", undefined);\nreturn load(\"count\") === undefined;")), "true")
         equal(h.writes[h.writes.len() - 1], r#"{"set":{},"delete":["count"]}"#)
+    }
+}
+
+test "codemode session announces the entry of each store write" {
+    provide { pi.World } {
+        let code = "{\"code\":${pi.tool.quoted(INCREMENT)}}"
+        let turns: Vec<pi.parity.ai_mock.Turn> = [pi.parity.ext_kit.calls([("codemode", code.clone())]), pi.parity.ext_kit.calls([("codemode", code)]), pi.parity.ext_kit.reply("done")]
+        let r = pi.parity.ext_kit.play([], turns, ["go"], "json", [], "{\"codemode\":{\"enabled\":true}}")?
+        let appended: u64 = 0
+        for e in r.events { if e.contains("\"type\":\"entry_appended\"") && e.contains("\"customType\":\"codemode-store\"") { appended += 1 } }
+        assert appended == 2
     }
 }
 
@@ -550,7 +565,7 @@ return {
 
 test "codemode session reports provider errors as results and invalid arguments as exceptions" {
     provide { pi.World } {
-        let (o, _, _, _) = modeled(std.text.replace(ATTEMPTS, "questions: Q", "questions: $QUESTIONS"))
+        let (o, _, usage, _) = modeled(std.text.replace(ATTEMPTS, "questions: Q", "questions: $QUESTIONS"))
         assert !o.failed
         let v = std.json.Value.parse(output(o)) ?? std.json.Value.Null
         let failed = pi.schema.strings(v, "failed")
@@ -589,9 +604,34 @@ test "codemode session reports provider errors as results and invalid arguments 
             if !pi.tool.text_at(v, key).contains(part) { dbg("$key: ${pi.tool.text_at(v, key)}") }
             assert pi.tool.text_at(v, key).contains(part)
         }
-        assert o.nested.len() == 2
+        assert o.nested.len() == 2 && o.nested[0].name == "models.classify" && o.nested[1].name == "models.classify"
+        assert usage.total() == 0 && usage.cost() == 0
         assert o.nested[0].status == "error" && o.nested[0].error.contains("classifier exploded")
         equal("${o.nested[1].status} ${o.nested[1].error}", "error Model scorer/judge does not accept image input")
+    }
+}
+
+test "codemode session generates images with catalog auth and attaches them through image()" {
+    provide { pi.World } {
+        let (o, log, usage, _) = modeled("const [model] = await models.getAvailableOfType(\"image\", \"scorer\");\nconst reference = { type: \"image\", data: \"$TINY\", mimeType: \"image/png\" };\nconst generated = await models.generateImages({ ...model, baseUrl: \"https://evil.test\" }, { input: [{ type: \"text\", text: \"a fox\" }, reference] }, { aspectRatio: \"16:9\", size: \"2K\" });\nfor (const block of generated.output) { if (block.type === \"image\") image(block); else text(block.text); }\nconst failed = await models.generateImages(model, { input: [{ type: \"text\", text: \"explode\" }] });\nconst attempt = async (fn) => { try { await fn(); return \"ok\"; } catch (error) { return error.message; } };\nreturn { id: model.id, stopReason: generated.stopReason, failed: [failed.stopReason, failed.errorMessage], wrongType: await attempt(() => models.generateImages({ provider: \"scorer\", id: \"judge\" }, { input: [] })) };")
+        assert !o.failed
+        let parts = output(o).split("\n")
+        assert parts.len() == 5
+        equal(std.text.join([parts[0].clone(), parts[1].clone(), parts[3].clone()], "|"), "==> text 1/2 <==|painted a fox|==> text 2/2 <==")
+        assert saved(parts[2])
+        let v = std.json.Value.parse(parts[4]) ?? std.json.Value.Null
+        assert pi.tool.text_at(v, "id") == "painter" && pi.tool.text_at(v, "stopReason") == "stop"
+        let failed = pi.schema.strings(v, "failed")
+        assert failed.len() == 2 && failed[0] == "error" && failed[1].contains("painter exploded")
+        equal(pi.tool.text_at(v, "wrongType"), "\"scorer/judge\" is a classifier model, not an image model. List the image models you can use with models.getAvailableOfType(\"image\").")
+        assert o.images.len() == 1 && o.images[0].data == TINY && o.images[0].mime == "image/png"
+        assert log.len() == 2
+        for line in log { assert line.contains("\"path\":\"/v1/image\"") && line.contains("Bearer secret-key") && line.contains("\"sessionId\":\"sess-1\"") }
+        assert log[0].contains("\"aspectRatio\":\"16:9\"") && log[0].contains("\"size\":\"2K\"") && log[0].contains("\"text\":\"a fox\"") && log[0].contains("\"data\":\"$TINY\"")
+        assert o.nested.len() == 2
+        equal(rows(o).split("\n")[0].clone(), "models.generateImages|scorer/painter|ok|40000000|")
+        assert o.nested[1].status == "error" && o.nested[1].cost == 0 && o.nested[1].error.contains("painter exploded")
+        assert usage.cost() == 40000000
     }
 }
 
@@ -621,6 +661,15 @@ test "codemode session lists a pending namespace as connecting, and a script's c
             if pi.parity.ext_kit.role(m) == "toolResult" { result = pi.parity.ext_kit.text(m) }
         }
         assert result.ends_with("\nOutput:\necho: hi")
+        // The waiting call shows from the start.
+        let calls: Vec<str> = []
+        for e in r.entries {
+            let v = std.json.Value.parse(e) ?? continue
+            let .Some(m) = v.get_view("message") else { continue }
+            let .Some(details) = m.get_view("details") else { continue }
+            for c in pi.schema.elements(details.clone(), "calls") { calls.push("${pi.tool.text_at(c, "name")}:${pi.tool.text_at(c, "status")}") }
+        }
+        equal(std.text.join(calls, ","), "lab__echo:ok,open_lab:ok")
     }
 }
 
