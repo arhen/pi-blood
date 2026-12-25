@@ -1677,6 +1677,12 @@ export default (pi) => {
 		assert.match(s, /got Bo/);
 		assert.match(s, /--- exited 0/);
 	},
+	async "a relative --agent-dir is read from the working directory"() {
+		const at = setup({ "work/agent/models.json": { providers: { local: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "test", models: [{ id: "agent-dir-model" }] } } } });
+		const r = await run(at, ["--list-models", "agent-dir", "--agent-dir", "agent"]);
+		assert.match(r.out, /agent-dir-model/);
+		assert.equal(r.err, "");
+	},
 	async "terminal: what a session_start handler says during a reload stays on screen"() {
 		const at = setup({ ".pi-blood/extensions/n.js": `export default (pi) => pi.on("session_start", (e, ctx) => ctx.ui.notify("notify:" + e.reason, "error"))` });
 		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@0.5", "/reload\r", "@2", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
