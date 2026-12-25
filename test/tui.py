@@ -1,5 +1,5 @@
 """Drives ./pi in a pseudo-terminal and prints the screen after each step. Usage: tui.py <base-url or - for no key> <home> <step>...
-A step is text to type (escapes like \\r allowed), @seconds to wait, kill:TERM to signal pi, lose to take the terminal away, or ? to print the screen now."""
+A step is text to type (escapes like \\r allowed), @seconds to wait, cursor to count the cursor codes written since the last one, kill:TERM to signal pi, lose to take the terminal away, or ? to print the screen now."""
 import os, pty, select, signal, sys, time, struct, fcntl, termios
 base, home, steps = sys.argv[1], sys.argv[2], sys.argv[3:]
 ROWS, COLS = 30, 90
@@ -93,9 +93,13 @@ def screen():
         i += 1
     return "\n".join("".join(l).rstrip() for l in g)
 pump(0.6)
+seen = [0, 0]
 for s in steps:
     if s.startswith("@"): pump(float(s[1:])); continue
     if s == "?": print(screen()); continue
+    if s == "cursor":
+        print("[cursor shown=%d reverse=%d]" % (raw.count(b"\x1b[?25h") - seen[0], raw.count(b"\x1b[7m") - seen[1]))
+        seen = [raw.count(b"\x1b[?25h"), raw.count(b"\x1b[7m")]; continue
     if s == "lose":
         os.close(fd)
         for _ in range(300):

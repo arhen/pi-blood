@@ -810,6 +810,20 @@ export default function (pi) {
 		assert.match(s, /\nnow\n\nafterwards\n/);
 		assert.doesNotMatch(s.split("---")[0], /later: |next: /);
 	},
+	async "terminal: showHardwareCursor shows the terminal's cursor and draws none, at start, while typing and during a run"() {
+		for (const [shown, tuiMode] of [[true, "fullscreen"], [true, "regular"], [false, "fullscreen"]]) {
+			const at = setup({ ".pi-blood/settings.json": { showHardwareCursor: shown, tuiMode } });
+			plays({ hang: true });
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1", "cursor", "abc", "@0.5", "cursor", "\\r", "@1", "def", "@0.5", "cursor", "\\x03", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			child.stderr.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			const counts = [...s.matchAll(/\[cursor shown=(\d+) reverse=(\d+)\]/g)].map((m) => [Number(m[1]), Number(m[2])]);
+			assert.equal(counts.length, 3, s);
+			for (const [cursor, reverse] of counts) assert.ok(shown ? cursor > 0 && reverse === 0 : cursor === 0 && reverse > 0, `${shown} ${tuiMode} ${JSON.stringify(counts)}`);
+		}
+	},
 	async "terminal: ctrl+z stops pi, and continuing it brings the screen back"() {
 		const at = setup({});
 		plays({ text: "still here" });
