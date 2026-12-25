@@ -25,7 +25,8 @@ def frames(path):
         f = f[:next((i for i, l in enumerate(f) if l.startswith("──")), len(f))]
         f = [re.sub(r"(\d+m )?\d+(\.\d+)?s\b", "Ns", l) for l in f]
         while f and not f[0]: f.pop(0)
-        while f and not f[-1]: f.pop()
+        # The full screen fills up with blank rows; elsewhere the gap above the editor counts.
+        while f and not f[-1] and (os.environ.get("MODE") == "fullscreen" or not any(f)): f.pop()
         if f and (not out or out[-1] != f): out.append(f)
     return out
 def compare(blood, real, *more):
