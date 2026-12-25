@@ -32,7 +32,7 @@ Differences no test covers (O = `packages/add/pi-add-mode/src`):
 
 ## goal (`core/pi-core-goal`)
 
-43 rows read: 37 equal, 6 weaker (2 likely bug, 4 test only). Source read: `index.ts`, `usage-retry.ts`, README, the
+43 rows read: 38 equal, 5 weaker (2 likely bug, 3 test only). Source read: `index.ts`, `usage-retry.ts`, README, the
 four test files against `goal*.blood`, `recovery_tests`, `runtime_tests`, `usage_retry_tests` and the call sites in
 `agent.blood`, `ext_agent.blood`, `tui.blood`. The `recovery` tests drive `pi.goal.Runtime`, so `goal_agent.blood` is
 covered only by the 5 runtime cases. The goal e2e cases were not judged.
@@ -57,7 +57,7 @@ Differences no test covers (O = `packages/core/pi-core-goal/src/index.ts`):
 
 ## subagents (`core/pi-core-subagent`)
 
-324 rows read: 260 equal, 64 weaker (14 likely bug, 7 unclear, 43 test only). Rows were compared case by case; many
+324 rows read: 261 equal, 63 weaker (13 likely bug, 7 unclear, 43 test only). Rows were compared case by case; many
 `equal` rows call internal functions where the original does the same.
 
 Source read in full: `index.ts` from line 200 (tools, hooks, shortcuts) and `openSession`/`openPeek`/`/subagents`,
