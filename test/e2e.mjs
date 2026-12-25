@@ -373,7 +373,7 @@ const tests = {
 			child.stdout.on("data", (d) => (out += d));
 			const lines = () => out.split("\n").filter((l) => l.endsWith("}")).map((l) => JSON.parse(l));
 			const send = (line) => child.stdin.write(JSON.stringify(line) + "\n");
-			const statuses = () => lines().filter((l) => l.method === "setStatus").map((l) => l.statusText);
+			const statuses = () => lines().filter((l) => l.method === "setStatus" && l.statusKey === "goal").map((l) => l.statusText);
 			send({ type: "prompt", message: "/goal ship it" });
 			await until(() => out.includes("tool_execution_start"), () => out.slice(-2000));
 			send({ id: "s", type: "steer", message: "/goal pause" });
@@ -478,6 +478,27 @@ const tests = {
 		child.stdin.write('{"id":2,"type":"prompt","message":"/goal another"}\n');
 		plays({ calls: [["update_goal", { status: "blocked" }]] }, { text: "stuck" }, { calls: [["update_goal", { status: "blocked" }]] });
 		await until('"statusText":"Goal blocked (/goal resume)"');
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+	},
+	async "speed: a response gives the status and /tps-stats, and another thinking level starts over"() {
+		const at = setup();
+		plays({ text: "hello" });
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		const until = async (what) => { for (let i = 0; i < 600 && !what.test(out); i++) await new Promise((ok) => setTimeout(ok, 10)); assert.match(out, what); };
+		const say = (x) => child.stdin.write(JSON.stringify(x) + "\n");
+		say({ type: "prompt", message: "/tps-stats" });
+		await until(/t\/s Stats: no data yet/);
+		say({ type: "prompt", message: "hi" });
+		await until(/"statusKey":"tps","statusText":"eff \d+ t\/s \| \d+,\ds ttft"/);
+		await until(/"agent_settled"/);
+		say({ type: "prompt", message: "/tps-stats" });
+		await until(/Samples: 1\\nAverage: /);
+		say({ type: "set_thinking_level", level: "low" });
+		await until(/"statusText":"t\/s reset anthropic\//);
+		await until(/"statusKey":"tps"\}/);
 		child.stdin.end();
 		await new Promise((ok) => child.on("close", ok));
 	},
@@ -1530,13 +1551,13 @@ export default (pi) => {
 		const at = setup({ ".pi-blood/extensions/e.js": "export default (pi) => pi.registerCommand('wave', { description: 'Waves', handler: () => 'waved' })", "work/notes.txt": "NOTE BODY" });
 		plays({ text: "**Hello** there", calls: [["bash", { command: "sleep 2.5; echo ran" }]] }, { text: "steered" }, { text: "second" });
 		let s = await tui(at, "hi @no", "\\t", "\\r", "@0.4", "also this", "\\r", "@2.8");
-		assert.match(s, / hi @notes\.txt/);
+		assert.match(s, / hi notes\.txt/);
 		assert.match(s, /Hello there\n/);
 		assert.match(s, /• Ran bash sleep 2\.5; echo ran ▸/);
 		assert.match(s, / also this\n[\s\S]*steered/);
 		assert.match(s, /~\/work +anthropic ▪ claude-opus-5-5 ▪ medium/);
 		assert.match(s, /can explain its own features[\s\S]*Worked for \d+s/);
-		assert.equal(said(seen[0].body.messages[0]), "hi @notes.txt");
+		assert.equal(said(seen[0].body.messages[0]), "hi notes.txt");
 		assert.equal(said(seen[1].body.messages.at(-1)), "also this");
 		s = await tui(at, "/senja\\r", "@0.3");
 		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium[\s\S]*/);
@@ -2505,7 +2526,7 @@ export default (pi) => {
 		assert.match(s, /--- exited 0/);
 		// The configuration menu comes back after a change, and a new session says the models again.
 		assert.match(s, /9router connection updated — 2 models[\s\S]*9router configuration/);
-		assert.match(s, /Started a new session\n9router connected — 2 models available/);
+		assert.match(s, /Started a new session\n\n 9router connected — 2 models available/);
 	},
 	async "terminal: /9router-status typed during a run shows at its next turn"() {
 		const nine = await router();

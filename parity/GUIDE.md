@@ -54,7 +54,7 @@ the session has a goal (user decision, 26 December). `codemode.mode` is upstream
 
 ## First-party features (user decision, 24 December)
 
-Five of the user's own pi extensions become part of pi-blood itself, written in Blood, not run as extensions:
+Six of the user's own pi extensions become part of pi-blood itself, written in Blood, not run as extensions:
 
 | Feature | Source under `~/Code/personal/pi-extensions/packages` (read-only) | Blood files | Ledger |
 |---|---|---|---|
@@ -63,6 +63,7 @@ Five of the user's own pi extensions become part of pi-blood itself, written in 
 | modes | `add/pi-add-mode` | `src/mode*.blood` | `parity/own/mode.tsv` |
 | senja | `add/pi-senja` | `src/senja*.blood`, theme data | `parity/own/senja.tsv` |
 | 9router | `add/pi-add-9router` | `src/ninerouter*.blood` | `parity/own/9router.tsv` |
+| speed (added 26 December) | `core/pi-core-tps-stats` | `src/tps.blood` | none: its test is one script without named cases; the `tps:` tests hold its assertions |
 
 - Their own tests are ported like upstream's, one ledger row per case, in `parity/own/`, which is not part of upstream's
   totals. Same columns and statuses.
