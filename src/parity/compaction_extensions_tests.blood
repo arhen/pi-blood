@@ -330,3 +330,110 @@ test "uses model token settings for every compaction path" {
         }
     }
 }
+
+/// An auto compaction of a model whose sign-in has expired, stopped once `marker` exists. `program` renews
+/// the token apart. Returns what the run reported and how long after the stop it took.
+fn stopped_at_auth(dir: str, marker: str, program: str) -> Vec<str> needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    std.sys.Env.Test.set("PI_REFRESH_PROGRAM", program)
+    assert pi.login.save(dir, "radius", "{\"type\":\"oauth\",\"access\":\"old\",\"refresh\":\"r\",\"expires\":0}") == ""
+    let m = pi.model.Model { provider: "radius", id: "m", name: "m", api: "anthropic-messages", base: "http://127.0.0.1:9", context: 200000, max_output: 100 }
+    let session = pi.session.Session.parse(pi.parity.session_regressions.history()) ?? pi.session.Session.new("", dir, "", "")
+    let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.offline(dir), m, "off", session)
+    defer a.close()
+    a.replay()
+    a.configure(pi.settings.Settings.memory("{\"compaction\":{\"keepRecentTokens\":1}}"))
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let events = std.sync.Channel.new<str>(64)
+    let io = pi.agent.Io.queued(events, stop)
+    scope {
+        let esc = fork {
+            let until = std.sys.Clock.now() + 8000000000
+            while !(std.sys.Fs.exists(marker) ?? false) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
+            stop.cancel()
+        }
+        let _ = pi.compact.run(mut a, "threshold", "", io)
+        std.tasks.Task.join_ok(move esc)
+    }
+    io.close()
+    let seen: Vec<str> = []
+    loop { let .Ok(line) = events.try_recv() else { break }; seen.push(line.clone()) }
+    std.sync.Channel.release(move events)
+    seen
+}
+
+fn script(path: str, body: str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, 0o700)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str("#!/bin/sh\n$body\n"))?
+}
+
+test "cancels summarization authentication" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            // The token endpoint is silent until long after the stop.
+            script("$dir/renew", "touch \"$dir/asked\"; sleep 3; printf '{\"radius\":{\"type\":\"oauth\",\"access\":\"new\",\"refresh\":\"r2\",\"expires\":99999999999999}}' > \"$dir/auth.json\"")?
+            let seen = stopped_at_auth(dir, "$dir/asked", "$dir/renew")?
+            // It did not wait for the refresh, which goes on and saves the rotated token.
+            assert pi.parity.login.credential(dir, "radius", "refresh") == "r"
+            assert seen.len() == 2 && seen[0].contains("compaction_start") && seen[1].contains("\"aborted\":true")
+            let until = std.sys.Clock.now() + 10000000000
+            while pi.parity.login.credential(dir, "radius", "refresh") != "r2" && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(50)) }
+            assert pi.parity.login.credential(dir, "radius", "refresh") == "r2"
+        }
+    }
+}
+
+test "a refresh waiting for the auth.json lock when its model runtime retires sends no token request" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        provide { std.sys.Env.Test } {
+            script("$dir/renew", "touch \"$dir/asked\"")?
+            // Another writer holds the lock until the stop has been answered.
+            let held: Option<std.os.Fd> = try { std.sys.Fs.open("$dir/auth.json.lock", std.sys.OpenHow.ReadWriteCreateNoFollow)? }
+            let .Some(fd) = move held else { return }
+            defer std.sys.Fs.close_quiet(move fd)
+            assert (try std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)) is .Ok(_)
+            std.sys.Env.Test.set("PI_REFRESH_PROGRAM", "$dir/renew")
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            std.sys.Fs.write("$dir/auth.json", std.bytes.of_str("{\"radius\":{\"type\":\"oauth\",\"access\":\"old\",\"refresh\":\"r\",\"expires\":0}}"))?
+            let got = scope {
+                let esc = fork { std.sys.Clock.sleep(std.time.millis(100)); stop.cancel() }
+                let got = pi.login.token_unless(dir, "radius", "", .Some(stop.token()))
+                std.tasks.Task.join_ok(move esc)
+                got
+            }
+            assert got is .Err(why) && why == "Request was aborted"
+            assert !std.sys.Fs.exists("$dir/asked")?
+            assert pi.parity.login.credential(dir, "radius", "refresh") == "r"
+        }
+    }
+}
+
+test "the refresh apart renews and saves the sign-in" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save(dir, "radius", "{\"type\":\"oauth\",\"access\":\"old\",\"refresh\":\"r\",\"expires\":99999999999999}") == ""
+            // A token the server refused is renewed though it has not run out.
+            let code = scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, pi.parity.login.tokens("new", "r2"))]) }
+                let code = try pi.start(["--agent-dir", dir.clone(), "auth", "refresh", "radius", pi.refresh_apart.mark("old")])
+                let _ = std.tasks.Task.join_ok(move server)
+                match code { .Ok(c) => c, .Err(_) => 1 }
+            }
+            assert code == 0 && pi.parity.login.credential(dir, "radius", "refresh") == "r2"
+        }
+    }
+}
