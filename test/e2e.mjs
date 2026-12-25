@@ -208,8 +208,8 @@ const MEET_EXT = `const SH = ${JSON.stringify(SH)};
 const q = (s) => "'" + s.replaceAll("'", "'\\\\''") + "'";
 export default function (pi) {
 	const tool = (name, execute) => pi.registerTool({ name, description: "Meet", parameters: { type: "object" }, execute });
-	tool("ext_shell", async ({ dir, me, others }) => (await pi.exec(["sh", "-c", SH, dir, me, ...others].map(q).join(" "))).output.trim());
-	tool("ext_args", async ({ dir, me, others }) => (await pi.exec("sh", ["-c", SH, dir, me, ...others])).stdout.trim());
+	tool("ext_shell", async (_id, { dir, me, others }) => (await pi.exec(["sh", "-c", SH, dir, me, ...others].map(q).join(" "))).output.trim());
+	tool("ext_args", async (_id, { dir, me, others }) => (await pi.exec("sh", ["-c", SH, dir, me, ...others])).stdout.trim());
 }`;
 // Returns the calls of each group and what every call must answer.
 function meetings(dir) {
@@ -943,7 +943,7 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 		const at = setup({
 			".pi-blood/extensions/good.js": `let n = 0;
 export default function (pi) {
-  pi.registerTool({ name: "count", description: "Counts", parameters: { type: "object", properties: { by: { type: "integer" } }, required: ["by"] }, async execute({ by }) { const r = await pi.exec("echo shell"); n += by; return n + r.output.trim(); } });
+  pi.registerTool({ name: "count", description: "Counts", parameters: { type: "object", properties: { by: { type: "integer" } }, required: ["by"] }, async execute(_id, { by }) { const r = await pi.exec("echo shell"); n += by; return n + r.output.trim(); } });
   pi.registerCommand("hey", { description: "d", handler: (args, ctx) => pi.sendUserMessage("from command " + args) });
   pi.on("tool_call", (e) => e.toolName === "bash" && e.input.command.includes("rm") ? { block: true, reason: "no rm" } : undefined);
   pi.on("tool_result", (e) => e.toolName === "read" ? { text: e.text.replace("secret", "[gone]") } : undefined);
@@ -1206,7 +1206,7 @@ export default (pi) => {
   }).map((path) => where + ":" + path);
   let found = missing("pi", pi);
   pi.on("session_start", (e, ctx) => { found.push(...missing("event", ctx)); });
-  pi.registerTool({ name: "probe", description: "probe", parameters: { type: "object" }, execute: async (args, ctx) => JSON.stringify([...found, ...missing("event", ctx), ...missing("tool", ctx)]) });
+  pi.registerTool({ name: "probe", description: "probe", parameters: { type: "object" }, execute: async (_id, args, _signal, _onUpdate, ctx) => JSON.stringify([...found, ...missing("event", ctx), ...missing("tool", ctx)]) });
   pi.registerCommand("probe", { handler: async (args, ctx) => JSON.stringify([...missing("event", ctx), ...missing("command", ctx)]) });
   pi.registerCommand("replace", { handler: async (args, ctx) => { await ctx.newSession({ withSession: async (next) => next.ui.notify("replaced " + typeof next.sendUserMessage + " " + typeof next.sendMessage) }); } });
 }` });
@@ -1791,6 +1791,19 @@ export default (pi) => {
 		const at = setup({ ".pi-blood/extensions/w.js": `export default (pi) => { pi.registerTool({ name: "mine", description: "d", parameters: { type: "object" }, execute: () => "" }); pi.registerCommand("where", { handler: async () => [pi.getCommands().find((c) => c.name === "where").sourceInfo, pi.getAllTools().find((t) => t.name === "mine").sourceInfo].map((s) => s.scope + " " + s.source).join(", ") }); }` });
 		const { out, err } = await run(at, ["-p", "/where", ...M]);
 		assert.match(out, /^user auto, user auto/, out + err);
+	},
+	async "extensions: a tool gets upstream's five arguments, and a built-in one takes them too"() {
+		const at = setup({ "work/a.txt": "IN-FILE", ".pi-blood/extensions/five.js": `export default (pi) => {
+  pi.registerTool({ name: "five", description: "d", parameters: { type: "object", properties: { a: { type: "string" } } }, async execute(toolCallId, params, signal, onUpdate, ctx) {
+    onUpdate({ content: [{ type: "text", text: "HALF" }], details: {} });
+    const read = await pi.createReadTool(ctx.cwd).execute(toolCallId, { path: "a.txt" }, signal, onUpdate);
+    return [toolCallId === ctx.toolCallId, toolCallId, params.a, signal.aborted, typeof signal.addEventListener, ctx.cwd.endsWith("work"), typeof ctx.update, read.content[0].text].join(" ");
+  } });
+}` });
+		plays({ calls: [["five", { a: "A" }]] }, { text: "done" });
+		const { out, err } = await run(at, ["--mode", "json", "-p", "go", ...M]);
+		assert.deepEqual(lastResult(1)[0], "true t0 A false function true function IN-FILE", err);
+		assert.match(out, /"tool_execution_update"[^\n]*"HALF"/);
 	},
 	async "extensions: a command's sendUserMessage takes its images to the model"() {
 		const at = setup({ ".pi-blood/extensions/pic.js": `export default (pi) => pi.registerCommand("pic", { handler: async () => { pi.sendUserMessage([{ type: "text", text: "look" }, { type: "image", data: "R0lGODlhAQABAAAAADs=", mimeType: "image/gif" }]); } });` });

@@ -334,9 +334,8 @@ export default function (pi) {
       },
     },
 
-    async execute(params, ctx, onUpdate) {
+    async execute(_id, params, signal, onUpdate, ctx) {
       const scope = params.agentScope ?? "user";
-      const { signal } = ctx;
       const defaults = {
         model: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
         thinkingLevel: ctx.thinkingLevel,
@@ -437,7 +436,7 @@ export default function (pi) {
       return answer(truncateModelOutput(text), makeDetails("single")([result]));
     },
 
-    renderCall(args, { theme }) {
+    renderCall(args, theme) {
       const scope = args.agentScope ?? "user";
       const title = theme.fg("toolTitle", theme.bold("subagent "));
       const clip = (text, n) => (text.length > n ? `${text.slice(0, n)}...` : text);
@@ -460,7 +459,7 @@ export default function (pi) {
       ];
     },
 
-    renderResult(result, { expanded, theme }) {
+    renderResult(result, { expanded }, theme) {
       const details = result.details;
       const plain = result.content[0]?.type === "text" ? result.content[0].text : "(no output)";
       if (!details || details.results.length === 0) return plain;
