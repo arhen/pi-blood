@@ -373,7 +373,7 @@ const tests = {
 			child.stdout.on("data", (d) => (out += d));
 			const lines = () => out.split("\n").filter((l) => l.endsWith("}")).map((l) => JSON.parse(l));
 			const send = (line) => child.stdin.write(JSON.stringify(line) + "\n");
-			const statuses = () => lines().filter((l) => l.method === "setStatus").map((l) => l.statusText);
+			const statuses = () => lines().filter((l) => l.method === "setStatus" && l.statusKey === "goal").map((l) => l.statusText);
 			send({ type: "prompt", message: "/goal ship it" });
 			await until(() => out.includes("tool_execution_start"), () => out.slice(-2000));
 			send({ id: "s", type: "steer", message: "/goal pause" });
@@ -2482,7 +2482,7 @@ export default (pi) => {
 		assert.match(s, /--- exited 0/);
 		// The configuration menu comes back after a change, and a new session says the models again.
 		assert.match(s, /9router connection updated — 2 models[\s\S]*9router configuration/);
-		assert.match(s, /Started a new session\n9router connected — 2 models available/);
+		assert.match(s, /Started a new session\n\n 9router connected — 2 models available/);
 	},
 	async "terminal: /9router-status typed during a run shows at its next turn"() {
 		const nine = await router();
