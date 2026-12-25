@@ -64,6 +64,8 @@ settle() {
 	if [ ${#merged[@]} = 1 ]; then echo "$why" >$q/${merged[0]}.result; echo "$(date +%T) ${merged[0]} fails"; return; fi
 	local half=$(((${#merged[@]} + 1) / 2))
 	echo "$(date +%T) ${merged[*]} fail together"
+	echo "$(date +%T) ${merged[*]}
+$why" >$q/together.log
 	settle "${merged[@]:0:half}"; settle "${merged[@]:half}"
 }
 while :; do
