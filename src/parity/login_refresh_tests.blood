@@ -54,3 +54,71 @@ test "bounds refresh to 15 seconds" {
         }
     }
 }
+
+test "completes interactive login before its bounded background refresh" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = stalled()?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PI_CATALOG_URL", base)
+            assert pi.login.save_key(dir, "anthropic", "sk-test") == ""
+            let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.offline(dir), pi.model.none(), "off", pi.session.Session.new("", dir, "", ""))
+            defer a.close()
+            let stop = std.tasks.CancelSource.new()
+            defer std.tasks.CancelSource.close(move stop)
+            let shown: Vec<str> = []
+            pi.commands.signed_in(mut a, "anthropic", "Saved API key for Anthropic", "Saved the key of anthropic", stop, { (said: str, _: bool) -> () =>
+                // Whether the list was asked for yet when this was shown.
+                let got = try std.sys.Net.accept_nonblocking(listener)
+                let asked = got is .Ok(_)
+                if move got is .Ok(fd) { std.sys.Net.close_quiet(move fd) }
+                shown.push("${if asked { "after: " } else { "" }}$said")
+            }, 200)
+            assert shown.len() == 2
+            assert shown[0].starts_with("Saved the key of anthropic. Selected ")
+            assert shown[1] == "after: Saved API key for Anthropic, but its model catalog refresh timed out; using cached models."
+        }
+    }
+}
+
+/// A sign-in in this pi never waits for another process's refresh: the only thing they share is a file lock.
+test "does not hold login behind an older stalled network catalog refresh" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path()
+        let (listener, base) = stalled()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("PI_CATALOG_URL", base)
+            let free = std.sync.Atomic<u64>.new(0)
+            let got = scope {
+                let server = fork {
+                    let _ = try std.sys.Net.set_nonblocking(listener, false)
+                    let got = try std.sys.Net.accept(listener)
+                    if move got is .Ok(fd) {
+                        for name in ["auth.json.lock", "models-store.json.lock"] {
+                            let stop = std.tasks.CancelSource.new()
+                            if pi.locked("$dir/$name", stop, { => "" }) is .Some(_) { let _ = free.fetch_add(1, std.sync.Ordering.SeqCst) }
+                            std.tasks.CancelSource.close(move stop)
+                        }
+                        let _ = std.sys.Net.recv_upto(fd, mut std.bytes.Bytes.new(), 4096) ?? 0
+                        let _ = try std.sys.Net.send(fd, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                }
+                let got = pi.remote_catalog.refresh(dir, "anthropic", true)
+                std.tasks.Task.join_ok(move server)
+                got
+            }
+            assert got == "" && free.load(std.sync.Ordering.SeqCst) == 2
+            assert pi.login.save_key(dir, "anthropic", "secret") == ""
+            assert pi.parity.login.credential(dir, "anthropic", "key") == "secret"
+            assert pi.model.Registry.offline(dir).available().any({ m => m.provider == "anthropic" })
+        }
+    }
+}
