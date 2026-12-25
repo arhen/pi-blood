@@ -120,13 +120,13 @@ const RUNTIME: str = r#"(function (send, info) {
 		// A background of the 16-color theme is one grey.
 		bg: (color, text) => sgr(100, 49)(text),
 		bold: sgr(1, 22), italic: sgr(3, 23), underline: sgr(4, 24), strikethrough: sgr(9, 29), inverse: sgr(7, 27),
-		style: (text, { fg, bg, bold, italic, underline } = {}) => {
+		style: (text, options = {}) => {
 			let out = String(text);
-			if (fg) out = theme.fg(fg, out);
-			if (bg) out = theme.bg(bg, out);
-			if (bold) out = theme.bold(out);
-			if (italic) out = theme.italic(out);
-			return underline ? theme.underline(out) : out;
+			if (options.fg) out = theme.fg(options.fg, out);
+			if (options.bg) out = theme.bg(options.bg, out);
+			if (options.dim) out = sgr(2, 22)(out);
+			for (const name of ["bold", "italic", "underline", "inverse", "strikethrough"]) if (options[name]) out = theme[name](out);
+			return out;
 		},
 	});
 	const aborts = new Set();
@@ -245,7 +245,11 @@ const RUNTIME: str = r#"(function (send, info) {
 			const kind = "widget:" + key;
 			try { surfaces.get(kind)?.dispose?.(); } catch {}
 			surfaces.delete(kind); widgets.delete(kind); delete painted[kind];
-			if (typeof content !== "function") return show("setWidget", { widgetKey: key, widgetLines: content, widgetPlacement: options?.placement });
+			if (typeof content !== "function") {
+				// The screen takes ten lines of a list, as upstream's does.
+				const lines = onScreen() && content?.length > 10 ? [...content.slice(0, 10), theme.fg("muted", "... (widget truncated)")] : content;
+				return show("setWidget", { widgetKey: key, widgetLines: lines, widgetPlacement: options?.placement });
+			}
 			if (!onScreen()) return;
 			widgets.set(kind, { widgetKey: key, widgetPlacement: options?.placement });
 			surfaces.set(kind, component(content));
@@ -477,9 +481,9 @@ const RUNTIME: str = r#"(function (send, info) {
 		getModelsOfType: (type, provider) => ofType(type, provider),
 		findOfType: (type, provider, id) => ofType(type, provider).find((m) => m.id === id),
 		getModelOfType: (type, provider, id) => ofType(type, provider).find((m) => m.id === id),
-		getAvailableOfType: async (type, provider) => ofType(type, provider),
+		getAvailableOfType: async (type, provider) => ofType(type, provider).filter((m) => m.available !== false),
 		getProviderAuth: async (provider) => {
-			const model = state.models.find((m) => m.provider === provider);
+			const model = [...state.models, ...state.media].find((m) => m.provider === provider);
 			const got = model && await modelAuth(model);
 			return got?.ok ? { auth: { apiKey: got.apiKey, headers: got.headers, baseUrl: got.baseUrl }, env: got.env } : undefined;
 		},
@@ -1080,7 +1084,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		}
 		return last ?? { content: blocks.filter(Boolean), stopReason: blocks.some((b) => b?.type === "toolCall") ? "toolUse" : "stop" };
 	};
-	const drawStates = new Map(), updates = new Map();
+	const drawStates = new Map(), executing = new Set(), listeners = new Map();
 	const run = {
 		// Another session is in front: every extension starts over, in the same VM so that what `withSession` closed
 		// over still runs.
@@ -1090,7 +1094,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			for (const map of [tools, handlers, flags, bus, servers, registered, routers, waiting, messageRenderers, entryRenderers, statuses]) map.clear();
 			for (const list of [toolRenderers, markdownTransformers, completers]) list.length = 0;
 			commands = []; shortcuts = []; order = [];
-			inputs.clear(); branchWatchers.clear(); surfaces.clear(); widgets.clear(); updates.clear();
+			inputs.clear(); branchWatchers.clear(); surfaces.clear(); widgets.clear(); executing.clear(); listeners.clear();
 			for (const kind in painted) delete painted[kind];
 			editor = editorFactory = undefined;
 			screen("reset", {});
@@ -1188,22 +1192,26 @@ const RUNTIME: str = r#"(function (send, info) {
 		async tool(name, args, id) {
 			let open = true;
 			// An update that comes after the tool is done is dropped.
-			const update = (partial) => { if (open) tell("update", name, JSON.stringify({ args, partialResult: typeof partial === "string" ? { content: [{ type: "text", text: partial }] } : partial }), id); };
+			const parent = id.slice(0, id.lastIndexOf("/"));
+			const nested = executing.has(parent) ? { parentToolCallId: parent } : {};
+			const result = (partial) => typeof partial === "string" ? { content: [{ type: "text", text: partial }] } : partial;
+			const update = (partial) => { if (open) tell("update", name, JSON.stringify({ args, partialResult: result(partial), ...nested }), id); };
 			// The updates of a tool this one runs come under an id below its own.
-			const heard = updates.get(id.slice(0, id.lastIndexOf("/")));
-			const forward = (partial) => { update(partial); heard?.forEach((listen) => listen(partial)); };
-			const mine = new Set();
-			updates.set(id, mine);
+			const forward = (partial) => { update(partial); if (open) listeners.get(id)?.(result(partial)); };
+			executing.add(id);
+			// The host numbers this call's nested calls in the order they are asked for.
+			let made = 0;
 			const executeTool = async (tool, input, options) => {
 				if (options?.signal?.aborted) return { result: { content: [{ type: "text", text: "Operation aborted" }] }, isError: true };
-				if (options?.onUpdate) mine.add(options.onUpdate);
+				const child = id + "/" + ++made;
+				if (options?.onUpdate) listeners.set(child, options.onUpdate);
 				try { return await host("tool", { name: String(tool), args: input ?? {}, caller: id }); }
-				finally { mine.delete(options?.onUpdate); }
+				finally { listeners.delete(child); }
 			};
 			const own = Object.assign(Object.create(context()), { update: forward, executeTool, toolCallId: id });
 			Object.defineProperty(own, "tools", { get: () => state.tools.filter((t) => t.callable).map((t) => ({ name: t.name, label: tools.get(t.name)?.tool.label ?? t.name, description: t.description, parameters: t.parameters })), enumerable: true });
 			try { return await tools.get(name).tool.execute(args, own, forward); }
-			finally { open = false; updates.delete(id); }
+			finally { open = false; executing.delete(id); }
 		},
 		async callback(id, { error, replaced, setup, result }) {
 			const waiting = callbacks.get(id);
@@ -1344,6 +1352,6 @@ const RUNTIME: str = r#"(function (send, info) {
 			post("result", id, true, got);
 		}
 		// A tool that throws tells the model its message only, as upstream does.
-		catch (error) { post("result", id, false, kind === "tool" ? error?.message ?? String(error) : describe(error)); }
+		catch (error) { post("result", id, false, kind === "tool" || kind === "prepare" ? error?.message ?? String(error) : describe(error)); }
 	} });
 })"#;

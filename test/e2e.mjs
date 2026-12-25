@@ -803,6 +803,53 @@ export default function (pi) {
 			assert.deepEqual((want ? want.split(" ") : []).filter((k) => !seenEvents.get(name).has(k)), [], name);
 		}
 	},
+	async "extensions: every documented pi and ctx member is defined"() {
+		// The names docs/extensions.md of upstream uses.
+		const documented = {
+			pi: "appendEntry appendUsage events exec getActiveTools getAllTools getCommands getFlag getMcpServers getPendingNamespaces getSessionName getSettings getThinkingLevel on registerCommand registerEntryRenderer registerFlag registerMarkdownTransformer registerMcpServer registerMessageRenderer registerPendingNamespace registerProvider registerShortcut registerTool registerToolRenderer registerVirtualModel sendMessage sendUserMessage setActiveTools setLabel setModel setSessionName setThinkingLevel unregisterMcpServer unregisterProvider unregisterVirtualModel events.emit events.on",
+			event: "abort compact cwd getContextUsage getSystemPrompt hasPendingMessages hasUI isIdle isProjectTrusted mode model modelRegistry scopedModels sessionManager shutdown signal thinkingLevel ui modelRegistry.find modelRegistry.getAvailable modelRegistry.getProvider modelRegistry.streamSimple sessionManager.buildContextEntries sessionManager.getBranch sessionManager.getEntries sessionManager.getLabel sessionManager.getLeafId sessionManager.getSessionFile sessionManager.getSessionId ui.addAutocompleteProvider ui.confirm ui.custom ui.editor ui.getAllThemes ui.getEditorComponent ui.getEditorText ui.getTheme ui.getToolsExpanded ui.input ui.notify ui.onTerminalInput ui.pasteToEditor ui.select ui.setEditorComponent ui.setEditorText ui.setFooter ui.setHeader ui.setHiddenThinkingLabel ui.setStatus ui.setTheme ui.setTitle ui.setToolsExpanded ui.setWidget ui.setWorkingIndicator ui.setWorkingMessage ui.setWorkingVisible ui.theme",
+			command: "fork getSystemPromptOptions navigateTree newSession reload switchSession waitForIdle",
+			tool: "executeTool tools",
+		};
+		// Left out, each with its reason. `pi.extensions` is a key of package.json, not a member;
+		// `ctx.sendUserMessage` is only in the context of `withSession`, which the case below it runs.
+		const except = [];
+		// `ctx.signal` and `ctx.model` may be undefined, as upstream's: being there is what is asked.
+		const may = ["signal", "model", "thinkingLevel"];
+		const at = setup({ ".pi-blood/extensions/probe.js": `const documented = ${JSON.stringify(documented)}, may = ${JSON.stringify(may)};
+export default (pi) => {
+  const missing = (where, root) => documented[where].split(" ").filter((path) => {
+    const keys = path.split("."), last = keys.pop(), holder = keys.reduce((o, k) => o?.[k], root);
+    return may.includes(path) ? !(holder && last in holder) : holder?.[last] === undefined;
+  }).map((path) => where + ":" + path);
+  let found = missing("pi", pi);
+  pi.on("session_start", (e, ctx) => { found.push(...missing("event", ctx)); });
+  pi.registerTool({ name: "probe", description: "probe", parameters: { type: "object" }, execute: async (args, ctx) => JSON.stringify([...found, ...missing("event", ctx), ...missing("tool", ctx)]) });
+  pi.registerCommand("probe", { handler: async (args, ctx) => JSON.stringify([...missing("event", ctx), ...missing("command", ctx)]) });
+  pi.registerCommand("replace", { handler: async (args, ctx) => { await ctx.newSession({ withSession: async (next) => next.ui.notify("replaced " + typeof next.sendUserMessage + " " + typeof next.sendMessage) }); } });
+}` });
+		plays({ calls: [["probe", {}]] }, { text: "done" });
+		const printed = await run(at, ["-p", ...M, "go"]);
+		assert.equal(printed.code, 0, printed.err);
+		assert.deepEqual(JSON.parse(lastResult()[0]).filter((m) => !except.includes(m)), []);
+		const command = await run(at, ["-p", ...M, "/probe"]);
+		assert.equal(command.out.trim(), "[]", command.err);
+		const replaced = await run(at, ["--mode", "rpc", ...M], { input: '{"type":"prompt","message":"/replace"}\n' });
+		assert.match(replaced.out, /replaced function function/, replaced.err);
+	},
+	async "extensions: newSession's setup writes what withSession then finds, and compact hands its result over"() {
+		const at = setup({ ".pi-blood/settings.json": { compaction: { keepRecentTokens: 1 } }, ".pi-blood/extensions/fresh.js": `export default (pi) => {
+  pi.registerCommand("fresh", { handler: async (args, ctx) => { await ctx.newSession({
+  setup: async (sm) => { sm.appendMessage({ role: "user", content: [{ type: "text", text: "carried over" }], timestamp: 1 }); sm.appendMessage({ role: "assistant", content: [{ type: "text", text: "noted" }], stopReason: "stop", timestamp: 2 }); sm.appendMessage({ role: "user", content: [{ type: "text", text: "and more" }], timestamp: 3 }); },
+  withSession: async (next) => { next.ui.notify("found " + next.sessionManager.getEntries().map((e) => e.message?.content?.[0]?.text).filter(Boolean).join()); next.compact({ onComplete: (result) => next.ui.notify("done " + result.summary) }); },
+}); } });
+  pi.on("session_before_compact", () => ({ compaction: { summary: "short", firstKeptEntryId: null, tokensBefore: 7 } }));
+}` });
+		plays();
+		const rpc = await run(at, ["--mode", "rpc", ...M], { input: '{"type":"prompt","message":"/fresh"}\n' });
+		assert.match(rpc.out, /found carried over,noted,and more/, rpc.out);
+		assert.match(rpc.out, /done short/, rpc.out);
+	},
 	async "extensions: a message an extension sends reaches the model as it was, in every mode"() {
 		const files = () => ({ ".pi-blood/extensions/say.js": `export default (pi) => {
   let followed = false;
@@ -1170,6 +1217,28 @@ export default function (pi) {
 		assert.match(JSON.stringify(seen.at(-1)), /"hi"/);
 		assert.match(s, /submitted answer/);
 		assert.match(s, /--- exited 0/);
+	},
+	async "terminal: an extension's widget factory is drawn, and a long list of lines is cut at ten"() {
+		const at = setup({ ".pi-blood/extensions/w.js": `export default (pi) => pi.on("session_start", (e, ctx) => {
+  ctx.ui.setWidget("f", (tui, theme) => ({ render: (width) => [theme.style("FACTORY " + (width > 0), { fg: "accent" })] }));
+  ctx.ui.setWidget("l", Array.from({ length: 12 }, (_, i) => "ROW" + i + "."));
+});` });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.0", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /FACTORY true/);
+		assert.match(s, /ROW9\./);
+		assert.doesNotMatch(s, /ROW10\./);
+		assert.match(s, /widget truncated/);
+	},
+	async "extensions: a command's sendUserMessage takes its images to the model"() {
+		const at = setup({ ".pi-blood/extensions/pic.js": `export default (pi) => pi.registerCommand("pic", { handler: async () => { pi.sendUserMessage([{ type: "text", text: "look" }, { type: "image", data: "R0lGODlhAQABAAAAADs=", mimeType: "image/gif" }]); } });` });
+		for (const args of [["-p", ...M, "/pic"], ["--mode", "rpc", ...M]]) {
+			plays({ text: "seen" });
+			const got = await run(at, args, { input: args.includes("rpc") ? '{"type":"prompt","message":"/pic"}\n' : "" });
+			assert.match(JSON.stringify(seen.at(-1)?.body.messages), /R0lGODlhAQABAAAAADs=/, got.out + got.err);
+		}
 	},
 	async "terminal: /llama searches Hugging Face while the user types"() {
 		const asked = [];
