@@ -39,7 +39,7 @@ fn screen() -> pi.tui.Ui needs { pi.Crew } {
 }
 
 fn paint(mut u: pi.tui.Ui) needs { pi.Crew } {
-    u.flush_calls()
+    u.commit(pi.tui.SEALED)
     if u.wipe { u.full.clear(); u.wipe = false }
     let _ = u.full.frame(u.ready, [], [], 0, 0, false, 0)
     u.ready.clear()
@@ -66,12 +66,89 @@ fn live(mut u: pi.tui.Ui) needs { pi.Crew } {
     u.ready.clear()
 }
 
-fn done(mut u: pi.tui.Ui, name: str, args: str, text: str, failed: bool = false) {
-    u.finished(pi.tool_row.Row { name: name.clone(), args: args.clone(), text: text.clone(), failed })
+fn update(mut u: pi.tui.Ui, event: str) needs { pi.Crew } { u.event("{\"type\":\"message_update\",\"assistantMessageEvent\":$event}") }
+
+fn thinks(mut u: pi.tui.Ui, note: str) needs { pi.Crew } {
+    update(mut u, "{\"type\":\"thinking_delta\",\"delta\":${pi.tool.quoted(note)}}")
+}
+
+/// The arguments of a call arrive.
+fn prepares(mut u: pi.tui.Ui, at: u64, name: str, args: str) needs { pi.Crew } {
+    update(mut u, "{\"type\":\"toolcall_start\",\"contentIndex\":$at,\"toolName\":\"$name\"}")
+    update(mut u, "{\"type\":\"toolcall_delta\",\"contentIndex\":$at,\"delta\":${pi.tool.quoted(args)}}")
+}
+
+fn starts(mut u: pi.tui.Ui, id: str, name: str, args: str) needs { pi.Crew } {
+    u.event("{\"type\":\"tool_execution_start\",\"startedAt\":${pi.now_ms()},\"toolCallId\":\"$id\",\"toolName\":\"$name\",\"args\":$args}")
+}
+
+fn ends(mut u: pi.tui.Ui, id: str, name: str, text: str, failed: bool = false, details: str = "{}") needs { pi.Crew } {
+    u.event("{\"type\":\"tool_execution_end\",\"toolCallId\":\"$id\",\"toolName\":\"$name\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}],\"details\":$details},\"isError\":$failed}")
+}
+
+/// One reply with one call, as its events arrive: thinking and prose stream, then the arguments, the reply ends,
+/// and the call starts and ends.
+fn done(mut u: pi.tui.Ui, name: str, args: str, text: str, failed: bool = false, details: str = "{}", note: str = "", prose: str = "") needs { pi.Crew } {
+    let id = "c${u.log.len()}"
+    let content: Vec<str> = []
+    if !note.is_empty() {
+        thinks(mut u, note)
+        update(mut u, "{\"type\":\"thinking_end\"}")
+        content.push("{\"type\":\"thinking\",\"thinking\":${pi.tool.quoted(note)}}")
+    }
+    if !prose.is_empty() {
+        update(mut u, "{\"type\":\"text_delta\",\"delta\":${pi.tool.quoted(prose)}}")
+        update(mut u, "{\"type\":\"text_end\"}")
+        content.push("{\"type\":\"text\",\"text\":${pi.tool.quoted(prose)}}")
+    }
+    prepares(mut u, 0, name, args)
+    content.push(toolcall(id, name, args))
+    u.event(ended(std.text.join(content, ",")))
+    starts(mut u, id, name, args)
+    ends(mut u, id, name, text, failed, details)
+}
+
+/// The chat as it stands while the run goes on: what was printed, then what can still change.
+fn now(mut u: pi.tui.Ui) -> str needs { pi.Crew } {
+    let lines: Vec<str> = []
+    for l in u.ready { lines.push(l.clone()) }
+    let live = u.live()
+    for l in live.0 { lines.push(l.clone()) }
+    plain(lines)
+}
+
+/// A click on the first line with `marker` that can still change.
+fn tap(mut u: pi.tui.Ui, marker: str) needs { pi.Crew } {
+    let row = u.live().0.find_index({ l => pi.ansi.strip(l).contains(marker) }) ?? 100000
+    assert row < 100000
+    u.toggle_live(row)
+}
+
+fn running() -> pi.tui.Ui needs { pi.Crew } {
+    let u = screen()
+    u.busy = true
+    u.rows = 400
+    u.cols = 73
+    u.style.hide_thinking = true
+    u
+}
+
+fn toolcall(id: str, name: str, args: str) -> str { "{\"type\":\"toolCall\",\"id\":\"$id\",\"name\":\"$name\",\"arguments\":$args}" }
+
+/// The end of an assistant message with these content blocks.
+fn ended(content: str, stop: str = "toolUse") -> str {
+    "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[$content],\"api\":\"anthropic-messages\",\"provider\":\"anthropic\",\"model\":\"m\",\"stopReason\":\"$stop\",\"timestamp\":1}}"
 }
 
 test "keep headings fixed; open and close each native tool row independently" {
     provide { pi.World } {
+        let first = running()
+        prepares(mut first, 0, "codemode", r#"{"code":"one()"}"#)
+        assert now(mut first).contains("• codemode one() · preparing… ▸")
+        prepares(mut first, 1, "codemode", r#"{"code":"two()"}"#)
+        assert now(mut first).contains("├─ one() · preparing… ▸")
+        prepares(mut first, 2, "bash", r#"{"command":"echo demo"}"#)
+        assert now(mut first).contains("• bash echo demo · preparing… ▸")
         let u = screen()
         done(mut u, "codemode", r#"{"code":"one()"}"#, "FIRST")
         done(mut u, "codemode", r#"{"code":"two()"}"#, "SECOND")
@@ -248,7 +325,7 @@ test "codemode opens to five visual lines; clicking the hint reveals only this r
     provide { pi.World } {
         let u = screen()
         for code in ["text(a);", "text(b);"] {
-            u.finished(pi.tool_row.Row { name: "codemode", args: "{\"code\":\"$code\"}", text: "${"x".repeat(1000)}END-$code", details: r#"{"calls":[{"name":"lookup","args":"{}","status":"ok"}]}"# })
+            done(mut u, "codemode", "{\"code\":\"$code\"}", "${"x".repeat(1000)}END-$code", false, r#"{"calls":[{"name":"lookup","args":"{}","status":"ok"}]}"#)
         }
         paint(mut u)
         click(mut u, "text(a); ▸")
@@ -270,20 +347,6 @@ test "codemode opens to five visual lines; clicking the hint reveals only this r
         click(mut u, "text(a); ▸")
         assert !shown(u).contains("END-")
     }
-}
-
-test "standalone thinking shows a bulb while live, becomes Thought, and leaves reply text unmarked" {
-    let reply = pi.message.Reply { api: "anthropic-messages", provider: "anthropic", model: "m", stop: pi.message.Stop.Stop, blocks: [
-        pi.message.Block.Thinking { text: "Sample note.", signature: "" },
-        pi.message.Block.Text { text: "Final reply." },
-    ] }
-    let st = style()
-    st.hide_thinking = true
-    assert pi.view.hidden_label(st, true).contains(theme().fg("warning", pi.view.BULB)) && pi.ansi.strip(pi.view.hidden_label(st, true)).contains("Thinking…")
-    let drawn = std.text.join(pi.view.assistant(reply.clone(), st), "\n")
-    assert drawn.contains(theme().fg("dim", pi.view.BULB)) && drawn.contains("Thought") && drawn.contains("Final reply.") && !drawn.contains("• Final reply.")
-    let open = plain(pi.view.assistant_parts(reply, st, [0]).0)
-    assert open.contains("Sample note.") && !open.contains("Thought")
 }
 
 test "a read previews five wrapped lines; full contents, offsets and disclosure stay local to the file" {
@@ -329,15 +392,12 @@ test "100 calls: reveal older calls above the latest ten without changing indivi
         assert !shown(u).contains("Show all")
         done(mut u, "read", r#"{"path":"step-11"}"#, "result-11")
         for i in 12u64..101 { done(mut u, "read", "{\"path\":\"step-$i\"}", "result-$i") }
-        u.redraw()
-        u.forget()
         let calls: Vec<pi.senja_rows.Call> = []
         for i in 1u64..101 {
             let c = call("read", "{\"path\":\"step-$i\"}", "result-$i")
             c.row.failed = i == 1
             calls.push(c)
         }
-        u.add(pi.tui.Item.Calls { group: group(calls.clone()) })
         u.redraw()
         paint(mut u)
         assert shown(u).contains("×100 · 1 failed · Show all")
@@ -440,32 +500,113 @@ test "streaming write calls and expanded read results are highlighted" {
 
 fn started(mut u: pi.tui.Ui, id: str, code: str) needs { pi.Crew } { u.event("{\"type\":\"tool_execution_start\",\"toolCallId\":\"$id\",\"toolName\":\"codemode\",\"args\":{\"code\":\"$code\"},\"startedAt\":${pi.now_ms()}}") }
 
-fn thoughts(s: str) -> u64 { s.split("\n").filter({ l => l.ends_with("Thought") }).len() }
+fn thoughts(s: str) -> u64 { s.split("\n").filter({ l => l == "   │  ${pi.view.BULB}Thought" }).len() }
+
+fn step(mut u: pi.tui.Ui, i: u64, name: str, note: str, prose: str = "") needs { pi.Crew } {
+    done(mut u, name, "{\"code\":\"step-$i\",\"path\":\"file\"}", "result-$i", false, "{}", note, prose)
+}
 
 test "thinking travels with the following call, not the history count or its disclosure" {
     provide { pi.World } {
-        let u = screen()
-        u.style.hide_thinking = true
-        for i in 1u64..12 {
-            if i > 1 && i != 4 {
-                u.add(pi.tui.Item.Reply { reply: pi.message.Reply { api: "a", provider: "p", model: "m", stop: pi.message.Stop.ToolUse, blocks: [pi.message.Block.Thinking { text: "Note for step $i.", signature: "" }] } })
-            }
-            done(mut u, "codemode", "{\"code\":\"step-$i\"}", "result-$i")
-        }
-        paint(mut u)
-        
-        assert shown(u).contains("codemode ×11 · Show all") && !shown(u).contains("step-1 ▸")
-        assert thoughts(shown(u)) == 9 && shown(u).split("step-").len() == 11
-        click(mut u, "Thought")
-        assert thoughts(shown(u)) == 8 && shown(u).contains("Note for step 2.")
-        click(mut u, "step-2 ▸")
-        assert shown(u).contains("result-2")
-        click(mut u, "Note for step 2.")
-        assert thoughts(shown(u)) == 9 && !shown(u).contains("Note for step 2.") && shown(u).contains("result-2")
-        click(mut u, "Show all")
-        assert shown(u).contains("├─ step-1 ▸")
-        click(mut u, "Show less")
-        assert !shown(u).contains("step-1 ▸") && shown(u).contains("step-2 ▾") && thoughts(shown(u)) == 9
+        let u = running()
+        for i in 1u64..12 { step(mut u, i, "codemode", if i > 1 && i != 4 { "Note for step $i." } else { "" }, "") }
+        let shown = now(mut u)
+        assert shown.contains("codemode ×11 · Show all") && !shown.contains("step-1 ▸")
+        assert thoughts(shown) == 9 && shown.split("─ step-").len() == 11
+        assert shown.contains("Thought\n   └─ step-11 ▸")
+        tap(mut u, "Thought")
+        let open = now(mut u)
+        assert thoughts(open) == 8 && open.contains("\n   │\n   │    Note for step 2.\n   │\n   ├─ step-2 ▸")
+        tap(mut u, "step-2 ▸")
+        assert now(mut u).contains("result-2")
+        tap(mut u, "Note for step 2.")
+        assert thoughts(now(mut u)) == 9 && !now(mut u).contains("Note for step 2.") && now(mut u).contains("result-2")
+        tap(mut u, "Show all")
+        assert now(mut u).contains("├─ step-1 ▸")
+        step(mut u, 12, "codemode", "Note for step 12.", "")
+        tap(mut u, "Show less")
+        assert !now(mut u).contains("step-2") && thoughts(now(mut u)) == 9
+        tap(mut u, "Thought")
+        assert now(mut u).contains("Note for step 3.") && !now(mut u).contains("Note for step 2.")
+        // Prose ends the group.
+        step(mut u, 13, "codemode", "Note for step 13.", "Different plan.")
+        assert !now(mut u).contains("codemode ×13") && now(mut u).contains("Different plan.")
+        // Thinking before a call of another tool stands alone.
+        thinks(mut u, "Note for step 14.")
+        update(mut u, "{\"type\":\"thinking_end\"}")
+        u.event(ended("{\"type\":\"thinking\",\"thinking\":\"Note for step 14.\"}"))
+        assert now(mut u).contains(" ${pi.view.BULB}Thought")
+        u.style.hide_thinking = false
+        step(mut u, 14, "read", "", "")
+        u.redraw()
+        let all = now(mut u)
+        assert (all.find("step-13 ▸") ?? 100000) < (all.find("Note for step 14.") ?? 100000)
+        assert (all.find("Note for step 14.") ?? 100000) < (all.find("Explored read file") ?? 0)
+        assert all.contains("Note for step 13.")
+        u.add(pi.tui.Item.Note { text: "Provider warning: prefix_mismatch", token: "warning" })
+        step(mut u, 15, "read", "", "")
+        let last = now(mut u)
+        assert !last.contains("read ×2") && last.split("read file ▸").len() == 3
+        assert (last.find("read file ▸") ?? 0) < (last.find("Provider warning: prefix_mismatch") ?? 0)
+    }
+}
+
+test "thinking and calls show in the order they stream, not the order the calls finish" {
+    provide { pi.World } {
+        let u = running()
+        done(mut u, "read", r#"{"path":"a.txt"}"#, "a", false, "{}", "Note one.")
+        // The next call of the same tool takes the thinking into the group as soon as it prepares.
+        thinks(mut u, "Note two.")
+        assert now(mut u).ends_with("a.txt ▸") == false && now(mut u).contains("${pi.view.BULB}Thinking…")
+        update(mut u, "{\"type\":\"thinking_end\"}")
+        prepares(mut u, 0, "read", r#"{"path":"b.txt"}"#)
+        assert now(mut u).contains("• Explored read ×2\n   ├─ a.txt ▸\n   │  ${pi.view.BULB}Thought\n   └─ b.txt · preparing… ▸")
+        // Before a call of another tool it stands between the groups at once.
+        thinks(mut u, "Note three.")
+        update(mut u, "{\"type\":\"thinking_end\"}")
+        prepares(mut u, 1, "bash", r#"{"command":"slow"}"#)
+        prepares(mut u, 2, "bash", r#"{"command":"fast"}"#)
+        prepares(mut u, 3, "read", r#"{"path":"c.txt"}"#)
+        u.event(ended("{\"type\":\"thinking\",\"thinking\":\"Note two.\"},${toolcall("b", "read", r#"{"path":"b.txt"}"#)},{\"type\":\"thinking\",\"thinking\":\"Note three.\"},${toolcall("s", "bash", r#"{"command":"slow"}"#)},${toolcall("f", "bash", r#"{"command":"fast"}"#)},${toolcall("r", "read", r#"{"path":"c.txt"}"#)}"))
+        // Both thoughts of one reply stand above its calls.
+        let held = now(mut u)
+        assert held.contains("├─ a.txt ▸\n   │  ${pi.view.BULB}Thought\n   │  ${pi.view.BULB}Thought\n   └─ b.txt")
+        for (id, name, args) in [("b", "read", r#"{"path":"b.txt"}"#), ("s", "bash", r#"{"command":"slow"}"#), ("f", "bash", r#"{"command":"fast"}"#), ("r", "read", r#"{"path":"c.txt"}"#)] { starts(mut u, id, name, args) }
+        ends(mut u, "r", "read", "c")
+        ends(mut u, "f", "bash", "fast")
+        let during = now(mut u)
+        assert during.contains("fast ▸") && during.contains("slow · running 0s ▸") && during.contains("• Explored read c.txt ▸")
+        assert (during.find("slow · running") ?? 0) < (during.find("fast ▸") ?? 0)
+        ends(mut u, "b", "read", "b")
+        ends(mut u, "s", "bash", "slow")
+        let finished = now(mut u)
+        assert finished.contains("├─ slow ▸\n   └─ fast ▸")
+        // A following read joins the group of the read that was called last.
+        done(mut u, "read", r#"{"path":"d.txt"}"#, "d")
+        assert now(mut u).split("• Explored read ×2").len() == 3
+        u.commit(pi.tui.SEALED)
+        let printed = plain(u.ready)
+        u.busy = false
+        u.redraw()
+        assert plain(u.ready) == printed
+    }
+}
+
+test "standalone thinking shows a bulb while live, becomes Thought, and leaves reply text unmarked" {
+    provide { pi.World } {
+        let u = running()
+        thinks(mut u, "Sample note.")
+        assert now(mut u).contains(" ${pi.view.BULB}Thinking…")
+        assert std.text.join(u.live().0, "\n").contains(theme().fg("warning", pi.view.BULB))
+        update(mut u, "{\"type\":\"thinking_end\"}")
+        update(mut u, "{\"type\":\"text_delta\",\"delta\":\"Final reply.\"}")
+        let shown = now(mut u)
+        assert !shown.contains("Thinking…") && shown.contains(" ${pi.view.BULB}Thought") && shown.contains("\n Final reply.") && !shown.contains("• Final reply.")
+        u.event(ended("{\"type\":\"thinking\",\"thinking\":\"Sample note.\"},{\"type\":\"text\",\"text\":\"Final reply.\"}", "stop"))
+        u.style.hide_thinking = false
+        u.redraw()
+        let open = now(mut u)
+        assert open.contains("\n\n   Sample note.\n\n\n Final reply.") && !open.contains("Thought")
     }
 }
 
@@ -514,23 +655,28 @@ test "parallel calls preserve manual disclosure across partial and final results
 
 test "writing arguments does not start the clock; cancellation keeps disclosure and uses the call's duration" {
     provide { pi.World } {
-        let u = screen()
-        u.busy = true
-        u.event(r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_start","contentIndex":0,"toolName":"codemode"}}"#)
-        u.event(r#"{"type":"message_update","assistantMessageEvent":{"type":"toolcall_delta","contentIndex":0,"delta":"{\"code\":\"a()\"}"}}"#)
-        live(mut u)
-        assert shown(u).contains("a() · preparing… ▸")
-        click(mut u, "a() · preparing")
-        live(mut u)
-        assert shown(u).contains("a() · preparing… ▾")
-        u.event(r#"{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"a","name":"codemode","arguments":{"code":"a()"}}],"api":"anthropic-messages","provider":"anthropic","model":"m","stopReason":"toolUse","timestamp":1}}"#)
-        started(mut u, "a", "a()")
-        live(mut u)
-        assert shown(u).contains("a() · running 0s ▾")
+        let u = running()
+        prepares(mut u, 0, "codemode", r#"{"code":"a()"}"#)
+        assert now(mut u).contains("a() · preparing… ▸")
+        tap(mut u, "a() · preparing")
+        assert now(mut u).contains("a() · preparing… ▾")
+        u.event(ended(toolcall("a", "codemode", r#"{"code":"a()"}"#)))
+        starts(mut u, "a", "codemode", r#"{"code":"a()"}"#)
+        assert now(mut u).contains("a() · running 0s ▾")
+        // The next reply is stopped while it writes a call.
+        prepares(mut u, 0, "codemode", r#"{"code":"b"}"#)
+        u.aborting = true
+        u.event(ended(toolcall("b", "codemode", r#"{"code":"b"}"#), "aborted"))
+        u.aborting = false
+        prepares(mut u, 0, "codemode", r#"{"code":"c"}"#)
+        u.event(ended(toolcall("c", "codemode", r#"{"code":"c"}"#)))
+        starts(mut u, "c", "codemode", r#"{"code":"c"}"#)
+        ends(mut u, "c", "codemode", "Operation aborted", true)
         u.aborting = true
         u.event(r#"{"type":"tool_execution_end","toolCallId":"a","toolName":"codemode","durationMs":3750,"result":{"content":[{"type":"text","text":"Operation aborted"}]},"isError":true}"#)
-        paint(mut u)
-        assert shown(u).contains("a() · cancelled · 3s ▾")
+        let shown = now(mut u)
+        assert shown.contains("a() · cancelled · 3s ▾") && shown.contains("b · cancelled ▸") && shown.contains("c ▸")
+        assert shown.contains("×3 · 1 failed") && !shown.contains("running")
     }
 }
 

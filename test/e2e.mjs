@@ -337,6 +337,29 @@ async function until(done, why) {
 }
 
 const tests = {
+	async "goal and modes on screen: completion, colors, the model picker and a rename"() {
+		const at = setup({ ".pi-blood/modes.json": { review: { color: "#ff0000" }, zed: { enabled: false } } });
+		plays({ hang: true });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home,
+			"/goal a", "@0.5", "?", "\x03", "/mode ", "@0.5", "?", "\x03",
+			"/mode\\r", "@1", "sgr:review", "sgr:default", "?", "\x1b", "@0.5",
+			"/mode review\\r", "@0.3", "\\r", "@0.5", "/mode edit\\r", "@0.3", "\\r", "@0.5", "\\r", "@0.5",
+			"\x1b[B", "\x1b[B", "\x1b[B", "\\r", "@0.7", "?", "\x1b", "@0.5",
+			"/mode edit\\r", "@0.3", "\\r", "@0.5", "\\r", "@0.5", "\x1b[A", "\x1b[A", "\\r", "@0.5", "2\\r", "@0.7", "?", "\x1b", "@0.5",
+			"/goal ship it\\r", "@1.5", "sgr:Pursuing goal", "/goal pause\\r", "@0.3", "\\r", "@1", "sgr:Goal paused", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.doesNotMatch(s, /pause the current goal/, "completion matches the start of the word");
+		assert.match(s, /default[^\n]*\n[^\n]*review[^\n]*\n[^\n]*zed[^\n]*\n[^\n]*list[^\n]*\n[^\n]*new/, s);
+		assert.match(s, /\[sgr review=38;2;255;0;0\]/, s);
+		assert.doesNotMatch(s, /\[sgr default=38;2;255;0;0\]/, s);
+		assert.match(s, /type to filter models[\s\S]*\d+ model\(s\) • ↑↓ move • enter select • esc cancel/, s);
+		assert.match(s, /Mode "review2" active/, s);
+		const color = (text) => s.match(new RegExp(`\\[sgr ${text}=([^\\]]*)`))[1];
+		assert.notEqual(color("Pursuing goal"), color("Goal paused"), s);
+	},
 	async "goal: pause, clear and the summary take effect while a turn runs"() {
 		const WAIT = { calls: [["bash", { command: "until [ -e go ]; do sleep 0.05; done" }]] };
 		for (const [command, status] of [["/goal pause", "Goal paused (/goal resume)"], ["/goal clear", undefined]]) {
@@ -455,8 +478,21 @@ const tests = {
 		child.stdin.end();
 		await new Promise((ok) => child.on("close", ok));
 	},
+	async "goal: its tools stay with --no-builtin-tools"() {
+		const at = setup();
+		plays({ calls: [["update_goal", { status: "complete" }]] }, { text: "done" });
+		const r = await run(at, ["-p", ...M, "--no-builtin-tools", "/goal ship it"]);
+		assert.equal(r.out.trim(), "done", r.err);
+		assert.deepEqual(seen[0].body.tools.map((t) => t.name).filter((n) => n.includes("goal") || n === "read").sort(), ["create_goal", "get_goal", "update_goal"]);
+	},
+	async "mode: the standby line reaches an RPC client"() {
+		const at = setup({ ".pi-blood/modes.json": { review: {} } });
+		const r = await run(at, ["--mode", "rpc", ...M, "--start-mode", "review"], { input: '{"type":"prompt","message":"/mode off"}\n' });
+		const widgets = r.out.trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.method === "setWidget" && l.widgetKey === "pi-mode-standby");
+		assert.deepEqual(widgets.map((w) => w.widgetLines), [["review standby"], undefined], r.out);
+	},
 	async "goal: it pauses before the first turn when update_goal is off"() {
-		for (const flags of [["--tools", "read"], ["--no-builtin-tools"], ["--exclude-tools", "update_goal"]]) {
+		for (const flags of [["--tools", "read"], ["--exclude-tools", "update_goal"]]) {
 			const at = setup();
 			plays({ text: "must not run" });
 			const r = await run(at, ["--mode", "json", ...M, ...flags, "/goal ship it"]);
