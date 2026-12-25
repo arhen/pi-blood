@@ -132,10 +132,12 @@ const RUNTIME: str = r#"(function (send, info) {
 		},
 	});
 	const aborts = new Set();
+	// The host keeps waiting for a handler that only waits to be stopped.
+	const awaited = (change) => { const had = aborts.size > 0; change(); if (aborts.size > 0 !== had) post("awaits", String(!had)); };
 	const signal = Object.freeze({
 		get aborted() { return state.aborted; },
-		addEventListener: (type, listener) => { if (type === "abort") aborts.add(listener); },
-		removeEventListener: (type, listener) => { if (type === "abort") aborts.delete(listener); },
+		addEventListener: (type, listener) => { if (type === "abort") awaited(() => aborts.add(listener)); },
+		removeEventListener: (type, listener) => { if (type === "abort") awaited(() => aborts.delete(listener)); },
 		throwIfAborted: () => { if (state.aborted) throw new Error("This operation was aborted"); },
 	});
 	const callbacks = new Map();
@@ -359,8 +361,22 @@ const RUNTIME: str = r#"(function (send, info) {
 		need(auth.ok, auth.error);
 		return streamed(await own(model, context, { ...options, apiKey: auth.apiKey, headers: { ...auth.headers, ...options.headers } }), model);
 	};
+	// A virtual model's router picks the model first. The caller sized the request before that, and its credentials
+	// are for the virtual model's provider alone.
+	const completeSimple = async (model, context, options = {}) => {
+		const name = model?.provider + "/" + model?.id;
+		if (!routers.has(name)) return complete(model, context, options);
+		const thinkingLevel = options.reasoning ?? "off";
+		const got = await run.route(name, { model: { provider: model.provider, id: model.id }, thinkingLevel, reason: "direct", messages: context?.messages ?? [] });
+		const to = modelRegistry.find(got.model.provider, got.model.id);
+		need(to && !routers.has(to.provider + "/" + to.id), "Virtual model " + name + " routed to " + got.model.provider + "/" + got.model.id + ", which is not a physical model.");
+		const { apiKey, headers, env, ...rest } = options;
+		const own = to.provider === model.provider ? { apiKey, headers, env } : {};
+		const maxTokens = rest.maxTokens && to.maxTokens > 0 ? Math.min(rest.maxTokens, to.maxTokens) : rest.maxTokens;
+		return complete(to, context, { ...rest, ...own, maxTokens, reasoning: got.thinkingLevel ?? thinkingLevel });
+	};
 	// pi's event stream of a reply that is already complete.
-	const stream = (model, context, options) => {
+	const streaming = (complete) => (model, context, options) => {
 		const result = complete(model, context, options);
 		result.catch(() => {});
 		return {
@@ -377,6 +393,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			},
 		};
 	};
+	const stream = streaming(complete), streamSimple = streaming(completeSimple);
 	const base64 = (bytes) => {
 		const map = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 		let out = "";
@@ -499,10 +516,10 @@ const RUNTIME: str = r#"(function (send, info) {
 		getProvider: (provider) => {
 			const own = providers.get(provider), models = () => state.models.filter((m) => m.provider === provider);
 			if (!own && !models().length && !info.providerNames[provider]) return undefined;
-			return Object.freeze({ id: provider, name: own?.name ?? info.providerNames[provider] ?? provider, baseUrl: own?.baseUrl ?? models()[0]?.baseUrl, headers: own?.headers, getModels: models, stream, streamSimple: stream });
+			return Object.freeze({ id: provider, name: own?.name ?? info.providerNames[provider] ?? provider, baseUrl: own?.baseUrl ?? models()[0]?.baseUrl, headers: own?.headers, getModels: models, stream, streamSimple });
 		},
 		getApiKeyAndHeaders: modelAuth,
-		complete, completeSimple: complete, stream, streamSimple: stream,
+		complete, completeSimple, stream, streamSimple,
 	});
 	let promptOptions = {}, turn = 0;
 	const context = () => {
@@ -1358,7 +1375,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			if (state.gitBranch !== branch) for (const callback of [...branchWatchers]) { try { callback(); } catch (error) { report("extension", "branch", error); } }
 			if (state.stopped && !stopped) {
 				state.aborted = true;
-				for (const listener of [...aborts]) { aborts.delete(listener); try { listener(); } catch (error) { report("extension", "abort", error); } }
+				for (const listener of [...aborts]) { awaited(() => aborts.delete(listener)); try { listener(); } catch (error) { report("extension", "abort", error); } }
 			}
 			return;
 		}
