@@ -771,6 +771,56 @@ export default function (pi) {
 			assert.deepEqual((want ? want.split(" ") : []).filter((k) => !seenEvents.get(name).has(k)), [], name);
 		}
 	},
+	async "extensions: a message an extension sends reaches the model as it was, in every mode"() {
+		const files = () => ({ ".pi-blood/extensions/say.js": `export default (pi) => {
+  let followed = false;
+  pi.on("tool_call", () => { if (!followed) pi.sendUserMessage("/follow me", { deliverAs: "followUp" }); followed = true; });
+  pi.registerCommand("send", { handler: async () => { pi.sendUserMessage("/sent as is"); } });
+}` });
+		const user = (body) => body.messages.filter((m) => m.role === "user").map((m) => said(m));
+		const check = (at, mode, screen = "") => {
+			const asked = JSON.stringify(seen.map((s) => s.body));
+			assert.doesNotMatch(asked, /\\u000e|\\u0001/, mode);
+			assert.doesNotMatch(screen, /[\x0e\x01]/, mode);
+			const sessions = join(at.dir, "sessions");
+			const kept = readdirSync(sessions, { recursive: true }).filter((f) => f.endsWith(".jsonl")).map((f) => readFileSync(join(sessions, f), "utf8")).join("");
+			assert.match(kept, /\/sent as is/, mode);
+			assert.doesNotMatch(kept, /\\u000e|\\u0001/, mode);
+			// The command's message starts a run; the follow-up it sends arrives once, after the reply.
+			assert.equal(user(seen.at(-1).body).filter((t) => t === "/follow me").length, 1, mode);
+			assert.ok(user(seen.at(-1).body).includes("/sent as is"), mode);
+		};
+		const turns = () => plays({ calls: [["bash", { command: "true" }]] }, { text: "after the tool" }, { text: "followed up" });
+
+		let at = setup(files());
+		turns();
+		const printed = await run(at, ["-p", ...M, "/send"]);
+		assert.equal(printed.code, 0, printed.err);
+		check(at, "print", printed.out);
+
+		at = setup(files());
+		turns();
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write(JSON.stringify({ id: "1", type: "prompt", message: "/send" }) + "\n");
+		for (const end = Date.now() + 10000 * SLOW; !out.includes("followed up") || !out.includes("agent_settled");) { assert.ok(Date.now() < end, out.slice(-500)); await new Promise((ok) => setTimeout(ok, 50)); }
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		assert.doesNotMatch(out, /\\u000e|\\u0001/);
+		check(at, "rpc");
+
+		at = setup(files());
+		turns();
+		const tui = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/send\\r", "@1.5", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let screen = "";
+		tui.stdout.on("data", (d) => (screen += d));
+		tui.stderr.on("data", (d) => (screen += d));
+		await new Promise((ok) => tui.on("close", ok));
+		assert.match(screen, /followed up/);
+		assert.match(screen, /\/sent as is/);
+		check(at, "terminal", screen);
+	},
 	async "extension dialogs, user_bash and shutdown over rpc"() {
 		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
   pi.on("session_start", async (e, ctx) => pi.appendEntry("started", await ctx.ui.input("name?")));
