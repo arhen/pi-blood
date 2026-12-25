@@ -12,6 +12,7 @@ const turns = {
   mixed: [[T("Think."), X("Some prose."), C("bash", { command: "sleep 1; echo m" })], [T("More."), C("bash", { command: "sleep 1; echo n" })], [X("Done.")]],
   long: [[T("Think first."), X("Para one is here.\n\nPara two follows.\n\n- item a\n- item b\n\nThe end.")]],
   esc: [[T("Slow."), C("bash", { command: "echo start; sleep 30" })], [X("Done.")]],
+  resume: [[T("One."), C("read", { path: "a.txt" })], [T("Two."), C("read", { path: "b.txt" }), C("bash", { command: "echo boom; exit 3" })], [T("Three."), X("Some prose."), C("write", { path: "n.txt", content: "one\ntwo\n" })], [T("Four."), X("All done.")]],
   par: [[T("Note P."), C("bash", { command: "sleep 2; echo slow" }), C("bash", { command: "sleep 0.5; echo fast" }), C("read", { path: "a.txt" })], [T("Note Q."), C("read", { path: "b.txt" })], [X("Done.")]],
 }[process.argv[2]];
 createServer((q, r) => { let b = ""; q.on("data", (c) => (b += c)); q.on("end", async () => {

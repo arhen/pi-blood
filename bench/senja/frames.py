@@ -13,7 +13,7 @@ def record(base, home):
     put('if s == "?": print(screen()); continue', 'if s == "?":\n        for _ in range(20):\n            if raw.count(b"\\x1b[?2026h") <= raw.count(b"\\x1b[?2026l"): break\n            pump(0.01)\n        print("@@FRAME@@"); print(screen()); continue')
     steps = ["@0.15", "?"] * int(os.environ.get("FRAMES", "60"))
     if os.environ.get("ESC"): steps.insert(2 * int(os.environ["ESC"]), "\\x1b")
-    sys.argv = ["tui.py", base, home, "@2", "go\\r"] + steps
+    sys.argv = ["tui.py", base, home, "@3", "?"] if os.environ.get("RESUMED") else ["tui.py", base, home, "@2", "go\\r"] + steps
     exec(compile(s, path, "exec"), {"__name__": "__main__"})
 def frames(path):
     out = []
@@ -39,5 +39,11 @@ def compare(blood, real, *more):
         if shape(f) not in known: bad += 1; print(f"--- frame {i} is none of pi's:\n" + "\n".join(f))
     if a[-1] != b[-1]: bad += 1; print("--- pi ends with:\n" + "\n".join(a[-1]))
     print(f"{len(b)} frames, {bad} differ"); return bad > 0
+def same(live, resumed):
+    # Only the run's duration is not part of what a session keeps.
+    a, b = ([l for l in frames(f)[-1] if "Worked for" not in l] for f in (live, resumed))
+    while a and not a[-1]: a.pop()
+    if a == b: print("same as live"); return 0
+    print("--- live:\n" + "\n".join(a) + "\n--- resumed:\n" + "\n".join(b)); return 1
 if sys.argv[1] == "record": record(*sys.argv[2:4])
-else: sys.exit(compare(*sys.argv[2:]))
+else: sys.exit({"compare": compare, "same": same}[sys.argv[1]](*sys.argv[2:]))
