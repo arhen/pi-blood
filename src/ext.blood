@@ -33,6 +33,10 @@ pub struct Extensions {
     reads_context: bool = false,
     reads_settings: bool = false,
     reads_commands: bool = false,
+    reads_tools: bool = false,
+    /// Tools with `prepareArguments`, and the images of prompts that extensions sent, by their text.
+    prepares: Vec<str> = [],
+    pictures: Vec<(str, str)> = [],
     /// The keys of [[bindings]], as of the last load.
     keys: Vec<(str, str)>,
     /// Some file draws tool calls itself.
@@ -361,7 +365,17 @@ fn take_in(mut h: pi.host.Host, vm: pi.js.Vm, mut asked: Vec<(u64, str, str)>) -
                 h.ext.actions.push((at(v, 1), at(v, 2)))
             }
         }
-        else if kind == "notify" { h.ext.notices.push(at(v, 1)) }
+        else if kind == "notify" {
+            // `ctx.ui.notify` sends a level and `pi.notify` true, and both show now. `console` and errors send neither
+            // and wait for the turn to end.
+            let level: Option<str> = .None
+            if v.at_view(2) is .Some(x) && x.as_str() is .Some(s) { level = .Some(s.clone()) }
+            if v.at_view(2) is .None || h.screen.len() == 0 { h.ext.notices.push(at(v, 1)) }
+            else if level is .Some(l) { h.notify(at(v, 1), l) }
+            else { h.ext.notices.push(at(v, 1)); h.drain_notices() }
+        }
+        else if kind == "pictures" { h.ext.pictures.push((at(v, 1), at(v, 2))) }
+        else if kind == "prepares" { if !h.ext.prepares.contains(at(v, 1)) { h.ext.prepares.push(at(v, 1)) } }
         else if kind == "update" && h.live.len_linear() > 0 {
             let body = at(v, 2)
             if body.len() > 2 { h.live[0].emit("{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(at(v, 3))},\"toolName\":${pi.tool.quoted(at(v, 1))},${body[1..]}") }
@@ -428,6 +442,17 @@ fn turn(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, 
     if attend(mut h, vm, mut procs) is .Some(d) { return .Some(.Some(d.clone())) }
     if asks.len() > 0 && h.answer_ui(vm, mut asks) is .Some(d) { return .Some(.Some(d.clone())) }
     .None
+}
+
+/// Hands the queued notices to the screen.
+fn pi.host.Host.drain_notices(mut h: pi.host.Host) needs { pi.js.Sys, pi.Crew, std.tasks.Tasks } {
+    for n in std.mem.replace(mut h.ext.notices, []) { h.screen[0].emit("{\"type\":\"extension_notice\",\"text\":${pi.tool.quoted(n)}}") }
+}
+
+/// What was queued goes first, so notices keep their order.
+fn pi.host.Host.notify(mut h: pi.host.Host, message: str, level: str) needs { pi.js.Sys, pi.Crew, std.tasks.Tasks } {
+    h.drain_notices()
+    h.show("{\"method\":\"notify\",\"message\":${pi.tool.quoted(message)}${if level.is_empty() { "" } else { ",\"notifyType\":${pi.tool.quoted(level)}" }}}")
 }
 
 /// `.Some` when the VM cannot finish the calls that are left.
@@ -582,7 +607,13 @@ pub fn Extensions.hear(mut x: Extensions, line: str) -> bool {
 /// Brings `ctx` up to date before extensions run.
 fn update(mut h: pi.host.Host, vm: pi.js.Vm) needs { pi.World, std.tasks.Tasks } {
     let tools: Vec<str> = []
-    for d in h.defs { tools.push("{\"name\":${pi.tool.quoted(d.name)},\"callable\":${if h.may_call(d) { "true" } else { "false" }},\"description\":${pi.tool.quoted(d.about)},\"active\":${h.listable(d) && !h.ext.inactive.contains(d.name)}${if d.annotations.is_empty() { "" } else { ",\"annotations\":${d.annotations}" }}}") }
+    for d in h.defs {
+        let full = if !h.ext.reads_tools { "" } else {
+            let reach = match d.reach { .Direct => if d.model_only { "model-only" } else { "direct" }, .Codemode => "codemode", .Deferred => "deferred", .Hidden => "hidden" }
+            ",\"parameters\":${d.schema},\"exposure\":\"$reach\"${if d.output.is_empty() { "" } else { ",\"outputSchema\":${d.output}" }}"
+        }
+        tools.push("{\"name\":${pi.tool.quoted(d.name)}$full,\"callable\":${if h.may_call(d) { "true" } else { "false" }},\"description\":${pi.tool.quoted(d.about)},\"active\":${h.listable(d) && !h.ext.inactive.contains(d.name)}${if d.annotations.is_empty() { "" } else { ",\"annotations\":${d.annotations}" }}}")
+    }
     let servers: Vec<str> = []
     for i in 0..h.servers.len_linear() { servers.push("{\"name\":${pi.tool.quoted(h.servers[i].config.name)}}") }
     let env: Vec<str> = []
@@ -632,11 +663,19 @@ fn call_all(mut h: pi.host.Host, kind: str, calls: Vec<(str, str, str)>) -> Vec<
     out
 }
 
-/// Runs what an extension passed to `ctx.compact` for when it is done; `error` is "" after success.
-pub fn pi.host.Host.callback(mut h: pi.host.Host, id: str, error: str) needs { pi.World, std.tasks.Tasks } {
+/// Runs what an extension passed to `ctx.compact` for when it is done; `error` is "" after success, and `result`
+/// then the compaction entry.
+pub fn pi.host.Host.callback(mut h: pi.host.Host, id: str, error: str, result: str = "null") needs { pi.World, std.tasks.Tasks } {
     if id.is_empty() { return }
-    let d = call(mut h, "callback", id, "{\"error\":${pi.tool.quoted(error)}}")
+    let d = call(mut h, "callback", id, "{\"error\":${pi.tool.quoted(error)},\"result\":${if result.is_empty() { "null" } else { result.clone() }}}")
     if !d.ok { h.ext.notices.push("compact: ${d.text}") }
+}
+
+/// The entries the `setup` of `ctx.newSession` writes, as (type, members).
+pub fn pi.host.Host.setup(mut h: pi.host.Host, id: str) -> Vec<(str, str)> needs { pi.World, std.tasks.Tasks } {
+    let d = call(mut h, "callback", id, "{\"setup\":true}")
+    if !d.ok { h.ext.notices.push("setup: ${d.text}"); return [] }
+    pairs(d.text)
 }
 
 /// Runs the `withSession` of the call that led to the session now in front.
@@ -774,6 +813,7 @@ pub fn pi.host.Host.load_extension_files(mut h: pi.host.Host, paths: Vec<str>) n
         if source.contains("buildContext") || source.contains("buildSession") { h.ext.reads_context = true; h.ext.reads_session = true }
         if source.contains("getSettings") { h.ext.reads_settings = true }
         if source.contains("getCommands") { h.ext.reads_commands = true }
+        if source.contains("getAllTools") || source.contains(".tools") || source.contains("executeTool") { h.ext.reads_tools = true }
         if source.contains("getSystemPromptOptions") { h.ext.reads_prompt = true }
         // The boundary events preview the context, which takes the entries.
         if source.contains("sessionManager") || source.contains("agent_before_settle") || source.contains("turn_end") { h.ext.reads_session = true }
@@ -795,6 +835,13 @@ pub fn pi.host.Host.load_extension_files(mut h: pi.host.Host, paths: Vec<str>) n
     h.ext.depth -= 1
 }
 
+/// The arguments of a call of `name` as its `prepareArguments` makes them, or (false, what it threw).
+pub fn pi.host.Host.prepared(mut h: pi.host.Host, name: str, args: str) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    if !h.ext.prepares.contains(name) { return (true, args.clone()) }
+    let d = call(mut h, "prepare", name, args)
+    (d.ok, d.text.clone())
+}
+
 /// Loads every extension anew for the session that takes over.
 pub fn pi.host.Host.renew_extensions(mut h: pi.host.Host) needs { pi.World, std.tasks.Tasks } {
     if h.ext.vm is .None { return }
@@ -803,6 +850,7 @@ pub fn pi.host.Host.renew_extensions(mut h: pi.host.Host) needs { pi.World, std.
     h.ext.shortcuts.clear()
     h.ext.flags.clear()
     h.ext.pending.clear()
+    h.ext.prepares.clear()
     h.ext.markdown = 0
     let builtin = pi.builtin.defs()
     h.defs.retain({ d => d.runner != pi.tool.Runner.Extension || builtin.any({ b => b.name == d.name }) })

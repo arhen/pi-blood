@@ -1135,6 +1135,157 @@ export default function (pi) {
 			assert.deepEqual((want ? want.split(" ") : []).filter((k) => !seenEvents.get(name).has(k)), [], name);
 		}
 	},
+	async "extensions: every documented pi and ctx member is defined"() {
+		// The names docs/extensions.md of upstream uses.
+		const documented = {
+			pi: "appendEntry appendUsage events exec getActiveTools getAllTools getCommands getFlag getMcpServers getPendingNamespaces getSessionName getSettings getThinkingLevel on registerCommand registerEntryRenderer registerFlag registerMarkdownTransformer registerMcpServer registerMessageRenderer registerPendingNamespace registerProvider registerShortcut registerTool registerToolRenderer registerVirtualModel sendMessage sendUserMessage setActiveTools setLabel setModel setSessionName setThinkingLevel unregisterMcpServer unregisterProvider unregisterVirtualModel events.emit events.on",
+			event: "abort compact cwd getContextUsage getSystemPrompt hasPendingMessages hasUI isIdle isProjectTrusted mode model modelRegistry scopedModels sessionManager shutdown signal thinkingLevel ui modelRegistry.find modelRegistry.getAvailable modelRegistry.getProvider modelRegistry.streamSimple sessionManager.buildContextEntries sessionManager.getBranch sessionManager.getEntries sessionManager.getLabel sessionManager.getLeafId sessionManager.getSessionFile sessionManager.getSessionId ui.addAutocompleteProvider ui.confirm ui.custom ui.editor ui.getAllThemes ui.getEditorComponent ui.getEditorText ui.getTheme ui.getToolsExpanded ui.input ui.notify ui.onTerminalInput ui.pasteToEditor ui.select ui.setEditorComponent ui.setEditorText ui.setFooter ui.setHeader ui.setHiddenThinkingLabel ui.setStatus ui.setTheme ui.setTitle ui.setToolsExpanded ui.setWidget ui.setWorkingIndicator ui.setWorkingMessage ui.setWorkingVisible ui.theme",
+			command: "fork getSystemPromptOptions navigateTree newSession reload switchSession waitForIdle",
+			tool: "executeTool tools",
+		};
+		// Left out, each with its reason. `pi.extensions` is a key of package.json, not a member;
+		// `ctx.sendUserMessage` is only in the context of `withSession`, which the case below it runs.
+		const except = [];
+		// `ctx.signal` and `ctx.model` may be undefined, as upstream's: being there is what is asked.
+		const may = ["signal", "model", "thinkingLevel"];
+		const at = setup({ ".pi-blood/extensions/probe.js": `const documented = ${JSON.stringify(documented)}, may = ${JSON.stringify(may)};
+export default (pi) => {
+  const missing = (where, root) => documented[where].split(" ").filter((path) => {
+    const keys = path.split("."), last = keys.pop(), holder = keys.reduce((o, k) => o?.[k], root);
+    return may.includes(path) ? !(holder && last in holder) : holder?.[last] === undefined;
+  }).map((path) => where + ":" + path);
+  let found = missing("pi", pi);
+  pi.on("session_start", (e, ctx) => { found.push(...missing("event", ctx)); });
+  pi.registerTool({ name: "probe", description: "probe", parameters: { type: "object" }, execute: async (args, ctx) => JSON.stringify([...found, ...missing("event", ctx), ...missing("tool", ctx)]) });
+  pi.registerCommand("probe", { handler: async (args, ctx) => JSON.stringify([...missing("event", ctx), ...missing("command", ctx)]) });
+  pi.registerCommand("replace", { handler: async (args, ctx) => { await ctx.newSession({ withSession: async (next) => next.ui.notify("replaced " + typeof next.sendUserMessage + " " + typeof next.sendMessage) }); } });
+}` });
+		plays({ calls: [["probe", {}]] }, { text: "done" });
+		const printed = await run(at, ["-p", ...M, "go"]);
+		assert.equal(printed.code, 0, printed.err);
+		assert.deepEqual(JSON.parse(lastResult()[0]).filter((m) => !except.includes(m)), []);
+		const command = await run(at, ["-p", ...M, "/probe"]);
+		assert.equal(command.out.trim(), "[]", command.err);
+		const replaced = await run(at, ["--mode", "rpc", ...M], { input: '{"type":"prompt","message":"/replace"}\n' });
+		assert.match(replaced.out, /replaced function function/, replaced.err);
+	},
+	async "extensions: a notice shows while the tool that follows it still runs, in RPC and in the terminal"() {
+		const files = () => ({ ".pi-blood/extensions/n.js": `export default (pi) => pi.on("tool_call", (e, ctx) => {
+  ctx.ui.notify("PLAIN-NOTICE");
+  pi.notify("OWN-NOTICE");
+  ctx.ui.notify("BAD-NOTICE", "error");
+});` });
+		// The tool ends only when the client says it saw the notices.
+		const wait = () => plays({ calls: [["bash", { command: "while [ ! -f go ]; do sleep 0.1; done; echo OVER" }]] }, { text: "ENDED" });
+
+		let at = setup(files());
+		wait();
+		const rpc = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		rpc.stdout.on("data", (d) => (out += d));
+		rpc.stdin.write('{"type":"prompt","message":"go"}\n');
+		await until(() => out.includes("BAD-NOTICE"), () => out.slice(-2000));
+		assert.doesNotMatch(out, /tool_execution_end/);
+		writeFileSync(join(at.cwd, "go"), "");
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
+		rpc.stdin.end();
+		await new Promise((ok) => rpc.on("close", ok));
+		const told = out.trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.method === "notify" || l.type === "extension_notice");
+		assert.deepEqual(told.map((l) => [l.method ?? l.type, l.message ?? l.text, l.notifyType]), [["notify", "PLAIN-NOTICE", undefined], ["extension_notice", "OWN-NOTICE", undefined], ["notify", "BAD-NOTICE", "error"]]);
+
+		at = setup(files());
+		wait();
+		const child = spawn("python3", ["-I", "-u", join(root, "test/tui.py"), base, at.home, "go\\r", ...Array(20).fill(["@0.5", "?"]).flat(), "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => {
+			s += d;
+			if (s.includes("BAD-NOTICE")) writeFileSync(join(at.cwd, "go"), "");
+		});
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /Error: BAD-NOTICE[\s\S]*ENDED/, s);
+		assert.match(s, /OWN-NOTICE/, s);
+	},
+	async "extensions: a handler that runs while a reply streams shows its notice before the reply ends"() {
+		const at = setup({ ".pi-blood/extensions/n.js": `export default (pi) => {
+  let told = false;
+  pi.on("message_update", (e, ctx) => { if (!told) ctx.ui.notify("STREAM-NOTICE", "warning"); told = true; });
+};` });
+		// The reply never ends by itself.
+		plays({ hang: true });
+		const rpc = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		rpc.stdout.on("data", (d) => (out += d));
+		rpc.stdin.write('{"type":"prompt","message":"go"}\n');
+		await until(() => out.includes("STREAM-NOTICE"), () => out.slice(-2000));
+		assert.doesNotMatch(out, /"type":"agent_end"/);
+		rpc.stdin.write('{"type":"abort"}\n');
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
+		rpc.stdin.end();
+		await new Promise((ok) => rpc.on("close", ok));
+		assert.equal(out.split("STREAM-NOTICE").length, 2);
+	},
+	async "extensions: handlers compose as docs/extensions.md of upstream says"() {
+		const at = setup({
+			".pi-blood/extensions/a.js": `export default (pi) => {
+  const say = (ctx, ...x) => ctx.ui.notify("P " + JSON.stringify(x));
+  pi.on("input", (e) => e.text.startsWith("?q ") ? { action: "transform", text: "Brief: " + e.text.slice(3) } : e.text === "ping" ? { action: "handled" } : undefined);
+  pi.on("input", (e, ctx) => say(ctx, "input", e.text, e.source));
+  pi.on("before_agent_start", (e) => ({ message: { customType: "note", content: "INJECTED " + e.messageType, display: true }, systemPrompt: e.systemPrompt + "\\nFIRST" }));
+  pi.on("before_agent_start", (e, ctx) => { say(ctx, "chained", e.systemPrompt.endsWith("FIRST"), ctx.getSystemPrompt().endsWith("FIRST")); return { systemPrompt: e.systemPrompt + "\\nSECOND" }; });
+  pi.on("tool_call", (e, ctx) => { if (e.input.command === "one") e.input.command = "echo two"; say(ctx, "signal", typeof ctx.signal?.aborted); });
+  pi.on("tool_call", (e) => e.input.command.includes("danger") ? { block: true, reason: "not that" } : undefined);
+  pi.on("tool_result", (e) => e.isError ? undefined : { content: [{ type: "text", text: "A:" + e.content[0].text.trim() }] });
+  pi.on("tool_result", (e) => ({ details: { seen: e.content[0].text } }));
+  pi.on("tool_result", (e, ctx) => say(ctx, "result", e.content[0].text, e.details, e.isError));
+  pi.on("session_before_switch", (e, ctx) => { say(ctx, "switch", e.reason); return { cancel: true }; });
+  pi.registerCommand("where", { handler: async (args, ctx) => say(ctx, "where", ctx.mode, ctx.hasUI, ctx.isIdle(), ctx.signal === undefined, ctx.hasPendingMessages()) });
+  pi.registerCommand("new", { handler: async () => {} });
+  pi.registerCommand("fresh", { handler: async (args, ctx) => say(ctx, "cancelled", await ctx.newSession()) });
+};`,
+		});
+		plays({ calls: [["bash", { command: "one" }], ["bash", { command: "danger" }]] }, { text: "ok" });
+		const rpc = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		rpc.stdout.on("data", (d) => (out += d));
+		const send = (m) => rpc.stdin.write(JSON.stringify(m) + "\n");
+		const answered = async (m, id) => { send({ id, ...m }); await until(() => out.includes(`"id":"${id}"`), () => out.slice(-3000)); };
+		await answered({ type: "prompt", message: "ping" }, "p");
+		await answered({ type: "prompt", message: "/where" }, "w");
+		await answered({ type: "new_session" }, "n");
+		send({ type: "prompt", message: "?q go" });
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-3000));
+		rpc.stdin.end();
+		await new Promise((ok) => rpc.on("close", ok));
+		const lines = out.trim().split("\n").map((l) => JSON.parse(l));
+		const told = lines.filter((l) => l.method === "notify" && l.message.startsWith("P ")).map((l) => JSON.parse(l.message.slice(2)));
+		const of = (name) => told.filter((t) => t[0] === name).map((t) => t.slice(1));
+		assert.deepEqual(of("input"), [["Brief: go", "rpc"]], out);
+		assert.deepEqual(of("where"), [["rpc", true, true, true, false]], out);
+		assert.deepEqual(of("switch"), [["new"]], out);
+		assert.equal(lines.find((l) => l.id === "n").data.cancelled, true);
+		assert.deepEqual(of("chained"), [[true, true]]);
+		assert.deepEqual(of("signal"), [["boolean"], ["boolean"]]);
+		assert.deepEqual(of("result")[0], ["A:two", { seen: "A:two" }, false], out);
+		assert.equal(of("result").length, 1, "a blocked call has no tool_result");
+		const sent = JSON.stringify(seen[0].body);
+		assert.match(sent, /FIRST\\nSECOND/);
+		assert.match(sent, /INJECTED user/);
+		assert.match(JSON.stringify(seen[1].body.messages.at(-1)), /A:two.*not that/);
+	},
+	async "extensions: newSession's setup writes what withSession then finds, and compact hands its result over"() {
+		const at = setup({ ".pi-blood/settings.json": { compaction: { keepRecentTokens: 1 } }, ".pi-blood/extensions/fresh.js": `export default (pi) => {
+  pi.registerCommand("fresh", { handler: async (args, ctx) => { await ctx.newSession({
+  setup: async (sm) => { sm.appendMessage({ role: "user", content: [{ type: "text", text: "carried over" }], timestamp: 1 }); sm.appendMessage({ role: "assistant", content: [{ type: "text", text: "noted" }], stopReason: "stop", timestamp: 2 }); sm.appendMessage({ role: "user", content: [{ type: "text", text: "and more" }], timestamp: 3 }); },
+  withSession: async (next) => { next.ui.notify("found " + next.sessionManager.getEntries().map((e) => e.message?.content?.[0]?.text).filter(Boolean).join()); next.compact({ onComplete: (result) => next.ui.notify("done " + result.summary) }); },
+}); } });
+  pi.on("session_before_compact", () => ({ compaction: { summary: "short", firstKeptEntryId: null, tokensBefore: 7 } }));
+}` });
+		plays();
+		const rpc = await run(at, ["--mode", "rpc", ...M], { input: '{"type":"prompt","message":"/fresh"}\n' });
+		assert.match(rpc.out, /found carried over,noted,and more/, rpc.out);
+		assert.match(rpc.out, /done short/, rpc.out);
+	},
 	async "extensions: a message an extension sends reaches the model as it was, in every mode"() {
 		const files = () => ({ ".pi-blood/extensions/say.js": `export default (pi) => {
   let followed = false;
@@ -1464,7 +1615,7 @@ export default function (pi) {
     return "picked " + picked + " " + await ctx.ui.confirm("Sure?");
   } });
 }` });
-		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/ask\\r", "@0.5", "?", "\\x1b[B", "@0.1", "\\r", "@0.3", "\\r", "@0.5", "\\x19", "@0.4", "?", "Bo\\r", "@0.5", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/ask\\r", "@0.5", "?", "\\x1b[B", "@0.1", "\\r", "@0.3", "\\r", "@0.5", "\\x19", "@0.4", "?", "Bo\\r", "@0.5", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
 		let s = "";
 		child.stdout.on("data", (d) => (s += d));
 		child.stderr.on("data", (d) => (s += d));
@@ -1515,6 +1666,65 @@ export default function (pi) {
 		assert.match(JSON.stringify(seen.at(-1)), /"hi"/);
 		assert.match(s, /submitted answer/);
 		assert.match(s, /--- exited 0/);
+	},
+	async "terminal: an extension's widget factory is drawn, and a long list of lines is cut at ten"() {
+		const at = setup({ ".pi-blood/extensions/w.js": `export default (pi) => pi.on("session_start", (e, ctx) => {
+  ctx.ui.setWidget("f", (tui, theme) => ({ render: (width) => [theme.style("FACTORY " + (width > 0), { fg: "accent" })] }));
+  ctx.ui.setWidget("l", Array.from({ length: 12 }, (_, i) => "ROW" + i + "."));
+});` });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.0", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /FACTORY true/);
+		assert.match(s, /ROW9\./);
+		assert.doesNotMatch(s, /ROW10\./);
+		assert.match(s, /widget truncated/);
+	},
+	async "extensions: a command's sendUserMessage takes its images to the model"() {
+		const at = setup({ ".pi-blood/extensions/pic.js": `export default (pi) => pi.registerCommand("pic", { handler: async () => { pi.sendUserMessage([{ type: "text", text: "look" }, { type: "image", data: "R0lGODlhAQABAAAAADs=", mimeType: "image/gif" }]); } });` });
+		for (const args of [["-p", ...M, "/pic"], ["--mode", "rpc", ...M]]) {
+			plays({ text: "seen" });
+			const got = await run(at, args, { input: args.includes("rpc") ? '{"type":"prompt","message":"/pic"}\n' : "" });
+			assert.match(JSON.stringify(seen.at(-1)?.body.messages), /R0lGODlhAQABAAAAADs=/, got.out + got.err);
+		}
+	},
+	async "terminal: a package update shows its changelog, a branch summary shows, and /export and /share write"() {
+		const at = setup({
+			".pi-blood/settings.json": { packages: ["./pkg"] },
+			".pi-blood/pkg/package.json": { name: "logged", version: "1.0.0", pi: { extensions: ["./e.js"] } },
+			".pi-blood/pkg/e.js": "export default () => {}",
+			".pi-blood/pkg/CHANGELOG.md": "## [1.0.0]\n\n- the first\n",
+			// Never the real gh: this one answers in its place.
+			"bin/gh": '#!/bin/sh\n[ "$1" = gist ] && echo https://gist.example/u/abc123\nexit 0\n',
+		});
+		chmodSync(join(at.home, "bin/gh"), 0o755);
+		const env = { ...process.env, PI: pi, PATH: join(at.home, "bin") + ":" + process.env.PATH, PI_SKIP_VERSION_CHECK: "1" };
+		const tui = async (...steps) => {
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			child.stderr.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			return s;
+		};
+		const quit = ["\\x03", "\\x03", "@0.3"];
+		assert.doesNotMatch(await tui("@1.0", "?", ...quit), /Extension updated/);
+		writeFileSync(join(at.dir, "pkg/package.json"), JSON.stringify({ name: "logged", version: "1.1.0", pi: { extensions: ["./e.js"] } }));
+		writeFileSync(join(at.dir, "pkg/CHANGELOG.md"), "## [1.1.0]\n\n- the second\n\n## [1.0.0]\n\n- the first\n");
+		const updated = await tui("@1.0", "?", ...quit);
+		assert.match(updated, /Extension updated: logged 1\.1\.0[\s\S]*the second/, updated);
+		assert.doesNotMatch(updated, /the first/);
+
+		plays({ text: "first" }, { text: "second" }, { text: "SUMMED-UP" });
+		const s = await tui("ask\\r", "@0.5", "again\\r", "@0.5", "/tree\\r", "@0.5", "\\x1b[A", "@0.1", "\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.8", "?", "\\x15", "\\x0f", "@0.3", "?",
+			"\\x15/export\\r", "@0.8", "?", "/export out.jsonl\\r", "@0.8", "?", "/share\\r", "@1.5", "?", ...quit);
+		assert.match(s, /Branch summary \([\s\S]*Branch Summary[\s\S]*SUMMED-UP/, s);
+		assert.match(s, /Session exported to:\s+[\s\S]*?\.html/, s);
+		assert.match(s, /Session exported to:\s+\S*out\.jsonl/, s);
+		assert.match(s, /Share URL: \S+#abc123[\s\S]*Gist: https:\/\/gist\.example\/u\/abc123/, s);
+		assert.ok(readdirSync(at.cwd).some((f) => f.endsWith(".html")));
+		assert.match(readFileSync(join(at.cwd, "out.jsonl"), "utf8"), /branch_summary/);
 	},
 	async "terminal: /llama searches Hugging Face while the user types"() {
 		const asked = [];
