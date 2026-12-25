@@ -47,10 +47,11 @@ refresh for all of them, on the callback server and PKCE code that `src/oauth.bl
 
 ## Codemode is the way to tools (user decision, 25 December)
 
-The `codemode.mode` setting is `only` by default; upstream's default is `on`, which the setting still selects. In
-`only`, a direct call of a tool that is not declared does not run and gets the script that makes it, the harness says
-how to use scripts, and the `codemode` calls of one reply run side by side. The reason: fewer tokens and chained
-calls. Tests of upstream's cases set `on` where they go through settings.
+The `codemode.mode` setting has a third value, `files`, which is the default here (upstream's is `on`): requests
+declare `codemode`, `read`, `edit` and `write`; a direct call of any other tool does not run and gets the script that
+makes it; the harness says how to use scripts; and the `codemode` calls of one reply run side by side. The reason:
+fewer tokens and chained calls. `on` and `only` keep upstream's behavior (a direct call runs in `only`), and tests of
+upstream's cases set them.
 
 ## First-party features (user decision, 24 December)
 
