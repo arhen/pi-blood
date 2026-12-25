@@ -328,7 +328,7 @@ fn during(a: pi.agent.Agent, kind: str) -> Calm {
 /// How long work goes on after the input ended.
 const EOF_GRACE_NS: u64 = 2000000000;
 
-fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, out: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: Calm, move queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, ending: std.sync.Shared<std.sync.Atomic<u64>>, side: std.sync.Channel<str>, aborts: std.sync.Atomic<u64>, starting: bool = false, early: Vec<str> = []) needs { pi.Crew, std.tasks.Tasks } {
+fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.tasks.CancelSource, input: std.sync.Channel<str>, later: std.sync.Channel<str>, out: std.sync.Channel<str>, busy: std.sync.Atomic<bool>, calm: Calm, move queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, ending: std.sync.Shared<std.sync.Atomic<u64>>, side: std.sync.Channel<str>, aborts: std.sync.Atomic<u64>, compacting: std.sync.Shared<std.sync.Atomic<u64>>, starting: bool = false, early: Vec<str> = []) needs { pi.Crew, std.tasks.Tasks } {
     defer std.sync.Shared.release_mutex(move queues)
     let ended: u64 = 0
     // Lines that arrived before this work began are answered as if they arrived during it.
@@ -383,7 +383,10 @@ fn attend(answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, stop: std.t
                 let _ = out.try_send(pi.agent.queued_event(queues))
                 yes(id, kind, cleared(taken))
             }
-            else if kind == "get_state" { yes(id, kind, std.text.replace(calm.state, "\"pendingMessageCount\":0}", "\"pendingMessageCount\":${pi.agent.count_queued(queues)}}")) }
+            else if kind == "get_state" {
+                let now = std.text.replace(calm.state, "\"pendingMessageCount\":0}", "\"pendingMessageCount\":${pi.agent.count_queued(queues)}}")
+                yes(id, kind, if compacting.with({ c => c.load(std.sync.Ordering.Acquire) }) == 1 { std.text.replace(now, "\"isCompacting\":false", "\"isCompacting\":true") } else { now })
+            }
             else if kind == "get_messages" { yes(id, kind, calm.messages) }
             else if kind == "get_last_assistant_text" { yes(id, kind, "{\"text\":${calm.last}}") }
             else { let _ = later.try_send(line.clone()); "" }
@@ -583,14 +586,16 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
     let first = a.host.post.share()
     let waiting = a.queues()
     let heard = a.ending.share()
+    let summing = a.compacting.share()
     scope {
-        let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null", commands: [], hears_input: false }, waiting.share(), heard, side, aborts, true) }
+        let watch = fork { attend(first, none, idle, input, later, out, starting, Calm { state: "{}", messages: "{}", last: "null", commands: [], hears_input: false }, waiting.share(), heard, side, aborts, summing, true) }
         a.started_to(io)
         starting.store(false, std.sync.Ordering.Release)
         std.tasks.Task.join_ok(move watch)
     }
     std.sync.Shared.release_mutex(move waiting)
     std.sync.Shared.release_atomic(move heard)
+    std.sync.Shared.release_atomic(move summing)
     std.sync.Sink.release(move first)
     std.sync.Channel.release(move none)
     // What a `session_start` handler said as the user is the first prompt.
@@ -645,8 +650,9 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         let mine = a.host.post.share()
         let early = std.mem.replace(mut held, [])
         let heard = a.ending.share()
+        let summing = a.compacting.share()
         scope {
-            let watch = fork { attend(mine, steer, stop, input, later, out, busy, calm, queues.share(), heard, side, aborts, ticking && !goal, early) }
+            let watch = fork { attend(mine, steer, stop, input, later, out, busy, calm, queues.share(), heard, side, aborts, summing, ticking && !goal, early) }
             perform(mut a, id, kind, work, run_io, steer)
             busy.store(false, std.sync.Ordering.Release)
             std.tasks.Task.join_ok(move watch)
@@ -654,6 +660,7 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         std.sync.Sink.release(move mine)
         std.sync.Shared.release_mutex(move queues)
         std.sync.Shared.release_atomic(move heard)
+        std.sync.Shared.release_atomic(move summing)
         // What arrived too late for this run waits for the next.
         while steer.try_recv() is .Ok(s) { if s != pi.agent.abort_retry() { a.receive(s, io) } }
         run_io.close()

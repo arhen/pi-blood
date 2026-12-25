@@ -97,13 +97,19 @@ test "a failed task whose model is gone is revived and fails again at once" {
         let h = host(dir)
         h.leader = pi.subagent.Leader { model: model("mine", "lead"), models: [registry(dir, [("mine", "lead")])] }
         put(h, seeded(dir))
+        std.sync.Shared.with_mutex(h.agents[0], { mut b => b.env.session_file = "$dir/s.jsonl" })
         let out = call(mut h, "resume_subagent", r#"{"runId":"run_done","taskId":"task_2"}"#)
         assert !out.failed && out.text.contains("Resumed run_done/task_2 (writer)") && out.text.contains("from $dir/child.jsonl")
         assert out.text.contains("branch subagents/run_done/task_2") && out.text.contains("Next: subagent_status({ runId: \"run_done\" })")
         let result = call(mut h, "subagent_result", r#"{"runId":"run_done","taskId":"task_2"}"#).text
         assert result.contains("Model not found: 9router/cc/opus")
         assert std.sync.Shared.with_mutex(h.agents[0], { mut b => b.runs[0].status == "failed" })
+        let board = h.agents[0].share()
+        pi.subagent.save_dirty(board)
+        std.sync.Shared.release_mutex(move board)
         h.close()
+        let saved = pi.subagent.decode(std.sys.Fs.read_text("$dir/s.subagents.json") ?? "", 9)
+        assert saved[0].status == "failed" && saved[0].tasks[1].status == "failed"
     }
 }
 
@@ -191,17 +197,25 @@ test "a session switch releases a parked wait instead of hanging it" {
     provide { pi.World } {
         let h = host("/tmp")
         put(h, waiting_run())
-        let board = h.agents[0].share()
-        let stop = h.stop.share()
+        h.close()
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let a = leader(dir, "$dir/s.jsonl")
+        defer a.close()
+        pi.subagent.follow_session(mut a)
+        put(a.host, waiting_run())
+        let board = a.host.agents[0].share()
+        let stop = a.host.stop.share()
         scope {
-            let a = fork { status_of(waited(board, stop)) }
-            assert parked(h, 1)
-            std.sync.Shared.with_mutex(h.agents[0], { mut b => { b.runs = []; b.waiting = [] } })
-            assert std.tasks.Task.join_ok(move a) == "gone"
+            let got = fork { status_of(waited(board, stop)) }
+            assert parked(a.host, 1)
+            a.session.path = "$dir/other.jsonl"
+            pi.subagent.follow_session(mut a)
+            assert std.tasks.Task.join_ok(move got) == "gone"
         }
         std.sync.Shared.release_mutex(move board)
         std.tasks.CancelSource.close(move stop)
-        h.close()
     }
 }
 
@@ -419,6 +433,48 @@ fn def(name: str) -> pi.tool.Def {
 
 fn takes(name: str, args: str) -> bool { pi.schema.accepts(def(name).schema, args) }
 
+test "an ask pending at reload is gone: the reply fails and a wait returns at once" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let a = leader(dir, "$dir/s.jsonl")
+        defer a.close()
+        let run = saved_run("run_ask", 1, "task_1", "asker")
+        run.status = "running"
+        run.ended = false
+        run.tasks[0].status = "awaiting_parent"
+        run.tasks[0].settled = false
+        restored(mut a, dir, pi.subagent.encode([run]))
+        assert refused(call(mut a.host, "reply_subagent", r#"{"runId":"run_ask","taskId":"task_1","message":"answer"}"#), "No pending question for run_ask/task_1.")
+        let got = call(mut a.host, "await_subagent", r#"{"runId":"run_ask","timeoutMs":100}"#)
+        assert !got.failed && got.text.contains("aborted")
+    }
+}
+
+test "/subagents lists restored runs, newest first, or says there are none" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let stop = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move stop)
+        let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+        defer io.close()
+        let a = leader(dir, "$dir/s.jsonl")
+        defer a.close()
+        a.host.codemode = true
+        let said: str = pi.commands.scripted(mut a, "/subagents", io).map({ move o => o.text.clone() }) ?? ""
+        assert said == "No subagent runs in this session."
+        let b = leader(dir, "$dir/s.jsonl")
+        defer b.close()
+        b.host.codemode = true
+        restored(mut b, dir, pi.subagent.encode([saved_run("run_old", 100, "task_1", "oldest"), saved_run("run_new", 200, "task_1", "newest")]))
+        let listed: str = pi.commands.scripted(mut b, "/subagents", io).map({ move o => o.text.clone() }) ?? ""
+        assert (listed.find("newest") ?? 999999) < (listed.find("oldest") ?? 0)
+    }
+}
+
 test "the nine tools are registered in the namespace with a description and object parameters" {
     let names: Vec<str> = []
     for d in pi.subagent.leader_tools() {
@@ -444,6 +500,8 @@ test "route arguments: run ids, results, waits, replies, steers and resumes" {
     assert takes("steer_subagent", r#"{"runId":"r","message":"m"}"#) && takes("steer_subagent", r#"{"runId":"r","taskId":"t","message":"m"}"#) && !takes("steer_subagent", r#"{"runId":"r"}"#)
     assert takes("resume_subagent", r#"{"runId":"r","taskId":"t"}"#) && takes("resume_subagent", r#"{"runId":"r","taskId":"t","message":"m","model":"p/m","thinking":"high"}"#)
     assert !takes("resume_subagent", r#"{"runId":"r"}"#) && !takes("resume_subagent", r#"{"runId":"r","taskId":"t","thinking":"bogus"}"#)
+    // Upstream's own argument validation turns these into the declared type before a call.
+    for (name, args) in [("subagent_status", r#"{"runId":7}"#), ("subagent_cancel", r#"{"runId":7}"#), ("await_subagent", r#"{"runId":"r","timeoutMs":"250"}"#)] { assert pi.schema.check(name, def(name).schema, args).ok }
 }
 
 test "subagent arguments: single, tasks and chain shapes validate" {
@@ -451,7 +509,11 @@ test "subagent arguments: single, tasks and chain shapes validate" {
         assert takes("subagent", good)
     }
     for bad in [r#"{"tasks":[{"agent":"a"}]}"#, r#"{"tasks":[{"task":"t"}]}"#, r#"{"tasks":[{"agent":"","task":"t"}]}"#, r#"{"agent":"a","task":"t","thinking":"bogus"}"#, r#"{"agent":"a","task":"t","concurrency":"x"}"#, r#"{"agent":"a","task":"t","autoAwait":{}}"#] {
+        assert !pi.schema.check("subagent", def("subagent").schema, r#"{"agent":"a","task":"t","autoAwait":"yes"}"#).ok
         assert !takes("subagent", bad)
+    }
+    for coerced in [r#"{"agent":"a","task":"t","concurrency":"3"}"#, r#"{"tasks":[{"agent":"a","task":"t","needs":"task_1"}]}"#] {
+        assert pi.schema.check("subagent", def("subagent").schema, coerced).ok
     }
 }
 

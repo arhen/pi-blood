@@ -279,6 +279,8 @@ test "a reply is consumed once, and a cancel drops the question" {
     assert !b.reply("run_x", "task_1", "answer two")
     b.ask("run_x", "task_1", "i2", "again?", false, 1)
     assert b.cancel_run("run_x", 2) == 1
+    // The child parked on the question is released: its task is over, so its supervisor aborts it.
+    assert b.runs[0].tasks[0].status == "aborted" && b.asks.is_empty()
     assert !b.reply("run_x", "task_1", "late answer")
 }
 
@@ -300,9 +302,25 @@ test "steer reaches one task or every live one, and nothing in an unknown run" {
     assert b.send.len() == 3
     assert !b.steer("nope", "", "x")
     assert !b.steer("run_x", "task_3", "x")
+    assert b.send.len() == 3
 }
 
 test "messages heard while waiting are parked, capped at 24, and a question displaces another" {
+    let first = board(1)
+    first.served = true
+    first.waiting.push(pi.subagent.Waiter { run: "run_x" })
+    assert !first.wait_over("run_x")
+    let _ = first.report("run_x", "task_1", "halfway", "info", false)
+    assert first.wait_over("run_x") && first.notices.is_empty()
+    let .Some(got) = first.leave("run_x", true, false) else { assert false; return }
+    assert got.run.id == "run_x" && got.intercom.map({ m => m.text.clone() }) == ["halfway"]
+    let asked = board(1)
+    asked.served = true
+    asked.waiting.push(pi.subagent.Waiter { run: "run_x" })
+    asked.ask("run_x", "task_1", "i", "which branch?", false, 1)
+    assert asked.wait_over("run_x")
+    let .Some(woke) = asked.leave("run_x", true, false) else { assert false; return }
+    assert woke.intercom.len() == 1 && woke.intercom[0].kind == "ask"
     let b = board(1)
     b.waiting.push(pi.subagent.Waiter { run: "run_x" })
     for i in 0..30 { let _ = b.report("run_x", "task_1", "m$i", "info", false) }
@@ -464,17 +482,20 @@ test "a result reports status, output, errors, branch and model notes, or one ta
     let ok = branched("task_1", ["a"])
     ok.diff_stat = "1 file changed"
     ok.model_note = "swapped"
+    ok.turns = 3
     let bad = done("task_2", "b")
     bad.status = "failed"
     bad.error = "boom"
     bad.worktree_error = "commit failed"
     bad.isolation = "in-place"
+    bad.isolation_reason = "not a git repository"
     let r = run_of([ok, bad])
     r.status = "failed"
     let all = pi.subagent.result(r, "").text.clone()
     assert all.starts_with("Run run_x — failed") && all.contains("done") && all.contains("Error: boom")
     assert all.contains("Branch: subagents/run_x/task_1\n1 file changed") && all.contains("Model: swapped")
-    assert all.contains("Applied IN PLACE") && all.contains("Worktree: commit failed")
+    assert all.contains("Applied IN PLACE (no branch) — not a git repository") && all.contains("Worktree: commit failed")
+    assert all.contains("Merge after review: `git merge --no-ff subagents/run_x/task_1`") && all.contains("3 turns")
     let one = pi.subagent.result(r, "task_2").text.clone()
     assert one.contains("## b") && !one.contains("## a ")
     assert pi.subagent.result(r, "nope").text == "Run run_x — failed"
@@ -500,9 +521,23 @@ test "terminal runs survive a reload, interrupted tasks abort and keep their ses
     asking.status = "awaiting_parent"
     let first = run_of([t])
     first.status = "completed"
-    let second = run_of([live, asking])
+    let waiting = task("task_4", "d")
+    waiting.status = "queued"
+    let second = run_of([live, asking, waiting])
     second.id = "run_y"
+    let stopped = done("task_1", "b")
+    stopped.status = "aborted"
+    stopped.error = "Canceled by subagent_cancel"
+    stopped.ended_ms = 800
+    let third = run_of([stopped])
+    third.id = "run_z"
+    third.status = "aborted"
+    third.ended = true
+    first.ended = true
+    for r in [first.clone(), third.clone()] { assert pi.subagent.encode(pi.subagent.decode(pi.subagent.encode([r.clone()]), 50)) == pi.subagent.encode([r.clone()]) }
     let back = pi.subagent.decode(pi.subagent.encode([first, second]), 50)
+    assert back[1].ended && back[1].tasks.len() == 3 && back[1].tasks[2].status == "aborted" && back[1].tasks[2].error == "Interrupted by session reload"
+    assert back[1].tasks[0].ended_ms == 50
     assert back[0].status == "completed" && back[0].tasks[0].final_text == "done" && back[0].tasks[0].session_file == "/s.jsonl"
     assert back[1].status == "aborted" && back[1].tasks[0].status == "aborted"
     assert back[1].tasks[0].error == "earlier" && back[1].tasks[0].session_file == "/t.jsonl"
@@ -516,6 +551,13 @@ test "a run status left open is recomputed, and a broken sidecar is ignored" {
     failed.status = "failed"
     let r = run_of([failed, done("task_2")])
     assert pi.subagent.decode(pi.subagent.encode([r]), 1)[0].status == "failed"
+    let all_done = run_of([done("task_1")])
+    all_done.status = "queued"
+    assert pi.subagent.decode(pi.subagent.encode([all_done]), 1)[0].status == "completed"
+    let stopped = done("task_1")
+    stopped.status = "aborted"
+    stopped.error = "stopped"
+    assert pi.subagent.decode(pi.subagent.encode([run_of([stopped])]), 1)[0].status == "aborted"
     assert pi.subagent.decode("{ nope", 1).is_empty()
     assert pi.subagent.decode("{\"a\":1}", 1).is_empty()
     assert pi.subagent.sidecar("/d/s.jsonl") == "/d/s.subagents.json"
