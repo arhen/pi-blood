@@ -1,6 +1,7 @@
 // The authorization server of an MCP server at <origin>/mcp, for the parity tests: discovery, dynamic client
 // registration, PKCE and rotating refresh tokens. argv[2] is JSON: { log, port, cimd?, iss?, wrongIss?, rotate?,
-// stall?: [paths], redirectPath?, badServers? }. GET /control/revoke forgets refresh tokens; /control/fail?error=E fails the
+// stall?: [paths], redirectPath?, badServers?, noMetadata?,
+//   supported? (scopes of the resource), empty? (optional fields are "" or null), expiresIn? }. GET /control/revoke forgets refresh tokens; /control/fail?error=E fails the
 // next refresh with E, after storing `client` in the file `store` when given.
 import { createHash } from "node:crypto";
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -29,7 +30,10 @@ const server = createServer((request, response) => {
 		const origin = `http://127.0.0.1:${server.address().port}`;
 		const url = new URL(request.url, origin);
 		const json = (status, value) => response.writeHead(status, { "content-type": "application/json" }).end(JSON.stringify(value));
-		if (stalled.has(url.pathname)) return record({ stalled: url.pathname });
+		if (stalled.has(url.pathname)) {
+			response.on("close", () => record({ aborted: { path: url.pathname } }));
+			return record({ stalled: url.pathname });
+		}
 		if (url.pathname === dropping) {
 			dropping = undefined;
 			return response.destroy();
@@ -47,30 +51,34 @@ const server = createServer((request, response) => {
 		};
 		switch (url.pathname) {
 			case "/.well-known/oauth-protected-resource/mcp":
-				return json(200, { resource: `${origin}/mcp`, authorization_servers: [script.badServers ? "not a url" : origin] });
+				return json(200, { resource: `${origin}/mcp`, authorization_servers: [script.badServers ? "not a url" : origin], ...(script.supported ? { scopes_supported: script.supported } : {}) });
 			case "/.well-known/oauth-authorization-server":
-				return json(200, metadata);
+				return script.noMetadata ? response.writeHead(404).end() : json(200, metadata);
 			case "/tenant/metadata":
-				return json(200, { ...metadata, issuer: `${origin}/tenant` });
+				return json(200, { ...metadata, issuer: `${origin}/tenant`, authorization_endpoint: `${origin}/tenant/authorize` });
 			case "/mcp": {
+				if (request.method === "DELETE") record({ deleted: { token: String(request.headers.authorization).slice(7) } });
 				if (request.method !== "POST") return response.writeHead(request.method === "DELETE" ? 200 : 405).end();
 				if (request.headers.authorization !== `Bearer access-${issued}` || issued === 0) {
+					record({ denied: { token: String(request.headers.authorization).slice(7) } });
 					return response.writeHead(401, { "www-authenticate": `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/mcp", scope="${script.scopes ?? ""}"` }).end("Unauthorized");
 				}
 				const message = JSON.parse(body);
 				if (message.id === undefined) return response.writeHead(202).end();
 				const result = message.method === "initialize"
 					? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "oauth-test", version: "1.0.0" } }
-					: { tools: [{ name: "issues", inputSchema: { type: "object" } }] };
+					: message.method === "tools/call" ? { content: [{ type: "text", text: `token access-${issued}` }] } : { tools: [{ name: "issues", inputSchema: { type: "object" } }] };
+				if (message.method === "initialize") response.setHeader("mcp-session-id", "session-1");
 				return json(200, { jsonrpc: "2.0", id: message.id, result });
 			}
 			case "/register": {
 				const metadata = JSON.parse(body);
 				record({ registration: metadata });
-				return json(201, { ...metadata, client_id: `client-${++registered}` });
+				return json(201, { ...metadata, client_id: `client-${++registered}`, ...(script.empty ? { client_secret: "" } : {}) });
 			}
+			case "/tenant/authorize":
 			case "/authorize": {
-				record({ authorization: Object.fromEntries(url.searchParams) });
+				record({ authorization: { ...Object.fromEntries(url.searchParams), path: url.pathname } });
 				const code = `code-${++authorized}`;
 				challenges.set(code, url.searchParams.get("code_challenge"));
 				const redirect = new URL(url.searchParams.get("redirect_uri"));
@@ -88,7 +96,7 @@ const server = createServer((request, response) => {
 					const verifier = createHash("sha256").update(params.get("code_verifier") ?? "").digest("base64url");
 					if (challenges.get(code) !== verifier) return json(400, { error: "invalid_grant" });
 					challenges.delete(code);
-					return json(200, issue());
+					return json(200, { ...issue(), ...(script.empty ? { scope: "" } : {}) });
 				}
 				const failing = failure;
 				failure = undefined;
@@ -101,7 +109,7 @@ const server = createServer((request, response) => {
 					return json(400, { error: failing.error });
 				}
 				if (!refreshTokens.delete(params.get("refresh_token"))) return json(400, { error: "invalid_grant" });
-				return setTimeout(() => json(200, issue()), script.slow ?? 0);
+				return setTimeout(() => json(200, { ...issue(), ...(script.empty ? { refresh_token: "", expires_in: null } : {}), ...(script.expiresIn ? { expires_in: script.expiresIn } : {}) }), script.slow ?? 0);
 			}
 			case "/control/revoke":
 				refreshTokens.clear();

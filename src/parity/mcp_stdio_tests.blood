@@ -2,6 +2,9 @@ namespace pi.parity.mcp_stdio
 
 // `mcp/test/stdio.test.ts`, `pipe.test.ts` and `lines.test.ts`, against small servers in Node.
 
+const ECHOES: str = "if (m.method === 'tools/list') return send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } }); if (m.id !== undefined) send({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: m.params.arguments.text }] } });";
+const HELLO: str = r#"{"content":[{"type":"text","text":"hello"}]}"#;
+
 /// Answers `initialize`; `rest` handles every other message `m`, with `send` to reply.
 fn program(rest: str) -> str {
     "const send = (m) => process.stdout.write(JSON.stringify(m) + '\\n'); var fs = require('fs'); require('readline').createInterface({ input: process.stdin }).on('line', (line) => { const m = JSON.parse(line); if (m.method === 'initialize') return send({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 's', version: '1' } } }); $rest });"
@@ -33,8 +36,9 @@ fn child(file: str, options: str) -> str {
 
 test "connects to a newline-delimited MCP server and captures stderr" {
     provide { pi.World } {
-        let s = start("process.stderr.write('server log line\\n'); ${program(OK)}")
-        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY
+        let s = start("process.stderr.write('server log line\\n'); ${program(ECHOES)}")
+        assert pi.parity.mcp_fake.tool_names(mut s) == "echo"
+        assert pi.parity.mcp_fake.call(mut s, "echo", r#"{"text":"hello"}"#) == HELLO
         assert s.errors.contains("server log line")
         s.close()
     }
@@ -46,7 +50,9 @@ test "kills a server that ignores shutdown, including its children" {
         let s = start("fs = require('fs'); process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); fs.writeFileSync('$d/server', String(process.pid)); ${child("$d/child", "{ stdio: 'ignore' }")} ${program(OK)}")
         let _ = pi.parity.mcp_fake.call(mut s, "echo", "{}")
         assert alive("$d/server") && alive("$d/child")
+        let began = std.sys.Clock.now()
         s.close()
+        assert std.sys.Clock.now() - began < 20000000000
         assert !alive("$d/server") && !alive("$d/child")
     }
 }
@@ -54,8 +60,14 @@ test "kills a server that ignores shutdown, including its children" {
 test "kills children still holding the pipes after the server process exited" {
     provide { pi.World } {
         let d = pi.parity.mcp_fake.dir()
-        let s = start("fs = require('fs'); ${child("$d/child", "{ stdio: 'inherit' }")} c.unref(); process.stdin.on('end', () => process.exit(0)); ${program(OK)}")
-        assert alive("$d/child")
+        let exits = "if (m.method === 'notifications/initialized') setTimeout(() => process.exit(0), 50);"
+        let s = start("fs = require('fs'); fs.writeFileSync('$d/server', String(process.pid)); ${child("$d/child", "{ stdio: 'inherit' }")} c.unref(); ${program(exits)}")
+        for _ in 0..200 {
+            if !alive("$d/server") { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        // The server is gone; what it started still holds its pipes.
+        assert !alive("$d/server") && alive("$d/child")
         s.close()
         assert !alive("$d/child")
     }
@@ -67,7 +79,9 @@ test "finishes closing at the deadline when an unreachable helper keeps the pipe
         let s = start("fs = require('fs'); ${child("$d/helper", "{ stdio: 'inherit', detached: true }")} c.unref(); process.stdin.on('end', () => process.exit(0)); ${program(OK)}")
         let began = std.sys.Clock.now()
         s.close()
-        assert std.sys.Clock.now() - began < 5000000000
+        let took = std.sys.Clock.now() - began
+        assert took < 5000000000
+        assert alive("$d/helper")
         // It left the group, so the test has to end it.
         let kill = std.sys.command("/bin/sh")
         kill.args = ["-c", "kill $$(cat $d/helper)"]
@@ -97,7 +111,7 @@ test "joins messages split across chunks and splits several messages in one chun
 
 test "strips a trailing carriage return and skips blank lines" {
     provide { pi.World } {
-        let s = start(program("if (m.id !== undefined) process.stdout.write('\\r\\n\\n' + JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [] } }) + '\\r\\n');"))
+        let s = start(program("if (m.id !== undefined) process.stdout.write('\\r\\n\\n   \\n' + JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [] } }) + '\\r\\n');"))
         assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY && s.problems.len() == 0
         s.close()
     }
@@ -105,9 +119,9 @@ test "strips a trailing carriage return and skips blank lines" {
 
 test "reports invalid messages and keeps reading" {
     provide { pi.World } {
-        let s = start(program("if (m.id !== undefined) { process.stdout.write('not json\\n'); $OK }"))
+        let s = start(program("if (m.id !== undefined) { process.stdout.write('not json\\n{\"jsonrpc\":\"1.0\"}\\n'); $OK }"))
         assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY
-        assert s.problems.len() == 1 && s.problems[0].contains("not json")
+        assert s.problems.len() == 2 && s.problems[0].contains("not json") && s.problems[1].contains("1.0")
         s.close()
     }
 }
@@ -220,8 +234,10 @@ test "shuts down once when closed twice" {
 
 test "runs initialize, tools/list and tools/call" {
     provide { pi.World } {
-        let s = start(program("if (m.method === 'tools/list') return send({ jsonrpc: '2.0', id: m.id, result: { tools: [{ name: 'echo', inputSchema: { type: 'object' } }] } }); $OK"))
-        assert pi.parity.mcp_fake.tool_names(mut s) == "echo" && pi.parity.mcp_fake.call(mut s, "echo", "{}") == EMPTY
+        let s = start("process.stderr.write('stdio fixture ready\\n'); ${program(ECHOES)}")
+        assert s.server_name == "s" && s.server_version == "1"
+        assert pi.parity.mcp_fake.tool_names(mut s) == "echo" && pi.parity.mcp_fake.call(mut s, "echo", r#"{"text":"hello"}"#) == HELLO
+        assert s.errors.contains("stdio fixture ready")
         s.close()
     }
 }
@@ -237,9 +253,9 @@ test "joins a message split across many chunks once, when its newline arrives" {
 
 test "handles multi-byte characters, CRLF, blank lines, and several messages per chunk at any split" {
     provide { pi.World } {
-        // The bytes of each answer come one write at a time, then in growing pieces.
-        let s = start("let size = 0; ${program("if (m.id !== undefined) { size += 1; const all = Buffer.from(['', JSON.stringify({ jsonrpc: '2.0', method: 'notifications/x' }) + '\\r', 'not json', JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'h\\u00e9llo \\ud83c\\udf0d' }] } }), '', ''].join('\\n')); let at = 0; const next = () => { if (at < all.length) setImmediate(() => process.stdout.write(all.subarray(at, at += size), next)); }; next(); }")}")
-        for n in 1..9 {
+        // The bytes of each answer come one write at a time, then in growing pieces, then all at once.
+        let s = start("let size = 0; ${program("if (m.id !== undefined) { size += 1; const all = Buffer.from(['', JSON.stringify({ jsonrpc: '2.0', method: 'notifications/x' }) + '\\r', 'not json', JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: 'h\\u00e9llo \\ud83c\\udf0d' }] } }), '', ''].join('\\n')); let at = 0; const next = () => { if (at < all.length) setImmediate(() => process.stdout.write(all.subarray(at, at += size < 9 ? size : all.length), next)); }; next(); }")}")
+        for n in 1..10 {
             assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == r#"{"content":[{"type":"text","text":"héllo 🌍"}]}"#
             assert s.problems.len() == n
         }

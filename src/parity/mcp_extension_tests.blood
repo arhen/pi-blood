@@ -10,11 +10,20 @@ test "creates provider-safe tool names" {
     assert pi.mcp.tool_name("docs", "search", []) == "mcp__docs__search"
     assert pi.mcp.tool_name("my-server", "get.item/v2", []) == "mcp__my_server__get_item_v2"
     let long = pi.mcp.tool_name("server", "x".repeat(100), [])
-    assert long.len() == 64 && long.starts_with("mcp__server__x")
+    assert hex_tail(long, "mcp__server__${"x".repeat(42)}")
     assert pi.mcp.tool_name("server", "${"x".repeat(100)}y", []) != long
     let taken = pi.mcp.tool_name("s", "a_b", [])
     let second = pi.mcp.tool_name("s", "a-b", [def(taken)])
-    assert second.starts_with("mcp__s__a_b_") && second.len() == "mcp__s__a_b_".len() + 8
+    assert hex_tail(second, "mcp__s__a_b")
+}
+
+fn hex_tail(name: str, stem: str) -> bool {
+    if !name.starts_with("${stem}_") || name.len() != stem.len() + 9 { return false }
+    for i in stem.len() + 1..name.len() {
+        let c = name.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
 }
 
 test "converts results, passing the CallToolResult to scripts and flagging errors" {
@@ -22,6 +31,7 @@ test "converts results, passing the CallToolResult to scripts and flagging error
         let of = r#"[{"type":"resource_link","uri":"file:///a","name":"a"},{"type":"resource","resource":{"uri":"file:///b","text":"b text"}},{"type":"audio","data":"","mimeType":"audio/wav"}]"#
         let a = pi.mcp.outcome("docs", "t", parse("{\"content\":$of,\"structuredContent\":{\"ok\":true},\"_meta\":{\"trace\":\"x\"}}"), false)
         assert a.text == "[Resource file:///a \"a\"]\nb text\n[audio audio/wav omitted]" && !a.failed
+        assert a.details == r#"{"server":"docs","tool":"t"}"#
         assert a.structured == "{\"content\":${parse(of).encode()},\"structuredContent\":{\"ok\":true}}"
         assert pi.mcp.outcome("docs", "t", parse(r#"{"content":[],"structuredContent":{"n":1}}"#), false).text == "{\n  \"n\": 1\n}"
         let list = pi.mcp.outcome("docs", "t", parse(r#"{"content":[],"structuredContent":[{"id":1}]}"#), false)
@@ -59,6 +69,7 @@ test "cuts the middle of model-facing text over 20KB and keeps the full result f
         assert o.text.ends_with("line 3000\n\n[Full output: $path (read it with offset/limit)]")
         assert std.sys.Fs.read_text(path)? == full
         std.sys.Fs.remove_tree(path)?
+        assert o.details == "{\"server\":\"docs\",\"tool\":\"snapshot\",\"fullOutputPath\":${pi.tool.quoted(path)}}"
         assert o.structured == parse(result).encode()
         assert pi.mcp.outcome("docs", "small", parse(r#"{"content":[{"type":"text","text":"ok"}]}"#), false).text == "ok"
     }
@@ -77,12 +88,26 @@ fn init(capabilities: str) -> str {
 test "starts a new session and retries once when the session expired" {
     provide { pi.World } {
         let d = pi.parity.mcp_fake.dir()
-        let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{\"tools/call\":[{\"status\":404,\"body\":\"gone\"},$OK]}")?
+        let (child, url) = pi.parity.mcp_fake.serve(d, "\"on\":{\"tools/call\":[{\"status\":404,\"body\":\"gone\"},{\"status\":404,\"body\":\"gone\"},{\"status\":404,\"body\":\"gone\"},$OK]}")?
         defer std.sys.IoChild.abort(move child)
         let s = pi.mcp.Server.new(pi.parity.mcp_fake.http_config(url), ".", "")
         assert pi.parity.mcp_fake.connect(mut s) == ""
-        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == OK_RESULT
-        assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == OK_RESULT
+        // Two calls at once find the session gone; one new session serves both.
+        let calls: Vec<pi.mcp.Outgoing> = []
+        for _ in 0..2 { calls.push(pi.mcp.Outgoing { params: pi.mcp.call_params("echo", "{}"), limit_ms: 5000 }) }
+        let stops = Vec.new_linear<std.tasks.CancelSource>()
+        stops.push_linear(std.tasks.CancelSource.new())
+        let got = s.send_all(calls, stops)
+        stops.drain_with { move c => std.tasks.CancelSource.close(move c) }
+        for r in got {
+            match r.clone() {
+                .Ok(id) => {
+                    let reply = try { pi.mcp.call_result(s.wait(id)?)?.encode() }
+                    assert (match reply { .Ok(t) => t.clone(), .Err(err) => err.text.clone() }) == OK_RESULT
+                }
+                .Err(_) => assert false,
+            }
+        }
         let sessions: u64 = 0
         for line in pi.parity.mcp_fake.received(d) { if pi.parity.mcp_fake.at(line, "message method") == "\"initialize\"" { sessions += 1 } }
         assert sessions == 2
@@ -297,7 +322,7 @@ test "asks OAuth servers that keep rejecting requests for a new sign-in" {
         defer h.close()
         h.connect_all()
         assert h.servers[0].state == pi.mcp.State.SignIn
-        assert h.notes.len() == 1 && h.notes[0].contains("needs a sign-in")
+        assert h.notes.len() == 1 && h.notes[0].contains("needs a sign-in: /mcp login fake")
     }
 }
 

@@ -2,7 +2,8 @@
 //   { log, port?, modern?, auth?, on: { "<method>" | "<method>:<tool or uri>" | "GET": [step, ...] } }
 // With `auth`, an HTTP request without that Authorization header gets a 401.
 // `deny` lists { auth, method?, status, headers }: an HTTP request with that header (and method) is refused so.
-// Steps answer in order and the last one repeats. A step may have: result, error, silent, exit, delay, before and
+// Steps answer in order and the last one repeats. A step may have: result, error, silent, exit, delay, between (messages
+// halfway through the delay), split (the HTTP body goes out a byte at a time), before and
 // after (messages to push, "$id" stands for the request id), echo (answer with that request parameter as text),
 // and over HTTP: status, headers, body, sse (events as text or messages),
 // open (keep the stream), endless (an error body without end), large (a tool result of that many bytes), padded (a tool
@@ -74,6 +75,14 @@ if (http) {
 				return more();
 			}
 			if (step?.status) return res.writeHead(step.status, headers).end(step.body ?? "");
+			if (step?.split) {
+				res.writeHead(200, { "content-type": "application/json", ...headers });
+				for (const byte of Buffer.from(step.split.replaceAll('"$id"', String(message.id)))) {
+					res.write(Buffer.from([byte]));
+					await sleep(1);
+				}
+				return res.end();
+			}
 			if (step?.large) {
 				res.writeHead(200, { "content-type": "text/event-stream" });
 				return res.end(`data: ${JSON.stringify({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: "x".repeat(step.large) }] } })}\n\n`);
@@ -106,7 +115,11 @@ if (http) {
 			const step = next(message);
 			for (const m of step?.before ?? []) send(typeof m === "string" ? m : fill(m, message.id));
 			if (message.id === undefined || step?.silent) continue;
-			if (step?.delay) await sleep(step.delay);
+			if (step?.between) {
+				await sleep(step.delay / 2);
+				for (const m of step.between) send(fill(m, message.id));
+				await sleep(step.delay / 2);
+			} else if (step?.delay) await sleep(step.delay);
 			if (step?.exit) process.exit(step.exit === true ? 0 : step.exit);
 			send(answer(step, message));
 			for (const m of step?.after ?? []) send(fill(m, message.id));
