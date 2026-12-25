@@ -843,6 +843,18 @@ export default function (pi) {
 		assert.equal(said(seen[0].body.messages[0]), "half typed draft");
 		assert.match(s, /still here/);
 	},
+	async "terminal: SIGTSTP from another process restores the terminal too"() {
+		const at = setup({});
+		plays({ text: "still here" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "half typed", "tstp", "@1", "?", " draft\\r", "@1"], { env: { ...process.env, PI: pi, JOB: "1" } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /--- stopped in a cooked terminal/);
+		assert.equal(said(seen[0].body.messages[0]), "half typed draft");
+		assert.match(s, /still here/);
+	},
 	async "terminal: a start without any key waits for /login"() {
 		const at = setup({});
 		const env = { PATH: process.env.PATH, HOME: process.env.HOME, PI: pi };
