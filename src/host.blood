@@ -93,6 +93,8 @@ pub linear struct Host {
     stop: std.tasks.CancelSource,
     /// The extensions packages and settings name; without it the two conventional directories are scanned.
     extension_files: Option<Vec<str>> = .None,
+    /// Set for the reload after a project became trusted: the loaded extensions stay as they are.
+    keep_extensions: bool = false,
     /// The `PI_*` variables that tell a command of the model which session runs it.
     session_env: Vec<(str, str)> = [],
     /// Whether images are resized, and to what: the `images.autoResize` setting and the model's limits.
@@ -209,10 +211,16 @@ pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, s
     let before = h.switches()
     h.off = []
     h.applied = ""
+    let keep = h.keep_extensions && h.ext.vm is .Some(_)
+    h.keep_extensions = false
+    // What the loaded extensions registered, which they will not say again.
+    let own = h.defs.clone()
+    own.retain({ d => keep && d.runner == pi.tool.Runner.Extension })
     h.defs.clear()
-    h.notes.clear()
+    if !keep { h.notes.clear() }
     h.waited = false
     for d in move pi.builtin.defs() { h.offer_builtin(move d) }
+    for d in own { h.offer(d.clone()) }
     let cfg = pi.mcp.Loaded { servers: [], problems: [] }
     if mcp {
         pi.mcp.load(some(read_or("${h.dir}/mcp.json")), "${h.dir}/mcp.json", false, mut cfg)
@@ -243,8 +251,10 @@ pub fn Host.reload(mut h: Host, mcp: bool, extensions: bool) needs { pi.World, s
         for i in 0..h.servers.len_linear() { configs.push(h.servers[i].config.clone()) }
         for d in move resource_tools(resource_reach(configs)) { h.offer(move d) }
     }
-    h.ext.free()
-    h.ext = pi.ext.Extensions.none()
+    if !keep {
+        h.ext.free()
+        h.ext = pi.ext.Extensions.none()
+    }
     if h.extension_files is .Some(files) {
         // Packages, settings, directories and `-e` are already resolved, `--no-extensions` included.
         if extensions { h.load_extension_files(files.clone()) }
@@ -603,6 +613,8 @@ pub fn Host.sign_out(mut h: Host, name: str) -> str needs { pi.World, std.tasks.
     let .Some(k) = h.server(name) else { return "No MCP server is named $name" }
     h.servers[k].stop()
     h.servers[k].state = pi.mcp.State.SignIn
+    // Signed out: nothing may send the token again.
+    h.servers[k].forget()
     let c = h.servers[k].config.clone()
     let _ = pi.oauth.remove(h.dir, c.name, c.url)
     ""
@@ -782,6 +794,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
             }
             .Mcp => {
                 let .Some(k) = h.server(d.server) else { continue }
+                if h.servers[k].state == pi.mcp.State.SignIn { out[i] = pi.tool.bad("MCP server \"${d.server}\" requires sign-in. Run /mcp to sign in."); continue }
                 // A connection that dropped is opened again on the next call.
                 if h.servers[k].state == pi.mcp.State.Idle { h.connect(false) }
                 // Calls over HTTP each block on their response, so those of one server are sent together below.
@@ -840,15 +853,32 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         pi.senja_writes.after(wrote, mut done)
     }
     for i in 0..jobs.len() { ran.push(jobs[i].at); out[jobs[i].at] = done[i].clone() }
+    // Taken out of `h` so that progress can be told while a server is borrowed.
+    let live = std.mem.replace(mut h.live, Vec.new_linear<pi.agent.Io>())
     for (i, k, id) in waits {
         ran.push(i)
         let server = h.servers[k].config.name.clone()
-        let reply = try { pi.mcp.call_result(h.servers[k].wait_unless(id, h.stop)?)? }
+        let parent = if nested && !h.caller.is_empty() { ",\"parentToolCallId\":${pi.tool.quoted(h.caller)}" } else { "" }
+        let head = "{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(calls[i].id)},\"toolName\":${pi.tool.quoted(calls[i].name)}$parent,\"args\":${if calls[i].args.is_empty() { "{}" } else { calls[i].args.clone() }}"
+        let last = ""
+        let reply = try {
+            pi.mcp.call_result(h.servers[k].wait_telling(id, h.stop, { (text: str) -> () =>
+                if text != last && live.len_linear() > 0 {
+                    last = text.clone()
+                    live[0].emit("$head,\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}],\"details\":{\"server\":${pi.tool.quoted(server)}}}}")
+                }
+            })?)?
+        }
         match reply {
-            .Ok(r) => out[i] = pi.mcp.outcome(server, calls[i].name, r, h.servers[k].resources),
+            .Ok(r) => {
+                let tool = if h.locate(calls[i].name) is .Some(d) { d.remote.clone() } else { calls[i].name.clone() }
+                out[i] = pi.mcp.outcome(server, tool, r, h.servers[k].resources)
+            }
             .Err(e) => { out[i] = pi.tool.bad("MCP server $server: ${e.text}"); h.dropped(k, e) },
         }
     }
+    let empty = std.mem.replace(mut h.live, move live)
+    empty.drain_with { move s => s.close() }
     for (i, _, _) in waits { out[i].ended = std.sys.Clock.now(); out[i].ms = (out[i].ended - began) / 1000000 }
     let together: Vec<(u64, str, str)> = []
     for (i, d, args) in late {
