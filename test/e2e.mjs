@@ -210,6 +210,38 @@ async function until(done, why) {
 }
 
 const tests = {
+	async "goal: a compaction in the middle of a run does not lose its replies"() {
+		for (const limited of [true, false]) {
+			const at = setup({
+				".pi-blood/models.json": { providers: { anthropic: { modelOverrides: { "claude-opus-5-5": { contextWindow: 30000 } } } } },
+				".pi-blood/settings.json": { compaction: { reserveTokens: 20000, keepRecentTokens: 1 }, retry: { enabled: false } },
+				"work/big.txt": "lorem ipsum dolor sit amet\n".repeat(1500),
+			});
+			const leader = [{ text: "one" }, { text: "two" }, { text: "three" }, { calls: [["read", { path: "big.txt" }]] },
+				...(limited ? [{ status: 400, error: "You have hit your ChatGPT usage limit" }] : [{ calls: [["update_goal", { status: "complete" }]] }, { text: "done" }])];
+			let asked = 0;
+			seen = [];
+			script = (sent) => JSON.stringify(sent.system).includes("summariz") ? { text: "SUMMARY" } : (asked++, leader.shift());
+			const child = start(at, ["--mode", "rpc", ...M]);
+			let out = "";
+			child.stdout.on("data", (d) => (out += d));
+			child.stdin.write('{"id":1,"type":"prompt","message":"/goal ship it"}\n');
+			const last = limited ? '"statusText":"Goal hit usage limits' : '"statusText":"Goal complete"';
+			await until(() => out.includes(last) && out.split('"type":"agent_settled"').length > 4, () => out.slice(-3000));
+			// A request that wrongly follows at once would be here by now.
+			await new Promise((ok) => setTimeout(ok, 500));
+			child.stdin.end();
+			await new Promise((ok) => child.on("close", ok));
+			const lines = out.trim().split("\n").map((l) => JSON.parse(l));
+			assert.ok(lines.some((l) => l.type === "compaction_end"), "compacted");
+			assert.equal(asked, limited ? 5 : 6);
+			const goal = lines.filter((l) => l.type === "entry_appended" && l.entry.customType === "goal").at(-1).entry.data.goal;
+			assert.equal(goal.status, limited ? "usageLimited" : "complete");
+			assert.equal(goal.tokensUsed, (limited ? 4 : 6) * 15);
+			const roles = lines.filter((l) => l.type === "agent_end").at(-1).messages.map((m) => m.role).filter((r) => r !== "system");
+			assert.deepEqual(roles, ["user", "assistant", "toolResult", ...(limited ? ["assistant"] : ["assistant", "toolResult", "assistant"])]);
+		}
+	},
 	async "goal: two automatic turns, then marked complete, in print and RPC mode"() {
 		const turns = [{ text: "one" }, { text: "two" }, { calls: [["update_goal", { status: "complete" }]] }, { text: "done" }];
 		const at = setup();
@@ -777,6 +809,56 @@ export default function (pi) {
 			assert.ok(seenEvents.has(name), name + " never fired");
 			assert.deepEqual((want ? want.split(" ") : []).filter((k) => !seenEvents.get(name).has(k)), [], name);
 		}
+	},
+	async "extensions: a message an extension sends reaches the model as it was, in every mode"() {
+		const files = () => ({ ".pi-blood/extensions/say.js": `export default (pi) => {
+  let followed = false;
+  pi.on("tool_call", () => { if (!followed) pi.sendUserMessage("/follow me", { deliverAs: "followUp" }); followed = true; });
+  pi.registerCommand("send", { handler: async () => { pi.sendUserMessage("/sent as is"); } });
+}` });
+		const user = (body) => body.messages.filter((m) => m.role === "user").map((m) => said(m));
+		const check = (at, mode, screen = "") => {
+			const asked = JSON.stringify(seen.map((s) => s.body));
+			assert.doesNotMatch(asked, /\\u000e|\\u0001/, mode);
+			assert.doesNotMatch(screen, /[\x0e\x01]/, mode);
+			const sessions = join(at.dir, "sessions");
+			const kept = readdirSync(sessions, { recursive: true }).filter((f) => f.endsWith(".jsonl")).map((f) => readFileSync(join(sessions, f), "utf8")).join("");
+			assert.match(kept, /\/sent as is/, mode);
+			assert.doesNotMatch(kept, /\\u000e|\\u0001/, mode);
+			// The command's message starts a run; the follow-up it sends arrives once, after the reply.
+			assert.equal(user(seen.at(-1).body).filter((t) => t === "/follow me").length, 1, mode);
+			assert.ok(user(seen.at(-1).body).includes("/sent as is"), mode);
+		};
+		const turns = () => plays({ calls: [["bash", { command: "true" }]] }, { text: "after the tool" }, { text: "followed up" });
+
+		let at = setup(files());
+		turns();
+		const printed = await run(at, ["-p", ...M, "/send"]);
+		assert.equal(printed.code, 0, printed.err);
+		check(at, "print", printed.out);
+
+		at = setup(files());
+		turns();
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write(JSON.stringify({ id: "1", type: "prompt", message: "/send" }) + "\n");
+		for (const end = Date.now() + 10000 * SLOW; !out.includes("followed up") || !out.includes("agent_settled");) { assert.ok(Date.now() < end, out.slice(-500)); await new Promise((ok) => setTimeout(ok, 50)); }
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		assert.doesNotMatch(out, /\\u000e|\\u0001/);
+		check(at, "rpc");
+
+		at = setup(files());
+		turns();
+		const tui = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/send\\r", "@1.5", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let screen = "";
+		tui.stdout.on("data", (d) => (screen += d));
+		tui.stderr.on("data", (d) => (screen += d));
+		await new Promise((ok) => tui.on("close", ok));
+		assert.match(screen, /followed up/);
+		assert.match(screen, /\/sent as is/);
+		check(at, "terminal", screen);
 	},
 	async "extension dialogs, user_bash and shutdown over rpc"() {
 		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
