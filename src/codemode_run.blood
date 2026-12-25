@@ -97,6 +97,24 @@ struct Lane {
     answers: Vec<Answer> = [],
     ran: Vec<pi.codemode_models.Ran> = [],
     report: Option<Report> = .None,
+    /// Whose call it is, when the model made it.
+    owner: Option<pi.host.Owner> = .None,
+    outcome: pi.tool.Outcome = pi.tool.Outcome { text: "Tool did not run", failed: true },
+}
+
+/// The script has ended: its result, and for a call of the model the end of the call, told now.
+fn finished(mut h: pi.host.Host, mut lane: Lane, move report: Report, when: u64) needs { pi.World, std.tasks.Tasks } {
+    lane.report = .Some(report.clone())
+    lane.ended = when
+    let o = result(lane.src, move report, lane.began, when)
+    o.ended = when
+    o.ms = (when - lane.began) / 1000000
+    if lane.owner is .Some(by) {
+        o.calls = lane.record.json()
+        o.usage.add(lane.record.usage)
+        o = h.finish(by.clone(), true, o.clone())
+    }
+    lane.outcome = o
 }
 
 /// The calls started together, whose they are, and which have not ended.
@@ -245,8 +263,7 @@ fn run_lanes(mut h: pi.host.Host, mut lanes: Vec<Lane>, mut cat: pi.discovery.Ca
                 started += 1
                 lanes[at].began = std.sys.Clock.now()
                 if stop.is_cancelled() {
-                    lanes[at].report = .Some(Report { failure: Failure { kind: "aborted", message: "Execution aborted" } })
-                    lanes[at].ended = lanes[at].began
+                    finished(mut h, mut lanes[at], Report { failure: Failure { kind: "aborted", message: "Execution aborted" } }, lanes[at].began)
                     ended += 1
                     continue
                 }
@@ -259,8 +276,8 @@ fn run_lanes(mut h: pi.host.Host, mut lanes: Vec<Lane>, mut cat: pi.discovery.Ca
                     .Modeled { at, slot, outcome, ms } => modeled(mut h, mut lanes[at], slot, outcome.clone(), ms),
                     .Ended { at, report, ended: when } => {
                         let closing = report.clone()
-                        lanes[at].report = .Some(closed(mut h, lanes[at], move closing))
-                        lanes[at].ended = when
+                        let report = closed(mut h, lanes[at], move closing)
+                        finished(mut h, mut lanes[at], move report, when)
                         ended += 1
                     }
                 }
@@ -319,11 +336,10 @@ fn run_lanes(mut h: pi.host.Host, mut lanes: Vec<Lane>, mut cat: pi.discovery.Ca
                     let (n, ask, place, sequential) = f.owners[i].clone()
                     if sequential { sequential_flies = false }
                     let call = f.round.calls[i]
-                    let record = std.mem.replace(mut h.record, lanes[n].record.clone())
-                    let caller = std.mem.replace(mut h.caller, lanes[n].id.clone())
-                    h.told_nested(call, place, got)
-                    h.caller = caller
-                    lanes[n].record = std.mem.replace(mut h.record, record)
+                    if place.is_some() {
+                        lanes[n].record.finish(place, got.failed, got.text, got.ms)
+                        lanes[n].record.usage.add(got.usage)
+                    }
                     let answer = said(got, ask, call.name)
                     answer.ms = got.ms
                     lanes[n].answers.push(move answer)
@@ -356,21 +372,30 @@ fn run_lanes(mut h: pi.host.Host, mut lanes: Vec<Lane>, mut cat: pi.discovery.Ca
 
 /// Runs the scripts of one reply side by side, each with the id of its call, and returns their results in order.
 /// Each sees `store()` as it was before the first of them; the writes of those that succeed are applied in order.
-/// `tops` also gives each result the record of its calls.
-pub fn run_all(mut h: pi.host.Host, scripts: Vec<(str, str)>, tops: bool) -> Vec<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+/// `owners` has each call of the model, which ends as soon as its script does.
+pub fn run_all(mut h: pi.host.Host, scripts: Vec<(str, str)>, owners: Vec<pi.host.Owner>) -> Vec<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
     let out: Vec<pi.tool.Outcome> = []
     let lanes: Vec<Lane> = []
     let at: Vec<u64> = []
     let store = h.store_json()
     let cat = pi.discovery.Catalog {}
-    for (id, input) in scripts {
+    for n in 0..scripts.len() {
+        let (id, input) = scripts[n].clone()
         out.push(pi.tool.bad("Tool did not run"))
+        let owner: Option<pi.host.Owner> = if n < owners.len() { .Some(owners[n].clone()) } else { .None }
         let parsed = try parse(input)
-        let src = match parsed { .Ok(s) => s.clone(), .Err(e) => { out[out.len() - 1] = pi.tool.bad(e.text); continue } }
+        let src = match parsed {
+            .Ok(s) => s.clone(),
+            .Err(e) => {
+                out[n] = pi.tool.bad(e.text)
+                if owner is .Some(by) { out[n] = h.finish(by.clone(), true, out[n].clone()) }
+                continue
+            }
+        }
         let pending = h.connect_for(src.code)
         cat = catalog(h)
-        at.push(out.len() - 1)
-        lanes.push(Lane { id: id.clone(), setup: Setup { store: store.clone(), pending }, src })
+        at.push(n)
+        lanes.push(Lane { id: id.clone(), setup: Setup { store: store.clone(), pending }, src, owner })
     }
     if lanes.len() == 0 { return out }
     let tools: Vec<Declared> = []
@@ -387,16 +412,8 @@ pub fn run_all(mut h: pi.host.Host, scripts: Vec<(str, str)>, tops: bool) -> Vec
     }
     run_lanes(mut h, mut lanes, mut cat)
     for i in 0..lanes.len() {
-        let l = lanes[i].clone()
-        let report = l.report ?? Report { failure: Failure { kind: "sandbox", message: "The script stopped without a result" } }
-        let o = result(mut h, l.src, report.clone(), l.began, l.ended)
-        if tops {
-            o.calls = l.record.json()
-            o.usage.add(l.record.usage)
-        }
-        o.ended = l.ended
-        o.ms = (l.ended - l.began) / 1000000
-        out[at[i]] = move o
+        if lanes[i].report is .Some(r) { if r.failure.kind.is_empty() { h.keep(r.writes) } }
+        out[at[i]] = lanes[i].outcome.clone()
     }
     out
 }
@@ -404,5 +421,5 @@ pub fn run_all(mut h: pi.host.Host, scripts: Vec<(str, str)>, tops: bool) -> Vec
 /// One script. Calls it makes together also run together.
 pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
     let caller = h.caller.clone()
-    run_all(mut h, [(caller, input.clone())], false)[0].clone()
+    run_all(mut h, [(caller, input.clone())], [])[0].clone()
 }

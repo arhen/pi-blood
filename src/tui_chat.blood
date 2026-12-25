@@ -1,0 +1,340 @@
+namespace pi.tui
+
+// The conversation is `u.log`, in transcript order: each reply, then its calls. What it looks like is derived from
+// that order alone, so a running, a finished, a redrawn and a resumed conversation look the same. `u.ends` holds
+// one entry for each item that is on the scrollback; the items after them can still change.
+
+/// Items `from..to` of the log, drawn together. `calls` are those a Senja heading gathers; the replies between
+/// them only reasoned.
+struct Block { from: u64, to: u64, calls: Vec<u64> = [], closed: bool = false }
+
+/// How far [[Ui.commit]] goes: what more cannot change, also the last group, or also calls that still run.
+const BROKEN: u8 = 0
+const SEALED: u8 = 1
+const ALL: u8 = 2
+
+fn unfinished(c: pi.senja_rows.Call) -> bool { c.phase == pi.senja_rows.PREPARING || c.phase == pi.senja_rows.RUNNING }
+
+fn Ui.gathers(u: Ui, c: pi.senja_rows.Call) -> bool { !u.senja.off && !c.row.custom && c.row.shown.is_empty() }
+
+/// The reply at `i`, with what of it still streams.
+fn Ui.reply_of(u: Ui, i: u64, reply: pi.message.Reply) -> pi.message.Reply {
+    let out = reply.clone()
+    if u.reply_at is .Some(at) {
+        if at == i {
+            if !u.thought.is_empty() { out.blocks.push(pi.message.Block.Thinking { text: u.thought.clone(), signature: "" }) }
+            if !u.text.is_empty() { out.blocks.push(pi.message.Block.Text { text: u.text.clone() }) }
+        }
+    }
+    out
+}
+
+/// Whether a reply shows nothing but reasoning: it then goes with the call after it.
+fn only_reasons(reply: pi.message.Reply) -> bool {
+    if reply.stop is .Length { return false }
+    if reply.calls().len() == 0 && (reply.stop is .Aborted || reply.stop is .Error) { return false }
+    !reply.blocks.any({ b => if b is .Text { text } { !text.trim().is_empty() } else { false } })
+}
+
+fn Ui.layout(u: Ui, from: u64, level: u8) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let run: Vec<u64> = []
+    let name = ""
+    let done = true
+    let held: Vec<u64> = []
+    for i in from..u.log.len() {
+        match u.log[i] {
+            .Call { call } => {
+                if u.gathers(call) {
+                    if run.len() > 0 && call.row.name != name { flush(mut out, mut run, mut held, done, true, level); done = true }
+                    held.clear()
+                    name = call.row.name.clone()
+                    run.push(i)
+                    if unfinished(call) { done = false }
+                } else {
+                    flush(mut out, mut run, mut held, done, true, level); done = true
+                    out.push(Block { from: i, to: i + 1, closed: level == ALL || !unfinished(call) })
+                }
+            }
+            .Reply { reply } => {
+                if run.len() > 0 && only_reasons(u.reply_of(i, reply)) { held.push(i); continue }
+                flush(mut out, mut run, mut held, done, true, level); done = true
+                let streams = if u.reply_at is .Some(at) { at == i } else { false }
+                out.push(Block { from: i, to: i + 1, closed: !streams })
+            }
+            _ => {
+                flush(mut out, mut run, mut held, done, true, level); done = true
+                out.push(Block { from: i, to: i + 1, closed: true })
+            }
+        }
+    }
+    flush(mut out, mut run, mut held, done, level != BROKEN, level)
+    out
+}
+
+fn flush(mut out: Vec<Block>, mut run: Vec<u64>, mut held: Vec<u64>, done: bool, broken: bool, level: u8) {
+    if run.len() == 0 { return }
+    let closed = broken && (done || level == ALL)
+    let calls = std.mem.replace(mut run, [])
+    let to = calls[calls.len() - 1] + 1
+    out.push(Block { from: calls[0], to, calls, closed })
+    for i in std.mem.replace(mut held, []) { out.push(Block { from: i, to: i + 1, closed }) }
+}
+
+/// What a click on a line does: the item of the log, the hit's kind and, for reasoning, its run in a reply.
+struct Spot { line: u64, at: u64, kind: u8, reply: u64 = 0, run: u64 = 0 }
+
+fn Ui.group(u: Ui, b: Block, now: u64) -> pi.senja_rows.Group {
+    let g = pi.senja_rows.Group {}
+    let notes: Vec<pi.senja_rows.Note> = []
+    for i in b.from..b.to {
+        match u.log[i] {
+            .Call { call } => {
+                let c = call.clone()
+                if g.calls.len() == 0 { g.all = c.all }
+                c.notes = std.mem.replace(mut notes, [])
+                if c.phase == pi.senja_rows.RUNNING && c.began > 0 && now >= c.began { c.took = .Some(now - c.began) }
+                g.calls.push(c)
+            }
+            .Reply { reply } => {
+                let runs = pi.view.thinking_runs(u.dressed(u.reply_of(i, reply)))
+                for k in 0..runs.len() { notes.push(pi.senja_rows.Note { text: runs[k].clone(), flipped: u.flips.contains((i, k)), reply: i, run: k }) }
+            }
+            _ => {}
+        }
+    }
+    g
+}
+
+/// The lines of block `b` and what a click on each does. `look` draws what runs.
+fn Ui.block_lines(u: Ui, b: Block, look: pi.senja_rows.Look, now: u64 = 0) -> (Vec<str>, Vec<Spot>) {
+    let spots: Vec<Spot> = []
+    if b.calls.len() == 0 { return (u.draws_at(b.from, u.log[b.from]), spots) }
+    let g = u.group(b, now)
+    let (lines, hits) = pi.senja_rows.draw(g, u.style, u.width(), look)
+    for h in hits {
+        let spot = Spot { line: h.line, at: b.calls[h.call], kind: h.kind }
+        if h.kind == pi.senja_rows.NOTE { let n = g.calls[h.call].notes[h.note].clone(); spot.reply = n.reply; spot.run = n.run }
+        spots.push(spot)
+    }
+    (lines, spots)
+}
+
+/// Puts an item at the end of the conversation; the status said last goes before it.
+fn Ui.push(mut u: Ui, move item: Item) {
+    if !u.passing.is_empty() {
+        u.log.push(Item.Note { text: u.passing.clone(), token: "status" })
+        u.passing = ""
+    }
+    u.log.push(item)
+    u.dirty = true
+}
+
+fn Ui.add(mut u: Ui, move item: Item) {
+    u.push(item)
+    u.commit(BROKEN)
+}
+
+fn Ui.say(mut u: Ui, line: str) {
+    u.ready.push(line.clone())
+    u.dirty = true
+}
+
+/// Notes that the log up to `to` is on the scrollback.
+fn Ui.printed(mut u: Ui, to: u64) {
+    let end = (if u.wipe { 0 } else { u.full.kept }) + u.ready.len()
+    while u.ends.len() < to { u.ends.push(end) }
+}
+
+/// Moves what can change no more to the scrollback.
+fn Ui.commit(mut u: Ui, level: u8) {
+    if u.ends.len() >= u.log.len() { return }
+    for b in u.layout(u.ends.len(), level) {
+        if !b.closed { break }
+        let lines = u.block_lines(b, u.look).0
+        for l in lines { u.say(l) }
+        u.printed(b.to)
+    }
+}
+
+/// The run is over: what never finished goes, and the rest is final.
+fn Ui.seal(mut u: Ui) {
+    u.drop_unfinished()
+    u.reply_done()
+    u.commit(SEALED)
+}
+
+fn Ui.drop_unfinished(mut u: Ui) {
+    let from = u.ends.len()
+    let i = u.log.len()
+    while i > from {
+        i -= 1
+        if u.log[i] is .Call { call } { if unfinished(call) { let _ = try u.log.remove(i) } }
+    }
+    u.coming.clear()
+}
+
+fn Ui.reply_done(mut u: Ui) {
+    u.reply_at = .None
+    u.text = ""
+    u.thought = ""
+    u.cut = 0
+    u.said = 0
+    u.said_blocks = 0
+}
+
+/// Where the streaming reply stands in the log: before its calls.
+fn Ui.streaming(mut u: Ui) -> u64 {
+    if u.reply_at is .Some(at) { return at }
+    u.push(Item.Reply { reply: pi.message.Reply { api: "", provider: "", model: "", stop: pi.message.Stop.ToolUse, blocks: [] } })
+    let at = u.log.len() - 1
+    u.reply_at = .Some(at)
+    at
+}
+
+fn Ui.block_done(mut u: Ui, block: pi.message.Block) {
+    let at = u.streaming()
+    if u.log[at] is .Reply { reply } {
+        let r = reply.clone()
+        r.blocks.push(block.clone())
+        u.log[at] = Item.Reply { reply: r }
+    }
+}
+
+/// The lines of the streaming reply that are not on the scrollback, up to `upto` bytes of its text.
+fn Ui.unsaid(u: Ui, reply: pi.message.Reply, upto: u64) -> Vec<str> {
+    let blocks: Vec<pi.message.Block> = []
+    for i in u.said_blocks..reply.blocks.len() { blocks.push(reply.blocks[i].clone()) }
+    // What extensions made of the text still growing stands for it.
+    if !u.thought.is_empty() { blocks.push(pi.message.Block.Thinking { text: if u.part_thought.is_empty() { u.thought.clone() } else { u.part_thought.clone() }, signature: "" }) }
+    if upto > u.cut { blocks.push(pi.message.Block.Text { text: if u.part.is_empty() { u.text[u.cut..upto].clone() } else { u.part.clone() } }) }
+    let st = u.style.clone()
+    st.partial = true
+    st.live_thought = !u.thought.is_empty()
+    pi.view.assistant(pi.message.Reply { api: reply.api.clone(), provider: reply.provider.clone(), model: reply.model.clone(), stop: pi.message.Stop.ToolUse, blocks }, st)
+}
+
+/// Text that can change no more goes to the scrollback, once everything above it is there.
+fn Ui.settle(mut u: Ui, all: bool) {
+    if u.held || u.text.trim().is_empty() { return }
+    let at = u.streaming()
+    u.commit(BROKEN)
+    if u.ends.len() != at { return }
+    let end = if all { u.text.len() } else { u.cut + pi.markdown.settled(u.text[u.cut..].clone()) }
+    if end <= u.cut { return }
+    let .Reply { reply } = u.log[at].clone() else { return }
+    let thought = std.mem.replace(mut u.thought, "")
+    for l in move u.unsaid(reply, end) { u.say(l); u.said += 1 }
+    u.thought = thought
+    u.cut = end
+    u.said_blocks = reply.blocks.len()
+}
+
+/// The finished reply takes the place of what streamed.
+fn Ui.replied(mut u: Ui, reply: pi.message.Reply) {
+    let at = u.streaming()
+    u.log[at] = Item.Reply { reply: reply.clone() }
+    let said = u.said
+    u.reply_done()
+    if u.ends.len() == at && said > 0 {
+        let lines = u.draws(Item.Reply { reply: reply.clone() })
+        for i in said..lines.len() { u.say(lines[i]) }
+        u.printed(at + 1)
+    }
+}
+
+/// The unprinted call that `is` picks, newest first.
+fn Ui.call_at(u: Ui, is: |pi.senja_rows.Call| -> bool) -> Option<u64> {
+    for i in u.ends.len()..u.log.len() { if u.log[i] is .Call { call } { if is(call) { return .Some(i) } } }
+    .None
+}
+
+fn Ui.set_call(mut u: Ui, i: u64, change: |pi.senja_rows.Call| -> pi.senja_rows.Call) {
+    if u.log[i] is .Call { call } { u.log[i] = Item.Call { call: change(call.clone()) } }
+}
+
+/// Puts `item` at `at`, which is not on the scrollback.
+fn Ui.insert(mut u: Ui, at: u64, move item: Item) {
+    let _ = try u.log.insert(at, item)
+    for k in 0..u.coming.len() { if u.coming[k].row >= at { u.coming[k].row += 1 } }
+    if u.reply_at is .Some(r) { if r >= at { u.reply_at = .Some(r + 1) } }
+    for k in 0..u.flips.len() { if u.flips[k].0 >= at { u.flips[k] = (u.flips[k].0 + 1, u.flips[k].1) } }
+    u.dirty = true
+}
+
+/// A click on a line of a group.
+fn Ui.hit(mut u: Ui, s: Spot) {
+    if s.kind == pi.senja_rows.NOTE { u.flip((s.reply, s.run)); return }
+    let expanded = u.style.expanded
+    u.set_call(s.at, { c => clicked(c.clone(), s.kind, expanded) })
+    u.dirty = true
+}
+
+fn Ui.flip(mut u: Ui, f: (u64, u64)) {
+    if u.flips.find_index({ x => x == f }) is .Some(k) { let _ = try u.flips.remove(k) } else { u.flips.push(f) }
+    u.dirty = true
+}
+
+fn clicked(move c: pi.senja_rows.Call, kind: u8, expanded: bool) -> pi.senja_rows.Call {
+    if kind == pi.senja_rows.ALL { c.all = !c.all; return c }
+    if kind == pi.senja_rows.FULL { c.full = !c.full; return c }
+    let open = expanded != c.flipped
+    // A script whose whole result shows folds back first.
+    if c.row.name == "codemode" && (open || c.full) { c.flipped = expanded; c.full = false }
+    else { c.flipped = !c.flipped; if open { c.full = false } }
+    c
+}
+
+/// A click on row `line` of what is not on the scrollback.
+fn Ui.toggle_live(mut u: Ui, line: u64) {
+    let k = u.live_spots.find_index({ s => s.line == line }) ?? return
+    u.hit(u.live_spots[k])
+}
+
+/// A call of the plain look that has not finished.
+fn Ui.plain_live(u: Ui, c: pi.senja_rows.Call, room: u64, now: u64) -> Vec<str> {
+    if c.phase == pi.senja_rows.PREPARING && c.row.shown.is_empty() { return [pi.ansi.fit("${u.paint("dim", "○")} ${pi.tool_row.title_line(c.row.name, c.row.args, "", u.style)}", u.cols - 1)] }
+    let row = c.row.clone()
+    let spent: u64 = if c.began > 0 && now >= c.began { now - c.began } else { 0 }
+    if c.began > 0 { row.ms = .Some(spent) }
+    let lines = pi.tool_row.lines(row, u.style)
+    let out: Vec<str> = []
+    // A script can run long, so its row counts the time.
+    if row.name == "codemode" && c.began > 0 { out.push(pi.ansi.fit("${lines[0]} ${u.paint("dim", "Elapsed ${spent / 1000}.${spent % 1000 / 100}s")}", u.cols - 1)) }
+    else { out.push(lines[0].clone()) }
+    // The title stays, then the newest lines.
+    let rest: Vec<str> = []
+    for i in 1..lines.len() { rest.push(lines[i].clone()) }
+    tail(rest, room, mut out)
+    out
+}
+
+/// What is not on the scrollback yet, and what a click on its lines does.
+fn Ui.unprinted(mut u: Ui, room: u64, mut out: Vec<str>) needs { pi.Crew } {
+    let now = pi.now_ms()
+    let look = u.look
+    look.frame = std.sys.Clock.now() / 25000000
+    u.live_spots.clear()
+    let lines: Vec<str> = []
+    for b in u.layout(u.ends.len(), BROKEN) {
+        let from = lines.len()
+        let streams = if u.reply_at is .Some(at) { at == b.from && b.calls.len() == 0 } else { false }
+        if streams {
+            if u.log[b.from] is .Reply { reply } { for l in move u.unsaid(reply.clone(), u.text.len()) { lines.push(l.clone()) } }
+            continue
+        }
+        if b.calls.len() == 0 && u.log[b.from] is .Call { call } {
+            if unfinished(call) { for l in move u.plain_live(call.clone(), room, now) { lines.push(l.clone()) }; continue }
+        }
+        let (drawn, spots) = u.block_lines(b, look, now)
+        for s in spots { let at = s; at.line += from; u.live_spots.push(at) }
+        for l in drawn { lines.push(l.clone()) }
+    }
+    // The live region must stay on the screen: its newest lines.
+    let most = std.num.max<u64>(room, 4) + 4
+    let cut = if lines.len() > most { lines.len() - most } else { 0 }
+    let moved: Vec<Spot> = []
+    for s in u.live_spots { if s.line >= cut { let at = s; at.line = out.len() + s.line - cut; moved.push(at) } }
+    u.live_spots = moved
+    tail(lines, most, mut out)
+}
