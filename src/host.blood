@@ -38,8 +38,11 @@ pub linear struct Host {
     flights: Vec<Flight> = [],
     landing: std.sync.Channel<Landing>,
     radio: std.sync.Sink<Landing>,
+    ready: Vec<Ready> = [],
     arrived: Vec<(u64, pi.tool.Outcome)> = [],
     keys: u64 = 0,
+    /// The lines told while calls run, for the handlers of `tool_execution_update`.
+    unheard: std.sync.Channel<str>,
     /// Kept for the host's life: a channel closes with its last sink.
     post: std.sync.Sink<str>,
     /// How this program was started, for extensions that start another pi.
@@ -120,7 +123,7 @@ pub fn Host.new(cwd: str, home: str, dir: str) -> Host {
     let landing = std.sync.Channel.new<Landing>(0)
     let radio = landing.sink()
     Host {
-        landing, radio,
+        landing, radio, unheard: std.sync.Channel.new<str>(0),
         cwd: cwd.clone(), home: home.clone(), dir: dir.clone(), trusted: false, defs: [], agents: Vec.new_linear<std.sync.Shared<std.sync.Mutex<pi.subagent.Board>>>(), listener: Vec.new_linear<std.sync.Sink<pi.mcp.Order>>(),
         servers: Vec.new_linear<pi.mcp.Server>(), ext: pi.ext.Extensions.none(), screen: Vec.new_linear<pi.agent.Io>(), live: Vec.new_linear<pi.agent.Io>(), answers, post, store: Map.new<str, str>(),
         writes: [], loaded: [], held: [], caller: "", made: 0, record: pi.nested.Record {}, running: [], loads: [], startup_ms: 10000, waited: false, ran: [], spent: [], label_tokens: [], session: "", notes: [], codemode: false, only_scripts: false, inline_budget: 0, only: [], without: [],
@@ -135,7 +138,8 @@ fn own(cwd: str) -> str needs { std.sys.Env } {
 }
 
 pub fn Host.close(move h: Host) needs { pi.World, std.tasks.Tasks } {
-    let Host { servers, ext, stop, screen, live, answers, post, listener, agents, landing, radio, .. } = move h
+    let Host { servers, ext, stop, screen, live, answers, post, listener, agents, landing, radio, unheard, .. } = move h
+    std.sync.Channel.release(move unheard)
     std.sync.Sink.release(move radio)
     std.sync.Channel.release(move landing)
     agents.drain_with { move b => std.sync.Shared.release_mutex(move b) }
@@ -669,20 +673,17 @@ pub fn Host.nested(mut h: Host, calls: Vec<pi.tool.Call>, limit_ns: u64) -> Vec<
         let id = "$parent/${h.made}"
         places.push(h.record.start(id, c.name, c.args))
         h.tell_nested("tool_execution_start", id, c.name, parent, ",\"args\":${pi.json_repair.tool_arguments(c.args).0}")
-        named.push(pi.tool.Call { id, name: c.name.clone(), args: c.args.clone() })
+        named.push(pi.tool.Call { id, name: c.name.clone(), args: c.args.clone(), parent: parent.clone() })
     }
     let got = h.batch(named, true, limit_ns)
     for i in 0..named.len() {
         h.record.finish(places[i], got[i].failed, got[i].text, got[i].ms)
         h.record.usage.add(got[i].usage)
-        let result = std.bytes.Bytes.new()
-        result.push_str(",\"result\":")
-        pi.agent.put_result(mut result, got[i])
-        result.push_str(",\"isError\":${got[i].failed},\"durationMs\":${got[i].ms}")
-        h.tell_nested("tool_execution_end", named[i].id, named[i].name, parent, result.to_str() ?? "")
     }
     got
 }
+
+fn named_parent(parent: str) -> str { if parent.is_empty() { "" } else { ",\"parentToolCallId\":${pi.tool.quoted(parent)}" } }
 
 /// An extension tool that runs: the calls it makes are numbered under its id. One the model called records them.
 pub struct Frame { id: str, made: u64, record: pi.nested.Record, top: bool }
@@ -739,9 +740,11 @@ fn Host.together(mut h: Host, calls: Vec<pi.tool.Call>, late: Vec<(u64, str, str
     }
 }
 
-fn Host.tell_nested(h: Host, kind: str, id: str, name: str, parent: str, rest: str) needs { pi.Crew, std.tasks.Tasks } {
+fn Host.tell_nested(mut h: Host, kind: str, id: str, name: str, parent: str, rest: str) needs { pi.World, std.tasks.Tasks } {
     if h.live.len_linear() == 0 { return }
-    h.live[0].emit("{\"type\":\"$kind\",\"toolCallId\":${pi.tool.quoted(id)},\"toolName\":${pi.tool.quoted(name)}$rest,\"parentToolCallId\":${pi.tool.quoted(parent)}}")
+    let line = "{\"type\":\"$kind\",\"toolCallId\":${pi.tool.quoted(id)},\"toolName\":${pi.tool.quoted(name)}$rest,\"parentToolCallId\":${pi.tool.quoted(parent)}}"
+    h.live[0].emit(line)
+    let _ = h.emit(kind, line)
 }
 
 pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns: u64) -> Vec<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
@@ -767,12 +770,14 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         }
         out.clear()
     }
+    let owners: Vec<Owner> = []
+    for c in calls { owners.push(Owner { call: c.clone(), nested, parent: c.parent.clone(), depth: h.ext.depth }) }
     let jobs: Vec<pi.builtin.Job> = []
     let waits: Vec<(u64, u64, u64)> = []
     let remote: Vec<(u64, u64, str)> = []
     let late: Vec<(u64, pi.tool.Def, str)> = []
-    // The calls that got as far as running: only their results go to the `tool_result` handlers.
-    let ran: Vec<u64> = []
+    // Only calls that got as far as running go to the `tool_result` handlers.
+    let unsent: Vec<u64> = []
     for i in 0..calls.len() {
         out.push(pi.tool.bad("Tool did not run"))
         let c = calls[i]
@@ -799,7 +804,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         // Every call of an aborted turn is answered, and none of the rest runs.
         if h.stop.is_cancelled() { continue }
         if h.ext.hears("tool_call") {
-            let by = if nested && !h.caller.is_empty() { ",\"parentToolCallId\":${pi.tool.quoted(h.caller)}" } else { "" }
+            let by = named_parent(c.parent)
             let event = "{\"type\":\"tool_call\",\"toolCallId\":${pi.tool.quoted(c.id)},\"toolName\":${pi.tool.quoted(d.name)},\"input\":$args$by}"
             let answer = h.emit("tool_call", event)
             // `ctx.abort()` is acted on after the batch; the calls of this one must already see it.
@@ -829,7 +834,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
                 let sent = try h.servers[k].send_until("tools/call", pi.mcp.call_params(d.remote, args), h.stop.token())
                 match sent {
                     .Ok(id) => waits.push((i, k, id)),
-                    .Err(e) => { ran.push(i); out[i] = pi.tool.bad("MCP server ${d.server}: ${e.text}"); h.dropped(k, e) },
+                    .Err(e) => { unsent.push(i); out[i] = pi.tool.bad("MCP server ${d.server}: ${e.text}"); h.dropped(k, e) },
                 }
             }
             .Meta | .Extension => late.push((i, d.clone(), args)),
@@ -843,35 +848,38 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         late.clear()
         remote.clear()
     }
+    // What does not run has already ended.
+    let going: Vec<u64> = []
+    for job in jobs { going.push(job.at) }
+    for (i, _, _) in waits { going.push(i) }
+    for (i, _, _) in remote { going.push(i) }
+    for (i, _, _) in late { going.push(i) }
+    for i in 0..calls.len() { if !going.contains(i) { out[i] = h.finish(owners[i].clone(), unsent.contains(i), out[i].clone()) } }
     let base = h.keys
     h.keys += calls.len()
     if jobs.any({ j => pi.builtin.mutates(j) }) { h.await_changes() }
     // Only a screen shows what a write changed.
     let wrote = if h.columns > 0 && !nested { pi.senja_writes.before(jobs) } else { [] }
     let live = jobs.len() == 1 && jobs[0].name == "bash" && h.live.len_linear() > 0
-    let parent = if nested && !h.caller.is_empty() { ",\"parentToolCallId\":${pi.tool.quoted(h.caller)}" } else { "" }
     for n in 0..jobs.len() {
         let job = jobs[n]
-        ran.push(job.at)
-        let head = "{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(calls[job.at].id)},\"toolName\":\"bash\"$parent,\"args\":${job.args}"
+        let head = "{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(calls[job.at].id)},\"toolName\":\"bash\"${named_parent(calls[job.at].parent)},\"args\":${job.args}"
         let counted: Vec<pi.senja_writes.Before> = []
         for b in wrote { if b.job == n { let one = b.clone(); one.job = 0; counted.push(one) } }
-        h.flights.push(Flight { key: base + job.at, began, kind: Flying.Job { change: pi.builtin.mutates(job), head, counted } })
+        h.flights.push(Flight { key: base + job.at, began, by: owners[job.at].clone(), kind: Flying.Job { change: pi.builtin.mutates(job), head, counted } })
     }
     for (i, k, id) in waits {
-        ran.push(i)
-        let head = "{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(calls[i].id)},\"toolName\":${pi.tool.quoted(calls[i].name)}$parent,\"args\":${if calls[i].args.is_empty() { "{}" } else { calls[i].args.clone() }}"
+        let head = "{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(calls[i].id)},\"toolName\":${pi.tool.quoted(calls[i].name)}${named_parent(calls[i].parent)},\"args\":${if calls[i].args.is_empty() { "{}" } else { calls[i].args.clone() }}"
         let tool = if h.locate(calls[i].name) is .Some(d) { d.remote.clone() } else { calls[i].name.clone() }
         let wait = h.servers[k].waiting(id, h.servers[k].config.timeout_ms)
-        h.flights.push(Flight { key: base + i, began, kind: Flying.Stdio { server: k, wait, tool, head, said: "" } })
+        h.flights.push(Flight { key: base + i, began, by: owners[i].clone(), kind: Flying.Stdio { server: k, wait, tool, head, said: "" } })
     }
     let requests: Vec<(u64, pi.mcp.Request)> = []
     for (i, k, params) in remote {
-        ran.push(i)
         let call = pi.mcp.Outgoing { params: params.clone(), limit_ms: h.servers[k].config.timeout_ms }
         let (id, q) = h.servers[k].prepare(call)
         requests.push((base + i, q))
-        h.flights.push(Flight { key: base + i, began, kind: Flying.Http { server: k, id, call, until: began + call.limit_ms * 1000000 } })
+        h.flights.push(Flight { key: base + i, began, by: owners[i].clone(), kind: Flying.Http { server: k, id, call, until: began + call.limit_ms * 1000000 } })
     }
     let stop = h.stop.share()
     defer std.tasks.CancelSource.close(move stop)
@@ -889,18 +897,27 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         let together: Vec<(u64, str, str)> = []
         for (i, d, args) in late {
             if d.runner != pi.tool.Runner.Extension { continue }
-            if h.stop.is_cancelled() && !nested { out[i] = pi.tool.bad("Operation aborted"); continue }
-            ran.push(i)
+            if h.stop.is_cancelled() && !nested { out[i] = h.finish(owners[i].clone(), false, pi.tool.bad("Operation aborted")); continue }
             together.push((i, d.name.clone(), args.clone()))
         }
+        if together.len() > 1 { for (i, _, _) in together { h.flights.push(Flight { key: base + i, began: std.sys.Clock.now(), by: owners[i].clone(), kind: Flying.Ext { promise: 0 } }) } }
         if together.len() > 0 { h.together(calls, together, nested, mut out) }
+        for (i, _, _) in together {
+            // One whose promise did not settle ends here, as does one that ran alone.
+            if together.len() > 1 {
+                let found = h.flights.find_index({ f => f.key == base + i })
+                if found is .Some(k) {
+                    let f = h.flights.remove(k) ?? continue
+                    h.ready.push(Ready { key: f.key, by: f.by.clone(), outcome: out[i].clone() })
+                }
+            } else { out[i] = h.finish(owners[i].clone(), true, out[i].clone()) }
+        }
         for (i, d, args) in late {
             if d.runner == pi.tool.Runner.Extension { continue }
             let at = std.sys.Clock.now()
             let caller = std.mem.replace(mut h.caller, calls[i].id.clone())
             let made = std.mem.replace(mut h.made, 0)
-            if h.stop.is_cancelled() && !nested { out[i] = pi.tool.bad("Operation aborted"); h.caller = caller; h.made = made; continue }
-            ran.push(i)
+            if h.stop.is_cancelled() && !nested { h.caller = caller; h.made = made; out[i] = h.finish(owners[i].clone(), false, pi.tool.bad("Operation aborted")); continue }
             out[i] = h.meta(d.name, args)
             h.caller = caller
             h.made = made
@@ -911,6 +928,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
             }
             out[i].ended = std.sys.Clock.now()
             out[i].ms = (out[i].ended - at) / 1000000
+            out[i] = h.finish(owners[i].clone(), true, out[i].clone())
         }
         h.await_flights(base, base + calls.len())
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
@@ -919,12 +937,6 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         if h.arrived.find_index({ a => a.0 == base + i }) is .Some(k) {
             let got = h.arrived.remove(k) ?? continue
             out[i] = got.1.clone()
-        }
-    }
-    if h.ext.hears("tool_result") {
-        for i in 0..calls.len() {
-            if !ran.contains(i) { continue }
-            out[i] = h.tool_result(calls[i].clone(), out[i].clone())
         }
     }
     out
