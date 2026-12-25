@@ -385,6 +385,29 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.equal((await run(at, ["remove", "./pack"])).code, 0);
 		assert.equal((await run(at, ["list"])).out, "No packages installed.\n");
 	},
+	async "only the user can read a session, also in a folder an older version left open"() {
+		const at = setup({ ".pi-blood/sessions/old/x.txt": "" });
+		chmodSync(join(at.dir, "sessions"), 0o755);
+		plays({ text: "one" }, { text: "two" });
+		const mode = (path) => statSync(path).mode & 0o777;
+		for (const args of [["-p", ...M, "hi"], ["-p", "-c", ...M, "more"]]) {
+			const r = await run(at, args);
+			assert.equal(r.code, 0, r.err);
+			assert.equal(mode(join(at.dir, "sessions")), 0o700);
+			const files = readdirSync(join(at.dir, "sessions"), { recursive: true }).filter((f) => f.endsWith(".jsonl"));
+			assert.equal(files.length, 1);
+			assert.equal(mode(join(at.dir, "sessions", files[0])), 0o600);
+		}
+	},
+	async "https to a private address the user configured is tried"() {
+		const at = setup({ ".pi-blood/models.json": { providers: { lan: { baseUrl: "https://127.0.0.1:1", apiKey: "x", api: "openai-completions", models: [{ id: "m" }] } } }, ".pi-blood/settings.json": { retry: { enabled: false } }, ".pi-blood/mcp.json": { mcpServers: { corp: { url: "https://127.0.0.2:1/mcp" } } } });
+		const model = await run(at, ["-p", "--no-mcp", "--model", "lan/m", "hi"]);
+		assert.match(model.err, /Connection error/);
+		assert.ok(!model.err.includes("private address"), model.err);
+		const mcp = await run(at, ["mcp", "list"]);
+		assert.match(mcp.out, /corp: failed/);
+		assert.ok(!mcp.out.includes("private address"), mcp.out);
+	},
 	async "print mode answers and saves a session that continues"() {
 		const at = setup();
 		plays({ text: "hello there" }, { text: "again" });
@@ -641,6 +664,45 @@ export default function (pi) {
 		assert.equal((await until((l) => l.id === "6")).data.text, "fine");
 		child.stdin.end();
 		assert.equal(await new Promise((ok) => child.on("close", ok)), 0);
+	},
+	async "rpc: abort ends a compaction whose token refresh is unanswered, and the new token is still saved"() {
+		let answer, first = true;
+		const asked = new Promise((got) => { answer = got; });
+		// The start gets a token that has run out again; the compaction's refresh stays unanswered.
+		const gateway = createServer((req, res) => { req.resume(); req.on("end", () => {
+			if (!first) return answer(res);
+			first = false;
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ access_token: "old", refresh_token: "old-refresh", expires_in: 1 }));
+		}); });
+		await new Promise((ok) => gateway.listen(0, "127.0.0.1", ok));
+		const url = `http://127.0.0.1:${gateway.address().port}`;
+		const said = (id, parentId, role, text) => JSON.stringify({ type: "message", id, parentId, timestamp: "2026-01-01T00:00:00.000Z", message: { role, content: [{ type: "text", text }], timestamp: 1, ...(role === "assistant" ? { api: "anthropic-messages", provider: "radius", model: "m", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } } : {}) } });
+		const at = setup({
+			".pi-blood/auth.json": { radius: { type: "oauth", access: "old", refresh: "old-refresh", expires: 0 } },
+			".pi-blood/radius-models.json": { source: url, checkedAt: Date.now(), baseUrl: `${url}/v1`, models: [{ id: "m", name: "m", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 100 }] },
+			".pi-blood/settings.json": { compaction: { keepRecentTokens: 1 } },
+		});
+		writeFileSync(join(at.home, "old.jsonl"), [JSON.stringify({ type: "session", version: 3, id: "s", timestamp: "2026-01-01T00:00:00.000Z", cwd: at.cwd }), said("u1", null, "user", "one"), said("a1", "u1", "assistant", "two"), said("u2", "a1", "user", "three"), said("a2", "u2", "assistant", "four")].join("\n") + "\n");
+		const child = start(at, ["--mode", "rpc", "--session", join(at.home, "old.jsonl"), "--model", "radius/m"], { PI_RADIUS_GATEWAY: url, PI_OFFLINE: "" });
+		const lines = [];
+		let held = "";
+		child.stdout.on("data", (d) => { held += d; const all = held.split("\n"); held = all.pop(); for (const l of all) lines.push(JSON.parse(l)); });
+		const until = async (test) => { const end = Date.now() + 15000; for (;;) { const hit = lines.find(test); if (hit) return hit; assert.ok(Date.now() < end, "timed out: " + JSON.stringify(lines.slice(-3))); await new Promise((r) => setTimeout(r, 20)); } };
+		child.stdin.write(JSON.stringify({ id: "1", type: "compact" }) + "\n");
+		const token = await asked;
+		child.stdin.write(JSON.stringify({ id: "2", type: "abort" }) + "\n");
+		assert.equal((await until((l) => l.type === "compaction_end")).aborted, true);
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		// pi has left; the refresh it started still ends and saves.
+		token.writeHead(200, { "content-type": "application/json" });
+		token.end(JSON.stringify({ access_token: "new", refresh_token: "new-refresh", expires_in: 3600 }));
+		const saved = () => JSON.parse(readFileSync(join(at.dir, "auth.json"), "utf8")).radius.refresh;
+		for (const end = Date.now() + 10000; saved() !== "new-refresh" && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+		assert.equal(saved(), "new-refresh");
+		gateway.close();
+		gateway.closeAllConnections();
 	},
 	async "extensions: every upstream event fires with upstream's fields"() {
 		const names = ["project_trust", "resources_discover", "mcp_servers_change", "session_start", "session_info_changed", "session_before_switch", "session_before_fork", "session_before_compact", "session_compact", "session_compact_failed", "session_shutdown", "session_before_tree", "session_tree", "context", "context_with_system", "before_provider_request", "before_provider_headers", "after_provider_response", "provider_stream_event", "before_agent_start", "agent_start", "agent_end", "agent_before_settle", "agent_settled", "ui_prompt_start", "ui_prompt_end", "turn_start", "turn_end", "message_start", "message_update", "message_end", "tool_execution_start", "tool_execution_update", "tool_execution_end", "model_select", "thinking_level_select", "user_bash", "input", "tool_call", "tool_result"];
