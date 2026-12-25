@@ -22,18 +22,37 @@ pub struct View {
     cursor: u64 = 0,
     at_run: str = "",
     at_task: str = "",
-    /// Lines the session view is scrolled back from its end, and the height of the screen it is on; 0 unknown.
+    /// Lines the session view is scrolled back from its end.
     back: u64 = 0,
-    height: u64 = 0,
     confirm: bool = false,
-    field: pi.keys.Field = pi.keys.Field {},
-    buffer: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// The session view's input, with the keys the screen has bound.
+    editor: pi.editor.Editor = pi.editor.Editor {},
+    keys: pi.keybindings.Bindings = pi.keybindings.Bindings {},
+    /// `ctrl+t` was pressed an odd number of times in the view: its thinking blocks show as the leader's do not.
+    flip_thinking: bool = false,
+    /// What the pane's tail of the selected task shows, and how far it is scrolled back.
+    tailing: bool = false,
+    tail_back: u64 = 0,
+    tail_total: u64 = 0,
+    /// What the view's footer says of the child, as the screen last read it from the session.
+    facts: Option<pi.footer.Facts> = Option.None,
+    /// Where the transcript stands in the view as it was last drawn, and the cursor in it.
+    viewport: u64 = 10,
+    head: u64 = 2,
+    from: u64 = 0,
+    count: u64 = 0,
+    cursor_row: u64 = 0,
+    cursor_col: u64 = 0,
     /// The session file of the open task, and its conversation as the screen draws it.
     session: str = "",
     transcript: Vec<str> = [],
     /// The terminal reports clicks, so the widget offers them.
     clickable: bool = false,
+    /// What became of a sent message, shown until `said_until`.
     said: str = "",
+    said_until: u64 = 0,
+    /// Messages for the leader's screen.
+    notes: Vec<(str, str)> = [],
     actions: Vec<Action> = [],
 }
 
@@ -114,7 +133,11 @@ pub fn View.widget(v: View, theme: pi.theme.Theme, width: u64, now: u64) -> Vec<
         tally(mut parts, theme, counted(all, "aborted"), "dim", "cancelled")
         let u = pi.message.Usage {}
         for (_, t) in all { u.add(t.usage) }
-        if u.input > 0 || u.output > 0 { parts.push(theme.fg("dim", usage_line(u, 0))) }
+        if u.input > 0 || u.output > 0 {
+            let spent: Vec<str> = ["${theme.fg("dim", "in")} ${theme.fg("accent", "↑${tokens(u.input)}")}", "${theme.fg("dim", "out")} ${theme.fg("success", "↓${tokens(u.output)}")}"]
+            if u.cost() > 0 { spent.push("${theme.fg("dim", "cost")} ${theme.fg("warning", widget_cost(u.cost()))}") }
+            parts.push(std.text.join(spent, theme.fg("dim", " | ")))
+        }
         if v.selected.is_none() { parts.push(theme.fg("dim", if v.clickable { "click or alt+s" } else { "alt+s" })) }
         out.push(std.text.join(parts, theme.fg("dim", " · ")))
     } else {
@@ -127,7 +150,8 @@ pub fn View.widget(v: View, theme: pi.theme.Theme, width: u64, now: u64) -> Vec<
             let body = if t.done() { theme.fg("dim", "${icon(t.status)} ${t.agent}${model_tag(t)} · $tail") } else {
                 let gate = if t.status == "queued" && !t.needs.is_empty() { "${theme.fg("muted", "↳ waits ${std.text.join(t.needs, ", ")}")} · " } else { "" }
                 let activity = if t.activity.is_empty() { "" } else { "${theme.fg("dim", "→ ${t.activity}")} · " }
-                "${icon(t.status)} ${t.agent}${theme.fg("dim", model_tag(t))} · $gate$activity${color_numbers(theme, tail)}"
+                let name = if talking(t) { theme.fg(if now / 700 % 2 == 0 { "accent" } else { "dim" }, "${t.agent} ⇄") } else { t.agent.clone() }
+                "${icon(t.status)} $name${theme.fg("dim", model_tag(t))} · $gate$activity${color_numbers(theme, tail)}"
             }
             out.push("${theme.fg("dim", if last { "└─" } else { "├─" })} $body")
         }
@@ -147,23 +171,55 @@ pub fn View.widget(v: View, theme: pi.theme.Theme, width: u64, now: u64) -> Vec<
     fitted
 }
 
-fn View.open(mut v: View, run: str, task: str) {
-    v.pane = 2
-    v.selected = .None
+/// The talk tools show as activity of a child, which the widget marks.
+fn talking(t: Task) -> bool {
+    let a = std.text.lower(t.activity)
+    for tool in ["poll_agent_messages", "send_agent_message", "ask_parent", "notify_parent"] { if a.starts_with(tool) { return true } }
+    false
+}
+
+fn widget_cost(cost: u64) -> str {
+    if cost < 1000000 { return "$$<0.001" }
+    let milli = (cost + 500000) / 1000000
+    "$$${milli / 1000}.${"${1000 + milli % 1000}"[1..4]}"
+}
+
+/// The view of another task, in the same view: what is typed stays.
+fn View.switch(mut v: View, run: str, task: str) {
     v.at_run = run.clone()
     v.at_task = task.clone()
     v.back = 0
-    v.said = ""
     v.session = ""
     v.transcript = []
-    v.field.set("")
+    v.facts = .None
+}
+
+fn View.open(mut v: View, run: str, task: str) {
+    v.pane = 2
+    v.selected = .None
+    v.said = ""
+    v.said_until = 0
+    v.flip_thinking = false
+    v.editor = pi.editor.Editor {}
+    v.switch(run, task)
 }
 
 pub fn View.show_pane(mut v: View) {
+    if v.all().is_empty() {
+        v.notes.push(("No subagents in this session.", "muted"))
+        return
+    }
     v.pane = 1
     v.selected = .None
     v.confirm = false
+    v.tailing = false
+    v.tail_back = 0
     v.cursor = 0
+}
+
+/// Moves the session view by `by` lines: back into the past, or towards the live end.
+pub fn View.scroll(mut v: View, older: bool, by: u64) {
+    if older { v.back += by } else { v.back = if v.back > by { v.back - by } else { 0 } }
 }
 
 /// Every task of the session, the newest run first.
@@ -194,69 +250,85 @@ pub fn View.click(mut v: View, at: u64) {
     if v.pane == 0 && at < rows.len() { v.choose(rows[at]) }
 }
 
-/// The lines of the transcript that the session view shows: from where, to where.
-fn View.window(v: View, lines: u64, height: u64) -> (u64, u64) {
-    let body = if height > 10 { height - 7 } else { 3 }
-    let back = std.num.min<u64>(v.back, if lines > body { lines - body } else { 0 })
-    let end = lines - back
-    (if end > body { end - body } else { 0 }, end)
+/// The line of the transcript on row `at` of the session view.
+pub fn View.line_at(v: View, at: u64) -> Option<u64> {
+    if v.pane != 2 || at < v.head || at >= v.head + v.count { return .None }
+    .Some(v.from + at - v.head)
 }
 
-/// The line of the transcript on row `at` of the session view.
-pub fn View.line_at(v: View, at: u64, height: u64) -> Option<u64> {
-    let (from, end) = v.window(v.transcript.len(), height)
-    if v.pane != 2 || at == 0 || from + at - 1 >= end { return .None }
-    .Some(from + at - 1)
+const TAIL_ROWS: u64 = 18;
+
+fn View.scroll_tail(mut v: View, older: bool, by: u64) {
+    if older {
+        let most = if v.tail_total > TAIL_ROWS { v.tail_total - TAIL_ROWS } else { 0 }
+        v.tail_back = if by > most { most } else { std.num.min<u64>(most, v.tail_back + by) }
+    } else { v.tail_back = if v.tail_back > by { v.tail_back - by } else { 0 } }
+}
+
+fn View.pane_key(mut v: View, data: str, mode: pi.keys.Mode) {
+    let all = v.all()
+    let up = pi.keys.matches(data, "up", mode) || pi.keys.matches(data, "shift+up", mode) || pi.keys.matches(data, "k", mode)
+    let down = pi.keys.matches(data, "down", mode) || pi.keys.matches(data, "shift+down", mode) || pi.keys.matches(data, "j", mode)
+    let here = v.cursor < all.len()
+    if v.confirm {
+        v.confirm = false
+        if (pi.keys.matches(data, "y", mode) || pi.keys.matches(data, "shift+y", mode) || data == "Y") && here { v.actions.push(Action { kind: "cancel", run: all[v.cursor].0.clone(), task: all[v.cursor].1.id.clone() }) }
+    } else if pi.keys.matches(data, "x", mode) || data == "X" {
+        if here && !all[v.cursor].1.done() { v.confirm = true }
+    } else if pi.keys.matches(data, "escape", mode) {
+        if v.tailing { v.tailing = false; v.tail_back = 0 } else { v.pane = 0 }
+    } else if !v.tailing && pi.keys.matches(data, "enter", mode) {
+        if here { v.open(all[v.cursor].0, all[v.cursor].1.id) }
+    } else if pi.keys.matches(data, "enter", mode) || pi.keys.matches(data, "right", mode) {
+        v.tail_back = 0
+        if here && !v.tailing { v.tailing = true; v.tail_total = 0; v.switch(all[v.cursor].0, all[v.cursor].1.id) }
+    } else if pi.keys.matches(data, "left", mode) { v.tailing = false; v.tail_back = 0 }
+    else if pi.keys.matches(data, "pageup", mode) { if v.tailing { v.scroll_tail(true, TAIL_ROWS) } }
+    else if pi.keys.matches(data, "pagedown", mode) { if v.tailing { v.scroll_tail(false, TAIL_ROWS) } }
+    else if data == "g" { if v.tailing { v.scroll_tail(true, v.tail_total) } }
+    else if data == "G" || pi.keys.matches(data, "end", mode) { v.tail_back = 0 }
+    else if up { if v.tailing { v.scroll_tail(true, 1) } else if v.cursor > 0 { v.cursor -= 1 } }
+    else if down { if v.tailing { v.scroll_tail(false, 1) } else if v.cursor + 1 < all.len() { v.cursor += 1 } }
+}
+
+fn View.session_key(mut v: View, data: str, mode: pi.keys.Mode) {
+    let keys = v.keys.clone()
+    let empty = v.editor.text().is_empty()
+    if pi.keys.matches(data, "escape", mode) && !v.editor.showing_menu() { v.pane = 0 }
+    else if pi.keys.matches(data, "tab", mode) || pi.keys.matches(data, "shift+tab", mode) {
+        let all = v.all()
+        if !all.is_empty() {
+            let at = all.find_index({ p => p.0 == v.at_run && p.1.id == v.at_task }) ?? 0
+            let next = all[(at + if pi.keys.matches(data, "tab", mode) { 1 } else { all.len() - 1 }) % all.len()].clone()
+            v.switch(next.0, next.1.id)
+        }
+    }
+    else if pi.keys.matches(data, "pageup", mode) { v.back += v.viewport }
+    else if pi.keys.matches(data, "pagedown", mode) { v.back = if v.back > v.viewport { v.back - v.viewport } else { 0 } }
+    else if empty && pi.keys.matches(data, "home", mode) { v.back = v.transcript.len() }
+    else if empty && pi.keys.matches(data, "end", mode) { v.back = 0 }
+    else if keys.matches(data, "app.thinking.toggle") { v.flip_thinking = !v.flip_thinking }
+    else {
+        v.editor.keys = keys.clone()
+        if v.editor.input(data) is .Submit { text } {
+            let message = text.trim().clone()
+            if !message.is_empty() {
+                v.editor.remember(message)
+                v.actions.push(Action { kind: "send", run: v.at_run.clone(), task: v.at_task.clone(), text: message })
+                v.back = 0
+            }
+        }
+    }
 }
 
 /// Takes a key while the pane or a session is open, or the widget has the arrows, or wants them. False to let the
 /// editor have it.
 pub fn View.key(mut v: View, data: str, mode: pi.keys.Mode, editor_empty: bool) -> bool {
-    if v.pane == 1 {
-        let all = v.all()
-        if v.confirm {
-            v.confirm = false
-            if pi.keys.matches(data, "y", mode) && v.cursor < all.len() { v.actions.push(Action { kind: "cancel", run: all[v.cursor].0.clone(), task: all[v.cursor].1.id.clone() }) }
-        } else if pi.keys.matches(data, "escape", mode) { v.pane = 0 }
-        else if pi.keys.matches(data, "up", mode) || pi.keys.matches(data, "shift+up", mode) || pi.keys.matches(data, "k", mode) { if v.cursor > 0 { v.cursor -= 1 } }
-        else if pi.keys.matches(data, "down", mode) || pi.keys.matches(data, "shift+down", mode) || pi.keys.matches(data, "j", mode) { if v.cursor + 1 < all.len() { v.cursor += 1 } }
-        else if pi.keys.matches(data, "x", mode) { if v.cursor < all.len() && !all[v.cursor].1.done() { v.confirm = true } }
-        else if pi.keys.matches(data, "enter", mode) { if v.cursor < all.len() { v.open(all[v.cursor].0, all[v.cursor].1.id) } }
-        return true
-    }
+    if v.pane == 1 { v.pane_key(data, mode); return true }
     if v.pane == 2 {
         // The screen's own key, which also opens the rows here.
         if pi.keys.matches(data, "ctrl+o", mode) { return false }
-        if pi.keys.matches(data, "escape", mode) { v.pane = 0 }
-        else if pi.keys.matches(data, "tab", mode) || pi.keys.matches(data, "shift+tab", mode) {
-            let all = v.all()
-            if !all.is_empty() {
-                let at = all.find_index({ p => p.0 == v.at_run && p.1.id == v.at_task }) ?? 0
-                let next = all[(at + if pi.keys.matches(data, "tab", mode) { 1 } else { all.len() - 1 }) % all.len()].clone()
-                v.open(next.0, next.1.id)
-            }
-        }
-        else if pi.keys.matches(data, "pageup", mode) || (v.field.text.is_empty() && pi.keys.matches(data, "up", mode)) { v.back += if pi.keys.matches(data, "up", mode) { 1 } else { 10 } }
-        else if pi.keys.matches(data, "pagedown", mode) || (v.field.text.is_empty() && pi.keys.matches(data, "down", mode)) { let by = if pi.keys.matches(data, "down", mode) { 1 } else { 10 }; v.back = if v.back > by { v.back - by } else { 0 } }
-        else if v.field.text.is_empty() && pi.keys.matches(data, "end", mode) { v.back = 0 }
-        else if v.field.text.is_empty() && pi.keys.matches(data, "home", mode) { v.back = v.transcript.len() }
-        else if pi.keys.matches(data, "enter", mode) {
-            let text = v.field.text.trim().clone()
-            if !text.is_empty() {
-                v.actions.push(Action { kind: "send", run: v.at_run.clone(), task: v.at_task.clone(), text })
-                v.field.set("")
-                v.back = 0
-            }
-        } else {
-            v.buffer.clear()
-            v.buffer.push_str(data)
-            while pi.keys.next(mut v.buffer, true) is .Some(k) { let _ = v.field.edit(k) }
-        }
-        // Past the oldest line there is nothing, so nothing to walk back from.
-        if v.height > 0 {
-            let (_, end) = v.window(v.transcript.len(), v.height)
-            v.back = v.transcript.len() - end
-        }
+        v.session_key(data, mode)
         return true
     }
     let rows = v.rows()
@@ -277,51 +349,202 @@ pub fn View.key(mut v: View, data: str, mode: pi.keys.Mode, editor_empty: bool) 
     true
 }
 
-fn boxed(lines: Vec<str>, title: str, theme: pi.theme.Theme, width: u64) -> Vec<str> {
-    let inner = if width > 4 { width - 4 } else { 1 }
-    let top = " $title "
-    let out: Vec<str> = []
-    let fill = if inner + 2 > pi.ansi.width(top) { inner + 2 - pi.ansi.width(top) } else { 0 }
-    out.push("${theme.fg("border", "╭")}${theme.fg("accent", pi.ansi.fit(top, inner + 2))}${theme.fg("border", "${"─".repeat(fill)}╮")}")
-    for l in lines { out.push("${theme.fg("border", "│")} ${pi.ansi.truncate(l, inner, "…", true)} ${theme.fg("border", "│")}") }
-    out.push(theme.fg("border", "╰${"─".repeat(inner + 2)}╯"))
+const SPINNER: str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏";
+
+/// Numbers in one row of the pane's box.
+fn boxed_row(theme: pi.theme.Theme, text: str, width: u64) -> str {
+    let edge = theme.fg("border", "│")
+    theme.bg("selectedBg", "$edge ${pi.ansi.truncate(text, if width > 4 { width - 4 } else { 1 }, "…", true)} $edge")
+}
+
+fn edge_row(theme: pi.theme.Theme, left: str, right: str, width: u64) -> str {
+    theme.bg("selectedBg", theme.fg("border", "$left${"─".repeat(if width > 2 { width - 2 } else { 0 })}$right"))
+}
+
+/// A text of a session file as one short line: no thinking tags, escapes or line breaks, long paths cut from the left.
+fn clip(text: str, max: u64) -> str {
+    let line = flat(pi.ansi.strip(text))
+    if pi.schema.code_points(line) > max { "${pi.discovery.take(line, max)}…" } else { line }
+}
+
+fn unthought(text: str) -> str {
+    let out = text.clone()
+    loop {
+        let from = out.find("<think>") ?? break
+        let end = out[from..].find("</think>") ?? break
+        out = "${out[..from]} ${out[from + end + 8..]}"
+    }
+    for tag in ["<think>", "</think>", "<thinking>", "</thinking>", "<reasoning>", "</reasoning>"] { out = std.text.replace(out, tag, " ") }
+    out.trim().clone()
+}
+
+fn path_byte(c: u8) -> bool { std.text.is_ascii_alpha(c) || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '@' || c == '+' || c == '-' }
+
+/// Paths of more than three parts keep their last three.
+fn short_paths(text: str) -> str {
+    let out = ""
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let starts: Vec<u64> = []
+        let at = i
+        while at + 1 < text.len() && text.byte(at) == '/' && path_byte(text.byte(at + 1)) {
+            starts.push(at)
+            at += 1
+            while at < text.len() && path_byte(text.byte(at)) { at += 1 }
+        }
+        if starts.len() > 3 {
+            out.push(text[kept..i].clone())
+            out.push("…")
+            out.push(text[starts[starts.len() - 3]..at].clone())
+            kept = at
+        }
+        i = if at > i { at } else { i + 1 }
+    }
+    out.push(text[kept..].clone())
     out
 }
 
-/// The pane or the session view, which take the place of the editor; `height` is the screen's.
-pub fn View.pane_lines(v: View, theme: pi.theme.Theme, width: u64, height: u64, busy: bool, now: u64) -> Vec<str> {
-    let all = v.all()
-    let room = if height > 8 { height - 6 } else { 2 }
-    if v.pane == 1 {
-        let lines: Vec<str> = []
-        if all.is_empty() { lines.push(theme.fg("muted", "No subagents in this session.")) }
-        let first = if v.cursor >= room { v.cursor + 1 - room } else { 0 }
-        for i in first..std.num.min<u64>(all.len(), first + room) {
-            let t = all[i].1.clone()
-            let line = task_line(t, now)
-            lines.push(if i == v.cursor { theme.bg("selectedBg", "› $line") } else { "  $line" })
+/// One line of the pane's tail: a call, a result, an error or what was said.
+struct Said { gutter: str, kind: str, text: str }
+
+fn session_lines(session: str) -> Vec<Said> {
+    let out: Vec<Said> = []
+    let first = true
+    for raw in session.split("\n") {
+        if first { first = false; continue }
+        let entry = std.json.Value.parse(raw) ?? continue
+        let message = entry.get_view("message").map({ move x => x.to_owned() }) ?? continue
+        let result = pi.tool.text_at(message, "role") == "toolResult"
+        let .Some(content) = message.get_view("content") else { continue }
+        for i in 0..content.len() {
+            let block = content.at_view(i).map({ move x => x.to_owned() }) ?? continue
+            let kind = pi.tool.text_at(block, "type")
+            if kind == "toolCall" {
+                let args = block.get_view("arguments").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+                let said = call_argument(args)
+                let name = pi.tool.text_at(block, "name")
+                out.push(Said { gutter: "→", kind: "call", text: if said.is_empty() { name } else { "$name ${short_paths(clip(said, 110))}" } })
+            } else if kind == "text" {
+                let text = unthought(pi.tool.text_at(block, "text"))
+                if text.is_empty() { continue }
+                if !result { out.push(Said { gutter: "·", kind: "say", text: clip(text, 150) }); continue }
+                let failed = pi.tool.flag_at(message, "isError", false)
+                let tool = pi.tool.text_at(message, "toolName")
+                out.push(Said { gutter: if failed { "✗" } else { "←" }, kind: if failed { "error" } else { "result" }, text: "${if tool.is_empty() { "" } else { "$tool: " }}${short_paths(clip(text, 150))}" })
+            }
         }
-        lines.push(theme.fg("dim", if v.confirm { "abort this subagent? y to confirm" } else { "↑↓/jk move · enter open · x abort · esc close" }))
-        return boxed(lines, "Subagents", theme, width)
     }
+    out
+}
+
+fn said_line(theme: pi.theme.Theme, l: Said) -> str {
+    if l.kind == "error" { return "${theme.fg("error", l.gutter)} ${theme.fg("error", l.text)}" }
+    if l.kind == "call" {
+        let cut = l.text.find(" ") ?? l.text.len()
+        let arg = if cut < l.text.len() { " ${theme.fg("muted", l.text[cut + 1..].clone())}" } else { "" }
+        return "${theme.fg("accent", l.gutter)} ${theme.fg("toolTitle", l.text[..cut].clone())}$arg"
+    }
+    if l.kind == "result" { return "${theme.fg("dim", l.gutter)} ${theme.fg("dim", l.text)}" }
+    "${theme.fg("dim", l.gutter)} ${l.text}"
+}
+
+fn bold(text: str) -> str { "${pi.ansi.BOLD}$text\x1b[22m" }
+
+fn status_tag(theme: pi.theme.Theme, status: str) -> str {
+    theme.fg(if status == "failed" { "error" } else if status == "completed" { "success" } else if status == "aborted" { "warning" } else { "muted" }, status)
+}
+
+fn View.list_lines(mut v: View, theme: pi.theme.Theme, width: u64, height: u64, now: u64) -> Vec<str> {
+    let all = v.all()
+    if all.is_empty() { return [edge_row(theme, "╭", "╮", width), boxed_row(theme, theme.fg("dim", "No subagents in this session."), width), edge_row(theme, "╰", "╯", width)] }
+    let at = std.num.min<u64>(v.cursor, all.len() - 1)
+    v.cursor = at
+    let t = all[at].1.clone()
+    let hint = if v.confirm { theme.fg("error", "abort ${t.agent}?  y / n") }
+        else { theme.fg("dim", if v.tailing { "↑↓ / jk scroll · ⇧ page · g/G top·live · esc back · x abort" } else { "↑↓ / jk move · enter open session · → tail · x abort · esc close" }) }
+    let crumb = if v.tailing { "${theme.fg("muted", "Subagents")}${theme.fg("dim", " › ")}${theme.fg("accent", bold(t.agent))} ${status_tag(theme, t.status)}" } else { theme.fg("accent", bold("Subagents")) }
+    let out: Vec<str> = [edge_row(theme, "╭", "╮", width), boxed_row(theme, "$crumb ${theme.fg("muted", "${at + 1}/${all.len()}")}", width), boxed_row(theme, hint, width), edge_row(theme, "├", "┤", width)]
+    if !v.tailing {
+        let room = if height > 10 { height - 8 } else { 2 }
+        let first = if at >= room { at + 1 - room } else { 0 }
+        for i in first..std.num.min<u64>(all.len(), first + room) {
+            out.push(boxed_row(theme, "${if i == at { theme.fg("accent", "❯ ") } else { "  " }}${task_line(all[i].1, now)}", width))
+        }
+    } else if t.session_file.is_empty() && v.session.is_empty() {
+        out.push(boxed_row(theme, theme.fg("dim", "(no session file — agent has not started yet)"), width))
+    } else {
+        let tail = session_lines(v.session)
+        if v.tail_back > 0 && v.tail_total > 0 && tail.len() > v.tail_total { v.tail_back += tail.len() - v.tail_total }
+        v.tail_total = tail.len()
+        v.tail_back = std.num.min<u64>(v.tail_back, if tail.len() > TAIL_ROWS { tail.len() - TAIL_ROWS } else { 0 })
+        let end = tail.len() - v.tail_back
+        if tail.is_empty() { out.push(boxed_row(theme, theme.fg("dim", "(no activity yet)"), width)) }
+        for i in (if end > TAIL_ROWS { end - TAIL_ROWS } else { 0 })..end { out.push(boxed_row(theme, said_line(theme, tail[i]), width)) }
+        if v.tail_back > 0 {
+            out.push(edge_row(theme, "├", "┤", width))
+            out.push(boxed_row(theme, theme.fg("warning", "↑ ${v.tail_back} older · G / end → live"), width))
+        }
+    }
+    out.push(edge_row(theme, "╰", "╯", width))
+    out
+}
+
+/// The pane or the session view, which take the place of the editor; `height` is the screen's and `now` the time.
+pub fn View.pane_lines(mut v: View, theme: pi.theme.Theme, width: u64, height: u64, busy: bool, now: u64) -> Vec<str> {
+    if v.pane == 1 { return v.list_lines(theme, width, height, now) }
+    let all = v.all()
     let found = all.find_index({ p => p.0 == v.at_run && p.1.id == v.at_task })
     let t: Option<Task> = if found is .Some(i) { .Some(all[i].1.clone()) } else { .None }
-    let out: Vec<str> = []
-    out.push(pi.ansi.fit("${theme.fg("accent", "◀ Leader")} ${theme.fg("dim", if busy { "working" } else { "idle" })}", width))
+    let hint = " · esc back · tab agent · pgup/pgdn scroll · enter send · shift+enter newline"
+    let leader = " ${theme.fg("accent", "◀ Leader")} ${if busy { theme.fg("warning", "● working") } else { theme.fg("success", "○ idle") }}${theme.fg("dim", hint)}"
+    let crumb = if t is .Some(x) { " ${theme.fg("accent", bold("subagent: ${x.agent}"))} ${theme.fg("muted", "${x.status} · ${(found ?? 0) + 1}/${all.len()}")}" } else { theme.fg("dim", " (no subagents)") }
+    let out: Vec<str> = [theme.bg("selectedBg", pi.ansi.truncate(leader, width, "…", true)), pi.ansi.truncate(crumb, width, "…", true)]
+
+    let started = t is .Some(x) && (!x.session_file.is_empty() || !v.session.is_empty())
     let shown: Vec<str> = []
-    for l in v.transcript { for w in pi.ansi.wrap_text(l, width) { shown.push(w.clone()) } }
-    if shown.is_empty() { shown.push(theme.fg("muted", "(nothing to show yet)")) }
-    let (from, end) = v.window(shown.len(), height)
+    if !started { shown.push(theme.fg("dim", "  (agent has not started yet)")) }
+    else { for l in v.transcript { for w in pi.ansi.wrap_text(l, width) { shown.push(w.clone()) } } }
+
+    v.editor.rows = height
+    v.editor.keys = v.keys.clone()
+    v.editor.border = theme.fg_code("borderMuted")
+    v.editor.accent = theme.fg_code("accent")
+    v.editor.dim = theme.fg_code("muted")
+    v.editor.status = ""
+    if t is .Some(x) && !x.done() {
+        let frame = (now / 80 % 10) * 3
+        v.editor.spinner = theme.fg("accent", SPINNER[frame..frame + 3].clone())
+        let since = if x.started_ms > 0 && now > x.started_ms { " ${(now - x.started_ms) / 1000}s" } else { "" }
+        v.editor.status = theme.fg("muted", "${x.agent} is working…$since")
+    }
+    let input = v.editor.render(width)
+    let foot: Vec<str> = if v.facts is .Some(f) {
+        let facts = f.clone()
+        if t is .Some(x) { facts.thinking = x.thinking.clone(); facts.reasoning = !x.thinking.is_empty() }
+        pi.senja.footer(facts, pi.senja.State {}, theme, width, now)
+    } else { [] }
+
+    let taken = out.len() + 1 + input.lines.len() + foot.len()
+    let viewport = if height > taken { height - taken } else { 1 }
+    v.viewport = viewport
+    v.back = std.num.min<u64>(v.back, if shown.len() > viewport { shown.len() - viewport } else { 0 })
+    let end = shown.len() - v.back
+    let from = if end > viewport { end - viewport } else { 0 }
+    for _ in 0..viewport - (end - from) { out.push("") }
+    v.head = out.len()
+    v.from = from
+    v.count = end - from
     for i in from..end { out.push(shown[i].clone()) }
-    let back = shown.len() - end
-    if back > 0 { out.push(theme.fg("warning", "↑ $back lines back · end returns to live")) }
-    let state: str = if t is .Some(x) { if x.done() { x.status.clone() } else { "${x.agent} is working…" } } else { "gone" }
-    let rule = "── $state "
-    out.push(theme.fg("border", pi.ansi.fit("$rule${"─".repeat(if width > pi.ansi.width(rule) { width - pi.ansi.width(rule) } else { 0 })}", width)))
-    out.push(pi.ansi.fit("> ${v.field.text}", width))
-    if t is .Some(x) { out.push(theme.fg("dim", pi.ansi.fit("${x.cwd}${model_tag(x)} · ${stats_line(x, now)}", width))) }
-    if !v.said.is_empty() { out.push(theme.fg("muted", pi.ansi.fit(v.said, width))) }
-    out.push(theme.fg("dim", pi.ansi.fit("enter send · tab next · pgup/pgdn scroll · esc back", width)))
+    let status = if !v.said.is_empty() && now <= v.said_until { theme.fg("accent", " ${v.said}") }
+        else if v.back > 0 { theme.fg("warning", " ↑ ${v.back} lines above live · pgdn / end → live") }
+        else if t is .Some(x) && x.done() { theme.fg("dim", " end of session · typing resumes it") }
+        else { "" }
+    out.push(pi.ansi.truncate(status, width, "…", true))
+    v.cursor_row = out.len() + input.row
+    v.cursor_col = input.col
+    for l in input.lines { out.push(l.clone()) }
+    for l in foot { out.push(l.clone()) }
     out
 }
 
@@ -332,21 +555,29 @@ pub fn View.sync(mut v: View, board: std.sync.Shared<std.sync.Mutex<Board>>) nee
     let at_run = v.at_run.clone()
     let at_task = v.at_task.clone()
     let collapsed = v.collapsed
-    let got: (Vec<Run>, str, str, bool) = std.sync.Shared.with_mutex(board, { mut b =>
+    let got: (Vec<Run>, str, str, bool, Vec<str>) = std.sync.Shared.with_mutex(board, { mut b =>
         let said = ""
         let save = false
+        let aborted: Vec<str> = []
         for a in actions {
-            if a.kind == "cancel" { let _ = b.cancel_task(a.run, a.task, "Canceled from peek", now) }
-            else if a.kind == "send" { said = b.message(a.run, a.task, a.text) }
+            if a.kind == "cancel" {
+                let agent: str = if b.find(a.run, a.task) is .Some((i, j)) { b.runs[i].tasks[j].agent.clone() } else { "" }
+                if b.cancel_task(a.run, a.task, "Canceled from peek", now) { aborted.push("Aborted subagent $agent.") }
+            }
+            else if a.kind == "send" {
+                let agent: str = if b.find(a.run, a.task) is .Some((i, j)) { b.runs[i].tasks[j].agent.clone() } else { "gone" }
+                said = "$agent: ${b.message(a.run, a.task, a.text)}"
+            }
             else if a.kind == "save" { save = true }
         }
         let file: str = if b.find(at_run, at_task) is .Some((i, j)) { b.runs[i].tasks[j].session_file.clone() } else { "" }
-        (b.runs.clone(), said, file, save)
+        (b.runs.clone(), said, file, save, aborted)
     })
+    for n in got.4 { v.notes.push((n.clone(), "warning")) }
     if got.3 && !v.dir.is_empty() { write_config(v.dir, "widgetCollapsed", "$collapsed") }
     v.runs = got.0.clone()
-    if !got.1.is_empty() { v.said = got.1.clone() }
-    if v.pane == 2 && !got.2.is_empty() { v.session = std.sys.Fs.read_text(got.2) ?? v.session.clone() }
+    if !got.1.is_empty() { v.said = got.1.clone(); v.said_until = now + 4000 }
+    if v.pane != 0 && !got.2.is_empty() { v.session = std.sys.Fs.read_text(got.2) ?? v.session.clone() }
 }
 
 /// Reads the saved state once.
