@@ -98,7 +98,8 @@ Differences no test covers (O = `packages/core/pi-core-subagent/src`):
 
 ### Checked against the running program (25 December)
 
-- Confirmed and fixed: 1, 2, 3 (with history, ctrl+t, wheel and working line), 4, 5, 6, 7, 8, 10. Also found and
+- Confirmed and fixed: 1, 2, 3 (with history, ctrl+t and working line), 4, 5, 6, 7, 8, 10. The wheel of 3 was not
+  done then: it was wired only by commit 119d33c (26 December). Also found and
   fixed: `concurrency` below 0 gave 3 where the original gives 1; a `/goal` or `/9router-*` notice sent during a run
   was not shown on the screen.
 - 3, completion: wrong. The original's child editor has no completion source.
@@ -107,7 +108,7 @@ Differences no test covers (O = `packages/core/pi-core-subagent/src`):
 - manager.ts, child.ts, worktree.ts, agentfile.ts, runtime.ts and schemas.ts read against ours: no other difference a
   user or the leading model would notice. Ours keeps an inline prompt on resume and never deletes an unknown
   worktree directory; both on purpose. delivery.ts and models.ts were left to their ported cases.
-- Test-only rows not strengthened: `manager.test.ts:222`, `:230` (not visible), `manager-semantics` 116, 155, 174,
+- Test-only rows not strengthened on 25 December (26 December: strengthened; `routes` 87 not looked at): `manager.test.ts:222`, `:230` (not visible), `manager-semantics` 116, 155, 174,
   `routes` 87, 327, `state` 263, 270, `selection-regression` 149, 155; `surface` 47, 56, 92 keep their inputs
   because upstream's own validation coerces them.
 

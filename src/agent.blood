@@ -102,6 +102,8 @@ pub fn queued_event(q: std.sync.Shared<std.sync.Mutex<Queues>>) -> str {
 pub linear struct Agent {
     /// The exit status SIGTERM or SIGHUP asked for, see [[pi.shutdown]].
     ending: std.sync.Shared<std.sync.Atomic<u64>>,
+    /// 1 while a compaction runs, for who answers beside a run.
+    compacting: std.sync.Shared<std.sync.Atomic<u64>>,
     host: pi.host.Host,
     models: pi.model.Registry,
     model: pi.model.Model,
@@ -142,6 +144,8 @@ pub linear struct Agent {
     queues: std.sync.Shared<std.sync.Mutex<Queues>>,
     /// Messages of extensions that go with the next prompt.
     next_turn: Vec<str> = [],
+    /// Messages of `pi.sendMessage` that wait for the turn to end.
+    held: Vec<str> = [],
     /// Named prompt sections that `before_agent_start` handlers added to this run.
     sections: Vec<(str, str)> = [],
     /// The system prompt of the latest run.
@@ -171,7 +175,7 @@ pub linear struct Agent {
 
 pub fn Agent.new(move host: pi.host.Host, models: pi.model.Registry, model: pi.model.Model, thinking: str, session: pi.session.Session) -> Agent {
     Agent {
-        ending: std.sync.Shared.new_atomic<u64>(0), host: move host, models: models.clone(), model: model.clone(), thinking: thinking.clone(), res: pi.context.Resources {},
+        ending: std.sync.Shared.new_atomic<u64>(0), compacting: std.sync.Shared.new_atomic<u64>(0), host: move host, models: models.clone(), model: model.clone(), thinking: thinking.clone(), res: pi.context.Resources {},
         wanted: pi.context.Wanted {}, session: session.clone(), messages: [], ids: [], usage: pi.message.Usage {}, name: "", custom: "",
         appended: "", sockets: pi.codex_ws.Pool.new(), auto_compact: true, mcp: true, extensions: true, sessions: "", all_sessions: "",
         retry: pi.retry.Policy {}, steering_mode: "one-at-a-time", follow_up_mode: "one-at-a-time",
@@ -240,8 +244,9 @@ pub fn Agent.configure(mut a: Agent, set: pi.settings.Settings) {
 }
 
 pub fn Agent.close(move a: Agent) needs { pi.World, std.tasks.Tasks } {
-    let Agent { host, sockets, queues, ending, .. } = move a
+    let Agent { host, sockets, queues, ending, compacting, .. } = move a
     std.sync.Shared.release_atomic(move ending)
+    std.sync.Shared.release_atomic(move compacting)
     sockets.close()
     host.close()
     std.sync.Shared.release_mutex(move queues)
@@ -667,6 +672,8 @@ fn Agent.answer(mut a: Agent, move text: str, move images: Vec<pi.tool.Image>, i
     a.system = system.clone()
     pi.compact.before_prompt(mut a, io)
     a.drain(steer, io)
+    // What was held while the run started goes before its first messages.
+    a.release(io)
     let next: Vec<Queued> = [Queued { text, images, custom: custom.clone() }]
     for s in a.take(true, io) { next.push(s.clone()) }
     added.append_cloned(a.next_turn)
@@ -722,6 +729,7 @@ fn Agent.answer(mut a: Agent, move text: str, move images: Vec<pi.tool.Image>, i
             let more = pi.boundary.turn_end(mut a, done, stop, io)
             io.emit(done)
             a.flush(io)
+            a.release(io)
             aborted = io.stop.is_cancelled() || stop == pi.message.Stop.Aborted
             // Cancelled while tools ran: the turn that would follow ends at once, so the run reads as aborted.
             if aborted && !failed && calls.len() > 0 && !ended { last = a.ended_aborted(io) }
@@ -795,6 +803,7 @@ fn Agent.answer(mut a: Agent, move text: str, move images: Vec<pi.tool.Image>, i
         reason = "user"
         for s in queued { next.push(s.clone()) }
     }
+    a.release(io)
     aborted
 }
 
