@@ -37,11 +37,43 @@ pub fn Agent.sync(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     if a.host.ext.reads_themes {
         let names: Vec<str> = []
         for name in pi.theme.available_from(a.themes) { names.push(pi.tool.quoted(name)) }
-        a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"themes\":[${std.text.join(names, ",")}]}"
+        a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"themes\":[${std.text.join(names, ",")}],\"themeInfo\":${a.theme_info()}}"
+    }
+    if a.host.ext.reads_footer {
+        let branch = pi.footer.branch(a.host.cwd)
+        a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"gitBranch\":${if branch.is_empty() { "null" } else { pi.tool.quoted(branch) }}}"
     }
     if a.host.ext.reads_prompt { a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"promptOptions\":${prompt_options(a)}}" }
+    if a.host.ext.reads_session { a.add_state("\"header\":${if a.session.header.is_empty() { "null" } else { a.session.header.clone() }},\"sessionDir\":${pi.tool.quoted(std.path.parent(a.session.path) ?? "")}") }
+    if a.host.ext.reads_context {
+        let ids: Vec<str> = []
+        for i in a.session.context_entries(a.session.leaf) { ids.push(pi.tool.quoted(a.session.entries[i].id)) }
+        let c = a.session.context()
+        let model = if c.model.is_empty() { "null" } else { "{\"provider\":${pi.tool.quoted(c.provider)},\"modelId\":${pi.tool.quoted(c.model)}}" }
+        a.add_state("\"contextIds\":[${std.text.join(ids, ",")}],\"contextSettings\":{\"thinkingLevel\":${pi.tool.quoted(c.thinking)},\"model\":$model}")
+    }
+    if a.host.ext.reads_settings { a.add_state("\"settings\":${pi.settings.Settings.open(a.host.dir, a.host.cwd, a.host.trusted).all}") }
     a.host.ext.stale = true
     a.host.ext.api_key = (a.models.override_key.clone(), a.models.override_provider.clone())
+}
+
+/// What `ctx.ui.getTheme` needs of every theme: its file and the escape of each token.
+fn Agent.theme_info(a: Agent) -> str needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for name in pi.theme.available_from(a.themes) {
+        let .Ok(t) = pi.theme.load_from(a.themes, name, pi.theme.Terminal {}, "") else { continue }
+        let fg: Vec<str> = []
+        let bg: Vec<str> = []
+        for token in pi.theme.TOKENS.split(" ") {
+            if token.ends_with("Bg") { bg.push("\"$token\":${pi.tool.quoted(t.bg_code(token))}") } else { fg.push("\"$token\":${pi.tool.quoted(t.fg_code(token))}") }
+        }
+        out.push("{\"name\":${pi.tool.quoted(name)},\"path\":${pi.tool.quoted(t.path)},\"fg\":{${std.text.join(fg, ",")}},\"bg\":{${std.text.join(bg, ",")}}}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+fn Agent.add_state(mut a: Agent, members: str) {
+    a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},$members}"
 }
 
 pub fn Agent.ask_extensions(mut a: Agent, name: str, event: str) -> std.json.Value needs { pi.World, std.tasks.Tasks } {
@@ -68,7 +100,8 @@ fn Agent.message_event(mut a: Agent, io: Io, kind: str, m: pi.message.Message) n
 fn Agent.tell_shown(mut a: Agent, kind: str, text: str) needs { pi.World, std.tasks.Tasks } {
     if a.host.columns == 0 || a.host.ext.markdown == 0 || a.host.screen.len() == 0 { return }
     let width = a.host.columns - 2 * pi.settings.Settings.load(a.host.dir).output_pad()
-    a.host.screen[0].emit("{\"type\":\"markdown_shown\",\"texts\":[[${pi.tool.quoted(kind)},${pi.tool.quoted(text)},${pi.tool.quoted(a.host.markdown(kind, text, width))}]]}")
+    let shown = a.host.markdown(kind, text, width)
+    a.host.screen[0].emit("{\"type\":\"markdown_shown\",\"texts\":[[${pi.tool.quoted(kind)},${pi.tool.quoted(text)},${pi.tool.quoted(shown)}]]}")
 }
 
 /// Tells the terminal screen what the extensions show in place of a message's text.
@@ -399,12 +432,23 @@ pub fn Agent.user_bash(mut a: Agent, command: str, excluded: bool, each: |str| -
     let .Some(r) = v.get_view("result") else { return .None }
     let code = pi.tool.count_at(r, "exitCode", 0)
     let text = pi.tool.text_at(r, "output")
-    if v.get_view("chunks") is .Some(_) {
-        let deltas = pi.tools.cleaned(pi.tool.strings_at(v, "chunks"))
-        for d in deltas { each(d.clone()) }
-        text = std.text.join(deltas, "")
+    // What `operations` printed is cleaned and cut as the local shell's output is.
+    if v.get_view("chunks") is .Some(list) {
+        let pieces: Vec<str> = []
+        let data: Vec<u8> = []
+        for i in 0..list.len() {
+            let .Some(c) = list.at_view(i) else { break }
+            let bytes = pi.ext.bytes_of(c.to_owned())
+            pieces.push(std.text.from_utf8_lossy(bytes))
+            for b in bytes { data.push(b) }
+        }
+        for d in pi.tools.cleaned(pieces) { each(d.clone()) }
+        return .Some(pi.tools.reported(data, a.host.command_shell().env, .Some(code), "", 0, true))
     }
-    .Some(pi.tool.Outcome { text, failed: code != 0, structured: "{\"exit_code\":$code}" })
+    let full = pi.tool.text_at(r, "fullOutputPath")
+    let details = if !pi.tool.flag_at(r, "truncated", false) { "" } else { "{\"truncation\":{\"content\":${pi.tool.quoted(text)}}${if full.is_empty() { "" } else { ",\"fullOutputPath\":${pi.tool.quoted(full)}" }}}" }
+    let cancelled = pi.tool.flag_at(r, "cancelled", false)
+    .Some(pi.tool.Outcome { text: if cancelled { "$text\n\nCommand aborted" } else { text }, failed: cancelled || code != 0, structured: if cancelled { "" } else { "{\"exit_code\":$code}" }, details })
 }
 
 /// Asks the user's extensions whether to trust a project that brings resources of its own.
