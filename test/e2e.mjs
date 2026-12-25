@@ -208,8 +208,8 @@ const MEET_EXT = `const SH = ${JSON.stringify(SH)};
 const q = (s) => "'" + s.replaceAll("'", "'\\\\''") + "'";
 export default function (pi) {
 	const tool = (name, execute) => pi.registerTool({ name, description: "Meet", parameters: { type: "object" }, execute });
-	tool("ext_shell", async ({ dir, me, others }) => (await pi.exec(["sh", "-c", SH, dir, me, ...others].map(q).join(" "))).output.trim());
-	tool("ext_args", async ({ dir, me, others }) => (await pi.exec("sh", ["-c", SH, dir, me, ...others])).stdout.trim());
+	tool("ext_shell", async (_id, { dir, me, others }) => (await pi.exec(["sh", "-c", SH, dir, me, ...others].map(q).join(" "))).output.trim());
+	tool("ext_args", async (_id, { dir, me, others }) => (await pi.exec("sh", ["-c", SH, dir, me, ...others])).stdout.trim());
 }`;
 // Returns the calls of each group and what every call must answer.
 function meetings(dir) {
@@ -943,7 +943,7 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 		const at = setup({
 			".pi-blood/extensions/good.js": `let n = 0;
 export default function (pi) {
-  pi.registerTool({ name: "count", description: "Counts", parameters: { type: "object", properties: { by: { type: "integer" } }, required: ["by"] }, async execute({ by }) { const r = await pi.exec("echo shell"); n += by; return n + r.output.trim(); } });
+  pi.registerTool({ name: "count", description: "Counts", parameters: { type: "object", properties: { by: { type: "integer" } }, required: ["by"] }, async execute(_id, { by }) { const r = await pi.exec("echo shell"); n += by; return n + r.output.trim(); } });
   pi.registerCommand("hey", { description: "d", handler: (args, ctx) => pi.sendUserMessage("from command " + args) });
   pi.on("tool_call", (e) => e.toolName === "bash" && e.input.command.includes("rm") ? { block: true, reason: "no rm" } : undefined);
   pi.on("tool_result", (e) => e.toolName === "read" ? { text: e.text.replace("secret", "[gone]") } : undefined);
@@ -1206,7 +1206,7 @@ export default (pi) => {
   }).map((path) => where + ":" + path);
   let found = missing("pi", pi);
   pi.on("session_start", (e, ctx) => { found.push(...missing("event", ctx)); });
-  pi.registerTool({ name: "probe", description: "probe", parameters: { type: "object" }, execute: async (args, ctx) => JSON.stringify([...found, ...missing("event", ctx), ...missing("tool", ctx)]) });
+  pi.registerTool({ name: "probe", description: "probe", parameters: { type: "object" }, execute: async (_id, args, _signal, _onUpdate, ctx) => JSON.stringify([...found, ...missing("event", ctx), ...missing("tool", ctx)]) });
   pi.registerCommand("probe", { handler: async (args, ctx) => JSON.stringify([...missing("event", ctx), ...missing("command", ctx)]) });
   pi.registerCommand("replace", { handler: async (args, ctx) => { await ctx.newSession({ withSession: async (next) => next.ui.notify("replaced " + typeof next.sendUserMessage + " " + typeof next.sendMessage) }); } });
 }` });
@@ -1742,6 +1742,80 @@ export default (pi) => {
 		assert.match(s, /ROW9\./);
 		assert.doesNotMatch(s, /ROW10\./);
 		assert.match(s, /widget truncated/);
+	},
+	async "terminal: an extension's renderers, written as upstream writes them, draw in the theme's colors"() {
+		const at = setup({ ".pi-blood/extensions/draw.js": `export default (pi) => {
+  const lines = (text) => ({ render: (width) => [text] });
+  pi.registerTool({ name: "paint", description: "d", parameters: { type: "object" }, execute: () => ({ content: "ok", details: { n: 7 } }),
+    renderCall(args, theme, context) { context.state.seen = args.what; return lines(theme.fg("toolTitle", theme.bold("PAINT-" + args.what + " " + !!context.toolCallId))); },
+    renderResult(result, { expanded, isPartial }, theme, context) { return lines(theme.bg("toolSuccessBg", "DREW-" + result.details.n + " " + context.state.seen + " " + expanded + " " + isPartial)); },
+  });
+  pi.registerMessageRenderer("m", (message, { expanded }, theme) => lines(theme.fg("accent", "MESSAGE-" + message.content + " " + expanded + " OWN=" + theme.fg("accent", "x").includes("[38;"))));
+  pi.registerCommand("say", { handler: async () => pi.sendMessage({ customType: "m", content: "hi", display: true }) });
+}` });
+		plays({ calls: [["paint", { what: "wall" }]] }, { text: "painted" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "go\r", "@2.0", "/say\r", "@1.0", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi, COLORTERM: "truecolor" } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /PAINT-wall true/, s);
+		assert.match(s, /DREW-7 wall false false/, s);
+		// The theme's own colors, not those of a 16-color terminal.
+		assert.match(s, /MESSAGE-hi false OWN=true/, s);
+	},
+	async "terminal: an extension's overlay is focused, hidden and shown through its handle"() {
+		const at = setup({ ".pi-blood/extensions/o.js": `export default (pi) => pi.registerCommand("over", { handler: async (args, ctx) => {
+  let handle, hits = 0;
+  const got = await ctx.ui.custom((tui, theme, keybindings, done) => ({
+    render: () => ["OVERLAY hits=" + hits + " focused=" + handle?.isFocused()],
+    handleInput(data, key) { if (keybindings.matches(data, "tui.select.cancel")) done("closed"); else { hits++; handle.unfocus(); handle.focus(); } },
+  }), { overlay: true, overlayOptions: { anchor: "top-right", width: "50%" }, onHandle: (h) => { handle = h; h.focus(); } });
+  ctx.ui.notify("overlay " + got);
+} });` });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "/over\r", "@1.0", "j", "@0.5", "?", "\x1b", "@0.8", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /OVERLAY hits=1 focused=true/, s);
+		assert.match(s, /overlay closed/, s);
+	},
+	async "extensions: a custom message with an image reaches the model as blocks"() {
+		const at = setup({ ".pi-blood/extensions/pic.js": `export default (pi) => pi.registerCommand("pic", { handler: async () => { pi.sendMessage({ customType: "p", content: [{ type: "text", text: "see" }, { type: "image", data: "R0lGODlhAQABAAAAADs=", mimeType: "image/gif" }], display: true }, { triggerTurn: true }); } });` });
+		plays({ text: "seen" });
+		const { code, err } = await run(at, ["-p", "/pic", ...M]);
+		assert.equal(code, 0, err);
+		assert.match(JSON.stringify(seen[0].body.messages), /"type":"image","source":\{"type":"base64","media_type":"image\/gif"/);
+	},
+	async "terminal: a project_trust handler asks on the screen and its answer replaces pi's prompt"() {
+		for (const [key, trusted] of [["\r", true], ["\\x1b[B\r", false]]) {
+			const at = setup({ ".pi-blood/extensions/t.js": `export default (pi) => pi.on("project_trust", async (e, ctx) => ({ trusted: (await ctx.ui.confirm("MY-TRUST?", e.cwd)) ? "yes" : "no", remember: true }));`, "work/.pi-blood/extensions/p.js": `export default (pi) => pi.on("session_start", (e, ctx) => ctx.ui.notify("PROJECT-LOADED"));` });
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.5", "?", key.replace("\\x1b", "\\x1b"), "@1.5", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			assert.match(s, /MY-TRUST\?/, s);
+			assert.doesNotMatch(s, /Trust project folder\?/, s);
+			assert.equal(s.includes("PROJECT-LOADED"), trusted, s);
+			assert.deepEqual(Object.values(JSON.parse(readFileSync(join(at.dir, "trust.json"), "utf8"))), [trusted], s);
+		}
+	},
+	async "extensions: getCommands and getAllTools say where a user's extension comes from"() {
+		const at = setup({ ".pi-blood/extensions/w.js": `export default (pi) => { pi.registerTool({ name: "mine", description: "d", parameters: { type: "object" }, execute: () => "" }); pi.registerCommand("where", { handler: async () => [pi.getCommands().find((c) => c.name === "where").sourceInfo, pi.getAllTools().find((t) => t.name === "mine").sourceInfo].map((s) => s.scope + " " + s.source).join(", ") }); }` });
+		const { out, err } = await run(at, ["-p", "/where", ...M]);
+		assert.match(out, /^user auto, user auto/, out + err);
+	},
+	async "extensions: a tool gets upstream's five arguments, and a built-in one takes them too"() {
+		const at = setup({ "work/a.txt": "IN-FILE", ".pi-blood/extensions/five.js": `export default (pi) => {
+  pi.registerTool({ name: "five", description: "d", parameters: { type: "object", properties: { a: { type: "string" } } }, async execute(toolCallId, params, signal, onUpdate, ctx) {
+    onUpdate({ content: [{ type: "text", text: "HALF" }], details: {} });
+    const read = await pi.createReadTool(ctx.cwd).execute(toolCallId, { path: "a.txt" }, signal, onUpdate);
+    return [toolCallId === ctx.toolCallId, toolCallId, params.a, signal.aborted, typeof signal.addEventListener, ctx.cwd.endsWith("work"), typeof ctx.update, read.content[0].text].join(" ");
+  } });
+}` });
+		plays({ calls: [["five", { a: "A" }]] }, { text: "done" });
+		const { out, err } = await run(at, ["--mode", "json", "-p", "go", ...M]);
+		assert.deepEqual(lastResult(1)[0], "true t0 A false function true function IN-FILE", err);
+		assert.match(out, /"tool_execution_update"[^\n]*"HALF"/);
 	},
 	async "extensions: a command's sendUserMessage takes its images to the model"() {
 		const at = setup({ ".pi-blood/extensions/pic.js": `export default (pi) => pi.registerCommand("pic", { handler: async () => { pi.sendUserMessage([{ type: "text", text: "look" }, { type: "image", data: "R0lGODlhAQABAAAAADs=", mimeType: "image/gif" }]); } });` });

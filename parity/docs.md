@@ -51,6 +51,27 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 | `ctx.ui.notify` shows at once, with its level; RPC sends method `notify` with `notifyType` | interactive-mode.ts:3190, docs/rpc-extension-ui.md:97 | Fixed: test/e2e.mjs "a notice shows while the tool that follows it still runs" and "... while a reply streams". Upstream merges two information lines in a row; pi-blood keeps each |
 | every documented `pi.*` and `ctx.*` member is defined | docs/extensions.md | test/e2e.mjs "every documented pi and ctx member is defined" |
 | `ctx.executeTool` `signal` | types.ts:399 | Differs: only a signal aborted before the call stops it |
+| `execute(toolCallId, params, signal, onUpdate, ctx)`, also of `pi.create*Tool` | types.ts:705, tool-definition-wrapper.ts | Fixed: test/e2e.mjs "extensions: a tool gets upstream's five arguments, and a built-in one takes them too" |
+| `renderCall(args, theme, context)`, `renderResult(result, options, theme, context)`, message and entry `(x, options, theme)` | types.ts:714, 1636 | Fixed, with components as return values: "terminal: an extension's renderers, written as upstream writes them, ...". `context` has no `lastComponent`, `executionStarted`, `argsComplete`, `showImages`, `durationMs`, `outputPad`; `isPartial` is always false |
+| `theme.fg`, `theme.bg` | docs/extensions.md#theme-colors | Fixed: the shown theme's colors. No `theme.colors`, `theme.appearance`, `highlightCode` |
+| overlay `handle.focus`, `unfocus`, `isFocused` | docs/extensions.md#overlay-mode-experimental | Fixed (defined). Differs: an overlay is drawn in the editor's place, `overlayOptions` are not read |
+| `sendMessage` image content | docs/extensions.md#pisendmessagemessage-options | Fixed: "extensions: a custom message with an image reaches the model as blocks" |
+| `project_trust` `ctx.ui` on the terminal, a `no` answer, `remember` | docs/extensions.md#project_trust | Fixed: "terminal: a project_trust handler asks on the screen ...". Differs: a saved "trusted" is not asked about again |
+| `sourceInfo` of a user's or project's extension | docs/extensions.md#pigetcommands | Fixed: "extensions: getCommands and getAllTools say where ..." |
+| `setEditorComponent` keeps the draft | interactive-mode.ts | Fixed: "between the default and a replacement editor" (the draft was lost) |
+| sign-in links with control characters | utils/web-url.ts | Fixed: "keeps control characters in URLs from ending terminal hyperlinks" |
+
+### Call signatures that still differ
+
+| Call | Upstream | pi-blood |
+|---|---|---|
+| `pi.exec` | `(command, args, options)` | also `(command, { timeout })`, through bash; `options.signal` aborted during the run does not stop it |
+| `addAutocompleteProvider` | provider's `applyCompletion` | not called: `value` replaces `prefix` |
+| `custom` and editor components | `handleInput(data)` | `handleInput(data, keyName)`; no `invalidate`, no `CustomEditor` to extend |
+| `registerVirtualModel` | `route(request)` | `route(request, ctx)` |
+| `newSession` `setup` | appenders return the entry id | return nothing |
+| `navigateTree`, `newSession`, `fork`, `switchSession` | resolve when done, `cancelled` may be true | happen after the handler returns, `cancelled` is false |
+| `ctx.executeTool` `onUpdate` | every tool | extension tools only |
 | `modelRegistry.getModelsOfType("chat")` | model-registry.ts:151 | Differs: only models with a key |
 
 ## What was checked
@@ -59,7 +80,7 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 - Run by the reviewer against upstream: MCP stdio, HTTP, OAuth, stateless protocol, exposure, resources, the tool flags, and the codemode limits and helpers.
 - By name in the source only: keybinding ids, RPC command names, event types, models.json fields, flags of cli.md.
 - Package changelogs, branch summaries on the screen, `/export` (HTML, JSONL) and `/share` (gist, with a fake `gh`): test/e2e.mjs "a package update shows its changelog, ...". Collapsed summaries now say what upstream says. Package dependencies are installed by the package manager's npm and git commands (src/packages.blood; unit tests only). `/share` to Radius was not run against a server.
-- extensions.md run here: handler composition, input, before_agent_start, tool_call, tool_result, session_before_switch, ctx.signal and ctx members, notify, newSession setup, compact, widgets. Not run beyond the ported cases: Custom Tools rendering, Custom UI (overlays, custom editor, autocomplete), Theme Colors, Remote Execution, Output Truncation, State Management, project_trust.
+- extensions.md run here: handler composition, input, before_agent_start, tool_call, tool_result, session_before_switch, ctx.signal and ctx members, notify, newSession setup, compact, widgets. Run later, with a mock model: Custom Tools rendering, overlays, custom editor wrapping, autocomplete, theme colors, remote execution (read operations, `spawnHook`, `user_bash` operations), output truncation (pi-blood cuts a result past 50KB itself), state from `details`, `project_trust`, ExtensionAPI methods and ExtensionCommandContext options; every `js` sample of the installed EXTENSIONS.md.
 
 ## Gaps a row had hidden
 
