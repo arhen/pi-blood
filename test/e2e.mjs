@@ -1025,6 +1025,54 @@ export default (pi) => {
 		await new Promise((ok) => rpc.on("close", ok));
 		assert.equal(out.split("STREAM-NOTICE").length, 2);
 	},
+	async "extensions: handlers compose as docs/extensions.md of upstream says"() {
+		const at = setup({
+			".pi-blood/extensions/a.js": `export default (pi) => {
+  const say = (ctx, ...x) => ctx.ui.notify("P " + JSON.stringify(x));
+  pi.on("input", (e) => e.text.startsWith("?q ") ? { action: "transform", text: "Brief: " + e.text.slice(3) } : e.text === "ping" ? { action: "handled" } : undefined);
+  pi.on("input", (e, ctx) => say(ctx, "input", e.text, e.source));
+  pi.on("before_agent_start", (e) => ({ message: { customType: "note", content: "INJECTED " + e.messageType, display: true }, systemPrompt: e.systemPrompt + "\\nFIRST" }));
+  pi.on("before_agent_start", (e, ctx) => { say(ctx, "chained", e.systemPrompt.endsWith("FIRST"), ctx.getSystemPrompt().endsWith("FIRST")); return { systemPrompt: e.systemPrompt + "\\nSECOND" }; });
+  pi.on("tool_call", (e, ctx) => { if (e.input.command === "one") e.input.command = "echo two"; say(ctx, "signal", typeof ctx.signal?.aborted); });
+  pi.on("tool_call", (e) => e.input.command.includes("danger") ? { block: true, reason: "not that" } : undefined);
+  pi.on("tool_result", (e) => e.isError ? undefined : { content: [{ type: "text", text: "A:" + e.content[0].text.trim() }] });
+  pi.on("tool_result", (e) => ({ details: { seen: e.content[0].text } }));
+  pi.on("tool_result", (e, ctx) => say(ctx, "result", e.content[0].text, e.details, e.isError));
+  pi.on("session_before_switch", (e, ctx) => { say(ctx, "switch", e.reason); return { cancel: true }; });
+  pi.registerCommand("where", { handler: async (args, ctx) => say(ctx, "where", ctx.mode, ctx.hasUI, ctx.isIdle(), ctx.signal === undefined, ctx.hasPendingMessages()) });
+  pi.registerCommand("new", { handler: async () => {} });
+  pi.registerCommand("fresh", { handler: async (args, ctx) => say(ctx, "cancelled", await ctx.newSession()) });
+};`,
+		});
+		plays({ calls: [["bash", { command: "one" }], ["bash", { command: "danger" }]] }, { text: "ok" });
+		const rpc = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		rpc.stdout.on("data", (d) => (out += d));
+		const send = (m) => rpc.stdin.write(JSON.stringify(m) + "\n");
+		const answered = async (m, id) => { send({ id, ...m }); await until(() => out.includes(`"id":"${id}"`), () => out.slice(-3000)); };
+		await answered({ type: "prompt", message: "ping" }, "p");
+		await answered({ type: "prompt", message: "/where" }, "w");
+		await answered({ type: "new_session" }, "n");
+		send({ type: "prompt", message: "?q go" });
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-3000));
+		rpc.stdin.end();
+		await new Promise((ok) => rpc.on("close", ok));
+		const lines = out.trim().split("\n").map((l) => JSON.parse(l));
+		const told = lines.filter((l) => l.method === "notify" && l.message.startsWith("P ")).map((l) => JSON.parse(l.message.slice(2)));
+		const of = (name) => told.filter((t) => t[0] === name).map((t) => t.slice(1));
+		assert.deepEqual(of("input"), [["Brief: go", "rpc"]], out);
+		assert.deepEqual(of("where"), [["rpc", true, true, true, false]], out);
+		assert.deepEqual(of("switch"), [["new"]], out);
+		assert.equal(lines.find((l) => l.id === "n").data.cancelled, true);
+		assert.deepEqual(of("chained"), [[true, true]]);
+		assert.deepEqual(of("signal"), [["boolean"], ["boolean"]]);
+		assert.deepEqual(of("result")[0], ["A:two", { seen: "A:two" }, false], out);
+		assert.equal(of("result").length, 1, "a blocked call has no tool_result");
+		const sent = JSON.stringify(seen[0].body);
+		assert.match(sent, /FIRST\\nSECOND/);
+		assert.match(sent, /INJECTED user/);
+		assert.match(JSON.stringify(seen[1].body.messages.at(-1)), /A:two.*not that/);
+	},
 	async "extensions: newSession's setup writes what withSession then finds, and compact hands its result over"() {
 		const at = setup({ ".pi-blood/settings.json": { compaction: { keepRecentTokens: 1 } }, ".pi-blood/extensions/fresh.js": `export default (pi) => {
   pi.registerCommand("fresh", { handler: async (args, ctx) => { await ctx.newSession({
