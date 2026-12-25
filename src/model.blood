@@ -224,11 +224,40 @@ pub fn Registry.load(dir: str) -> Registry needs { pi.World, std.tasks.Tasks } {
 /// [[Registry.load]] from what is on disk alone: no list is fetched and no sign-in renewed.
 pub fn Registry.offline(dir: str) -> Registry needs { pi.World, std.tasks.Tasks } { Registry.read(dir, false) }
 
-fn Registry.read(dir: str, network: bool) -> Registry needs { pi.World, std.tasks.Tasks } {
+/// How long a start waits for a gateway's list.
+const START_MS: u64 = 5000;
+
+/// [[Registry.load]] without the gateways' lists: a start asks for one only when its model needs it, or when
+/// there is no list at all to show.
+pub fn Registry.start(dir: str) -> Registry needs { pi.World, std.tasks.Tasks } { Registry.read(dir, true, false) }
+
+/// Fetches the gateway list that a resumed or saved (provider, id) is missing from; returns what failed.
+pub fn Registry.discover(mut r: Registry, wanted: Vec<(str, str)>) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
+    let failed: Vec<str> = []
+    let asked: Vec<str> = []
+    for (provider, id) in wanted {
+        if id.is_empty() || asked.contains(provider) || pi.radius.gateway_of(r.dir, provider).is_empty() || std.sys.Env.var("PI_OFFLINE").is_some() { continue }
+        if r.all().any({ m => m.provider == provider && m.id == id }) || !r.configured(provider) { continue }
+        asked.push(provider.clone())
+        let began = std.sys.Clock.now()
+        if !pi.radius.refresh(r.dir, provider, .None, START_MS).is_empty() { failed.push(r.unlisted(provider, began)) }
+        let fresh = Registry.start(r.dir)
+        fresh.override_key = r.override_key.clone()
+        r = move fresh
+    }
+    failed
+}
+
+fn Registry.unlisted(r: Registry, provider: str, began: u64) -> str needs { pi.World, std.tasks.Tasks } {
+    let name = r.display_name(provider)
+    if std.sys.Clock.now() - began >= START_MS * 1000000 { "The $name model catalog refresh timed out." } else { "Could not refresh the $name model catalog." }
+}
+
+fn Registry.read(dir: str, network: bool, lists: bool = true) -> Registry needs { pi.World, std.tasks.Tasks } {
     let r = Registry { custom: [], auth: std.json.Value.Null, problems: [], override_key: "", dir: dir.clone() }
     let saved = std.sys.Fs.read_text("$dir/auth.json") ?? "{}"
     r.auth = std.json.Value.parse(saved) ?? { r.problems.push("auth.json is not valid JSON"); std.json.Value.Null }
-    let listed = radius_list(mut r, network)
+    let listed = radius_list(mut r, network && (lists || pi.radius.listed(dir).is_some()))
     llama_list(mut r, network)
     let file = pi.models_config.load(dir)
     let errors: Vec<str> = []
@@ -249,6 +278,7 @@ fn Registry.read(dir: str, network: bool) -> Registry needs { pi.World, std.task
     for m in listed { if r.custom.find_index({ o => o.provider == m.provider && o.id == m.id }).is_none() { r.custom.push(m.clone()) } }
     for m in pi.claude_cli.models() { r.custom.push(m.clone()) }
     pi.openrouter.apply(mut r)
+    pi.ninerouter.list(mut r)
     r
 }
 
@@ -389,6 +419,7 @@ pub fn Registry.key(r: Registry, m: Model) -> str needs { pi.World, std.tasks.Ta
         }
     }
     if !m.key.is_empty() { return r.value(m.key, std.json.Value.Null) }
+    if m.provider == pi.ninerouter.ID { return pi.ninerouter.key(r.dir) }
     if m.provider == "anthropic" { return pi.anthropic.env_key() }
     if m.provider == pi.llama.ID { return if pi.llama.configured(r.dir) is .Some(server) { if server.key.is_empty() { "local" } else { server.key.clone() } } else { "" } }
     if m.provider == "google-vertex" { return std.sys.Env.var_non_empty("GOOGLE_CLOUD_API_KEY") ?? pi.vertex.ambient_with(r.stored_env(m.provider)) }
@@ -458,10 +489,12 @@ pub fn Registry.request_auth(r: Registry, m: Model) -> Result<Auth, str> needs {
 }
 
 /// The gateway's recommendation if the account has it, else the built-in default, else its first model.
-fn Registry.radius_choice(r: Registry, provider: str) -> Option<Model> needs { pi.World, std.tasks.Tasks } {
-    let recommended = pi.radius.recommended(r.dir, provider)
+fn Registry.radius_choice(r: Registry, provider: str, mut failed: str) -> Option<Model> needs { pi.World, std.tasks.Tasks } {
+    let began = std.sys.Clock.now()
+    let (recommended, lost) = pi.radius.asked(r.dir, provider, START_MS)
+    if lost { failed = r.unlisted(provider, began) }
     // The refresh may have changed the list.
-    let now = Registry.load(r.dir)
+    let now = Registry.start(r.dir)
     now.override_key = r.override_key.clone()
     now.override_provider = r.override_provider.clone()
     let all = now.all()
@@ -474,11 +507,17 @@ fn Registry.radius_choice(r: Registry, provider: str) -> Option<Model> needs { p
 }
 
 /// What a session starts with when nothing is saved: the default of the first provider with credentials.
-pub fn Registry.first(r: Registry) -> Option<Model> needs { pi.World, std.tasks.Tasks } {
+pub fn Registry.first(r: Registry) -> Option<Model> needs { pi.World, std.tasks.Tasks } { r.first_told().0 }
+
+/// [[Registry.first]], with what to say when the gateway's list could not be fetched.
+pub fn Registry.first_told(r: Registry) -> (Option<Model>, str) needs { pi.World, std.tasks.Tasks } {
     let start = pi.resolve.initial(pi.resolve.Start {}, r.all(), r.available())
-    let m = start.model ?? return .None
-    if !pi.radius.gateway_of(r.dir, m.provider).is_empty() { if r.radius_choice(m.provider) is .Some(c) { return .Some(c.clone()) } }
-    .Some(m.clone())
+    let m = start.model ?? return (Option<Model>.None, "")
+    let failed = ""
+    if !pi.radius.gateway_of(r.dir, m.provider).is_empty() {
+        if r.radius_choice(m.provider, mut failed) is .Some(c) { return (.Some(c.clone()), if failed.is_empty() { "" } else { "$failed Using ${c.provider}/${c.id}" }) }
+    }
+    (.Some(m.clone()), failed)
 }
 
 /// What a session holds before any provider has credentials.
@@ -548,6 +587,7 @@ pub fn Registry.status(r: Registry, provider: str) -> Status needs { pi.World, s
     if provider == pi.llama.ID {
         return if pi.llama.configured(r.dir) is .Some(_) { Status { configured: true, source: "environment", label: "LLAMA_BASE_URL" } } else { Status { configured: false } }
     }
+    if provider == pi.ninerouter.ID && pi.ninerouter.configured(r.dir) { return Status { configured: true, source: "environment", label: "9router" } }
     let found = if provider == "anthropic" { !pi.anthropic.env_key().is_empty() }
         else if provider == pi.bedrock.PROVIDER { !pi.aws.ambient([]).is_empty() }
         else if provider == "google-vertex" { !std.sys.Env.var_non_empty("GOOGLE_CLOUD_API_KEY").is_none() || !pi.vertex.ambient_with(r.stored_env(provider)).is_empty() }

@@ -307,3 +307,77 @@ test "refresh() updates every configured dynamic provider and reports failures" 
         }
     }
 }
+
+/// `pi -p hi` signed in to a gateway whose list request answers `status`: (model asked for, list requests).
+fn startup(root: str, status: u16, recommends: str, extra: Vec<str>) -> (str, u64) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+    let (listener, base) = pi.parity.login.open()?
+    defer std.sys.Net.close_quiet(move listener)
+    pi.parity.login.point(base)
+    let cache = "{\"source\":\"$base\",\"checkedAt\":1,\"baseUrl\":\"$base/v1\",\"models\":[{\"id\":\"deepseek-v4.1-flash\",\"name\":\"DeepSeek\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{\"input\":0,\"output\":0,\"cacheRead\":0,\"cacheWrite\":0},\"contextWindow\":128000,\"maxTokens\":16000}]}"
+    std.sys.Fs.write("$root/radius-models.json", std.bytes.of_str(cache))?
+    let listed = "{\"defaultModel\":\"$recommends\",${config_with(base, "\"x\":0")[1..]}"
+    let two = std.text.replace(listed, "\"id\":\"organization-only\"", "\"id\":\"deepseek-v4.1-flash\"")
+    let done = std.sync.Atomic.new(false)
+    let argv: Vec<str> = ["--agent-dir", root.clone(), "-ne", "-p", "hi"]
+    for x in extra { argv.push(x.clone()) }
+    let (seen, ran) = scope {
+        let server = fork { gateway(listener, status, two, done) }
+        let ran = try pi.start(argv)
+        done.store(true, std.sync.Ordering.Release)
+        (std.tasks.Task.join_ok(move server), ran)
+    }
+    let _ = ran?
+    let lists: u64 = 0
+    let asked = ""
+    for (head, body) in seen {
+        if head.starts_with("GET /v1/config") { lists += 1 }
+        else if asked.is_empty() { asked = pi.tool.text_at(std.json.Value.parse(body) ?? std.json.Value.Null, "model") }
+    }
+    (asked, lists)
+}
+
+/// The list at `/v1/config`; every request for an answer is refused.
+fn gateway(listener: std.os.Fd, status: u16, listed: str, done: std.sync.Atomic<bool>) -> Vec<(str, str)> needs { pi.Crew, std.sys.Net } {
+    let seen: Vec<(str, str)> = []
+    while !done.load(std.sync.Ordering.Acquire) {
+        let got = try std.sys.Net.accept_nonblocking(listener)
+        let .Ok(fd) = got else { std.sys.Clock.sleep(std.time.millis(1)); continue }
+        defer std.sys.Net.close_quiet(move fd)
+        let _ = try std.sys.Net.set_nonblocking(fd, true)
+        let r = pi.parity.ai_mock.read_request(fd)
+        let list = r.head.starts_with("GET /v1/config")
+        let code: u16 = if list { status } else { 400 }
+        let body = if list && status < 300 { listed.clone() } else { "{}" }
+        let _ = try std.sys.Net.send(fd, "HTTP/1.1 $code X\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n$body")
+        seen.push((r.head.clone(), r.body.clone()))
+    }
+    seen
+}
+
+test "selects the public Radius model at startup" {
+    provide { pi.World } {
+        let bundled = "deepseek-v4.1-flash"
+        for scenario in ["recommended", "unavailable", "failed", "offline", "saved", "explicit"] {
+            let tmp = std.r#test.TempDir.new()?
+            defer { let _ = try std.r#test.TempDir.close(move tmp) }
+            let dir = tmp.path()
+            provide { std.sys.Env.Test, std.sys.Stdio.Capture } {
+                assert pi.login.save_key(dir, "radius", "test-key") == ""
+                // A cached list stands for upstream's bundled one.
+                if scenario == "offline" { std.sys.Env.Test.set("PI_OFFLINE", "1") }
+                if scenario == "saved" { std.sys.Fs.write("$dir/settings.json", std.bytes.of_str("{\"defaultProvider\":\"radius\",\"defaultModel\":\"$bundled\"}"))? }
+                let extra: Vec<str> = if scenario == "explicit" { ["--model", "radius/$bundled"] } else { [] }
+                let status: u16 = if scenario == "failed" { 500 } else { 200 }
+                // "balanced" stands for upstream's "auto", a model only the account's list has.
+                let recommends = if scenario == "unavailable" { "disabled" } else { "balanced" }
+                let (asked, lists) = startup(dir, status, recommends, extra)?
+                let said = std.sys.Stdio.Capture.stderr_text() ?? ""
+                // A model that is not asked for on the mock is the built-in list's, whose address is not the mock.
+                if scenario == "recommended" { assert asked == "balanced" }
+                if scenario == "unavailable" { assert asked == bundled }
+                assert lists == (if scenario == "offline" || scenario == "saved" || scenario == "explicit" { 0u64 } else { 1u64 })
+                assert said.contains("Could not refresh the Radius model catalog. Using radius/$bundled") == (scenario == "failed")
+            }
+        }
+    }
+}
