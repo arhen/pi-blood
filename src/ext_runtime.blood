@@ -109,7 +109,13 @@ const RUNTIME: str = r#"(function (send, info) {
 		fg: (color, text) => sgr(colors[color] ?? 39, 39)(text),
 		bold: sgr(1, 22), italic: sgr(3, 23), underline: sgr(4, 24), strikethrough: sgr(9, 29),
 	});
-	const signal = Object.freeze({ get aborted() { return state.aborted; } });
+	const aborts = new Set();
+	const signal = Object.freeze({
+		get aborted() { return state.aborted; },
+		addEventListener: (type, listener) => { if (type === "abort") aborts.add(listener); },
+		removeEventListener: (type, listener) => { if (type === "abort") aborts.delete(listener); },
+		throwIfAborted: () => { if (state.aborted) throw new Error("This operation was aborted"); },
+	});
 	const callbacks = new Map();
 	const completers = [];
 	// The wrappers around what pi-blood found itself, the last one outermost.
@@ -121,15 +127,95 @@ const RUNTIME: str = r#"(function (send, info) {
 		getSuggestions: async () => found.items.length ? found : null,
 		shouldTriggerFileCompletion: () => true,
 	});
+	// What only the terminal screen does; RPC clients and print runs have no such thing.
+	const onScreen = () => state.hasUI && state.mode === "tui";
+	const screen = (method, request) => { if (onScreen()) show(method, request); };
+	const width = () => state.columns || 80;
+	const statuses = new Map(), branchWatchers = new Set(), inputs = new Set();
+	const painted = {};
+	const surfaces = new Map();
+	// Header and footer components: drawn again when asked and after each event, sent when their lines change.
+	const paint = () => {
+		for (const [kind, component] of surfaces) {
+			let lines;
+			try { lines = component.render(width()).map(String); }
+			catch (error) { surfaces.delete(kind); report("extension", kind, error); continue; }
+			const key = JSON.stringify(lines);
+			if (painted[kind] !== key) { painted[kind] = key; screen(kind, { lines }); }
+		}
+	};
+	const footerData = Object.freeze({
+		getGitBranch: () => state.gitBranch ?? null,
+		getExtensionStatuses: () => new Map(statuses),
+		getAvailableProviderCount: () => new Set(state.models.map((m) => m.provider)).size,
+		onBranchChange: (callback) => { branchWatchers.add(callback); return () => branchWatchers.delete(callback); },
+	});
+	const component = (factory, ...more) => factory(Object.freeze({ requestRender: () => { paint(); paintEditor(); }, get columns() { return width(); } }), theme, ...more);
+	const surface = (kind, factory) => {
+		if (!onScreen()) return;
+		try { surfaces.get(kind)?.dispose?.(); } catch {}
+		surfaces.delete(kind);
+		delete painted[kind];
+		if (!factory) return screen(kind, {});
+		surfaces.set(kind, component(factory, footerData));
+		paint();
+	};
+	let editor, editorFactory;
+	const paintEditor = () => {
+		if (editor) screen("editorComponent", { lines: editor.render(width()).map(String), text: editor.getText?.() });
+	};
+	const listening = () => tell(inputs.size || editor ? "hears" : "deaf", "terminal_input");
+	const themeOf = ({ name, path, fg, bg }) => {
+		const code = (map, color) => { need(color in map, "Unknown theme color: " + color); return map[color]; };
+		return Object.freeze({
+			name, path: path || undefined,
+			fg: (color, text) => code(fg, color) + text + "\x1b[39m",
+			bg: (color, text) => code(bg, color) + text + "\x1b[49m",
+			getFgAnsi: (color) => code(fg, color), getBgAnsi: (color) => code(bg, color),
+			bold: sgr(1, 22), italic: sgr(3, 23), underline: sgr(4, 24), inverse: sgr(7, 27), strikethrough: sgr(9, 29),
+		});
+	};
 	const ui = Object.freeze({
 		theme,
+		getEditorText: () => onScreen() ? state.editorText ?? "" : "",
+		pasteToEditor: (text) => onScreen() ? show("paste_to_editor", { text: String(text) }) : show("set_editor_text", { text: String(text) }),
+		getToolsExpanded: () => onScreen() && !!state.toolsExpanded,
+		setToolsExpanded: (expanded) => { state.toolsExpanded = !!expanded; screen("setToolsExpanded", { expanded: !!expanded }); },
+		setWorkingIndicator: (options) => screen("setWorkingIndicator", { frames: options?.frames?.map(String), intervalMs: options?.intervalMs }),
+		setHiddenThinkingLabel: (label) => screen("setHiddenThinkingLabel", label === undefined ? {} : { label: String(label) }),
+		getAllThemes: () => onScreen() ? (state.themeInfo ?? []).map(({ name, path }) => ({ name, path: path || undefined })) : [],
+		getTheme: (name) => {
+			const found = onScreen() ? state.themeInfo?.find((t) => t.name === name) : undefined;
+			return found && themeOf(found);
+		},
+		setHeader: (factory) => surface("setHeader", factory),
+		setFooter: (factory) => surface("setFooter", factory),
+		onTerminalInput: (handler) => {
+			need(typeof handler === "function", "onTerminalInput needs a handler function");
+			if (!onScreen()) return () => {};
+			inputs.add(handler);
+			listening();
+			return () => { inputs.delete(handler); listening(); };
+		},
+		setEditorComponent: (factory) => {
+			if (!onScreen()) return;
+			const typed = editor?.getText?.() ?? state.editorText;
+			editor = factory && component(factory, keybindings);
+			editorFactory = factory;
+			listening();
+			if (!editor) return screen("editorComponent", {});
+			if (typed) editor.setText?.(typed);
+			editor.onSubmit = (text) => screen("submit_editor", { text: String(text) });
+			paintEditor();
+		},
+		getEditorComponent: () => editorFactory,
 		notify: (message, type) => post("notify", String(message)),
 		select: async (title, options, opts) => (await ask("select", { title, options: options.map(String) }, opts))?.value,
 		confirm: async (title, message, opts) => (await ask("confirm", { title, message: message ?? "" }, opts))?.confirmed === true,
 		input: async (title, placeholder, opts) => (await ask("input", { title, placeholder }, opts))?.value,
 		editor: async (title, prefill) => (await ask("editor", { title, prefill }))?.value,
 		custom,
-		setStatus: (key, text) => show("setStatus", { statusKey: key, statusText: text }),
+		setStatus: (key, text) => { if (text === undefined) statuses.delete(key); else statuses.set(key, String(text)); show("setStatus", { statusKey: key, statusText: text }); },
 		setWidget: (key, lines) => show("setWidget", { widgetKey: key, widgetLines: lines }),
 		setTitle: (title) => show("setTitle", { title }),
 		addAutocompleteProvider: (factory) => {
@@ -139,8 +225,9 @@ const RUNTIME: str = r#"(function (send, info) {
 		},
 		setWorkingVisible: (visible) => show("setWorkingVisible", { visible: !!visible }),
 		setWorkingMessage: (message) => show("setWorkingMessage", { message: message ?? "" }),
-		setEditorText: (text) => show("set_editor_text", { text }),
-		setTheme: (name) => {
+		setEditorText: (text) => { state.editorText = String(text); editor?.setText?.(String(text)); paintEditor(); show("set_editor_text", { text }); },
+		setTheme: (theme) => {
+			const name = typeof theme === "string" ? theme : theme?.name;
 			if (!state.themes.includes(name)) return { success: false, error: "Theme not found: " + name };
 			action("theme", { name });
 			return { success: true };
@@ -195,14 +282,68 @@ const RUNTIME: str = r#"(function (send, info) {
 			},
 		};
 	};
-	// A built-in tool as one to register, also over the original. `spawnHook` changes what bash starts.
-	const builtin = (name, cwd, { spawnHook, exposeSessionEnvironment = true } = {}) => ({
+	const base64 = (bytes) => {
+		const map = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		let out = "";
+		for (let i = 0; i < bytes.length; i += 3) {
+			const n = bytes[i] << 16 | (bytes[i + 1] ?? 0) << 8 | (bytes[i + 2] ?? 0);
+			out += map[n >> 18] + map[n >> 12 & 63] + (i + 1 < bytes.length ? map[n >> 6 & 63] : "=") + (i + 2 < bytes.length ? map[n & 63] : "=");
+		}
+		return out;
+	};
+	// File content and output for the host: text as it is, bytes as base64.
+	const wire = (data) => typeof data === "string" ? data : { b64: base64(data instanceof ArrayBuffer ? new Uint8Array(data) : data) };
+	// The `operations` of the tools that are running.
+	const running = new Map();
+	// Custom edits and writes go one after the other, as upstream queues them per file.
+	let changes = Promise.resolve();
+	const answered = (got) => {
+		// As upstream's tools: a failure rejects, except a command that ran and left with a code.
+		if (got.isError && !got.structuredContent) throw new Error(got.content[0].text);
+		return got;
+	};
+	// A built-in tool as one to register, also over the original. `operations` stand in for the files or the shell.
+	const builtin = (name, cwd, { operations, spawnHook, exposeSessionEnvironment = true, commandPrefix, shellPath, autoResizeImages, resizeOptions } = {}) => ({
 		...info.builtins[name], label: name,
-		async execute(args) {
-			if (name !== "bash") return host("builtin", { name, args, cwd });
-			let spawn = { command: args.command, cwd: cwd ?? info.cwd, env: exposeSessionEnvironment ? { ...state.sessionEnv } : {} };
+		// The advice about `PI_*` is only true while bash gets them.
+		...(name === "bash" && !exposeSessionEnvironment ? { promptGuidelines: undefined } : {}),
+		async execute(args, ctx) {
+			const stop = ctx?.signal ?? signal;
+			if (stop.aborted) throw new Error("Operation aborted");
+			const where = ctx?.cwd || cwd || info.cwd;
+			const request = { name, args, cwd: where, autoResizeImages, resizeOptions };
+			if (name !== "bash") {
+				if (!operations) return answered(await host("builtin", request));
+				const key = String(next++);
+				running.set(key, { operations, signal: stop });
+				const has = ["createReadStream", "detectImageMimeType", "glob"].filter((method) => typeof operations[method] === "function");
+				const run = async () => {
+					try { return answered(await host("builtin", { ...request, ops: key, has })); }
+					finally { running.delete(key); }
+				};
+				if (name !== "edit" && name !== "write") return run();
+				const done = changes.then(run, run);
+				changes = done.catch(() => {});
+				return done;
+			}
+			const session = exposeSessionEnvironment ? state.sessionEnv : {};
+			let spawn = { command: commandPrefix ? commandPrefix + "\n" + args.command : args.command, cwd: where, env: operations ? { ...await host("shell_env"), ...session } : { ...session } };
 			if (spawnHook) spawn = spawnHook(spawn);
-			return host("builtin", { name, args: { ...args, command: spawn.command }, cwd: spawn.cwd, env: spawn.env });
+			if (!operations) return answered(await host("builtin", { ...request, args: { ...args, command: spawn.command }, cwd: spawn.cwd, env: spawn.env, shellPath }));
+			const chunks = [], began = Date.now();
+			let open = true, exit, thrown;
+			try {
+				const onData = (data) => { if (open) chunks.push(wire(data)); };
+				exit = (await operations.exec(spawn.command, spawn.cwd, { onData, signal: stop, timeout: args.timeout, env: spawn.env }))?.exitCode ?? undefined;
+			} catch (error) { thrown = error?.message ?? String(error); }
+			open = false;
+			return answered(await host("bash_result", { chunks, exit, thrown, ms: Date.now() - began }));
+		},
+	});
+	const createLocalBashOperations = ({ shellPath } = {}) => ({
+		exec: async (command, cwd, { onData, signal: stop, timeout, env } = {}) => {
+			if (stop?.aborted) throw new Error("aborted");
+			return host("local_exec", { command, cwd, timeout, env, shellPath }, { out: (text) => onData?.(text) });
 		},
 	});
 	// A whole Provider object, as upstream's `registerProvider(provider)` takes it, in the terms of a config.
@@ -437,6 +578,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		createGrepTool: (cwd, options) => builtin("grep", cwd, options),
 		createFindTool: (cwd, options) => builtin("find", cwd, options),
 		createLsTool: (cwd, options) => builtin("ls", cwd, options),
+		createLocalBashOperations,
 		tools: new Proxy({}, { get: (_, name) => (args) => host("tool", { name: String(name), args: args ?? {} }) }),
 		exec: async (command, args, options) => {
 			if (!Array.isArray(args)) return host("exec", { command, ...args });
@@ -555,7 +697,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			let got;
 			try { got = await handler(event, ctx); }
 			catch (error) { report(file, name, error); continue; }
-			if (got !== undefined && got !== null && each(got) === false) break;
+			if (got !== undefined && got !== null && each(got, file) === false) break;
 		}
 	};
 	// Handlers build one list of entries to append; each sees what the one before proposed.
@@ -607,6 +749,27 @@ const RUNTIME: str = r#"(function (send, info) {
 			return event.text !== text || event.images !== images ? { action: "transform", text: event.text, images: event.images } : { action: "continue" };
 		},
 		// A handler that fails must not let the call through.
+		// Keys of the terminal: the listeners first, then the editor an extension put in place of ours.
+		async terminal_input(event) {
+			let data = event.data;
+			for (const handler of [...inputs]) {
+				try {
+					const got = handler(data);
+					if (got?.consume) return { consumed: true };
+					if (got?.data !== undefined) data = got.data;
+				} catch (error) { report("extension", "terminal_input", error); }
+			}
+			if (editor) {
+				if (event.text !== (editor.getText?.() ?? event.text)) editor.setText?.(event.text);
+				typed = { data, name: event.name };
+				let passed;
+				try { passed = editor.handleInput?.(data, event.name); }
+				catch (error) { report("extension", "editor", error); passed = false; }
+				paintEditor();
+				if (passed !== false) return { consumed: true };
+			}
+			return data === event.data ? {} : { data };
+		},
 		async tool_call(event, ctx) {
 			const before = JSON.stringify(event.input);
 			for (const { file, handler } of snapshot("tool_call")) {
@@ -644,7 +807,7 @@ const RUNTIME: str = r#"(function (send, info) {
 					if ((operations !== undefined) === (result !== undefined) || (operations !== undefined ? !ran : !given)) throw new Error("Invalid user_bash handler result: return undefined for local execution or exactly one valid { operations } or { result } object");
 					if (result) return { result };
 					const chunks = [];
-					const done = await operations.exec(event.command, event.cwd, { onData: (chunk) => { chunks.push(String(chunk)); } });
+					const done = await operations.exec(event.command, event.cwd, { onData: (chunk) => { chunks.push(wire(chunk)); }, signal: ctx.signal });
 					return { result: { exitCode: done?.exitCode, cancelled: false, truncated: false }, chunks };
 				} catch (error) { report(file, "user_bash", error); return { error: error?.message ?? String(error) }; }
 			}
@@ -694,8 +857,13 @@ const RUNTIME: str = r#"(function (send, info) {
 			return { headers: event.headers };
 		},
 		async resources_discover(event, ctx) {
-			const found = { skillPaths: [], promptPaths: [] };
-			await dispatch("resources_discover", event, ctx, (got) => { for (const key in found) found[key].push(...got[key] ?? []); });
+			const found = { skillPaths: [], promptPaths: [], themePaths: [], origins: [] };
+			await dispatch("resources_discover", event, ctx, (got, file) => {
+				for (const key of ["skillPaths", "promptPaths", "themePaths"]) for (const path of got[key] ?? []) {
+					found[key].push(path);
+					found.origins.push({ path, file });
+				}
+			});
 			return found;
 		},
 		async project_trust(event, ctx) {
@@ -758,6 +926,27 @@ const RUNTIME: str = r#"(function (send, info) {
 	};
 	const drawStates = new Map();
 	const run = {
+		// One call of a tool's `operations`; what it throws goes back as a value, with its `code`.
+		async operation(key, { method, args }) {
+			const own = running.get(key);
+			const stopped = () => method !== "close" && (own.signal.aborted || state.stopped);
+			if (stopped()) return { aborted: true };
+			const { operations } = own;
+			try {
+				let value;
+				if (method === "open") own.chunks = operations.createReadStream(args[0], { signal: own.signal })[Symbol.asyncIterator]();
+				else if (method === "next") { const got = await own.chunks.next(); value = got.done ? null : wire(got.value); }
+				else if (method === "close") await own.chunks.return?.();
+				else {
+					value = await operations[method](...args);
+					if (method === "readFile") value = wire(value);
+					if (method === "stat") value = { dir: !!value.isDirectory() };
+				}
+				return stopped() ? { aborted: true } : { ok: true, value: value ?? null };
+			} catch (error) {
+				return stopped() ? { aborted: true } : { message: error?.message ?? String(error), code: error?.code, name: error?.name };
+			}
+		},
 		async complete(_, { lines, line, col, force, items, prefix }) {
 			const provider = wrapped({ items, prefix });
 			// Columns are counted as JavaScript counts them.
@@ -923,10 +1112,23 @@ const RUNTIME: str = r#"(function (send, info) {
 			try { to?.[a](b); } catch (error) { report(to?.file ?? "extension", "spawn", error); }
 			return;
 		}
-		if (kind === "state") return void Object.assign(state, b);
+		if (kind === "state") {
+			const stopped = state.stopped, branch = state.gitBranch;
+			Object.assign(state, b);
+			if (state.gitBranch !== branch) for (const callback of [...branchWatchers]) { try { callback(); } catch (error) { report("extension", "branch", error); } }
+			if (state.stopped && !stopped) {
+				state.aborted = true;
+				for (const listener of [...aborts]) { aborts.delete(listener); try { listener(); } catch (error) { report("extension", "abort", error); } }
+			}
+			return;
+		}
 		if (kind === "tick") return void run.timer(a);
 		state.aborted = state.stopped === true;
-		try { post("result", id, true, JSON.stringify(await run[kind](a, b, c)) ?? ""); }
+		try {
+			const got = JSON.stringify(await run[kind](a, b, c)) ?? "";
+			paint();
+			post("result", id, true, got);
+		}
 		// A tool that throws tells the model its message only, as upstream does.
 		catch (error) { post("result", id, false, kind === "tool" ? error?.message ?? String(error) : describe(error)); }
 	} });
