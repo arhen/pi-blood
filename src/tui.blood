@@ -15,7 +15,7 @@ enum Item {
     Tool { row: pi.tool_row.Row },
     Script { args: str, details: str, text: str, failed: bool, ms: u64 },
     Shell { text: str, status: Vec<(str, str)> },
-    Summary { kind: str, text: str },
+    Summary { kind: str, text: str, tokens: u64 },
     Note { text: str, token: str },
     /// A message of an extension that no renderer draws.
     /// `drawn` is what its renderer gave for the settings `at` names; "" draws it as pi does.
@@ -369,7 +369,7 @@ fn Ui.draws_in(u: Ui, item: Item, style: pi.view.Style) -> Vec<str> {
         .Tool { row } => pi.tool_row.lines(row, style),
         .Script { args, details, text, failed, ms } => pi.codemode_view.block(args, details, text, failed, ms, style),
         .Shell { text, status } => pi.view.shell(text, style, status),
-        .Summary { kind, text } => pi.view.summary(kind, u.seen("summary", text), style),
+        .Summary { kind, text, tokens } => pi.view.summary(kind, u.seen("summary", text), style, tokens),
         .Note { text, token } => if token == "status" { status_lines(text, style) } else { pi.view.note(text, token, style) },
         .Custom { kind, text, drawn, .. } => if kind == "goal-ui" && drawn.is_empty() && !u.senja.off { goal_notice(u.seen("custom", text), style) } else if drawn == pi.ext.HIDDEN { [] } else if !drawn.is_empty() { drawn.split("\n").map({ l => pi.ext_ui.styled(l) }) } else {
             let open = style.clone()
@@ -898,13 +898,13 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         u.status = "Working"
         let why = pi.tool.text_at(v, "errorMessage")
         if !why.is_empty() { u.note("Compaction failed: $why", "error") }
-        else if v.get_view("result") is .Some(r) { u.add(Item.Summary { kind: "compaction", text: pi.tool.text_at(r.to_owned(), "summary") }) }
+        else if v.get_view("result") is .Some(r) { u.add(Item.Summary { kind: "compaction", text: pi.tool.text_at(r.to_owned(), "summary"), tokens: pi.tool.count_at(r.to_owned(), "tokensBefore", 0) }) }
         return
     }
     // A compaction an extension drafted at a turn boundary.
     if kind == "entry_appended" {
         let entry = v.get_view("entry").map({ move e => e.to_owned() }) ?? std.json.Value.Null
-        if pi.tool.text_at(entry.clone(), "type") == "compaction" { u.add(Item.Summary { kind: "compaction", text: pi.tool.text_at(entry, "summary") }) }
+        if pi.tool.text_at(entry.clone(), "type") == "compaction" { u.add(Item.Summary { kind: "compaction", text: pi.tool.text_at(entry.clone(), "summary"), tokens: pi.tool.count_at(entry, "tokensBefore", 0) }) }
         return
     }
     if kind == "extension_notice" { u.notice(pi.tool.text_at(v, "text")) }
@@ -915,9 +915,8 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         u.later = pi.tool.strings_at(v, "followUp")
         return
     }
+    if kind == "extension_ui_request" && pi.tool.text_at(v, "method") == "notify" { u.told(pi.tool.text_at(v, "message"), pi.tool.text_at(v, "notifyType")); return }
     if kind == "extension_ui_request" {
-        // What a command run within the turn has to tell.
-        if pi.tool.text_at(v, "method") == "notify" { u.note(pi.tool.text_at(v, "message"), if pi.tool.text_at(v, "notifyType") == "info" { "muted" } else { "warning" }) }
         let (text, escape) = u.ext.take(v)
         u.applies()
         u.editor.triggers = u.ext.triggers.clone()
@@ -933,6 +932,15 @@ fn Ui.show_statuses(mut u: Ui) {
     for (key, status) in u.ext.statuses {
         u.facts.statuses.push(if key == "goal" { u.style.theme.fg(pi.goal.status_token(status), status) } else { status.clone() })
     }
+}
+
+/// A notification by its level, as upstream's colors and words. Each stays; upstream merges two dim lines in a row.
+fn Ui.told(mut u: Ui, text: str, level: str) {
+    if level == "error" { u.note("Error: $text", "error") }
+    else if level == "warning" { u.note("Warning: $text", "warning") }
+    else if text.contains("http") || pi.login.device_asked(text).is_some() { u.linked = true; u.notice(text) }
+    else { u.note(text, "muted") }
+    u.dirty = true
 }
 
 /// Does what an extension asked of the screen itself.
@@ -2157,6 +2165,7 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     let oauth = false
     for (id, kind) in pi.login.list(a.models.dir) { if id == a.model.provider && kind == "oauth" { oauth = true } }
     f.billing = pi.footer.billing(a.model.provider, oauth)
+    if oauth && pi.ext_providers.subscription(a.models, a.model.provider) { f.billing = "(sub)" }
     f.subscription = oauth || f.billing == "(sub)"
     f.tier = a.speed.selected(a.model)
     if !a.credit_label().is_empty() { f.billing = a.credit_label() }
@@ -2244,7 +2253,7 @@ fn Ui.replay_session(mut u: Ui, session: pi.session.Session, costs: bool) needs 
             if pi.tool.flag_at(v, "display", false) { u.add(Item.Custom { kind: pi.tool.text_at(v, "customType"), text: pi.agent.custom_text(session.entries[at].raw), details: pi.tool.raw_at(v, "details") }) }
             continue
         }
-        if session.entries[at].kind == "branch_summary" { u.add(Item.Summary { kind: "branch", text: pi.tool.text_at(session.value(at), "summary") }); continue }
+        if session.entries[at].kind == "branch_summary" { u.add(Item.Summary { kind: "branch", text: pi.tool.text_at(session.value(at), "summary"), tokens: 0 }); continue }
         match m {
             .System { .. } => {}
             .User { text, .. } => {
@@ -2279,7 +2288,7 @@ fn Ui.replay_session(mut u: Ui, session: pi.session.Session, costs: bool) needs 
 
 /// A compaction's summary and, when the setting asks for it, what it billed.
 fn Ui.summarized(mut u: Ui, entry: std.json.Value, costs: bool) {
-    u.add(Item.Summary { kind: "compaction", text: pi.tool.text_at(entry.clone(), "summary") })
+    u.add(Item.Summary { kind: "compaction", text: pi.tool.text_at(entry.clone(), "summary"), tokens: pi.tool.count_at(entry.clone(), "tokensBefore", 0) })
     if !costs { return }
     if entry.get_view("usage") is .Some(used) { u.note(pi.cache_stats.billed("Compaction", pi.message.Usage.read(used.to_owned())), "warning") }
 }

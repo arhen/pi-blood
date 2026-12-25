@@ -117,7 +117,17 @@ const RUNTIME: str = r#"(function (send, info) {
 	const colors = { accent: 36, success: 32, error: 31, warning: 33, muted: 90, dim: 90 };
 	const theme = Object.freeze({
 		fg: (color, text) => sgr(colors[color] ?? 39, 39)(text),
-		bold: sgr(1, 22), italic: sgr(3, 23), underline: sgr(4, 24), strikethrough: sgr(9, 29),
+		// A background of the 16-color theme is one grey.
+		bg: (color, text) => sgr(100, 49)(text),
+		bold: sgr(1, 22), italic: sgr(3, 23), underline: sgr(4, 24), strikethrough: sgr(9, 29), inverse: sgr(7, 27),
+		style: (text, options = {}) => {
+			let out = String(text);
+			if (options.fg) out = theme.fg(options.fg, out);
+			if (options.bg) out = theme.bg(options.bg, out);
+			if (options.dim) out = sgr(2, 22)(out);
+			for (const name of ["bold", "italic", "underline", "inverse", "strikethrough"]) if (options[name]) out = theme[name](out);
+			return out;
+		},
 	});
 	const aborts = new Set();
 	const signal = Object.freeze({
@@ -143,7 +153,7 @@ const RUNTIME: str = r#"(function (send, info) {
 	const width = () => state.columns || 80;
 	const statuses = new Map(), branchWatchers = new Set(), inputs = new Set();
 	const painted = {};
-	const surfaces = new Map();
+	const surfaces = new Map(), widgets = new Map();
 	// Header and footer components: drawn again when asked and after each event, sent when their lines change.
 	const paint = () => {
 		for (const [kind, component] of surfaces) {
@@ -151,7 +161,11 @@ const RUNTIME: str = r#"(function (send, info) {
 			try { lines = component.render(width()).map(String); }
 			catch (error) { surfaces.delete(kind); report("extension", kind, error); continue; }
 			const key = JSON.stringify(lines);
-			if (painted[kind] !== key) { painted[kind] = key; screen(kind, { lines }); }
+			if (painted[kind] === key) continue;
+			painted[kind] = key;
+			const widget = widgets.get(kind);
+			if (widget) screen("setWidget", { ...widget, widgetLines: lines });
+			else screen(kind, { lines });
 		}
 	};
 	const footerData = Object.freeze({
@@ -219,14 +233,28 @@ const RUNTIME: str = r#"(function (send, info) {
 			paintEditor();
 		},
 		getEditorComponent: () => editorFactory,
-		notify: (message, type) => post("notify", String(message)),
+		notify: (message, type) => post("notify", String(message), type ?? ""),
 		select: async (title, options, opts) => (await ask("select", { title, options: options.map(String) }, opts))?.value,
 		confirm: async (title, message, opts) => (await ask("confirm", { title, message: message ?? "" }, opts))?.confirmed === true,
 		input: async (title, placeholder, opts) => (await ask("input", { title, placeholder }, opts))?.value,
 		editor: async (title, prefill) => (await ask("editor", { title, prefill }))?.value,
 		custom,
 		setStatus: (key, text) => { if (text === undefined) statuses.delete(key); else statuses.set(key, String(text)); show("setStatus", { statusKey: key, statusText: text }); },
-		setWidget: (key, lines, options) => show("setWidget", { widgetKey: key, widgetLines: lines, widgetPlacement: options?.placement }),
+		// A factory is a component drawn like the header; only the terminal screen takes one.
+		setWidget: (key, content, options) => {
+			const kind = "widget:" + key;
+			try { surfaces.get(kind)?.dispose?.(); } catch {}
+			surfaces.delete(kind); widgets.delete(kind); delete painted[kind];
+			if (typeof content !== "function") {
+				// The screen takes ten lines of a list, as upstream's does.
+				const lines = onScreen() && content?.length > 10 ? [...content.slice(0, 10), theme.fg("muted", "... (widget truncated)")] : content;
+				return show("setWidget", { widgetKey: key, widgetLines: lines, widgetPlacement: options?.placement });
+			}
+			if (!onScreen()) return;
+			widgets.set(kind, { widgetKey: key, widgetPlacement: options?.placement });
+			surfaces.set(kind, component(content));
+			paint();
+		},
 		setTitle: (title) => show("setTitle", { title }),
 		addAutocompleteProvider: (factory) => {
 			need(typeof factory === "function", "addAutocompleteProvider needs a factory");
@@ -452,6 +480,13 @@ const RUNTIME: str = r#"(function (send, info) {
 	const modelRegistry = Object.freeze({
 		getModelsOfType: (type, provider) => ofType(type, provider),
 		findOfType: (type, provider, id) => ofType(type, provider).find((m) => m.id === id),
+		getModelOfType: (type, provider, id) => ofType(type, provider).find((m) => m.id === id),
+		getAvailableOfType: async (type, provider) => ofType(type, provider).filter((m) => m.available !== false),
+		getProviderAuth: async (provider) => {
+			const model = [...state.models, ...state.media].find((m) => m.provider === provider);
+			const got = model && await modelAuth(model);
+			return got?.ok ? { auth: { apiKey: got.apiKey, headers: got.headers, baseUrl: got.baseUrl }, env: got.env } : undefined;
+		},
 		classify: run_media("classify", "classify", "classifiers"),
 		generateImages: run_media("generate_images", "generateImages", "images"),
 		find: (provider, id) => state.models.find((m) => m.provider === provider && m.id === id),
@@ -491,7 +526,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		};
 		for (const [name, read] of Object.entries({
 			model: () => state.model, scopedModels: () => state.scopedModels, thinkingLevel: () => state.thinking, mode: () => state.mode,
-			hasUI: () => state.hasUI, signal: () => signal,
+			hasUI: () => state.hasUI, signal: () => state.idle ? undefined : signal,
 		})) Object.defineProperty(ctx, name, { get: read, enumerable: true });
 		const mine = generation;
 		return new Proxy(ctx, { get: (target, key) => { current(mine); return target[key]; } });
@@ -499,8 +534,9 @@ const RUNTIME: str = r#"(function (send, info) {
 	// The replacement happens once the handler returns; `withSession` runs in the session it leads to.
 	const replacing = (op, request, options) => {
 		const id = String(next++);
-		if (options?.withSession) callbacks.set(id, options);
-		action(op, options?.withSession ? { ...request, callback: id } : request);
+		const follows = options?.withSession || options?.setup;
+		if (follows) callbacks.set(id, options);
+		action(op, follows ? { ...request, callback: id, setup: !!options.setup } : request);
 		return { cancelled: false };
 	};
 	const commandContext = () => Object.assign(context(), {
@@ -508,7 +544,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		reload: async () => action("reload"),
 		newSession: async (options) => replacing("new", { parentSession: options?.parentSession }, options),
 		fork: async (entryId, options) => replacing("fork", { entryId, position: options?.position }, options),
-		navigateTree: async (targetId) => { action("tree", { targetId }); return { cancelled: false }; },
+		navigateTree: async (targetId, options) => { action("tree", { targetId, ...options }); return { cancelled: false }; },
 		switchSession: async (path, options) => replacing("switch", { path }, options),
 	});
 
@@ -560,6 +596,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			if (tool.renderCall || tool.renderResult) tell("renders");
 			if (tool.directCallError) tell("direct");
 			if (tool.prepareLoadout) tell("loadout");
+			if (tool.prepareArguments) tell("prepares", tool.name);
 			const entry = { name: tool.name, description: tool.description, active: tool.defaultActive !== false };
 			state.tools = [...state.tools.filter((t) => t.name !== tool.name), entry];
 			tell("tool", tool.name, tool.description, JSON.stringify(tool.parameters), tool.outputSchema ? JSON.stringify(tool.outputSchema) : "", tool.exposure ?? "direct", tool.namespace?.name ?? "", tool.namespace?.description ?? "", String(tool.promptSnippet ?? "").replace(/[\r\n]+/g, " ").trim(), JSON.stringify(tool.promptGuidelines ?? []), JSON.stringify(tool.constrainedSampling ?? null), tool.defaultActive === false ? "off" : "", tool.annotations ? JSON.stringify(tool.annotations) : "", tool.reachesTools ? "reaches" : "", tool.executionMode ?? "");
@@ -577,6 +614,8 @@ const RUNTIME: str = r#"(function (send, info) {
 			commands = commands.filter((c) => c.file !== file || c.name !== name);
 			commands.push({ name, command, file });
 			sendCommands();
+			// Arguments are completed where the extensions' providers are.
+			if (command.getArgumentCompletions) screen("completion", { triggers: [...new Set(wrapped({ items: [], prefix: "" }).triggerCharacters ?? [])].join("") });
 		},
 		// Those of extensions, then of prompt templates and skills, as `get_commands` of RPC.
 		getCommands: () => [
@@ -672,13 +711,20 @@ const RUNTIME: str = r#"(function (send, info) {
 			if (!Array.isArray(args)) return host("exec", { command, ...args });
 			const maxBuffer = options?.maxBuffer;
 			if (maxBuffer !== undefined && !(Number.isSafeInteger(maxBuffer) && maxBuffer >= 0)) throw new RangeError("maxBuffer must be a whole number of bytes, at least 0");
+			if (options?.signal?.aborted) return { stdout: "", stderr: "", code: 143, killed: true, truncated: false, ok: false, output: "" };
 			const got = await host("run", { command: String(command), args: args.map(String), cwd: options?.cwd, timeout: options?.timeout > 0 ? Math.ceil(options.timeout) : 0, maxBuffer, untied: options?.signal === null });
 			return { ...got, ok: got.code === 0, output: got.stdout + got.stderr };
 		},
 		fetch: (url, options) => host("fetch", { url, ...options, body: options?.body === undefined || typeof options.body === "string" ? options?.body : JSON.stringify(options.body) }),
 		env: (name) => host("env", { name }),
-		notify: (text) => post("notify", String(text)),
-		sendUserMessage: (content, options) => options?.expandPromptTemplates && run.dispatch(textOf(content)) ? undefined : options?.deliverAs ? action("say", { text: textOf(content), deliverAs: options.deliverAs }) : post("say", textOf(content)),
+		notify: (text) => post("notify", String(text), true),
+		sendUserMessage: (content, options) => {
+			if (options?.expandPromptTemplates && run.dispatch(textOf(content))) return;
+			const images = Array.isArray(content) ? content.filter((c) => c?.type === "image") : [];
+			const text = textOf(content);
+			if (images.length) tell("pictures", text, JSON.stringify(images));
+			return options?.deliverAs ? action("say", { text, deliverAs: options.deliverAs }) : post("say", text);
+		},
 		sendMessage: (message, options) => {
 			const content = message.content == null ? null : textOf(message.content);
 			const lines = messageRenderers.get(message.customType)?.(message, { expanded: false, outputPad: 1, keyText, keyHint, theme });
@@ -699,7 +745,8 @@ const RUNTIME: str = r#"(function (send, info) {
 		},
 		getAllTools: () => state.tools.map((t) => {
 			const own = tools.get(t.name);
-			return { name: t.name, description: t.description, annotations: t.annotations, promptGuidelines: own?.tool.promptGuidelines,
+			return { name: t.name, description: t.description, parameters: t.parameters, annotations: t.annotations, promptGuidelines: own?.tool.promptGuidelines,
+				exposure: t.exposure, outputSchema: t.outputSchema, namespace: own?.tool.namespace, reachesTools: own?.tool.reachesTools,
 				sourceInfo: { path: own ? own.file : "builtin:" + t.name, source: own ? "extension" : "builtin", scope: "temporary", origin: "top-level" } };
 		}),
 		getSettings: () => JSON.parse(JSON.stringify(state.settings ?? {})),
@@ -1037,7 +1084,7 @@ const RUNTIME: str = r#"(function (send, info) {
 		}
 		return last ?? { content: blocks.filter(Boolean), stopReason: blocks.some((b) => b?.type === "toolCall") ? "toolUse" : "stop" };
 	};
-	const drawStates = new Map();
+	const drawStates = new Map(), executing = new Set(), listeners = new Map();
 	const run = {
 		// Another session is in front: every extension starts over, in the same VM so that what `withSession` closed
 		// over still runs.
@@ -1047,7 +1094,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			for (const map of [tools, handlers, flags, bus, servers, registered, routers, waiting, messageRenderers, entryRenderers, statuses]) map.clear();
 			for (const list of [toolRenderers, markdownTransformers, completers]) list.length = 0;
 			commands = []; shortcuts = []; order = [];
-			inputs.clear(); branchWatchers.clear(); surfaces.clear();
+			inputs.clear(); branchWatchers.clear(); surfaces.clear(); widgets.clear(); executing.clear(); listeners.clear();
 			for (const kind in painted) delete painted[kind];
 			editor = editorFactory = undefined;
 			screen("reset", {});
@@ -1057,6 +1104,8 @@ const RUNTIME: str = r#"(function (send, info) {
 			}
 			sendCommands();
 		},
+		// `prepareArguments`: what the call's arguments become before they are checked.
+		async prepare(name, args) { return tools.get(name).tool.prepareArguments(args); },
 		// One call of a tool's `operations`; what it throws goes back as a value, with its `code`.
 		async operation(key, { method, args }) {
 			const own = running.get(key);
@@ -1088,6 +1137,9 @@ const RUNTIME: str = r#"(function (send, info) {
 				bytes += point < 0x80 ? 1 : point < 0x800 ? 2 : point < 0x10000 ? 3 : 4;
 				at += point < 0x10000 ? 1 : 2;
 			}
+			const asked = line === 0 ? /^\/(\S+) (.*)$/.exec(lines[0].slice(0, at)) : null;
+			const completes = asked && invocations().find((c) => c.invocation === asked[1])?.command.getArgumentCompletions;
+			if (completes) return { items: await completes(asked[2]) ?? [], prefix: asked[2] };
 			if (force && provider.shouldTriggerFileCompletion?.(lines, line, at) === false) return { items: [], prefix: "" };
 			const got = await provider.getSuggestions(lines, line, at, { force, signal: signalOf() });
 			return got ? { items: got.items, prefix: got.prefix } : { items: [], prefix: "" };
@@ -1140,19 +1192,50 @@ const RUNTIME: str = r#"(function (send, info) {
 		async tool(name, args, id) {
 			let open = true;
 			// An update that comes after the tool is done is dropped.
-			const update = (partial) => { if (open) tell("update", name, JSON.stringify({ args, partialResult: typeof partial === "string" ? { content: [{ type: "text", text: partial }] } : partial }), id); };
-			const executeTool = (tool, input) => host("tool", { name: String(tool), args: input ?? {}, caller: id });
-			try { return await tools.get(name).tool.execute(args, Object.assign(Object.create(context()), { update, executeTool, toolCallId: id }), update); }
-			finally { open = false; }
+			const parent = String(id).slice(0, String(id).lastIndexOf("/"));
+			const nested = executing.has(parent) ? { parentToolCallId: parent } : {};
+			const result = (partial) => typeof partial === "string" ? { content: [{ type: "text", text: partial }] } : partial;
+			const update = (partial) => { if (open) tell("update", name, JSON.stringify({ args, partialResult: result(partial), ...nested }), id); };
+			// The updates of a tool this one runs come under an id below its own.
+			const forward = (partial) => { update(partial); if (open) listeners.get(id)?.(result(partial)); };
+			executing.add(id);
+			// The host numbers this call's nested calls in the order they are asked for.
+			let made = 0;
+			const executeTool = async (tool, input, options) => {
+				if (options?.signal?.aborted) return { result: { content: [{ type: "text", text: "Operation aborted" }] }, isError: true };
+				const child = id + "/" + ++made;
+				if (options?.onUpdate) listeners.set(child, options.onUpdate);
+				try { return await host("tool", { name: String(tool), args: input ?? {}, caller: id }); }
+				finally { listeners.delete(child); }
+			};
+			const own = Object.assign(Object.create(context()), { update: forward, executeTool, toolCallId: id });
+			Object.defineProperty(own, "tools", { get: () => state.tools.filter((t) => t.callable).map((t) => ({ name: t.name, label: tools.get(t.name)?.tool.label ?? t.name, description: t.description, parameters: t.parameters })), enumerable: true });
+			// A tool has a signal also when nothing else runs.
+			Object.defineProperty(own, "signal", { get: () => signal, enumerable: true });
+			try { return await tools.get(name).tool.execute(args, own, forward); }
+			finally { open = false; executing.delete(id); }
 		},
-		async callback(id, { error, replaced }) {
+		async callback(id, { error, replaced, setup, result }) {
 			const waiting = callbacks.get(id);
+			// `setup` writes to the new session before `withSession` runs in it.
+			if (setup) {
+				const entries = [], add = (type, members) => entries.push([type, JSON.stringify(members).slice(1, -1)]);
+				await waiting.setup({
+					appendMessage: (message) => add("message", { message }),
+					appendCustomEntry: (customType, data) => add("custom", { customType, data }),
+					appendCustomMessageEntry: (customType, content, display, details) => add("custom_message", { customType, content, display, details }),
+					appendSessionInfo: (name) => add("session_info", { name }),
+					appendModelChange: (provider, modelId) => add("model_change", { provider, modelId }),
+					appendThinkingLevelChange: (thinkingLevel) => add("thinking_level_change", { thinkingLevel }),
+				});
+				return entries;
+			}
 			callbacks.delete(id);
 			if (replaced) {
 				const own = api("");
-				return void await waiting?.withSession(Object.assign(commandContext(), { sendUserMessage: async (...a) => own.sendUserMessage(...a), sendMessage: async (...a) => own.sendMessage(...a) }));
+				return void await waiting?.withSession?.(Object.assign(commandContext(), { sendUserMessage: async (...a) => own.sendUserMessage(...a), sendMessage: async (...a) => own.sendMessage(...a) }));
 			}
-			if (error) await waiting?.onError?.(new Error(error)); else await waiting?.onComplete?.();
+			if (error) await waiting?.onError?.(new Error(error)); else await waiting?.onComplete?.(result);
 		},
 		async provider(name, ask) {
 			const config = providers.get(name);
@@ -1271,6 +1354,6 @@ const RUNTIME: str = r#"(function (send, info) {
 			post("result", id, true, got);
 		}
 		// A tool that throws tells the model its message only, as upstream does.
-		catch (error) { post("result", id, false, kind === "tool" ? error?.message ?? String(error) : describe(error)); }
+		catch (error) { post("result", id, false, kind === "tool" || kind === "prepare" ? error?.message ?? String(error) : describe(error)); }
 	} });
 })"#;

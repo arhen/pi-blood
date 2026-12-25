@@ -116,7 +116,10 @@ async function router() {
 const NINE_FILES = { ".pi-blood/9router-model-metadata.json": { ts: Date.now(), data: {} } };
 
 const homes = [];
-function setup(files = {}) {
+// The cases upstream has too run in upstream's `codemode.mode`; `mode: ""` leaves our default, `files`.
+function setup(files = {}, mode = "on") {
+	const settings = files[".pi-blood/settings.json"] ?? {};
+	if (mode && typeof settings !== "string") files = { ...files, ".pi-blood/settings.json": { ...settings, codemode: { mode, ...settings.codemode } } };
 	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
 	homes.push(home);
 	const cwd = join(home, "work");
@@ -197,6 +200,7 @@ const MEETINGS = {
 	"a command and stdio": ["bash", "s1"],
 	"a command and HTTP": ["bash", "w1"],
 	"stdio and HTTP": ["s1", "w1"],
+	"two extensions that run programs": ["ext_shell", "ext_args"],
 	"an extension and a command": ["ext_shell", "bash"],
 	"an extension and stdio": ["ext_shell", "s1"],
 	"an extension and HTTP": ["ext_args", "w1"],
@@ -261,7 +265,7 @@ async function overlap(direct) {
 
 // A call's end is told when it ends: the slow first call of each group only ends once it has seen the second one's end,
 // which an extension handler writes down.
-const ENDS = { command: "bash", stdio: "s1", "stdio beside it": "s1", HTTP: "w1" };
+const ENDS = { command: "bash", stdio: "s1", "stdio beside it": "s1", HTTP: "w1", extension: "ext_args" };
 const ENDED_EXT = `export default function (pi) {
 	pi.on("tool_execution_end", async (e) => {
 		const sign = e.result.content[0]?.text.trim();
@@ -316,6 +320,8 @@ async function ends(direct) {
 const isChild = (sent) => JSON.stringify(sent.system ?? "").includes("You are running as a subagent");
 const texts = (sent) => JSON.stringify(sent.messages);
 const script_of = (code) => ({ calls: [["codemode", { code }]] });
+// The tools a request declares, whatever the API.
+const declaredNames = (sent) => (sent.tools ?? []).flatMap((t) => t.functionDeclarations ?? [t]).map((t) => t.name ?? t.function.name).filter((n) => !n.startsWith("__")).sort();
 // `leader` replies in order; `child` answers each request of a child.
 function team(leader, child) {
 	seen = [];
@@ -687,6 +693,155 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.equal(types[0], "session");
 		assert.equal(types.at(-1), "agent_settled");
 	},
+	async "codemode files mode: read, edit and write are direct, the rest is refused with its script, on every provider API"() {
+		for (const [api, id] of [["anthropic-messages"], ["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
+			const models = id ? { ".pi-blood/models.json": { providers: { mine: { baseUrl: base + "/v1", api, apiKey: "secret", models: [{ id }] } } } } : {};
+			const at = setup({ ...models, "work/a.txt": "FIRST" }, "");
+			const model = id ? ["--model", "mine/" + id] : M;
+			plays({ calls: [["read", { path: "a.txt" }], ["bash", { command: "echo no > made.txt" }]] }, script_of("return (await tools.bash({ command: 'echo ran' })).output"), { text: "done" });
+			const r = await run(at, ["--mode", "json", ...model, "go"]);
+			assert.equal(r.code, 0, r.err);
+			assert.deepEqual(declaredNames(seen[0].body), ["codemode", "edit", "read", "write"], api);
+			assert.match(JSON.stringify(seen[0].body), /called inside a `codemode` script/, api);
+			assert.ok(!existsSync(join(at.cwd, "made.txt")), api);
+			const second = JSON.stringify(seen[1].body);
+			assert.ok(second.includes("FIRST") && second.includes('return await tools.bash({ command: \\"echo no > made.txt\\" });'), second);
+			assert.match(JSON.stringify(seen[2].body), /ran\\/, api);
+			const refused = r.out.trim().split("\n").map((l) => JSON.parse(l)).find((e) => e.type === "tool_execution_end" && e.toolName === "bash" && !e.parentToolCallId);
+			assert.equal(refused.isError, true, api);
+		}
+	},
+	async "codemode files mode: a session with direct calls resumes on every provider API"() {
+		for (const [api, id] of [["anthropic-messages"], ["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
+			const models = id ? { ".pi-blood/models.json": { providers: { mine: { baseUrl: base + "/v1", api, apiKey: "secret", models: [{ id }] } } } } : {};
+			const at = setup(models);
+			const model = id ? ["--model", "mine/" + id] : M;
+			plays({ calls: [["bash", { command: "echo OLDCALL" }]] }, { text: "first" });
+			assert.equal((await run(at, ["-p", ...model, "one"])).out, "first\n");
+			writeFileSync(join(at.dir, "settings.json"), "{}");
+			plays({ calls: [["bash", { command: "echo no" }]] }, { text: "second" });
+			const r = await run(at, ["-p", ...model, "-c", "two"]);
+			assert.equal(r.out, "second\n", r.err);
+			// Anthropic keeps a removed tool in the list and says mid-conversation that it is gone.
+			if (api !== "anthropic-messages") assert.deepEqual(declaredNames(seen[0].body), ["codemode", "edit", "read", "write"], api);
+			assert.match(JSON.stringify(seen[0].body), /echo OLDCALL/, api);
+			assert.match(JSON.stringify(seen[1].body), /Tool bash did not run/, api);
+		}
+	},
+	async "codemode files mode: without codemode the tools run directly"() {
+		for (const off of [["--exclude-tools", "codemode"], ["--tools", "read,bash"]]) {
+			const at = setup({}, "");
+			plays({ calls: [["bash", { command: "echo yes > made.txt" }]] }, { text: "done" });
+			assert.equal((await run(at, ["-p", ...M, ...off, "go"])).code, 0);
+			assert.ok(declaredNames(seen[0].body).includes("bash"), off.join());
+			assert.ok(existsSync(join(at.cwd, "made.txt")), off.join());
+		}
+	},
+	async "codemode files mode: a subagent has the leader's mode within the tools its run allows"() {
+		for (const [mode, expected] of [["", ["codemode", "read"]], ["on", ["ask_parent", "codemode", "find", "grep", "ls", "notify_parent", "poll_agent_messages", "read", "send_agent_message"]]]) {
+			const at = setup({}, mode);
+			team([script_of('return await tools.subagent({ agent: "a", task: "TASK-A", autoAwait: true })'), { text: "done" }], () => ({ text: "answer A" }));
+			const r = await run(at, ["-p", ...M, "go"]);
+			assert.equal(r.code, 0, r.err);
+			assert.deepEqual(declaredNames(seen.find((q) => isChild(q.body)).body), expected, "mode " + mode);
+		}
+	},
+	async "parallel scripts: the codemode calls of one reply meet, and each keeps its own output, errors, store and calls"() {
+		const at = setup({}, "");
+		// Each leaves a mark and waits for the others': only scripts that run at the same time get through.
+		const meet = (me, other) => "await tools.bash({ command: 'touch " + me + "; for i in $(seq 200); do [ -e " + other + " ] && exit 0; sleep 0.05; done; exit 1' }).then((r) => { if (r.exit_code) throw new Error('alone " + me + "') })";
+		const one = meet("a", "b") + "; const seen = load('k'); store('k', 'one'); store('only', 1); return ['one', seen]";
+		const two = meet("b", "c") + "; const seen = load('k'); store('k', 'two'); return ['two', seen]";
+		const three = meet("c", "a") + "; store('k', 'three'); store('lost', 1); throw new Error('boom')";
+		plays(script_of("store('k', 'zero')"), { calls: [one, two, three].map((code) => ["codemode", { code }]) }, script_of("return [load('k'), load('only'), load('lost') ?? null]"), { text: "done" });
+		const r = await run(at, ["--mode", "json", ...M, "go"]);
+		assert.equal(r.code, 0, r.err);
+		const [first, second, third] = lastResult(2);
+		assert.match(first, /^Script completed[\s\S]*\["one","zero"\]$/);
+		assert.match(second, /^Script completed[\s\S]*\["two","zero"\]$/);
+		assert.match(third, /^Script failed[\s\S]*boom/);
+		assert.match(lastResult(3)[0], /\["two",1,null\]/);
+		const events = r.out.trim().split("\n").map((l) => JSON.parse(l));
+		const nested = events.filter((e) => e.type === "tool_execution_end" && e.parentToolCallId);
+		assert.deepEqual(nested.map((e) => e.toolCallId.replace(e.parentToolCallId, "")), ["/1", "/1", "/1"]);
+		assert.equal(new Set(nested.map((e) => e.parentToolCallId)).size, 3);
+	},
+	async "parallel scripts: PI_CODEMODE_MAX_WORKERS limits how many run at once, and the rest wait in order"() {
+		const at = setup({}, "");
+		const code = (command) => "return (await tools.bash({ command: '" + command + "' })).exit_code";
+		plays({ calls: ["sleep 0.3; test ! -e two && echo 1 >> log", "touch two; echo 2 >> log", "echo 3 >> log"].map((c) => ["codemode", { code: code(c) }]) }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"], { env: { PI_CODEMODE_MAX_WORKERS: "1" } })).code, 0);
+		assert.equal(readFileSync(join(at.cwd, "log"), "utf8"), "1\n2\n3\n");
+		for (const text of lastResult()) assert.match(text, /\n0$/);
+	},
+	async "parallel scripts: a script that computes, hangs or times out does not stop the others"() {
+		const at = setup({}, "");
+		const wait = "return (await tools.bash({ command: 'for i in $(seq 200); do [ -e spinning ] && break; sleep 0.05; done; cat spinning' })).output";
+		const spin = '// @options: {"timeout_ms": 4000}\nawait tools.bash({ command: "echo met > spinning" }); for (;;) {}';
+		const never = "await new Promise(() => {})";
+		plays({ calls: [wait, spin, never].map((code) => ["codemode", { code }]) }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).code, 0);
+		const [met, spun, hung] = lastResult();
+		assert.match(met, /^Script completed[\s\S]*met/);
+		assert.match(spun, /Script timed out/);
+		assert.match(hung, /Script failed/);
+	},
+	async "parallel scripts: a change behind one script's command does not hold up another's, and one file's changes keep their order"() {
+		const at = setup({}, "");
+		const until = (file) => "for i in $(seq 200); do [ -e " + file + " ] && exit 0; sleep 0.05; done; exit 1";
+		// The first script's write of a.txt waits for its command, which waits for the second script's write of b.
+		const first = "const [r] = await Promise.all([tools.bash({ command: 'touch s; " + until("b") + "' }), tools.write({ path: 'a.txt', content: 'first' })]); return r.exit_code";
+		const second = "await tools.bash({ command: '" + until("s") + "' }); await tools.write({ path: 'b', content: '' }); await tools.write({ path: 'a.txt', content: 'second' })";
+		plays({ calls: [first, second].map((code) => ["codemode", { code }]) }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).code, 0);
+		assert.match(lastResult()[0], /\n0$/);
+		assert.equal(readFileSync(join(at.cwd, "a.txt"), "utf8"), "second");
+	},
+	async "parallel scripts: a sequential tool runs one call at a time across all of them"() {
+		const one = `export default (pi) => { let busy = false; pi.registerTool({ name: "one", description: "One at a time", executionMode: "sequential", parameters: { type: "object", properties: {} },
+			execute: async () => { if (busy) return "overlap"; busy = true; await pi.exec("sleep", ["0.2"]); busy = false; return "alone"; } }); };`;
+		const at = setup({ ".pi-blood/extensions/one.js": one }, "");
+		const code = "return await Promise.all([tools.one({}), tools.one({})])";
+		plays({ calls: [code, code, code].map((c) => ["codemode", { code: c }]) }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).code, 0);
+		for (const text of lastResult()) assert.match(text, /\["alone","alone"\]$/);
+	},
+	async "parallel scripts: a quick script's end is told while a slow one still runs"() {
+		const at = setup({}, "");
+		// The slow one waits for a mark that the client leaves only once it has heard the quick one end.
+		const slow = "return (await tools.bash({ command: 'for i in $(seq 200); do [ -e heard ] && exit 0; sleep 0.05; done; exit 1' })).exit_code";
+		plays({ calls: [slow, "return 'quick'"].map((code) => ["codemode", { code }]) }, { text: "done" });
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		const ends = () => out.split("\n").slice(0, -1).map((l) => JSON.parse(l)).filter((e) => e.type === "tool_execution_end" && e.toolName === "codemode");
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write('{"type":"prompt","message":"go"}\n');
+		await until(() => ends().length > 0, () => out);
+		writeFileSync(join(at.cwd, "heard"), "");
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(JSON.stringify(ends()[0].result), /quick/);
+		assert.match(lastResult()[0], /\n0$/);
+	},
+	async "parallel scripts: abort stops all of them"() {
+		const at = setup({}, "");
+		const sleeping = "await tools.bash({ command: 'echo $$ > a; sleep 30' })";
+		plays({ calls: [sleeping, "await tools.bash({ command: 'touch b' }); for (;;) {}"].map((code) => ["codemode", { code }]) }, { text: "done" });
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write('{"type":"prompt","message":"go"}\n');
+		await until(() => existsSync(join(at.cwd, "a")) && existsSync(join(at.cwd, "b")), () => out);
+		child.stdin.write('{"type":"abort"}\n');
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		const ends = out.trim().split("\n").map((l) => JSON.parse(l)).filter((e) => e.type === "tool_execution_end" && e.toolName === "codemode");
+		assert.equal(ends.length, 2);
+		for (const e of ends) assert.match(JSON.stringify(e.result), /aborted/i);
+		await until(() => !alive(Number(readFileSync(join(at.cwd, "a"), "utf8"))), () => "bash survived");
+	},
 	async "every provider API carries text, tools and results"() {
 		for (const [api, id] of [["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
 			const at = setup({ ".pi-blood/models.json": { providers: { mine: { baseUrl: base + "/v1", api, apiKey: "secret", models: [{ id, reasoning: true, cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 } }] } } } });
@@ -959,6 +1114,56 @@ export default function (pi) {
 		gateway.close();
 		gateway.closeAllConnections();
 	},
+	async "rpc: the start does not wait for the refresh of a token that ran out"() {
+		const held = [];
+		const gateway = createServer((req, res) => { req.resume(); held.push(res); });
+		await new Promise((ok) => gateway.listen(0, "127.0.0.1", ok));
+		const url = `http://127.0.0.1:${gateway.address().port}`;
+		const at = setup({
+			".pi-blood/auth.json": { radius: { type: "oauth", access: "old", refresh: "old-refresh", expires: 0 } },
+			".pi-blood/radius-models.json": { source: url, checkedAt: Date.now(), baseUrl: `${url}/v1`, models: [{ id: "m", name: "m", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 100 }] },
+		});
+		const child = start(at, ["--mode", "rpc", "--model", "radius/m"], { PI_RADIUS_GATEWAY: url, PI_OFFLINE: "1" });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write(JSON.stringify({ id: "1", type: "get_state" }) + "\n");
+		for (const end = Date.now() + 10000 * SLOW; !out.includes('"command":"get_state"') && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+		assert.ok(out.includes('"command":"get_state"'), out);
+		assert.equal(held.length, 0);
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		gateway.close();
+		gateway.closeAllConnections();
+	},
+	async "rpc: abort ends a wait for the token refresh of an extension's provider, and the new token is still saved"() {
+		let answer;
+		const asked = new Promise((got) => { answer = got; });
+		const server = createServer((req, res) => { req.resume(); answer(res); });
+		await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+		const url = `http://127.0.0.1:${server.address().port}`;
+		const at = setup({
+			".pi-blood/auth.json": { acme: { type: "oauth", access: "old", refresh: "old-refresh", expires: 0, apiKey: "old" } },
+			".pi-blood/extensions/acme.js": `export default (pi) => { pi.registerProvider("acme", { baseUrl: "${url}/v1", api: "openai-completions", models: [{ id: "m", name: "m", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 100 }], oauth: { name: "Acme", login: async () => ({}), getApiKey: (c) => c.access, refreshToken: async (c) => { const got = JSON.parse((await pi.fetch("${url}/token")).body); return { ...c, access: got.access, refresh: got.refresh, expires: Date.now() + 3600000 }; } } }); };`,
+		});
+		const child = start(at, ["--mode", "rpc", "--model", "acme/m"], { PI_OFFLINE: "1" });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		const until = async (text) => { for (const end = Date.now() + 15000 * SLOW; !out.includes(text); ) { assert.ok(Date.now() < end, "timed out: " + out.slice(-2000)); await new Promise((r) => setTimeout(r, 20)); } };
+		child.stdin.write(JSON.stringify({ id: "1", type: "prompt", message: "hi" }) + "\n");
+		const token = await asked;
+		child.stdin.write(JSON.stringify({ id: "2", type: "abort" }) + "\n");
+		await until('"type":"agent_settled"');
+		assert.ok(out.includes('"stopReason":"aborted"'), out.slice(-2000));
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		token.writeHead(200, { "content-type": "application/json" });
+		token.end(JSON.stringify({ access: "new", refresh: "new-refresh" }));
+		const saved = () => JSON.parse(readFileSync(join(at.dir, "auth.json"), "utf8")).acme.refresh;
+		for (const end = Date.now() + 10000 * SLOW; saved() !== "new-refresh" && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+		assert.equal(saved(), "new-refresh");
+		server.close();
+		server.closeAllConnections();
+	},
 	async "extensions: every upstream event fires with upstream's fields"() {
 		const names = ["project_trust", "resources_discover", "mcp_servers_change", "session_start", "session_info_changed", "session_before_switch", "session_before_fork", "session_before_compact", "session_compact", "session_compact_failed", "session_shutdown", "session_before_tree", "session_tree", "context", "context_with_system", "before_provider_request", "before_provider_headers", "after_provider_response", "provider_stream_event", "before_agent_start", "agent_start", "agent_end", "agent_before_settle", "agent_settled", "ui_prompt_start", "ui_prompt_end", "turn_start", "turn_end", "message_start", "message_update", "message_end", "tool_execution_start", "tool_execution_update", "tool_execution_end", "model_select", "thinking_level_select", "user_bash", "input", "tool_call", "tool_result"];
 		const at = setup({ ".pi-blood/extensions/ev.js": `export default (pi) => {
@@ -1025,6 +1230,157 @@ export default function (pi) {
 			assert.ok(seenEvents.has(name), name + " never fired");
 			assert.deepEqual((want ? want.split(" ") : []).filter((k) => !seenEvents.get(name).has(k)), [], name);
 		}
+	},
+	async "extensions: every documented pi and ctx member is defined"() {
+		// The names docs/extensions.md of upstream uses.
+		const documented = {
+			pi: "appendEntry appendUsage events exec getActiveTools getAllTools getCommands getFlag getMcpServers getPendingNamespaces getSessionName getSettings getThinkingLevel on registerCommand registerEntryRenderer registerFlag registerMarkdownTransformer registerMcpServer registerMessageRenderer registerPendingNamespace registerProvider registerShortcut registerTool registerToolRenderer registerVirtualModel sendMessage sendUserMessage setActiveTools setLabel setModel setSessionName setThinkingLevel unregisterMcpServer unregisterProvider unregisterVirtualModel events.emit events.on",
+			event: "abort compact cwd getContextUsage getSystemPrompt hasPendingMessages hasUI isIdle isProjectTrusted mode model modelRegistry scopedModels sessionManager shutdown signal thinkingLevel ui modelRegistry.find modelRegistry.getAvailable modelRegistry.getProvider modelRegistry.streamSimple sessionManager.buildContextEntries sessionManager.getBranch sessionManager.getEntries sessionManager.getLabel sessionManager.getLeafId sessionManager.getSessionFile sessionManager.getSessionId ui.addAutocompleteProvider ui.confirm ui.custom ui.editor ui.getAllThemes ui.getEditorComponent ui.getEditorText ui.getTheme ui.getToolsExpanded ui.input ui.notify ui.onTerminalInput ui.pasteToEditor ui.select ui.setEditorComponent ui.setEditorText ui.setFooter ui.setHeader ui.setHiddenThinkingLabel ui.setStatus ui.setTheme ui.setTitle ui.setToolsExpanded ui.setWidget ui.setWorkingIndicator ui.setWorkingMessage ui.setWorkingVisible ui.theme",
+			command: "fork getSystemPromptOptions navigateTree newSession reload switchSession waitForIdle",
+			tool: "executeTool tools",
+		};
+		// Left out, each with its reason. `pi.extensions` is a key of package.json, not a member;
+		// `ctx.sendUserMessage` is only in the context of `withSession`, which the case below it runs.
+		const except = [];
+		// `ctx.signal` and `ctx.model` may be undefined, as upstream's: being there is what is asked.
+		const may = ["signal", "model", "thinkingLevel"];
+		const at = setup({ ".pi-blood/extensions/probe.js": `const documented = ${JSON.stringify(documented)}, may = ${JSON.stringify(may)};
+export default (pi) => {
+  const missing = (where, root) => documented[where].split(" ").filter((path) => {
+    const keys = path.split("."), last = keys.pop(), holder = keys.reduce((o, k) => o?.[k], root);
+    return may.includes(path) ? !(holder && last in holder) : holder?.[last] === undefined;
+  }).map((path) => where + ":" + path);
+  let found = missing("pi", pi);
+  pi.on("session_start", (e, ctx) => { found.push(...missing("event", ctx)); });
+  pi.registerTool({ name: "probe", description: "probe", parameters: { type: "object" }, execute: async (args, ctx) => JSON.stringify([...found, ...missing("event", ctx), ...missing("tool", ctx)]) });
+  pi.registerCommand("probe", { handler: async (args, ctx) => JSON.stringify([...missing("event", ctx), ...missing("command", ctx)]) });
+  pi.registerCommand("replace", { handler: async (args, ctx) => { await ctx.newSession({ withSession: async (next) => next.ui.notify("replaced " + typeof next.sendUserMessage + " " + typeof next.sendMessage) }); } });
+}` });
+		plays({ calls: [["probe", {}]] }, { text: "done" });
+		const printed = await run(at, ["-p", ...M, "go"]);
+		assert.equal(printed.code, 0, printed.err);
+		assert.deepEqual(JSON.parse(lastResult()[0]).filter((m) => !except.includes(m)), []);
+		const command = await run(at, ["-p", ...M, "/probe"]);
+		assert.equal(command.out.trim(), "[]", command.err);
+		const replaced = await run(at, ["--mode", "rpc", ...M], { input: '{"type":"prompt","message":"/replace"}\n' });
+		assert.match(replaced.out, /replaced function function/, replaced.err);
+	},
+	async "extensions: a notice shows while the tool that follows it still runs, in RPC and in the terminal"() {
+		const files = () => ({ ".pi-blood/extensions/n.js": `export default (pi) => pi.on("tool_call", (e, ctx) => {
+  ctx.ui.notify("PLAIN-NOTICE");
+  pi.notify("OWN-NOTICE");
+  ctx.ui.notify("BAD-NOTICE", "error");
+});` });
+		// The tool ends only when the client says it saw the notices.
+		const wait = () => plays({ calls: [["bash", { command: "while [ ! -f go ]; do sleep 0.1; done; echo OVER" }]] }, { text: "ENDED" });
+
+		let at = setup(files());
+		wait();
+		const rpc = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		rpc.stdout.on("data", (d) => (out += d));
+		rpc.stdin.write('{"type":"prompt","message":"go"}\n');
+		await until(() => out.includes("BAD-NOTICE"), () => out.slice(-2000));
+		assert.doesNotMatch(out, /tool_execution_end/);
+		writeFileSync(join(at.cwd, "go"), "");
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
+		rpc.stdin.end();
+		await new Promise((ok) => rpc.on("close", ok));
+		const told = out.trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.method === "notify" || l.type === "extension_notice");
+		assert.deepEqual(told.map((l) => [l.method ?? l.type, l.message ?? l.text, l.notifyType]), [["notify", "PLAIN-NOTICE", undefined], ["extension_notice", "OWN-NOTICE", undefined], ["notify", "BAD-NOTICE", "error"]]);
+
+		at = setup(files());
+		wait();
+		const child = spawn("python3", ["-I", "-u", join(root, "test/tui.py"), base, at.home, "go\\r", ...Array(20).fill(["@0.5", "?"]).flat(), "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => {
+			s += d;
+			if (s.includes("BAD-NOTICE")) writeFileSync(join(at.cwd, "go"), "");
+		});
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /Error: BAD-NOTICE[\s\S]*ENDED/, s);
+		assert.match(s, /OWN-NOTICE/, s);
+	},
+	async "extensions: a handler that runs while a reply streams shows its notice before the reply ends"() {
+		const at = setup({ ".pi-blood/extensions/n.js": `export default (pi) => {
+  let told = false;
+  pi.on("message_update", (e, ctx) => { if (!told) ctx.ui.notify("STREAM-NOTICE", "warning"); told = true; });
+};` });
+		// The reply never ends by itself.
+		plays({ hang: true });
+		const rpc = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		rpc.stdout.on("data", (d) => (out += d));
+		rpc.stdin.write('{"type":"prompt","message":"go"}\n');
+		await until(() => out.includes("STREAM-NOTICE"), () => out.slice(-2000));
+		assert.doesNotMatch(out, /"type":"agent_end"/);
+		rpc.stdin.write('{"type":"abort"}\n');
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
+		rpc.stdin.end();
+		await new Promise((ok) => rpc.on("close", ok));
+		assert.equal(out.split("STREAM-NOTICE").length, 2);
+	},
+	async "extensions: handlers compose as docs/extensions.md of upstream says"() {
+		const at = setup({
+			".pi-blood/extensions/a.js": `export default (pi) => {
+  const say = (ctx, ...x) => ctx.ui.notify("P " + JSON.stringify(x));
+  pi.on("input", (e) => e.text.startsWith("?q ") ? { action: "transform", text: "Brief: " + e.text.slice(3) } : e.text === "ping" ? { action: "handled" } : undefined);
+  pi.on("input", (e, ctx) => say(ctx, "input", e.text, e.source));
+  pi.on("before_agent_start", (e) => ({ message: { customType: "note", content: "INJECTED " + e.messageType, display: true }, systemPrompt: e.systemPrompt + "\\nFIRST" }));
+  pi.on("before_agent_start", (e, ctx) => { say(ctx, "chained", e.systemPrompt.endsWith("FIRST"), ctx.getSystemPrompt().endsWith("FIRST")); return { systemPrompt: e.systemPrompt + "\\nSECOND" }; });
+  pi.on("tool_call", (e, ctx) => { if (e.input.command === "one") e.input.command = "echo two"; say(ctx, "signal", typeof ctx.signal?.aborted); });
+  pi.on("tool_call", (e) => e.input.command.includes("danger") ? { block: true, reason: "not that" } : undefined);
+  pi.on("tool_result", (e) => e.isError ? undefined : { content: [{ type: "text", text: "A:" + e.content[0].text.trim() }] });
+  pi.on("tool_result", (e) => ({ details: { seen: e.content[0].text } }));
+  pi.on("tool_result", (e, ctx) => say(ctx, "result", e.content[0].text, e.details, e.isError));
+  pi.on("session_before_switch", (e, ctx) => { say(ctx, "switch", e.reason); return { cancel: true }; });
+  pi.registerCommand("where", { handler: async (args, ctx) => say(ctx, "where", ctx.mode, ctx.hasUI, ctx.isIdle(), ctx.signal === undefined, ctx.hasPendingMessages()) });
+  pi.registerCommand("new", { handler: async () => {} });
+  pi.registerCommand("fresh", { handler: async (args, ctx) => say(ctx, "cancelled", await ctx.newSession()) });
+};`,
+		});
+		plays({ calls: [["bash", { command: "one" }], ["bash", { command: "danger" }]] }, { text: "ok" });
+		const rpc = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		rpc.stdout.on("data", (d) => (out += d));
+		const send = (m) => rpc.stdin.write(JSON.stringify(m) + "\n");
+		const answered = async (m, id) => { send({ id, ...m }); await until(() => out.includes(`"id":"${id}"`), () => out.slice(-3000)); };
+		await answered({ type: "prompt", message: "ping" }, "p");
+		await answered({ type: "prompt", message: "/where" }, "w");
+		await answered({ type: "new_session" }, "n");
+		send({ type: "prompt", message: "?q go" });
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-3000));
+		rpc.stdin.end();
+		await new Promise((ok) => rpc.on("close", ok));
+		const lines = out.trim().split("\n").map((l) => JSON.parse(l));
+		const told = lines.filter((l) => l.method === "notify" && l.message.startsWith("P ")).map((l) => JSON.parse(l.message.slice(2)));
+		const of = (name) => told.filter((t) => t[0] === name).map((t) => t.slice(1));
+		assert.deepEqual(of("input"), [["Brief: go", "rpc"]], out);
+		assert.deepEqual(of("where"), [["rpc", true, true, true, false]], out);
+		assert.deepEqual(of("switch"), [["new"]], out);
+		assert.equal(lines.find((l) => l.id === "n").data.cancelled, true);
+		assert.deepEqual(of("chained"), [[true, true]]);
+		assert.deepEqual(of("signal"), [["boolean"], ["boolean"]]);
+		assert.deepEqual(of("result")[0], ["A:two", { seen: "A:two" }, false], out);
+		assert.equal(of("result").length, 1, "a blocked call has no tool_result");
+		const sent = JSON.stringify(seen[0].body);
+		assert.match(sent, /FIRST\\nSECOND/);
+		assert.match(sent, /INJECTED user/);
+		assert.match(JSON.stringify(seen[1].body.messages.at(-1)), /A:two.*not that/);
+	},
+	async "extensions: newSession's setup writes what withSession then finds, and compact hands its result over"() {
+		const at = setup({ ".pi-blood/settings.json": { compaction: { keepRecentTokens: 1 } }, ".pi-blood/extensions/fresh.js": `export default (pi) => {
+  pi.registerCommand("fresh", { handler: async (args, ctx) => { await ctx.newSession({
+  setup: async (sm) => { sm.appendMessage({ role: "user", content: [{ type: "text", text: "carried over" }], timestamp: 1 }); sm.appendMessage({ role: "assistant", content: [{ type: "text", text: "noted" }], stopReason: "stop", timestamp: 2 }); sm.appendMessage({ role: "user", content: [{ type: "text", text: "and more" }], timestamp: 3 }); },
+  withSession: async (next) => { next.ui.notify("found " + next.sessionManager.getEntries().map((e) => e.message?.content?.[0]?.text).filter(Boolean).join()); next.compact({ onComplete: (result) => next.ui.notify("done " + result.summary) }); },
+}); } });
+  pi.on("session_before_compact", () => ({ compaction: { summary: "short", firstKeptEntryId: null, tokensBefore: 7 } }));
+}` });
+		plays();
+		const rpc = await run(at, ["--mode", "rpc", ...M], { input: '{"type":"prompt","message":"/fresh"}\n' });
+		assert.match(rpc.out, /found carried over,noted,and more/, rpc.out);
+		assert.match(rpc.out, /done short/, rpc.out);
 	},
 	async "extensions: a message an extension sends reaches the model as it was, in every mode"() {
 		const files = () => ({ ".pi-blood/extensions/say.js": `export default (pi) => {
@@ -1355,7 +1711,7 @@ export default function (pi) {
     return "picked " + picked + " " + await ctx.ui.confirm("Sure?");
   } });
 }` });
-		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/ask\\r", "@0.5", "?", "\\x1b[B", "@0.1", "\\r", "@0.3", "\\r", "@0.5", "\\x19", "@0.4", "?", "Bo\\r", "@0.5", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/ask\\r", "@0.5", "?", "\\x1b[B", "@0.1", "\\r", "@0.3", "\\r", "@0.5", "\\x19", "@0.4", "?", "Bo\\r", "@0.5", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
 		let s = "";
 		child.stdout.on("data", (d) => (s += d));
 		child.stderr.on("data", (d) => (s += d));
@@ -1406,6 +1762,65 @@ export default function (pi) {
 		assert.match(JSON.stringify(seen.at(-1)), /"hi"/);
 		assert.match(s, /submitted answer/);
 		assert.match(s, /--- exited 0/);
+	},
+	async "terminal: an extension's widget factory is drawn, and a long list of lines is cut at ten"() {
+		const at = setup({ ".pi-blood/extensions/w.js": `export default (pi) => pi.on("session_start", (e, ctx) => {
+  ctx.ui.setWidget("f", (tui, theme) => ({ render: (width) => [theme.style("FACTORY " + (width > 0), { fg: "accent" })] }));
+  ctx.ui.setWidget("l", Array.from({ length: 12 }, (_, i) => "ROW" + i + "."));
+});` });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.0", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /FACTORY true/);
+		assert.match(s, /ROW9\./);
+		assert.doesNotMatch(s, /ROW10\./);
+		assert.match(s, /widget truncated/);
+	},
+	async "extensions: a command's sendUserMessage takes its images to the model"() {
+		const at = setup({ ".pi-blood/extensions/pic.js": `export default (pi) => pi.registerCommand("pic", { handler: async () => { pi.sendUserMessage([{ type: "text", text: "look" }, { type: "image", data: "R0lGODlhAQABAAAAADs=", mimeType: "image/gif" }]); } });` });
+		for (const args of [["-p", ...M, "/pic"], ["--mode", "rpc", ...M]]) {
+			plays({ text: "seen" });
+			const got = await run(at, args, { input: args.includes("rpc") ? '{"type":"prompt","message":"/pic"}\n' : "" });
+			assert.match(JSON.stringify(seen.at(-1)?.body.messages), /R0lGODlhAQABAAAAADs=/, got.out + got.err);
+		}
+	},
+	async "terminal: a package update shows its changelog, a branch summary shows, and /export and /share write"() {
+		const at = setup({
+			".pi-blood/settings.json": { packages: ["./pkg"] },
+			".pi-blood/pkg/package.json": { name: "logged", version: "1.0.0", pi: { extensions: ["./e.js"] } },
+			".pi-blood/pkg/e.js": "export default () => {}",
+			".pi-blood/pkg/CHANGELOG.md": "## [1.0.0]\n\n- the first\n",
+			// Never the real gh: this one answers in its place.
+			"bin/gh": '#!/bin/sh\n[ "$1" = gist ] && echo https://gist.example/u/abc123\nexit 0\n',
+		});
+		chmodSync(join(at.home, "bin/gh"), 0o755);
+		const env = { ...process.env, PI: pi, PATH: join(at.home, "bin") + ":" + process.env.PATH, PI_SKIP_VERSION_CHECK: "1" };
+		const tui = async (...steps) => {
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			child.stderr.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			return s;
+		};
+		const quit = ["\\x03", "\\x03", "@0.3"];
+		assert.doesNotMatch(await tui("@1.0", "?", ...quit), /Extension updated/);
+		writeFileSync(join(at.dir, "pkg/package.json"), JSON.stringify({ name: "logged", version: "1.1.0", pi: { extensions: ["./e.js"] } }));
+		writeFileSync(join(at.dir, "pkg/CHANGELOG.md"), "## [1.1.0]\n\n- the second\n\n## [1.0.0]\n\n- the first\n");
+		const updated = await tui("@1.0", "?", ...quit);
+		assert.match(updated, /Extension updated: logged 1\.1\.0[\s\S]*the second/, updated);
+		assert.doesNotMatch(updated, /the first/);
+
+		plays({ text: "first" }, { text: "second" }, { text: "SUMMED-UP" });
+		const s = await tui("ask\\r", "@0.5", "again\\r", "@0.5", "/tree\\r", "@0.5", "\\x1b[A", "@0.1", "\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.8", "?", "\\x15", "\\x0f", "@0.3", "?",
+			"\\x15/export\\r", "@0.8", "?", "/export out.jsonl\\r", "@0.8", "?", "/share\\r", "@1.5", "?", ...quit);
+		assert.match(s, /Branch summary \([\s\S]*Branch Summary[\s\S]*SUMMED-UP/, s);
+		assert.match(s, /Session exported to:\s+[\s\S]*?\.html/, s);
+		assert.match(s, /Session exported to:\s+\S*out\.jsonl/, s);
+		assert.match(s, /Share URL: \S+#abc123[\s\S]*Gist: https:\/\/gist\.example\/u\/abc123/, s);
+		assert.ok(readdirSync(at.cwd).some((f) => f.endsWith(".html")));
+		assert.match(readFileSync(join(at.cwd, "out.jsonl"), "utf8"), /branch_summary/);
 	},
 	async "terminal: /llama searches Hugging Face while the user types"() {
 		const asked = [];

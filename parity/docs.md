@@ -25,7 +25,7 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 |---|---|---|
 | `PI_CODING_AGENT=true` in child processes | src/cli/setup.ts:6 | Fixed: "child processes see PI_CODING_AGENT" |
 | `PI_TUI_WRITE_LOG` | ../tui/src/terminal.ts:184 | Fixed: "PI_TUI_WRITE_LOG receives what is drawn"; frames only, not the setup codes |
-| `PI_CODEMODE_MAX_WORKERS` | src/extensions/codemode/execute.ts:69 | Differs: it has no effect. One process runs one agent (`src/main.blood`, the only `Agent.new`), its `codemode` calls run one after another (`Host.batch` runs `.Meta` tools in turn with `mut h`), a script cannot start a script, and subagents are processes of their own. So at most one script runs at a time in a process |
+| `PI_CODEMODE_MAX_WORKERS` | src/extensions/codemode/execute.ts:69 | Differs: default 4, not 2. How many of the `codemode` calls of one reply run at once; the rest wait in order (`src/codemode_run.blood`) |
 | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` | docs/environment-variables.md | Differs: `PI_BLOOD_DIR`, `PI_BLOOD_SESSION_DIR` |
 
 ## json.md, rpc-commands.md, rpc-extension-ui.md
@@ -44,12 +44,22 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 | hot reload of the active `<dir>/themes/<name>.json` | docs/themes.md:68 | Fixed: "saving the active theme file asks for a reload, a half written one waits" |
 | client ID metadata document | docs/mcp.md (OAuth) | Differs: pi's documents name "pi", so pi-blood registers a client as `pi-blood` |
 
+## extensions.md, notices and members
+
+| Item | Upstream | State |
+|---|---|---|
+| `ctx.ui.notify` shows at once, with its level; RPC sends method `notify` with `notifyType` | interactive-mode.ts:3190, docs/rpc-extension-ui.md:97 | Fixed: test/e2e.mjs "a notice shows while the tool that follows it still runs" and "... while a reply streams". Upstream merges two information lines in a row; pi-blood keeps each |
+| every documented `pi.*` and `ctx.*` member is defined | docs/extensions.md | test/e2e.mjs "every documented pi and ctx member is defined" |
+| `ctx.executeTool` `signal` | types.ts:399 | Differs: only a signal aborted before the call stops it |
+| `modelRegistry.getModelsOfType("chat")` | model-registry.ts:151 | Differs: only models with a key |
+
 ## What was checked
 
 - Run with the built program, a mock model and a temporary HOME: skills, prompt templates, session flags, compaction (manual, automatic, off), packages (install, list, filter, remove, `-e`, `-l`), themes, virtual models; `/mcp` exposure and enable/disable (screen and command, global file and project override), `clientName`/`clientRegistration`/`authServerMetadataUrl` against `test/fake-auth.mjs`, extension-registered servers, `mcp.log` rotation.
 - Run by the reviewer against upstream: MCP stdio, HTTP, OAuth, stateless protocol, exposure, resources, the tool flags, and the codemode limits and helpers.
 - By name in the source only: keybinding ids, RPC command names, event types, models.json fields, flags of cli.md.
-- Not reached: package changelogs and dependencies (packages.md:80), branch summaries on the screen (compaction.md:169), `/export` and `/share` (sessions.md:72).
+- Package changelogs, branch summaries on the screen, `/export` (HTML, JSONL) and `/share` (gist, with a fake `gh`): test/e2e.mjs "a package update shows its changelog, ...". Collapsed summaries now say what upstream says. Package dependencies are installed by the package manager's npm and git commands (src/packages.blood; unit tests only). `/share` to Radius was not run against a server.
+- extensions.md run here: handler composition, input, before_agent_start, tool_call, tool_result, session_before_switch, ctx.signal and ctx members, notify, newSession setup, compact, widgets. Not run beyond the ported cases: Custom Tools rendering, Custom UI (overlays, custom editor, autocomplete), Theme Colors, Remote Execution, Output Truncation, State Management, project_trust.
 
 ## Gaps a row had hidden
 
@@ -60,4 +70,4 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 
 ## Ported rows, sampled
 
-60 random rows compared assertion by assertion: 9 asserted less than upstream. 8 now assert it (`provider_stream_event` also gained `provider`, `api` and `model`); `mcp/test/client.test.ts:486` is pending (`discoverError`).
+60 random rows compared assertion by assertion: 9 asserted less than upstream. 8 now assert it (`provider_stream_event` also gained `provider`, `api` and `model`); `mcp/test/client.test.ts:486` is ported: `discoverError` is only read to tell a timeout apart.
