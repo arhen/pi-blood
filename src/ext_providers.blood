@@ -164,6 +164,9 @@ fn pi.host.Host.provider(mut h: pi.host.Host, name: str, ask: str) -> Result<std
     .Ok(std.json.Value.parse(d.text) ?? std.json.Value.Null)
 }
 
+/// The sign-in of an extension's provider is a subscription, which the footer marks.
+pub fn subscription(models: pi.model.Registry, provider: str) -> bool { oauth(models, provider).map({ move o => pi.tool.flag_at(o, "isSubscription", false) }) ?? false }
+
 /// The registry holds what `auth.json` said when it was read.
 fn pi.agent.Agent.reread_auth(mut a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } {
     a.models.auth = std.json.Value.parse(std.sys.Fs.read_text(pi.login.file_of(a.models.dir)) ?? "{}") ?? std.json.Value.Null
@@ -220,13 +223,30 @@ fn pi.agent.Agent.renew(mut a: pi.agent.Agent, id: str) -> str needs { pi.World,
     pi.login.write(a.models.dir, id, text)
 }
 
-/// Refreshes the extension sign-in of `provider` when it has run out, under the lock of `auth.json`, and keeps
-/// the models the sign-in asks for. Returns why it could not, or "".
-pub fn pi.agent.Agent.extension_auth(mut a: pi.agent.Agent, provider: str) -> str needs { pi.World, std.tasks.Tasks } {
+fn expired(c: std.json.Value) -> bool needs { pi.World, std.tasks.Tasks } { pi.tool.text_at(c, "type") == "oauth" && pi.now_ms() >= pi.tool.count_at(c, "expires", 0) }
+
+/// Refreshes the extension sign-in of `provider` when it has run out. A started refresh may have rotated the token,
+/// so a stop only ends the wait: the refresh runs in a process of its own, as for the built-in sign-ins.
+/// Returns why it could not, or "".
+pub fn pi.agent.Agent.extension_auth(mut a: pi.agent.Agent, provider: str, halt: std.tasks.CancelToken) -> str needs { pi.World, std.tasks.Tasks } {
+    if oauth(a.models, provider) is .None { return "" }
+    let c = pi.login.stored(a.models.dir, provider) ?? return ""
+    if !expired(c) { return "" }
+    let apart = pi.refresh_apart.program()
+    if !apart.is_empty() {
+        let why = pi.refresh_apart.renew(apart, a.models.dir, provider, "", halt, a.host.cwd, std.text.join(a.host.extra_extensions.clone(), "\n"))
+        a.reread_auth()
+        // A provider the other process does not have, one registered during this session, is renewed here.
+        if !why.is_empty() || halt.is_cancelled() || !expired(pi.login.stored(a.models.dir, provider) ?? std.json.Value.Null) { return why }
+    }
+    a.extension_auth_here(provider)
+}
+
+/// [[extension_auth]] in this process, under the lock of `auth.json`.
+pub fn pi.agent.Agent.extension_auth_here(mut a: pi.agent.Agent, provider: str) -> str needs { pi.World, std.tasks.Tasks } {
     let o = oauth(a.models, provider) ?? return ""
     let c = pi.login.stored(a.models.dir, provider) ?? return ""
-    if pi.tool.text_at(c, "type") != "oauth" || pi.now_ms() < pi.tool.count_at(c, "expires", 0) { return "" }
-    // A started refresh may have rotated the token, so nothing cancels it.
+    if !expired(c) { return "" }
     let stop = std.tasks.CancelSource.new()
     defer std.tasks.CancelSource.close(move stop)
     let why = pi.locked(pi.login.lock_of(a.models.dir), stop, { => a.renew(provider) }) ?? "could not lock ${pi.login.file_of(a.models.dir)}"
@@ -313,7 +333,7 @@ pub fn pi.agent.Agent.extension_stream(mut a: pi.agent.Agent, m: pi.model.Model,
 
 /// A request outside the conversation (a summary), through the extension when the provider is its own.
 pub fn pi.agent.Agent.ask_once(mut a: pi.agent.Agent, m: pi.model.Model, q: pi.provider.Ask, io: pi.agent.Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
-    let why = a.extension_auth(m.provider)
+    let why = a.extension_auth(m.provider, io.stop.token())
     if !why.is_empty() { return pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
     if a.extension_stream(m, q, io) is .Some(own) { return own.clone() }
     let (got, _) = pi.login.stream(a.models, m, q, io)
