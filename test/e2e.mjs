@@ -404,10 +404,10 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 	},
 	async "json mode runs parallel tools in order"() {
 		const at = setup({ "work/a.txt": "one\ntwo\n" });
-		plays({ calls: [["bash", { command: "sleep 0.4; echo first" }], ["bash", { command: "sleep 0.4; echo second" }], ["read", { path: "a.txt" }]] }, { text: "ok" });
-		const t = Date.now();
+		// Each command waits for the other's file, so both succeed only when they run at the same time.
+		const meet = (mine, other) => `touch ${mine}; for i in $(seq 200); do [ -e ${other} ] && echo ${mine} && exit; sleep 0.05; done; echo alone`;
+		plays({ calls: [["bash", { command: meet("first", "second") }], ["bash", { command: meet("second", "first") }], ["read", { path: "a.txt" }]] }, { text: "ok" });
 		const r = await run(at, ["--mode", "json", ...M, "go"]);
-		assert.ok(Date.now() - t < 750, "calls ran one after another");
 		assert.deepEqual(lastResult(), ["first\n", "second\n", "one\ntwo\n"]);
 		const types = r.out.trim().split("\n").map((l) => JSON.parse(l).type);
 		assert.equal(types[0], "session");
