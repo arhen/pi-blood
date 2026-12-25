@@ -697,6 +697,8 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.match(JSON.stringify(lastResult()), /direct/);
 		const system = seen[0].body.system.map((s) => s.text).join("\n");
 		assert.equal(system.split("Prefer codemode for tool calls").length, 2);
+		assert.match(system, /as tools\.bash in a codemode script/);
+		assert.doesNotMatch(system, /Use bash for file operations/);
 		assert.equal(system.split("tools.subagent(").length, 2);
 		assert.ok(system.length - 6 * at.dir.length < 3600, "the system prompt has " + system.length + " characters");
 	},
