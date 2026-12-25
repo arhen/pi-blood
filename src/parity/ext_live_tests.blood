@@ -1,0 +1,186 @@
+namespace pi.parity.ext_live
+
+/// Loads `source` into a host with a screen, and returns what the screen is sent.
+fn shown(mut h: pi.host.Host, dir: str, source: str) -> std.sync.Channel<str> needs { pi.World, std.tasks.Tasks } {
+    pi.parity.extensions_input_event.load(mut h, dir, [source.clone()])
+    let events = std.sync.Channel.new<str>(0)
+    let stop = std.tasks.CancelSource.new()
+    h.screen.push_linear(pi.agent.Io.queued(events, stop))
+    std.tasks.CancelSource.close(move stop)
+    h.columns = 80
+    events
+}
+
+fn drain(events: std.sync.Channel<str>, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    while events.try_recv() is .Ok(line) {
+        let v = std.json.Value.parse(line) ?? continue
+        if pi.tool.text_at(v, "type") == kind { out.push(line.clone()) }
+    }
+    out
+}
+
+fn text_of(line: str, key: str) -> str { pi.tool.text_at(std.json.Value.parse(line) ?? std.json.Value.Null, key) }
+
+fn reply(blocks: Vec<pi.message.Block>) -> pi.message.Reply { pi.message.Reply { api: "a", provider: "p", model: "m", blocks: blocks.clone() } }
+
+fn said(mut h: pi.host.Host, name: str) -> str needs { pi.World, std.tasks.Tasks } {
+    let got = h.command(name, "") ?? return ""
+    got.text.clone()
+}
+
+const MARK: str = r#"export default (p) => {
+  const states = [];
+  p.registerMarkdownTransformer((markdown, context) => {
+    states.push(context.isStreaming);
+    return context.isStreaming ? markdown : markdown + " transformed";
+  });
+  p.registerCommand("states", { handler: async () => states.join(",") });
+};"#;
+
+test "identifies partial assistant Markdown as streaming" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        defer h.close()
+        let events = shown(mut h, tmp.path(), MARK)
+        defer std.sync.Channel.release(move events)
+        let updates = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move updates)
+        assert h.stream_begin(78)
+        let r = reply([pi.message.Block.Text { text: "partial" }])
+        h.stream_step(mut r, updates, 1)
+        let growing = drain(events, "markdown_partial")
+        assert growing.len() == 1 && text_of(growing[0], "text") == "partial"
+        h.stream_end(mut r, updates)
+        assert h.markdown("assistant", "partial", 78) == "partial transformed"
+        assert said(mut h, "states") == "true,false"
+    }
+}
+
+const COUNTED: str = r#"export default (p) => {
+  let calls = 0;
+  const renderCall = (args) => {
+    calls++;
+    const lines = (args.content ?? "").split("\n").filter(Boolean);
+    return lines.length + " total, " + lines.at(-1);
+  };
+  p.registerTool({ name: "write", description: "w", parameters: { type: "object" }, execute: async () => ({ content: [] }), renderCall });
+  p.registerCommand("calls", { handler: async () => String(calls) });
+};"#;
+
+fn writing(content: str) -> pi.message.Reply {
+    reply([pi.message.Block.Call { id: "tool-9", name: "write", args: "{\"path\":\"src/file.ts\",\"content\":\"$content" }])
+}
+
+test "renders streamed partial arguments once per frame, with the latest arguments" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        defer h.close()
+        let events = shown(mut h, tmp.path(), COUNTED)
+        defer std.sync.Channel.release(move events)
+        let updates = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move updates)
+        assert h.stream_begin(78)
+        let ms: u64 = 1000000
+        let content = ""
+        for i in 0..200 {
+            content.push("const line$i = $i;\\n")
+            let r = writing(content)
+            h.stream_step(mut r, updates, ms)
+        }
+        assert drain(events, "call_drawn").len() == 1
+        let r = writing(content)
+        h.stream_step(mut r, updates, 20 * ms)
+        let frame = drain(events, "call_drawn")
+        assert frame.len() == 1 && text_of(frame[0], "drawn") == "200 total, const line199 = 199;"
+        for tail in ["const tail = 1;\\n", "const tail = 2;\\n"] {
+            let next = writing("$content$tail")
+            h.stream_step(mut next, updates, 21 * ms)
+        }
+        assert drain(events, "call_drawn").len() == 0
+        let last = writing("${content}const tail = 2;\\n")
+        h.stream_step(mut last, updates, 40 * ms)
+        let next = drain(events, "call_drawn")
+        assert next.len() == 1 && text_of(next[0], "drawn") == "201 total, const tail = 2;"
+        h.stream_step(mut last, updates, 60 * ms)
+        assert drain(events, "call_drawn").len() == 0
+        assert said(mut h, "calls") == "3"
+    }
+}
+
+const HEARD: str = r#"export default (p) => {
+  const seen = [];
+  p.on("provider_stream_event", (e) => seen.push("raw " + e.data.n));
+  p.on("message_update", async (e) => {
+    const n = e.assistantMessageEvent.delta;
+    seen.push("start " + n + " " + e.message.content[0].text);
+    if (n === "1") throw new Error("boom");
+    if (n === "2") await p.exec("true");
+    seen.push("end " + n);
+  });
+  p.registerCommand("seen", { handler: async () => seen.join(",") });
+};"#;
+
+test "handlers run between the pieces of a response, in order and once, also past one that throws or waits" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let h = pi.host.Host.new(tmp.path(), tmp.path(), tmp.path())
+        defer h.close()
+        let events = shown(mut h, tmp.path(), HEARD)
+        defer std.sync.Channel.release(move events)
+        let updates = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move updates)
+        assert h.stream_begin(78)
+        let r = reply([])
+        let text = ""
+        for i in 1..4 {
+            text.push("$i")
+            r.blocks = [pi.message.Block.Text { text: text.clone() }]
+            r.raw.push("{\"n\":$i}")
+            let _ = updates.try_send("{\"type\":\"message_update\",\"assistantMessageEvent\":{\"type\":\"text_delta\",\"delta\":\"$i\"}}")
+            h.stream_step(mut r, updates, 1)
+            if i == 1 { assert h.ext.done.len() == 0 && h.ext.stream.open == 0 }
+        }
+        // The second handler waits for the host, so what came after it waits too.
+        assert h.ext.stream.open != 0 && h.ext.stream.held.len() == 2
+        h.stream_end(mut r, updates)
+        assert said(mut h, "seen") == "raw 1,start 1 1,raw 2,start 2 12,end 2,raw 3,start 3 123,end 3"
+        assert h.ext.notices.any({ n => n.contains("boom") })
+    }
+}
+
+const RETRIED: str = r#"export default function (p) {
+  const note = (what) => p.appendEntry("seen", what);
+  p.registerTool({ name: "preferred", description: "p", parameters: { type: "object", properties: { value: { type: "string" }, optional: { type: "number" } }, required: ["value"] }, constrainedSampling: { type: "json_schema", strict: "prefer" }, execute: async () => ({ content: [] }) });
+  p.on("after_provider_response", (e) => note("response " + e.status));
+  p.on("provider_stream_event", (e) => note(e.data.type));
+  p.on("message_update", (e) => note(e.assistantMessageEvent.type));
+  HOOK
+}"#;
+
+// A replaced payload is rebuilt by the agent; otherwise the provider loosens it itself.
+test "a loose retry tells each response, event and update of both requests once, in order" {
+    provide { pi.World } {
+        let said = "The compiled grammar is too large, which would cause performance issues. Simplify your tool schemas or reduce the number of strict tools."
+        let refused = pi.parity.ai_mock.Turn { status: 400, body: "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":${pi.tool.quoted(said)}}}" }
+        let answered = "response 200,message_start,content_block_start,text_start,content_block_delta,text_delta,content_block_delta,text_delta,content_block_stop,text_end,message_delta,message_stop"
+        for (hook, want) in [
+            (r#"p.on("before_provider_request", (e) => { note("request"); return { ...e.payload, inference_geo: "us" }; });"#, "request,response 400,request,$answered"),
+            ("", "response 400,$answered"),
+        ] {
+            let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: std.text.replace(RETRIED, "HOOK", hook), compat: "{\"supportsStrictTools\":true}", turns: [refused.clone(), pi.parity.loop_kit.text("ok")] })?
+            assert r.requests.len() == 2 && r.requests[0].contains("\"strict\":true") && !r.requests[1].contains("\"strict\":true")
+            let seen: Vec<str> = []
+            for raw in r.entries {
+                let v = std.json.Value.parse(raw) ?? continue
+                if pi.tool.text_at(v, "customType") == "seen" { seen.push(pi.tool.text_at(v, "data")) }
+            }
+            assert std.text.join(seen, ",") == want
+        }
+    }
+}

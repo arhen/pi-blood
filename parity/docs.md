@@ -44,12 +44,28 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 | hot reload of the active `<dir>/themes/<name>.json` | docs/themes.md:68 | Fixed: "saving the active theme file asks for a reload, a half written one waits" |
 | client ID metadata document | docs/mcp.md (OAuth) | Differs: pi's documents name "pi", so pi-blood registers a client as `pi-blood` |
 
+## extensions.md, notices and members
+
+| Item | Upstream | State |
+|---|---|---|
+| `ctx.ui.notify` shows at once, with its level; RPC sends method `notify` with `notifyType` | interactive-mode.ts:3190, docs/rpc-extension-ui.md:97 | Fixed: test/e2e.mjs "a notice shows while the tool that follows it still runs" and "... while a reply streams". Upstream merges two information lines in a row; pi-blood keeps each |
+| every documented `pi.*` and `ctx.*` member is defined | docs/extensions.md | test/e2e.mjs "every documented pi and ctx member is defined" |
+| `ctx.executeTool` `signal` | types.ts:399 | Differs: only a signal aborted before the call stops it |
+| `modelRegistry.getModelsOfType("chat")` | model-registry.ts:151 | Differs: only models with a key |
+
 ## What was checked
 
 - Run with the built program, a mock model and a temporary HOME: skills, prompt templates, session flags, compaction (manual, automatic, off), packages (install, list, filter, remove, `-e`, `-l`), themes, virtual models; `/mcp` exposure and enable/disable (screen and command, global file and project override), `clientName`/`clientRegistration`/`authServerMetadataUrl` against `test/fake-auth.mjs`, extension-registered servers, `mcp.log` rotation.
 - Run by the reviewer against upstream: MCP stdio, HTTP, OAuth, stateless protocol, exposure, resources, the tool flags, and the codemode limits and helpers.
 - By name in the source only: keybinding ids, RPC command names, event types, models.json fields, flags of cli.md.
 - Not reached: package changelogs and dependencies (packages.md:80), branch summaries on the screen (compaction.md:169), `/export` and `/share` (sessions.md:72).
+
+## Gaps a row had hidden
+
+| Item | Upstream | State |
+|---|---|---|
+| `/bug`: description editor, transcript, model-written summary, delivery screen, upload fallback, record in the session | src/modes/interactive/bug-report.ts:48 | Built: "preserves line breaks in pasted descriptions", "the model writes the summary of a report that leaves the transcript out"; test/e2e.mjs "terminal: /bug asks ..." |
+| `-e` packages unpack under a directory only the user may reach | src/core/package-manager.ts:301 | Fixed: "should place temporary npm packages under the agent temp extension folder" |
 
 ## Ported rows, sampled
 
