@@ -100,10 +100,12 @@ const RUNTIME: str = r#"(function (send, info) {
 			};
 			const { id, answer } = opened({ ...draw(), overlay: !!options.overlay, blocked: options.blocked }, options.signal, { key });
 			shown = id;
+			// A component has the keys as long as it is shown; there is no other focus to move.
 			options.onHandle?.(Object.freeze({
 				setHidden: (value) => { hidden = !!value; paint(); },
 				isHidden: () => hidden,
 				hide: () => done(),
+				focus: () => {}, unfocus: () => {}, isFocused: () => !hidden, getBounds: () => undefined,
 			}));
 			await blocking("custom", undefined, () => answer);
 			finished = true;
@@ -116,9 +118,9 @@ const RUNTIME: str = r#"(function (send, info) {
 	const sgr = (open, close) => (text) => "\x1b[" + open + "m" + text + "\x1b[" + close + "m";
 	const colors = { accent: 36, success: 32, error: 31, warning: 33, muted: 90, dim: 90 };
 	const theme = Object.freeze({
-		fg: (color, text) => sgr(colors[color] ?? 39, 39)(text),
-		// A background of the 16-color theme is one grey.
-		bg: (color, text) => sgr(100, 49)(text),
+		// The shown theme's colors; without a screen, those of a 16-color terminal, whose one background is grey.
+		fg: (color, text) => { const own = state.colors?.fg[color]; return own === undefined ? sgr(colors[color] ?? 39, 39)(text) : own + text + "\x1b[39m"; },
+		bg: (color, text) => { const own = state.colors?.bg[color]; return own === undefined ? sgr(100, 49)(text) : own + text + "\x1b[49m"; },
 		bold: sgr(1, 22), italic: sgr(3, 23), underline: sgr(4, 24), strikethrough: sgr(9, 29), inverse: sgr(7, 27),
 		style: (text, options = {}) => {
 			let out = String(text);
@@ -147,6 +149,10 @@ const RUNTIME: str = r#"(function (send, info) {
 		getSuggestions: async () => found.items.length ? found : null,
 		shouldTriggerFileCompletion: () => true,
 	});
+	// A renderer's options are also a theme and a context, so that `(args, theme, context)` works as in upstream.
+	const rendering = (options) => ({ ...theme, theme, keyText, keyHint, invalidate: () => {}, cwd: info.cwd, ...options });
+	// What a renderer gave, lines or a component, as one text.
+	const linesOf = (made) => made === undefined || made === null ? undefined : [typeof made.render === "function" ? made.render(width()) : made].flat().join("\n");
 	// What only the terminal screen does; RPC clients and print runs have no such thing.
 	const onScreen = () => state.hasUI && state.mode === "tui";
 	const screen = (method, request) => { if (onScreen()) show(method, request); };
@@ -726,14 +732,15 @@ const RUNTIME: str = r#"(function (send, info) {
 			return options?.deliverAs ? action("say", { text, deliverAs: options.deliverAs }) : post("say", text);
 		},
 		sendMessage: (message, options) => {
-			const content = message.content == null ? null : textOf(message.content);
-			const lines = messageRenderers.get(message.customType)?.(message, { expanded: false, outputPad: 1, keyText, keyHint, theme });
-			action("message", { customType: message.customType, content, display: message.display === true, details: message.details, shown: lines === undefined ? undefined : [lines].flat().join("\n"), triggerTurn: options?.triggerTurn === true, deliverAs: options?.deliverAs });
+			const images = Array.isArray(message.content) && message.content.some((c) => c?.type === "image");
+			const content = message.content == null ? null : images ? message.content : textOf(message.content);
+			const lines = messageRenderers.get(message.customType)?.(message, rendering({ expanded: false, outputPad: 1 }), theme);
+			action("message", { customType: message.customType, content, display: message.display === true, details: message.details, shown: linesOf(lines), triggerTurn: options?.triggerTurn === true, deliverAs: options?.deliverAs });
 		},
 		appendUsage: (entry) => action("usage", { kind: String(entry.kind), provider: String(entry.provider), model: String(entry.model), usage: entry.usage, note: entry.note }),
 		appendEntry: (type, data) => {
-			const lines = entryRenderers.get(type)?.({ customType: type, data }, { expanded: false, keyText, keyHint, theme });
-			action("entry", { customType: String(type), data: data ?? null, shown: lines === undefined ? undefined : [lines].flat().join("\n") });
+			const lines = entryRenderers.get(type)?.({ customType: type, data }, rendering({ expanded: false }), theme);
+			action("entry", { customType: String(type), data: data ?? null, shown: linesOf(lines) });
 		},
 		setSessionName: (name) => { state.sessionName = String(name).replace(/[\r\n]+/g, " ").trim(); action("name", { name: state.sessionName }); },
 		getSessionName: () => state.sessionName,
@@ -747,7 +754,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			const own = tools.get(t.name);
 			return { name: t.name, description: t.description, parameters: t.parameters, annotations: t.annotations, promptGuidelines: own?.tool.promptGuidelines,
 				exposure: t.exposure, outputSchema: t.outputSchema, namespace: own?.tool.namespace, reachesTools: own?.tool.reachesTools,
-				sourceInfo: { path: own ? own.file : "builtin:" + t.name, source: own ? "extension" : "builtin", scope: "temporary", origin: "top-level" } };
+				sourceInfo: own ? state.sourceInfos?.[own.file] ?? { path: own.file, source: "local", scope: "temporary", origin: "top-level" } : { path: "builtin:" + t.name, source: "builtin", scope: "temporary", origin: "top-level" } };
 		}),
 		getSettings: () => JSON.parse(JSON.stringify(state.settings ?? {})),
 		getPendingNamespaces: () => [...waiting.values()],
@@ -1156,11 +1163,13 @@ const RUNTIME: str = r#"(function (send, info) {
 		},
 		async draw(kind, { name, value, expanded, id, args }) {
 			const own = messageRenderers.get(name);
-			const render = kind === "message" ? own && ((message) => own(message, { expanded, outputPad: args.outputPad, keyText, keyHint, theme })) : renderers(name)?.[kind === "call" ? "renderCall" : "renderResult"];
+			const render = renderers(name)?.[kind === "call" ? "renderCall" : "renderResult"];
 			if (id && !drawStates.has(id)) drawStates.set(id, {});
-			const lines = await render?.(value, { expanded, keyText, keyHint, toolName: name, theme, toolCallId: id, state: drawStates.get(id) ?? {}, args: args ?? (kind === "call" ? value : undefined) });
-			if (lines === undefined || lines === null) return "";
-			const text = [lines].flat().join("\n");
+			const options = rendering({ expanded, isPartial: false, isError: value?.isError === true, toolName: name, toolCallId: id, state: drawStates.get(id) ?? {}, args: args ?? (kind === "call" ? value : undefined) });
+			const made = kind === "message" ? await own?.(value, rendering({ expanded, outputPad: args.outputPad }), theme)
+				: kind === "call" ? await render?.(value, options, options) : await render?.(value, options, theme, options);
+			const text = linesOf(made);
+			if (text === undefined) return "";
 			const bare = kind !== "message" && renderers(name)?.renderShell === "self" ? "\x02" : "";
 			return text === "" ? "\0" : bare + text;
 		},
@@ -1219,7 +1228,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			const waiting = callbacks.get(id);
 			// `setup` writes to the new session before `withSession` runs in it.
 			if (setup) {
-				const entries = [], add = (type, members) => entries.push([type, JSON.stringify(members).slice(1, -1)]);
+				const entries = [], add = (type, members) => { entries.push([type, JSON.stringify(members).slice(1, -1)]); };
 				await waiting.setup({
 					appendMessage: (message) => add("message", { message }),
 					appendCustomEntry: (customType, data) => add("custom", { customType, data }),

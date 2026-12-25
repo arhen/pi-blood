@@ -43,6 +43,9 @@ pub fn Agent.sync(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
         for name in pi.theme.available_from(a.themes) { names.push(pi.tool.quoted(name)) }
         a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"themes\":[${std.text.join(names, ",")}],\"themeInfo\":${a.theme_info()}}"
     }
+    if a.host.ext.reads_colors && !a.host.theme.is_empty() {
+        if pi.theme.load_from(a.themes, a.host.theme, pi.theme.Terminal {}, "") is .Ok(t) { a.add_state("\"colors\":{${token_codes(t)}}") }
+    }
     if a.host.ext.reads_footer {
         let branch = pi.footer.branch(a.host.cwd)
         a.host.ext.state = "${a.host.ext.state[0..a.host.ext.state.len() - 1]},\"gitBranch\":${if branch.is_empty() { "null" } else { pi.tool.quoted(branch) }}}"
@@ -71,14 +74,19 @@ fn Agent.theme_info(a: Agent) -> str needs { pi.World, std.tasks.Tasks } {
     let out: Vec<str> = []
     for name in pi.theme.available_from(a.themes) {
         let .Ok(t) = pi.theme.load_from(a.themes, name, pi.theme.Terminal {}, "") else { continue }
-        let fg: Vec<str> = []
-        let bg: Vec<str> = []
-        for token in pi.theme.TOKENS.split(" ") {
-            if token.ends_with("Bg") { bg.push("\"$token\":${pi.tool.quoted(t.bg_code(token))}") } else { fg.push("\"$token\":${pi.tool.quoted(t.fg_code(token))}") }
-        }
-        out.push("{\"name\":${pi.tool.quoted(name)},\"path\":${pi.tool.quoted(t.path)},\"fg\":{${std.text.join(fg, ",")}},\"bg\":{${std.text.join(bg, ",")}}}")
+        out.push("{\"name\":${pi.tool.quoted(name)},\"path\":${pi.tool.quoted(t.path)},${token_codes(t)}}")
     }
     "[${std.text.join(out, ",")}]"
+}
+
+/// The `fg` and `bg` members of a theme: the escape of each token.
+fn token_codes(t: pi.theme.Theme) -> str {
+    let fg: Vec<str> = []
+    let bg: Vec<str> = []
+    for token in pi.theme.TOKENS.split(" ") {
+        if token.ends_with("Bg") { bg.push("\"$token\":${pi.tool.quoted(t.bg_code(token))}") } else { fg.push("\"$token\":${pi.tool.quoted(t.fg_code(token))}") }
+    }
+    "\"fg\":{${std.text.join(fg, ",")}},\"bg\":{${std.text.join(bg, ",")}}"
 }
 
 fn Agent.add_state(mut a: Agent, members: str) {
@@ -257,8 +265,10 @@ fn Agent.context_messages(mut a: Agent) -> Vec<pi.message.Message> needs { pi.Wo
 pub fn Agent.custom_message(mut a: Agent, raw: str, io: Io) needs { pi.World, std.tasks.Tasks } {
     let v = std.json.Value.parse(raw) ?? return
     let content = custom_text(raw)
-    // Upstream keeps a message without content as an empty list.
-    let saved = if v.get_view("content") is .Some(.Null) { "[]" } else { pi.tool.quoted(content) }
+    let images: Vec<pi.tool.Image> = []
+    let _ = pi.message.read_content(v, mut images)
+    // Upstream keeps a message without content as an empty list, and one with images as its blocks.
+    let saved = if v.get_view("content") is .Some(.Null) { "[]" } else if images.len() > 0 { pi.tool.raw_at(v, "content") } else { pi.tool.quoted(content) }
     let display = pi.tool.flag_at(v, "display", false)
     let details = pi.tool.raw_at(v, "details")
     let id = a.session.add("custom_message", "\"customType\":${pi.tool.quoted(pi.tool.text_at(v, "customType"))},\"content\":$saved,\"display\":${flag(display)}${if details.is_empty() { "" } else { ",\"details\":$details" }}")
@@ -266,7 +276,7 @@ pub fn Agent.custom_message(mut a: Agent, raw: str, io: Io) needs { pi.World, st
         if v.get_view("details") is .Some(d) { a.host.goal.delivered(pi.tool.text_at(d.to_owned(), "continuationId")) }
     }
     a.ids.push(id)
-    let m = pi.message.Message.User { text: content.clone(), images: [], at_ms: pi.now_ms() }
+    let m = pi.message.Message.User { text: content.clone(), images, at_ms: pi.now_ms() }
     a.ran.push(m.clone())
     a.messages.push(move m)
     // Clients see the extension's message as its own role.
@@ -363,7 +373,7 @@ fn Agent.apply(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
             if how == "nextTurn" { a.next_turn.push(raw.clone()) }
             // While a run is under way or starting, the message joins it.
             else if a.running && (how == "followUp" || how == "steer" || how.is_empty() && pi.tool.flag_at(v, "triggerTurn", false)) {
-                a.enqueue(how == "followUp", pi.agent.Queued { text: pi.tool.text_at(v, "content"), custom: raw.clone() })
+                a.enqueue(how == "followUp", pi.agent.Queued { text: custom_text(raw), custom: raw.clone() })
                 io.emit(a.queue_event())
             } else if pi.tool.flag_at(v, "triggerTurn", false) { a.host.ext.say.push("\x00$raw") } else { a.custom_message(raw, io) }
         } else if op == "name" {
@@ -507,12 +517,23 @@ pub fn Agent.user_bash(mut a: Agent, command: str, excluded: bool, each: |str| -
 /// Asks the user's extensions whether to trust a project that brings resources of its own.
 fn Agent.trust(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     if a.host.trusted || !a.host.ext.hears("project_trust") || !pi.trust.required(a.host.cwd, a.host.home) { return }
+    // A handler may ask the user, so the terminal asks once its screen is up.
+    if a.ui_mode == "tui" && a.host.screen.len() == 0 { return }
     let v = a.ask_extensions("project_trust", "{\"type\":\"project_trust\",\"cwd\":${pi.tool.quoted(a.host.cwd)}}")
-    if pi.tool.text_at(v, "trusted") != "yes" { return }
-    if pi.tool.flag_at(v, "remember", false) { let _ = pi.trust.set(a.host.dir, a.host.cwd, .Some(true)) }
+    let said = pi.tool.text_at(v, "trusted")
+    if said != "yes" && said != "no" { return }
+    a.host.ask_trust = false
+    if pi.tool.flag_at(v, "remember", false) { let _ = pi.trust.set(a.host.dir, a.host.cwd, .Some(said == "yes")) }
+    if said == "no" { return }
     a.host.trusted = true
     a.host.keep_extensions = true
     a.load_resources()
+}
+
+/// What `project_trust` handlers say to a start of the terminal.
+pub fn Agent.trust_on_screen(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    a.trust()
+    if a.host.trusted { a.res = pi.context.load(a.host.cwd, a.host.home, a.host.dir, a.host.trusted, a.composed) }
 }
 
 /// Tells extensions that a session is in front of them, and takes the resource paths they add.
