@@ -44,7 +44,7 @@ had what the audit missed, or the difference is one of form. "Still weaker" rows
 | packages | 10 | 3 | 0 | 8 | 0 |
 | settings | 8 | 2 | 0 | 5 | 0 |
 | extensions | 1 | 4 | 1 | 5 | 0 |
-| ai-core | 52 | 3 | 0 | 5 | 43 |
+| ai-core | 55 | 5 | 0 | 9 | 34 |
 | ai-openai | 4 | 0 | 0 | 11 | 0 |
 | ai-anthropic-google | 12 | 5 | 0 | 15 | 2 |
 
@@ -68,5 +68,5 @@ Weaker rows that were not reached:
 
 - session: coding-agent:agent-session-concurrent:181, coding-agent:agent-session-tree-navigation:175, coding-agent:interactive-mode-compaction:116, coding-agent:interactive-mode-compaction:248, coding-agent:agent-session-boundaries:747, coding-agent:5943-session-start-notify:386, coding-agent:5943-session-start-notify:419, coding-agent:5943-session-start-notify:443, coding-agent:9154-prompt-during-tree-navigation:32, coding-agent:9340-9777-auto-compaction-cancellation:78
 - models: coding-agent:model-runtime-modify-models-compat:371, coding-agent:radius:207, coding-agent:remote-catalog-provider:400, coding-agent:7443-model-command-cached-match:20, coding-agent:virtual-models:80, coding-agent:virtual-models:233
-- ai-core: ai:constrained-sampling:401, ai:error-body:278, ai:event-stream:121, ai:images-models:202, ai:images-models:347, ai:images-models:374, ai:images-models:389, ai:oauth-device-code:68, ai:oauth-device-code:98, ai:oauth-callback-server:54, ai:oauth-callback-server:121, ai:oauth-callback-server:149, ai:oauth-callback-server:176, ai:providers:56, ai:providers:512, ai:stream:395, ai:stream:399, ai:stream:407, ai:stream:411, ai:stream:684, ai:stream:688, ai:stream:692, ai:stream:696, ai:stream:1579, ai:streaming-json:349, ai:streaming-json:514, ai:streaming-json:567, ai:streaming-json:589, ai:streaming-json:752, ai:streaming-json:763, ai:streaming-json:799, ai:streaming-tool-arguments:341, ai:streaming-tool-arguments:362, ai:validation-probes:703, ai:models-runtime:356, ai:models-runtime:498, ai:models-runtime:550, ai:models-runtime:626, ai:models-runtime:991, ai:models-runtime:1190, ai:models-runtime:1237, ai:models-runtime:1299, ai:models-runtime:1323
+- ai-core: ai:constrained-sampling:401, ai:error-body:278, ai:images-models:202, ai:images-models:347, ai:oauth-device-code:68, ai:oauth-device-code:98, ai:oauth-callback-server:54, ai:oauth-callback-server:121, ai:oauth-callback-server:176, ai:providers:512, ai:stream:395, ai:stream:399, ai:stream:407, ai:stream:411, ai:stream:684, ai:stream:688, ai:stream:692, ai:stream:696, ai:stream:1579, ai:streaming-json:514, ai:streaming-json:589, ai:streaming-json:752, ai:streaming-json:763, ai:streaming-json:799, ai:streaming-tool-arguments:341, ai:streaming-tool-arguments:362, ai:validation-probes:703, ai:models-runtime:356, ai:models-runtime:498, ai:models-runtime:626, ai:models-runtime:1190, ai:models-runtime:1237, ai:models-runtime:1299, ai:models-runtime:1323
 - ai-anthropic-google: ai:mistral-http-transport:40, ai:radius-oauth:400
