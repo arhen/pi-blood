@@ -73,6 +73,12 @@ pub struct Extensions {
     next: u64,
     /// Calls into the VM that ended and are not yet collected.
     done: Vec<(u64, bool, str, u64)>,
+    /// Whether the handler that runs can wait while the agent replaces the session, and what it asked for: the
+    /// promise and the request.
+    parks: bool = false,
+    parked: Option<(u64, str)> = .None,
+    /// Handlers that wait for such a request. A session of another project loads the extensions anew, without them.
+    waiting: u64 = 0,
     /// Some tool words the error of a call to a tool the model does not have, or changes the declarations.
     direct: bool,
     loadout: bool,
@@ -212,6 +218,8 @@ fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World
         return match std.sys.Env.var(pi.tool.text_at(v, "name")) { .Some(s) => (true, pi.tool.quoted(s)), .None => (true, "null") }
     }
     if op == "fetch" { return fetch(v) }
+    // Asked for where nothing can wait for it, such as in an event handler: it happens once the handler returns.
+    if op == "session" { h.ext.actions.push((pi.tool.text_at(v, "op"), raw.clone())); return (true, "{\"cancelled\":false}") }
     if op == "builtin" { return run_builtin(mut h, v) }
     if op == "shell_env" {
         let out: Vec<str> = []
@@ -436,12 +444,15 @@ fn turn(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, 
             continue
         }
         if op == "run" || op == "exec" { wanted.push((n, program(h, op, raw))); continue }
+        if op == "session" && h.ext.parks && h.ext.parked.is_none() { h.ext.parked = .Some((n, raw.clone())); continue }
         let (ok, text) = if op == "local_exec" { local_exec(mut h, vm, n, raw) } else { serve(mut h, op, raw) }
         if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
         if settle(vm, n, ok, if ok { text } else { pi.tool.quoted(text) }) is .Some(d) { return .Some(.Some(d.clone())) }
     }
     if attend(mut h, vm, mut procs) is .Some(d) { return .Some(.Some(d.clone())) }
     if asks.len() > 0 && h.answer_ui(vm, mut asks) is .Some(d) { return .Some(.Some(d.clone())) }
+    // The agent has the session, so the handler is left for as long as it takes; nothing else may be under way.
+    if h.ext.parked.is_some() && procs.len_linear() == 0 && asks.len() == 0 && running == 0 && wanted.len() == 0 { return .Some(.Some(Done { ok: false, text: PARKED.clone() })) }
     .None
 }
 
@@ -643,6 +654,17 @@ fn call_all(mut h: pi.host.Host, kind: str, calls: Vec<(str, str, str)>) -> Vec<
         return out
     }
     let vm = handle.vm
+    let parks = std.mem.replace(mut h.ext.parks, false)
+    let ids = send(mut h, vm, kind, calls)
+    out = drive(mut h, vm, ids)
+    h.ext.depth -= 1
+    h.ext.parks = parks
+    if h.ext.notices.len() > 200 { h.ext.notices.clear() }
+    out
+}
+
+/// Starts every call without waiting for one.
+fn send(mut h: pi.host.Host, vm: pi.js.Vm, kind: str, calls: Vec<(str, str, str)>) -> Vec<u64> needs { pi.World, std.tasks.Tasks } {
     h.ext.depth += 1
     vm.deadline(SLICE_MS)
     update(mut h, vm)
@@ -658,10 +680,35 @@ fn call_all(mut h: pi.host.Host, kind: str, calls: Vec<(str, str, str)>) -> Vec<
         let more = if extra.is_empty() { "" } else { ",${pi.tool.quoted(extra)}" }
         if (try vm.recv("[\"$kind\",$id,${pi.tool.quoted(name)},$payload$more]")) is .Err(e) { h.ext.done.push((id, false, e.text.clone(), std.sys.Clock.now())) }
     }
-    out = drive(mut h, vm, ids)
-    h.ext.depth -= 1
-    if h.ext.notices.len() > 200 { h.ext.notices.clear() }
-    out
+    ids
+}
+
+const PARKED: str = "\x00parked";
+
+/// Runs one call whose handler may replace the session, and does so while the handler waits.
+pub fn pi.agent.Agent.converse(mut a: pi.agent.Agent, kind: str, name: str, payload: str, io: pi.agent.Io) -> Done needs { pi.World, std.tasks.Tasks } {
+    let .Some(first) = a.host.ext.vm else { return Done { ok: false, text: "No extensions are loaded" } }
+    let ids = send(mut a.host, first.vm, kind, [(name.clone(), payload.clone(), "")])
+    loop {
+        let .Some(handle) = a.host.ext.vm else { return Done { ok: false, text: "The extensions were reloaded" } }
+        a.host.ext.parks = true
+        let got = drive(mut a.host, handle.vm, ids)[0].clone()
+        a.host.ext.parks = false
+        a.host.ext.depth -= 1
+        let .Some(request) = a.host.ext.parked.take() else { return got }
+        a.host.ext.waiting += 1
+        let (ok, text) = a.session_request(request.1, io)
+        // The handler went with the extensions it belonged to.
+        if a.host.ext.waiting == 0 { return Done { ok: true, text: "null" } }
+        a.host.ext.waiting -= 1
+        let .Some(again) = a.host.ext.vm else { return Done { ok: true, text: "null" } }
+        a.host.ext.depth += 1
+        update(mut a.host, again.vm)
+        let wrong = settle(again.vm, request.0, ok, if ok { text } else { pi.tool.quoted(text) })
+        // A handler that did not wait for the request is over already.
+        if wrong is .Some(d) { a.host.ext.depth -= 1; return d.clone() }
+        if got.text != PARKED { a.host.ext.depth -= 1; return got }
+    }
 }
 
 /// Runs what an extension passed to `ctx.compact` for when it is done; `error` is "" after success, and `result`
@@ -677,13 +724,6 @@ pub fn pi.host.Host.setup(mut h: pi.host.Host, id: str) -> Vec<(str, str)> needs
     let d = call(mut h, "callback", id, "{\"setup\":true}")
     if !d.ok { h.ext.notices.push("setup: ${d.text}"); return [] }
     pairs(d.text)
-}
-
-/// Runs the `withSession` of the call that led to the session now in front.
-pub fn pi.host.Host.replaced(mut h: pi.host.Host, id: str) needs { pi.World, std.tasks.Tasks } {
-    if id.is_empty() { return }
-    let d = call(mut h, "callback", id, "{\"replaced\":true}")
-    if !d.ok { h.ext.notices.push("withSession: ${d.text}") }
 }
 
 /// Lets `tool_result` handlers rewrite what a call gave.
@@ -977,14 +1017,21 @@ pub fn pi.host.Host.route(mut h: pi.host.Host, name: str, request: str) -> Resul
 }
 
 /// Runs `/name args`. Returns `.None` when no extension owns the command.
+pub fn pi.agent.Agent.command(mut a: pi.agent.Agent, name: str, args: str, io: pi.agent.Io) -> Option<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
+    if !a.host.ext.commands.any({ c => c.0 == name }) { return .None }
+    .Some(command_outcome(a.converse("command", name, pi.tool.quoted(args), io)))
+}
+
+/// [[pi.agent.Agent.command]] without an agent: a session the handler asks for is only noted.
 pub fn pi.host.Host.command(mut h: pi.host.Host, name: str, args: str) -> Option<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
-    let known = false
-    for (n, _) in h.ext.commands { if n == name { known = true } }
-    if !known { return .None }
-    let d = call(mut h, "command", name, pi.tool.quoted(args))
-    if !d.ok { return .Some(pi.tool.bad(d.text)) }
+    if !h.ext.commands.any({ c => c.0 == name }) { return .None }
+    .Some(command_outcome(call(mut h, "command", name, pi.tool.quoted(args))))
+}
+
+fn command_outcome(d: Done) -> pi.tool.Outcome {
+    if !d.ok { return pi.tool.bad(d.text) }
     let v = std.json.Value.parse(d.text) ?? std.json.Value.Null
-    .Some(pi.tool.ok(if v.is_null() { "" } else { v.as_str() ?? d.text }))
+    pi.tool.ok(if v.is_null() { "" } else { v.as_str() ?? d.text })
 }
 
 /// Runs the handler of the shortcut on `key`, such as "ctrl+g". False when no extension has it.

@@ -70,7 +70,7 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 | `custom` and editor components | `handleInput(data)` | `handleInput(data, keyName)`; no `invalidate`, no `CustomEditor` to extend |
 | `registerVirtualModel` | `route(request)` | `route(request, ctx)` |
 | `newSession` `setup` | appenders return the entry id | return nothing |
-| `navigateTree`, `newSession`, `fork`, `switchSession` | resolve when done, `cancelled` may be true | happen after the handler returns, `cancelled` is false |
+| `navigateTree`, `newSession`, `fork`, `switchSession` in an event handler or shortcut (upstream's `ctx` has them in commands only) | not there | happen after the handler returns, `cancelled` is false |
 | `ctx.executeTool` `onUpdate` | every tool | extension tools only |
 | `modelRegistry.getModelsOfType("chat")` | model-registry.ts:151 | Differs: only models with a key |
 

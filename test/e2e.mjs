@@ -2,9 +2,9 @@
 import { execFileSync, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync } from "node:fs";
+import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync, realpathSync } from "node:fs";
 import { loadavg, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import assert from "node:assert/strict";
 import { serve } from "./meet-server.mjs";
 
@@ -1324,6 +1324,21 @@ export default (pi) => {
 		assert.match(sent, /FIRST\\nSECOND/);
 		assert.match(sent, /INJECTED user/);
 		assert.match(JSON.stringify(seen[1].body.messages.at(-1)), /A:two.*not that/);
+	},
+	async "extensions: switchSession within the project goes on in the handler; to another project it ends there, without an error"() {
+		const at = setup({ ".pi-blood/extensions/go.js": `export default (pi) => {
+  pi.registerCommand("go", { handler: async (args, ctx) => { const r = await ctx.switchSession(args, { withSession: async (n) => n.ui.notify("with") }); return "after " + r.cancelled; } });
+  pi.registerCommand("where", { handler: async (args, ctx) => "where " + ctx.cwd.split("/").pop() });
+};` });
+		mkdirSync(join(at.home, "other"));
+		for (const [cwd, went] of [[at.cwd, true], [join(at.home, "other"), false]]) {
+			const file = join(at.home, "past-" + went + ".jsonl"), timestamp = "2026-01-01T00:00:00.000Z";
+			writeFileSync(file, [{ type: "session", version: 3, id: "past" + went, timestamp, cwd: realpathSync(cwd) }, { type: "message", id: "u1", parentId: null, timestamp, message: { role: "user", content: "hi", timestamp: 1 } }].map((x) => JSON.stringify(x)).join("\n") + "\n");
+			const r = await run(at, ["--mode", "rpc", ...M], { input: [`/go ${file}`, "/where"].map((message) => JSON.stringify({ type: "prompt", message })).join("\n") + "\n" });
+			const results = r.out.trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.type === "command_result");
+			assert.deepEqual(results.map((x) => [x.text, x.isError]), [[went ? "after false" : "", false], ["where " + basename(cwd), false]], r.out + r.err);
+			assert.equal(/"with"/.test(r.out), went, r.out);
+		}
 	},
 	async "extensions: newSession's setup writes what withSession then finds, and compact hands its result over"() {
 		const at = setup({ ".pi-blood/settings.json": { compaction: { keepRecentTokens: 1 } }, ".pi-blood/extensions/fresh.js": `export default (pi) => {
