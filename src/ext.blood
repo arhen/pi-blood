@@ -173,20 +173,6 @@ fn fetch(v: std.json.Value) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
     (true, "{\"status\":${s.status()},\"ok\":${if s.is_ok() { "true" } else { "false" }},\"contentType\":${pi.tool.quoted(kind)},\"body\":${pi.tool.quoted(text)}}")
 }
 
-/// `pi.exec(command, args)`. One that is `untied` runs on after the user stopped the run.
-fn run_program(h: pi.host.Host, v: std.json.Value) -> pi.tools.Ran needs { pi.Crew, std.tasks.Tasks } {
-    let never = std.tasks.CancelSource.new()
-    let dir = pi.tool.text_at(v, "cwd")
-    let cwd = if dir.is_empty() { h.cwd.clone() } else { dir }
-    let program = pi.tool.text_at(v, "command")
-    let args = pi.tool.strings_at(v, "args")
-    let timeout = pi.tool.count_at(v, "timeout", 0)
-    let room = pi.tool.count_at(v, "maxBuffer", pi.tools.MAX_BUFFER)
-    let got = if pi.tool.flag_at(v, "untied", false) { pi.tools.exec(program, args, cwd, never, timeout, room) } else { pi.tools.exec(program, args, cwd, h.stop, timeout, room) }
-    std.tasks.CancelSource.close(move never)
-    got
-}
-
 fn outcome_json(o: pi.tool.Outcome) -> str {
     let content: Vec<str> = ["{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}"]
     for i in o.images { content.push("{\"type\":\"image\",\"data\":\"${i.data}\",\"mimeType\":\"${i.mime}\"}") }
@@ -253,15 +239,6 @@ fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World
             }
             .Err(why) => (false, why),
         }
-    }
-    if op == "run" {
-        let got = run_program(h, v)
-        return (true, "{\"stdout\":${pi.tool.quoted(got.stdout)},\"stderr\":${pi.tool.quoted(got.stderr)},\"code\":${got.code},\"killed\":${got.killed},\"truncated\":${got.truncated}}")
-    }
-    if op == "exec" {
-        let cwd = pi.tool.text_at(v, "cwd")
-        let o = pi.tools.bash(pi.tool.text_at(v, "command"), if cwd.is_empty() { h.cwd.clone() } else { cwd }, pi.tool.count_at(v, "timeout", 0), 0, h.stop)
-        return (true, "{\"ok\":${if o.failed { "false" } else { "true" }},\"output\":${pi.tool.quoted(o.text)}}")
     }
     let call = pi.tool.Call { id: "ext", name: pi.tool.text_at(v, "name"), args: pi.tool.raw_at(v, "args") }
     let caller = pi.tool.text_at(v, "caller")
@@ -413,49 +390,88 @@ fn take_in(mut h: pi.host.Host, vm: pi.js.Vm, mut asked: Vec<(u64, str, str)>) -
     any
 }
 
+/// One turn of [[pump]]: `.Some` when there is nothing left to pump for. `running` counts the `pi.exec` programs under
+/// way, and `wanted` takes those to start.
+fn turn(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, mut asks: Vec<Ask>, stopped: bool, running: u64, mut wanted: Vec<(u64, Program)>) -> Option<Option<Done>> needs { pi.World, std.tasks.Tasks } {
+    let asked: Vec<(u64, str, str)> = std.mem.replace(mut h.ext.stream.asked, [])
+    let any = take_in(mut h, vm, mut asked) || asked.len() > 0
+    h.answer_flights()
+    // What a handler asked for without waiting is still served.
+    if ids.all({ id => h.ext.done.any({ d => d.0 == id }) }) && asked.all({ a => a.1.starts_with("ui") }) && running == 0 { return .Some(.None) }
+    if !any && running > 0 { std.sys.Clock.sleep(std.time.millis(2)) }
+    else if !any && procs.len_linear() == 0 && asks.len() == 0 {
+        let left = h.ext.due() ?? return .Some(.Some(Done { ok: false, text: "The extension is waiting on a promise that can never settle." }))
+        if !stopped && h.stop.is_cancelled() { return .Some(.Some(Done { ok: false, text: "The run was stopped." })) }
+        std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(left, 20).to_i64()))
+    }
+    for id in expired(mut h) {
+        vm.deadline(SLICE_MS)
+        if (try vm.recv("[\"tick\",0,$id]")) is .Err(e) { return .Some(.Some(Done { ok: false, text: e.text.clone() })) }
+    }
+    // The screen comes first: a component must show before what it waits for is served.
+    for (n, op, raw) in asked {
+        if op == "ui" { if h.open_ui(vm, n, raw, mut asks) is .Some(d) { return .Some(.Some(d.clone())) } }
+        else if op == "ui_paint" { h.paint_ui(n, raw, asks) }
+        else if op == "ui_close" { if h.close_ui(vm, n, mut asks) is .Some(d) { return .Some(.Some(d.clone())) } }
+    }
+    for (n, op, raw) in asked {
+        if op.starts_with("ui") { continue }
+        if op == "spawn" {
+            if start(mut h, vm, n, raw, mut procs) is .Some(d) { return .Some(.Some(d.clone())) }
+            continue
+        }
+        if op == "run" || op == "exec" { wanted.push((n, program(h, op, raw))); continue }
+        let (ok, text) = if op == "local_exec" { local_exec(mut h, vm, n, raw) } else { serve(mut h, op, raw) }
+        if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
+        if settle(vm, n, ok, if ok { text } else { pi.tool.quoted(text) }) is .Some(d) { return .Some(.Some(d.clone())) }
+    }
+    if attend(mut h, vm, mut procs) is .Some(d) { return .Some(.Some(d.clone())) }
+    if asks.len() > 0 && h.answer_ui(vm, mut asks) is .Some(d) { return .Some(.Some(d.clone())) }
+    .None
+}
+
 /// `.Some` when the VM cannot finish the calls that are left.
 fn pump(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, mut asks: Vec<Ask>) -> Option<Done> needs { pi.World, std.tasks.Tasks } {
     let told = h.stop.is_cancelled()
     let stopped = told
-    loop {
-        h.land(0)
-        if !told && h.stop.is_cancelled() {
-            told = true
-            let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]")
-        }
-        let asked: Vec<(u64, str, str)> = std.mem.replace(mut h.ext.stream.asked, [])
-        let any = take_in(mut h, vm, mut asked) || asked.len() > 0
-        h.answer_flights()
-        // What a handler asked for without waiting is still served.
-        if ids.all({ id => h.ext.done.any({ d => d.0 == id }) }) && asked.all({ a => a.1.starts_with("ui") }) { return .None }
-        if !any && procs.len_linear() == 0 && asks.len() == 0 {
-            let left = h.ext.due() ?? return .Some(Done { ok: false, text: "The extension is waiting on a promise that can never settle." })
-            if !stopped && h.stop.is_cancelled() { return .Some(Done { ok: false, text: "The run was stopped." }) }
-            std.sys.Clock.sleep(std.time.millis(std.num.min<u64>(left, 20).to_i64()))
-        }
-        for id in expired(mut h) {
-            vm.deadline(SLICE_MS)
-            if (try vm.recv("[\"tick\",0,$id]")) is .Err(e) { return .Some(Done { ok: false, text: e.text.clone() }) }
-        }
-        // The screen comes first: a component must show before what it waits for is served.
-        for (n, op, raw) in asked {
-            if op == "ui" { if h.open_ui(vm, n, raw, mut asks) is .Some(d) { return .Some(d) } }
-            else if op == "ui_paint" { h.paint_ui(n, raw, asks) }
-            else if op == "ui_close" { if h.close_ui(vm, n, mut asks) is .Some(d) { return .Some(d) } }
-        }
-        for (n, op, raw) in asked {
-            if op.starts_with("ui") { continue }
-            if op == "spawn" {
-                if start(mut h, vm, n, raw, mut procs) is .Some(d) { return .Some(d) }
-                continue
+    let stop = h.stop.share()
+    defer std.tasks.CancelSource.close(move stop)
+    let results = std.sync.Channel.new<(u64, str)>(0)
+    defer std.sync.Channel.release(move results)
+    let sink = results.sink()
+    defer std.sync.Sink.release(move sink)
+    let end: Option<Done> = .None
+    // A fork cannot own a value made inside the loop, so each takes its program from here.
+    let queue = std.sync.Channel.new<(u64, Program)>(0)
+    defer std.sync.Channel.release(move queue)
+    scope {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        let running: u64 = 0
+        loop {
+            h.land(0)
+            if !told && h.stop.is_cancelled() {
+                told = true
+                let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]")
             }
-            let (ok, text) = if op == "local_exec" { local_exec(mut h, vm, n, raw) } else { serve(mut h, op, raw) }
-            if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
-            if settle(vm, n, ok, if ok { text } else { pi.tool.quoted(text) }) is .Some(d) { return .Some(d) }
+            let broke: Option<Done> = .None
+            while results.try_recv() is .Ok(x) {
+                running -= 1
+                if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
+                if settle(vm, x.0, true, x.1) is .Some(d) { broke = .Some(d.clone()) }
+            }
+            if broke.is_some() { end = move broke; break }
+            let wanted: Vec<(u64, Program)> = []
+            let done = turn(mut h, vm, ids, mut procs, mut asks, stopped, running, mut wanted)
+            if done is .Some(d) { end = d.clone(); break }
+            for w in wanted {
+                running += 1
+                let _ = queue.try_send(w.clone())
+                tasks.push_linear(fork { if queue.try_recv() is .Ok(next) { next.1.run(next.0, stop, sink) } })
+            }
         }
-        if attend(mut h, vm, mut procs) is .Some(d) { return .Some(d) }
-        if asks.len() > 0 && h.answer_ui(vm, mut asks) is .Some(d) { return .Some(d) }
+        tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
     }
+    end
 }
 
 fn strings(raw: str) -> Vec<str> {

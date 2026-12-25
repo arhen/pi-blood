@@ -197,6 +197,7 @@ const MEETINGS = {
 	"a command and stdio": ["bash", "s1"],
 	"a command and HTTP": ["bash", "w1"],
 	"stdio and HTTP": ["s1", "w1"],
+	"two extensions that run programs": ["ext_shell", "ext_args"],
 	"an extension and a command": ["ext_shell", "bash"],
 	"an extension and stdio": ["ext_shell", "s1"],
 	"an extension and HTTP": ["ext_args", "w1"],
@@ -261,7 +262,7 @@ async function overlap(direct) {
 
 // A call's end is told when it ends: the slow first call of each group only ends once it has seen the second one's end,
 // which an extension handler writes down.
-const ENDS = { command: "bash", stdio: "s1", "stdio beside it": "s1", HTTP: "w1" };
+const ENDS = { command: "bash", stdio: "s1", "stdio beside it": "s1", HTTP: "w1", extension: "ext_args" };
 const ENDED_EXT = `export default function (pi) {
 	pi.on("tool_execution_end", async (e) => {
 		const sign = e.result.content[0]?.text.trim();
