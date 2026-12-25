@@ -47,7 +47,7 @@ refresh for all of them, on the callback server and PKCE code that `src/oauth.bl
 
 ## First-party features (user decision, 24 December)
 
-Four of the user's own pi extensions become part of pi-blood itself, written in Blood, not run as extensions:
+Five of the user's own pi extensions become part of pi-blood itself, written in Blood, not run as extensions:
 
 | Feature | Source under `~/Code/personal/pi-extensions/packages` (read-only) | Blood files | Ledger |
 |---|---|---|---|
@@ -55,6 +55,7 @@ Four of the user's own pi extensions become part of pi-blood itself, written in 
 | goal | `core/pi-core-goal` | `src/goal*.blood` | `parity/own/goal.tsv` |
 | modes | `add/pi-add-mode` | `src/mode*.blood` | `parity/own/mode.tsv` |
 | senja | `add/pi-senja` | `src/senja*.blood`, theme data | `parity/own/senja.tsv` |
+| 9router | `add/pi-add-9router` | `src/ninerouter*.blood` | `parity/own/9router.tsv` |
 
 - Their own tests are ported like upstream's, one ledger row per case, in `parity/own/`, which is not part of upstream's
   totals. Same columns and statuses.
