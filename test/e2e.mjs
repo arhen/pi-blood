@@ -116,7 +116,10 @@ async function router() {
 const NINE_FILES = { ".pi-blood/9router-model-metadata.json": { ts: Date.now(), data: {} } };
 
 const homes = [];
-function setup(files = {}) {
+// The cases upstream has too run in upstream's `codemode.mode`; `mode: ""` leaves our default, `files`.
+function setup(files = {}, mode = "on") {
+	const settings = files[".pi-blood/settings.json"] ?? {};
+	if (mode && typeof settings !== "string") files = { ...files, ".pi-blood/settings.json": { ...settings, codemode: { mode, ...settings.codemode } } };
 	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
 	homes.push(home);
 	const cwd = join(home, "work");
@@ -317,6 +320,8 @@ async function ends(direct) {
 const isChild = (sent) => JSON.stringify(sent.system ?? "").includes("You are running as a subagent");
 const texts = (sent) => JSON.stringify(sent.messages);
 const script_of = (code) => ({ calls: [["codemode", { code }]] });
+// The tools a request declares, whatever the API.
+const declaredNames = (sent) => (sent.tools ?? []).flatMap((t) => t.functionDeclarations ?? [t]).map((t) => t.name ?? t.function.name).filter((n) => !n.startsWith("__")).sort();
 // `leader` replies in order; `child` answers each request of a child.
 function team(leader, child) {
 	seen = [];
@@ -687,6 +692,59 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		const types = r.out.trim().split("\n").map((l) => JSON.parse(l).type);
 		assert.equal(types[0], "session");
 		assert.equal(types.at(-1), "agent_settled");
+	},
+	async "codemode files mode: read, edit and write are direct, the rest is refused with its script, on every provider API"() {
+		for (const [api, id] of [["anthropic-messages"], ["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
+			const models = id ? { ".pi-blood/models.json": { providers: { mine: { baseUrl: base + "/v1", api, apiKey: "secret", models: [{ id }] } } } } : {};
+			const at = setup({ ...models, "work/a.txt": "FIRST" }, "");
+			const model = id ? ["--model", "mine/" + id] : M;
+			plays({ calls: [["read", { path: "a.txt" }], ["bash", { command: "echo no > made.txt" }]] }, script_of("return (await tools.bash({ command: 'echo ran' })).output"), { text: "done" });
+			const r = await run(at, ["--mode", "json", ...model, "go"]);
+			assert.equal(r.code, 0, r.err);
+			assert.deepEqual(declaredNames(seen[0].body), ["codemode", "edit", "read", "write"], api);
+			assert.match(JSON.stringify(seen[0].body), /called inside a `codemode` script/, api);
+			assert.ok(!existsSync(join(at.cwd, "made.txt")), api);
+			const second = JSON.stringify(seen[1].body);
+			assert.ok(second.includes("FIRST") && second.includes('return await tools.bash({ command: \\"echo no > made.txt\\" });'), second);
+			assert.match(JSON.stringify(seen[2].body), /ran\\/, api);
+			const refused = r.out.trim().split("\n").map((l) => JSON.parse(l)).find((e) => e.type === "tool_execution_end" && e.toolName === "bash" && !e.parentToolCallId);
+			assert.equal(refused.isError, true, api);
+		}
+	},
+	async "codemode files mode: a session with direct calls resumes on every provider API"() {
+		for (const [api, id] of [["anthropic-messages"], ["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
+			const models = id ? { ".pi-blood/models.json": { providers: { mine: { baseUrl: base + "/v1", api, apiKey: "secret", models: [{ id }] } } } } : {};
+			const at = setup(models);
+			const model = id ? ["--model", "mine/" + id] : M;
+			plays({ calls: [["bash", { command: "echo OLDCALL" }]] }, { text: "first" });
+			assert.equal((await run(at, ["-p", ...model, "one"])).out, "first\n");
+			writeFileSync(join(at.dir, "settings.json"), "{}");
+			plays({ calls: [["bash", { command: "echo no" }]] }, { text: "second" });
+			const r = await run(at, ["-p", ...model, "-c", "two"]);
+			assert.equal(r.out, "second\n", r.err);
+			// Anthropic keeps a removed tool in the list and says mid-conversation that it is gone.
+			if (api !== "anthropic-messages") assert.deepEqual(declaredNames(seen[0].body), ["codemode", "edit", "read", "write"], api);
+			assert.match(JSON.stringify(seen[0].body), /echo OLDCALL/, api);
+			assert.match(JSON.stringify(seen[1].body), /Tool bash did not run/, api);
+		}
+	},
+	async "codemode files mode: without codemode the tools run directly"() {
+		for (const off of [["--exclude-tools", "codemode"], ["--tools", "read,bash"]]) {
+			const at = setup({}, "");
+			plays({ calls: [["bash", { command: "echo yes > made.txt" }]] }, { text: "done" });
+			assert.equal((await run(at, ["-p", ...M, ...off, "go"])).code, 0);
+			assert.ok(declaredNames(seen[0].body).includes("bash"), off.join());
+			assert.ok(existsSync(join(at.cwd, "made.txt")), off.join());
+		}
+	},
+	async "codemode files mode: a subagent has the leader's mode within the tools its run allows"() {
+		for (const [mode, expected] of [["", ["codemode", "read"]], ["on", ["ask_parent", "codemode", "find", "grep", "ls", "notify_parent", "poll_agent_messages", "read", "send_agent_message"]]]) {
+			const at = setup({}, mode);
+			team([script_of('return await tools.subagent({ agent: "a", task: "TASK-A", autoAwait: true })'), { text: "done" }], () => ({ text: "answer A" }));
+			const r = await run(at, ["-p", ...M, "go"]);
+			assert.equal(r.code, 0, r.err);
+			assert.deepEqual(declaredNames(seen.find((q) => isChild(q.body)).body), expected, "mode " + mode);
+		}
 	},
 	async "every provider API carries text, tools and results"() {
 		for (const [api, id] of [["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
