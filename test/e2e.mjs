@@ -1,5 +1,5 @@
 // Runs the built ./pi against a scripted model server. Usage: node test/e2e.mjs [name-filter]
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync, realpathSync } from "node:fs";
@@ -1618,6 +1618,50 @@ export default (pi) => {
 		assert.match(s, /Bug report exported to:/);
 		assert.ok(seen.length === 2 && JSON.stringify(seen[1].body).includes("<user-report>"), s);
 		assert.equal(readdirSync(at.cwd).filter((f) => /^pi-blood-bug-report-.*\.zip$/.test(f)).length, 1);
+	},
+	async "start: a deleted working directory is an error and exit code 1"() {
+		const at = setup({});
+		const run = spawnSync("/bin/sh", ["-c", 'rmdir "$PWD" && exec "$0" --no-extensions --version', pi], { cwd: at.cwd, env: { PATH: process.env.PATH, HOME: at.home }, encoding: "utf8" });
+		assert.equal(run.status, 1, run.stderr);
+		assert.match(run.stderr, /The current working directory no longer exists/);
+	},
+	async "bash: a full output that cannot be saved is said to the script, the model and the next prompt"() {
+		const at = setup({});
+		const code = "const r = await tools.bash({ command: 'seq 300000' }); return [r.truncated, r.full_output_path ?? 'no file', r.full_output_error.slice(0, 6), r.output.slice(0, 5), r.output.endsWith('299999\\n300000\\n')];";
+		plays({ calls: [["codemode", { code }]] }, { calls: [["bash", { command: "seq 300000" }]] }, { text: "done" }, { text: "seen" });
+		const child = start(at, ["--mode", "rpc"], { TMPDIR: join(at.home, "missing") });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		const until = async (pattern) => { while (!pattern.test(out) && child.exitCode === null && !child.killed) await new Promise((ok) => setTimeout(ok, 50)); };
+		const send = (line) => child.stdin.write(JSON.stringify(line) + "\n");
+		send({ type: "prompt", message: "go" });
+		await within(until(/"type":"agent_settled"/), "first run");
+		send({ type: "bash", id: "b", command: "seq 3000" });
+		await within(until(/"id":"b"[^\n]*"command":"bash"|"command":"bash"[^\n]*"id":"b"/), "bash answer");
+		const bash = out.split("\n").filter(Boolean).map((l) => JSON.parse(l)).find((l) => l.id === "b" && l.type === "response")?.data ?? {};
+		assert.ok("truncated" in bash, out.split("\n").filter((l) => l.includes('"command":"bash"') || l.includes('"id":"b"')).join("\n").slice(0, 2000));
+		send({ type: "prompt", message: "next" });
+		await within(until(/seen[\s\S]*"type":"agent_settled"/), "second run");
+		child.stdin.end();
+		assert.match(JSON.stringify(seen[1].body), /\[true,\\*"no file\\*",\\*"ENOENT\\*",\\*"\[\.\.\. /, out);
+		assert.match(JSON.stringify(seen[1].body), /true\]/);
+		assert.match(JSON.stringify(seen[2].body), /Showing lines \d+-300000 of 300000\. Could not save the full output: ENOENT/);
+		assert.ok(bash.truncated && bash.fullOutputPath === undefined && /ENOENT/.test(bash.fullOutputError) && /2999\n3000\n?$/.test(bash.output), JSON.stringify(bash));
+		assert.match(JSON.stringify(seen[3].body), /\[Output truncated\. Could not save the full output: ENOENT/);
+	},
+	async "terminal: a large edit does not redraw the screen"() {
+		const lines = Array.from({ length: 1000 }, (_, i) => `line ${i}`);
+		const at = setup({ "work/large-edit.txt": lines.join("\n") + "\n", ".pi-blood/settings.json": { tuiMode: "regular" } });
+		const edits = [50, 150, 250, 350, 450, 550, 650, 750, 850, 950].map((n) => ({ oldText: `${lines[n - 1]}\n${lines[n]}\n${lines[n + 1]}`, newText: `${lines[n - 1]}\n${lines[n]} changed\n${lines[n + 1]}` }));
+		plays({ calls: [["edit", { path: "large-edit.txt", edits }]] }, { text: "edited" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1", "/senja\r", "@0.5", "go\r", "@3", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi, PI_TUI_DEBUG_REDRAW: "1" } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /line 950 changed/);
+		const log = readFileSync(join(at.dir, "pi-tui-debug.log"), "utf8");
+		assert.deepEqual(log.split("\n").filter((l) => l.includes("content changed") || l.includes("height changed")), [], log);
 	},
 	async "terminal: ctrl+z stops pi, and continuing it brings the screen back"() {
 		const at = setup({});
