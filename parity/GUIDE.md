@@ -49,7 +49,8 @@ refresh for all of them, on the callback server and PKCE code that `src/oauth.bl
 
 pi's short system prompt is part of what makes it good. Add a line only when the model needs it on every request;
 what it needs now and then belongs in a tool's own description, in `api()` or in the installed docs. Codemode is
-preferred by one rule, never forced: direct calls run. `codemode.mode` is upstream's: `on` (default) and `only`.
+preferred by one rule, never forced: direct calls run. The three goal tools are declared only while
+the session has a goal (user decision, 26 December). `codemode.mode` is upstream's: `on` (default) and `only`.
 
 ## First-party features (user decision, 24 December)
 
