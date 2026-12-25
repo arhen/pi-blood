@@ -203,6 +203,56 @@ async function until(done, why) {
 }
 
 const tests = {
+	async "goal: pause, clear and the summary take effect while a turn runs"() {
+		const WAIT = { calls: [["bash", { command: "until [ -e go ]; do sleep 0.05; done" }]] };
+		for (const [command, status] of [["/goal pause", "Goal paused (/goal resume)"], ["/goal clear", undefined]]) {
+			const at = setup();
+			plays(WAIT, { text: "over" });
+			const child = start(at, ["--mode", "rpc", ...M]);
+			let out = "";
+			child.stdout.on("data", (d) => (out += d));
+			const lines = () => out.split("\n").filter((l) => l.endsWith("}")).map((l) => JSON.parse(l));
+			const send = (line) => child.stdin.write(JSON.stringify(line) + "\n");
+			const statuses = () => lines().filter((l) => l.method === "setStatus").map((l) => l.statusText);
+			send({ type: "prompt", message: "/goal ship it" });
+			await until(() => out.includes("tool_execution_start"), () => out.slice(-2000));
+			send({ id: "s", type: "steer", message: "/goal pause" });
+			send({ id: "b", type: "prompt", message: "/goal" });
+			send({ id: "c", type: "prompt", message: command });
+			// The tool still waits, so this is from before the turn ended.
+			await until(() => lines().some((l) => l.id === "c") && statuses().at(-1) === status, () => out.slice(-2000));
+			assert.match(lines().find((l) => l.id === "s").error, /cannot be queued/);
+			assert.equal(lines().find((l) => l.id === "c").data.disposition, "handled");
+			assert.ok(!out.includes("tool_execution_end"));
+			writeFileSync(join(at.cwd, "go"), "");
+			await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
+			await new Promise((ok) => setTimeout(ok, 500));
+			child.stdin.end();
+			await new Promise((ok) => child.on("close", ok));
+			assert.equal(seen.length, 2, "the turn went on, and no continuation followed");
+			assert.equal(statuses().at(-1), status);
+			const roles = lines().filter((l) => l.type === "message_end").map((l) => l.message.customType ?? l.message.role).filter((r) => r !== "system");
+			assert.deepEqual(roles, ["goal-ui", "goal-continuation", "assistant", "toolResult", "goal-ui", "goal-ui", "assistant"].filter((r) => roles.includes(r)));
+			const goal = lines().filter((l) => l.type === "entry_appended" && l.entry.customType === "goal").at(-1).entry.data.goal;
+			assert.equal(goal?.status, command === "/goal pause" ? "paused" : undefined);
+		}
+
+		const at = setup();
+		plays(WAIT, { text: "OVER" });
+		const child = spawn("python3", ["-I", "-u", join(root, "test/tui.py"), base, at.home,
+			"/goal ship it\\r", "@1.5", "/goal pause\\r", "@0.3", "\\r", "@1", "?", "@3", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => {
+			s += d;
+			// The first screen shows the pause while the tool still waits; only then may it end.
+			if (s.includes("Goal paused (/goal resume)")) writeFileSync(join(at.cwd, "go"), "");
+		});
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /running[\s\S]*Goal paused \(\/goal resume\)[\s\S]*OVER/, s);
+		assert.doesNotMatch(s, /later: \/goal|cancelled|aborted/, s);
+		assert.equal(seen.length, 2, s);
+	},
 	async "goal: a compaction in the middle of a run does not lose its replies"() {
 		for (const limited of [true, false]) {
 			const at = setup({
