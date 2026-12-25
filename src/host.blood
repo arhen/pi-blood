@@ -613,6 +613,8 @@ pub fn Host.sign_out(mut h: Host, name: str) -> str needs { pi.World, std.tasks.
     let .Some(k) = h.server(name) else { return "No MCP server is named $name" }
     h.servers[k].stop()
     h.servers[k].state = pi.mcp.State.SignIn
+    // Signed out: nothing may send the token again.
+    h.servers[k].forget()
     let c = h.servers[k].config.clone()
     let _ = pi.oauth.remove(h.dir, c.name, c.url)
     ""
@@ -734,8 +736,8 @@ fn Host.tell_nested(h: Host, kind: str, id: str, name: str, parent: str, rest: s
 pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns: u64) -> Vec<pi.tool.Outcome> needs { pi.World, std.tasks.Tasks } {
     let began = std.sys.Clock.now()
     let out: Vec<pi.tool.Outcome> = []
-    if !nested && calls.len() > 1 && calls.any({ c => h.sequential(c.name) }) {
-        for c in calls { for o in h.batch([c.clone()], false, limit_ns) { out.push(o.clone()) } }
+    if calls.len() > 1 && calls.any({ c => h.sequential(c.name) }) {
+        for c in calls { for o in h.batch([c.clone()], nested, limit_ns) { out.push(o.clone()) } }
         return out
     }
     let jobs: Vec<pi.builtin.Job> = []
@@ -792,6 +794,7 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
             }
             .Mcp => {
                 let .Some(k) = h.server(d.server) else { continue }
+                if h.servers[k].state == pi.mcp.State.SignIn { out[i] = pi.tool.bad("MCP server \"${d.server}\" requires sign-in. Run /mcp to sign in."); continue }
                 // A connection that dropped is opened again on the next call.
                 if h.servers[k].state == pi.mcp.State.Idle { h.connect(false) }
                 // Calls over HTTP each block on their response, so those of one server are sent together below.
@@ -850,15 +853,32 @@ pub fn Host.batch(mut h: Host, calls: Vec<pi.tool.Call>, nested: bool, limit_ns:
         pi.senja_writes.after(wrote, mut done)
     }
     for i in 0..jobs.len() { ran.push(jobs[i].at); out[jobs[i].at] = done[i].clone() }
+    // Taken out of `h` so that progress can be told while a server is borrowed.
+    let live = std.mem.replace(mut h.live, Vec.new_linear<pi.agent.Io>())
     for (i, k, id) in waits {
         ran.push(i)
         let server = h.servers[k].config.name.clone()
-        let reply = try { pi.mcp.call_result(h.servers[k].wait_unless(id, h.stop)?)? }
+        let parent = if nested && !h.caller.is_empty() { ",\"parentToolCallId\":${pi.tool.quoted(h.caller)}" } else { "" }
+        let head = "{\"type\":\"tool_execution_update\",\"toolCallId\":${pi.tool.quoted(calls[i].id)},\"toolName\":${pi.tool.quoted(calls[i].name)}$parent,\"args\":${if calls[i].args.is_empty() { "{}" } else { calls[i].args.clone() }}"
+        let last = ""
+        let reply = try {
+            pi.mcp.call_result(h.servers[k].wait_telling(id, h.stop, { (text: str) -> () =>
+                if text != last && live.len_linear() > 0 {
+                    last = text.clone()
+                    live[0].emit("$head,\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(text)}}],\"details\":{\"server\":${pi.tool.quoted(server)}}}}")
+                }
+            })?)?
+        }
         match reply {
-            .Ok(r) => out[i] = pi.mcp.outcome(server, calls[i].name, r, h.servers[k].resources),
+            .Ok(r) => {
+                let tool = if h.locate(calls[i].name) is .Some(d) { d.remote.clone() } else { calls[i].name.clone() }
+                out[i] = pi.mcp.outcome(server, tool, r, h.servers[k].resources)
+            }
             .Err(e) => { out[i] = pi.tool.bad("MCP server $server: ${e.text}"); h.dropped(k, e) },
         }
     }
+    let empty = std.mem.replace(mut h.live, move live)
+    empty.drain_with { move s => s.close() }
     for (i, _, _) in waits { out[i].ended = std.sys.Clock.now(); out[i].ms = (out[i].ended - began) / 1000000 }
     let together: Vec<(u64, str, str)> = []
     for (i, d, args) in late {

@@ -191,6 +191,7 @@ fn withdraws(exposure: str) needs { pi.World, std.tasks.Tasks, std.test.Asserts 
         h.connect_all()
         assert names(h, direct).contains("mcp__docs__fail") == present
         assert names(h, direct).contains("mcp__docs__search")
+        if !present { for def in h.defs { if def.name == "codemode" { assert !def.about.contains("mcp__docs__fail") } } }
     }
 }
 
@@ -212,6 +213,7 @@ test "lists and reads resources with Codex's resource tools" {
         defer h.close()
         h.connect(true)
         for n in ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"] { assert names(h, true).contains(n) }
+        assert (h.find("read_mcp_resource") ?? pi.builtin.codemode()).annotations == r#"{"readOnlyHint":true}"#
         assert call(mut h, "list_mcp_resources", "{}").text == r#"{"resources":[{"server":"docs","uri":"docs://intro","name":"intro","mimeType":"text/markdown"}]}"#
         assert call(mut h, "list_mcp_resource_templates", r#"{"server":"docs"}"#).text == r#"{"server":"docs","resourceTemplates":[{"server":"docs","uriTemplate":"docs://pages/{slug}","name":"page"}]}"#
         assert call(mut h, "read_mcp_resource", r#"{"server":"docs","uri":"docs://pages/setup"}"#).text == "# docs://pages/setup"
@@ -238,7 +240,7 @@ test "applies per-tool exposure overrides" {
         defer h.close()
         h.connect_all()
         // `search` is declared, `shot` is only callable from codemode, `fail` keeps the server's `hidden`.
-        assert remote(h, true) == "mcp__docs__search"
+        assert remote(h, true) == "mcp__docs__search" && names(h, true).contains("codemode")
         assert remote(h, false) == "mcp__docs__search mcp__docs__shot"
         for d in h.defs { if d.name == "codemode" { assert !d.about.contains("mcp__docs__shot") && !d.about.contains("mcp__docs__fail") } }
     }
@@ -288,21 +290,23 @@ test "warns when deferred MCP tools have neither tool_search nor codemode" {
 
 test "waits for servers before tool_search searches" {
     provide { pi.World } {
-        let (h, _) = start(Setup { exposure: "deferred" }, all(), all())
+        let (h, _) = slow("slow", ",\"exposure\":\"deferred\"", 100, "")
         defer h.close()
+        h.connect(true)
         assert remote(h, false) == ""
-        assert call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#).text.contains("mcp__docs__search")
-        assert names(h, true).contains("mcp__docs__search")
+        assert call(mut h, "tool_search", r#"{"query":"search the docs","limit":1}"#).text.contains("mcp__slow__search")
+        assert names(h, true).contains("mcp__slow__search")
+        assert call(mut h, "mcp__slow__search", r#"{"query":"late"}"#).text == "late guide"
     }
 }
 
 test "holds the first prompt for servers with direct tools" {
     provide { pi.World } {
-        let (h, _) = start(Setup { exposure: "direct" }, all(), all())
+        let (h, _) = slow("slow", ",\"exposure\":\"direct\"", 100, "")
         defer h.close()
         // What a turn does before its first request.
         h.connect(true)
-        assert names(h, true).contains("mcp__docs__search")
+        assert names(h, true).contains("mcp__slow__search")
     }
 }
 
@@ -312,6 +316,11 @@ test "exposes codemode-only MCP tools through codemode and hides them from the m
         defer h.close()
         let r = script(mut h, "const [a, b] = await Promise.allSettled([tools.mcp__docs__search({ query: 'mcp' }), tools.mcp__docs__search({ query: 'pi' })]);\nconst failure = await tools.mcp__docs__fail({});\nconst shot = await tools.mcp__docs__shot({});\nimage(shot.content[0]);\nreturn { hits: [...a.value.structuredContent.hits, ...b.value.structuredContent.hits], failed: failure.isError, failure: failure.content[0].text, found: ALL_TOOLS.filter((tool) => tool.name.includes('search')).map((tool) => tool.name) };")
         assert !r.failed && r.images.len() == 1 && r.images[0].data == "iVBORw0KGgo=" && r.text.contains("[Image saved to ")
+        let from = (r.text.find("[Image saved to ") ?? 0) + "[Image saved to ".len()
+        let saved = r.text[from..r.text.find_from(" (image/png, ", from) ?? from].clone()
+        assert saved.ends_with(".png")
+        assert std.enc.base64_str(std.sys.Fs.read(saved)?, std.enc.Base64.Standard) == "iVBORw0KGgo="
+        std.sys.Fs.remove_tree(saved)?
         assert r.text.contains(r#"{"hits":["mcp guide","mcp faq","pi guide","pi faq"],"failed":true,"failure":"server exploded","found":["mcp__docs__search"]}"#)
         assert std.text.join(names(h, true), " ").contains("codemode") && remote(h, true) == ""
         assert remote(h, false) == "mcp__docs__search mcp__docs__fail mcp__docs__shot"
@@ -568,7 +577,7 @@ fn resumed(h: pi.host.Host) -> Vec<str> needs { pi.World, std.tasks.Tasks } {
 
 test "declares tools tool_search loaded again on resume once their server connects" {
     provide { pi.World } {
-        let (first, d) = start(Setup { exposure: "deferred" }, all(), all())
+        let (first, d) = start(Setup { exposure: "deferred", on: "\"tools/call\":[{\"result\":{\"content\":[]}}]" }, all(), all())
         defer first.close()
         let _ = call(mut first, "tool_search", r#"{"query":"search the docs","limit":1}"#)
         let second = pi.host.Host.new(d, d, d)
@@ -579,6 +588,8 @@ test "declares tools tool_search loaded again on resume once their server connec
         second.connect_all()
         second.connect(true)
         assert remote(second, true) == "mcp__docs__search"
+        assert !call(mut second, "mcp__docs__search", r#"{"query":"again"}"#).failed
+        assert ran(d).ends_with(r#"search:{"query":"again"}"#)
     }
 }
 
@@ -782,6 +793,20 @@ test "keeps tools tool_search loaded after /reload when an extension deactivates
         let _ = h.emit("session_start", r#"{"type":"session_start","reason":"reload"}"#)
         h.connect_all()
         assert remote(h, true) == "mcp__docs__search" && !declared(h).split(" ").contains("loader")
+    }
+}
+
+// The callback of upstream's "renews the timeout on progress" case: the call's row shows what the server reports.
+test "shows the progress an MCP server reports while its tool runs" {
+    provide { pi.World } {
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"$id","progress":1,"total":2}}"#
+        let script = "{\"log\":${pi.tool.quoted("${pi.parity.mcp_fake.dir()}/log")},\"on\":{\"tools/list\":[{\"result\":{\"tools\":[$SEARCH]}}],\"tools/call\":[{\"before\":[$note],\"delay\":200,\"result\":{\"content\":[]}}]}}"
+        let server = "\"docs\":{\"command\":\"node\",\"args\":[${pi.tool.quoted("${pi.here()}/test/fake-mcp.mjs")},${pi.tool.quoted(script)}],\"exposure\":\"direct\"}"
+        let ask = pi.parity.ext_kit.calls([("mcp__docs__search", "{}")])
+        let run = pi.parity.ext_kit.play([], [ask, pi.parity.ext_kit.reply("done")], ["go"], "json", [], "", true, server)?
+        let updates: Vec<str> = []
+        for line in run.events { if line.contains("\"tool_execution_update\"") { updates.push(line.clone()) } }
+        assert updates.len() == 1 && updates[0].contains("\"text\":\"Progress 1/2\"") && updates[0].contains("\"server\":\"docs\"")
     }
 }
 

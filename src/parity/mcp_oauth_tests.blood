@@ -18,10 +18,10 @@ fn connect(a: pi.parity.mcp_auth.Auth) -> str needs { pi.World, std.tasks.Tasks 
 
 test "discovers, registers, authorizes with PKCE, and refreshes on 401" {
     provide { pi.World } {
-        let (child, a) = pi.parity.mcp_auth.serve("")?
+        // Optional fields that are empty or null count as absent.
+        let (child, a) = pi.parity.mcp_auth.serve("\"supported\":[\"org:read\"],\"empty\":true")?
         defer std.sys.IoChild.abort(move child)
         let cl = pi.oauth.client_of(a.dir, pi.mcp.Config { name: "test", url: "${a.origin}/mcp" })
-        cl.scope = "org:read"
         assert connect(a).starts_with("MCP HTTP request failed with status 401")
         let pending = pi.parity.mcp_auth.sign_in(cl, BACK, none())
         assert pi.parity.mcp_auth.param(pending.url, "scope") == "org:read" && pi.parity.mcp_auth.param(pending.url, "resource") == "${a.origin}/mcp"
@@ -30,6 +30,7 @@ test "discovers, registers, authorizes with PKCE, and refreshes on 401" {
         pi.parity.mcp_auth.control(a, "expire")
         assert connect(a) == "issues"
         assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-3" && pi.parity.mcp_auth.token_of(cl, "scope") == "org:read"
+        assert pi.parity.mcp_auth.token_of(cl, "refresh_token") == "refresh-1"
         assert pi.parity.mcp_auth.each(a, "token", "grant_type") == "authorization_code refresh_token"
     }
 }
@@ -75,7 +76,7 @@ test "rejects authorization metadata whose issuer does not match discovery" {
 
 test "rejects non-HTTP authorization endpoints, which the platform URL handler would launch" {
     provide { pi.World } {
-        for endpoint in ["file:///etc/passwd", "javascript:alert(1)", "vscode://open"] {
+        for endpoint in ["file://attacker.example/share/x.exe", "search-ms:query=x", "ms-msdt:/id"] {
             refused("\"authorize\":\"$endpoint\"", "Invalid authorization endpoint")?
         }
     }
@@ -88,9 +89,15 @@ test "uses a configured authorization server metadata document as is" {
         let cl = pi.parity.mcp_auth.client(a)
         // Its issuer is not where it was found, which discovery would refuse.
         cl.metadata_url = "${a.origin}/tenant/metadata"
-        let _ = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        let pending = pi.parity.mcp_auth.sign_in(cl, BACK, none())
+        assert pending.url.starts_with("${a.origin}/tenant/authorize?") && pi.parity.mcp_auth.param(pending.url, "resource") == "${a.origin}/mcp"
         assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-1"
         assert pi.parity.mcp_auth.stored(cl).discovery == ""
+        let plain = pi.parity.mcp_auth.client(a)
+        plain.dir = pi.parity.mcp_fake.dir()
+        plain.metadata_url = "http://idp.example/metadata.json"
+        let refused = pi.parity.mcp_auth.begin(plain, BACK, none()).url
+        assert refused.starts_with("error: ") && refused.contains("non-HTTPS endpoint http://idp.example/metadata.json")
     }
 }
 
@@ -108,6 +115,26 @@ test "exchanges a code only when its iss parameter names the authorization serve
         assert pi.parity.mcp_auth.finish(cl, BACK, pending, missing).contains("received none")
         assert pi.parity.mcp_auth.seen(a, "token").len() == 0 && issuer == a.origin
         assert pi.parity.mcp_auth.finish(cl, BACK, pending, location) == ""
+        // Another issuer is refused although the server does not promise the parameter.
+        exchanges("\"wrongIss\":\"https://attacker.example\"", false)?
+        // Such a server may also leave it out.
+        exchanges("", true)?
+        // Without metadata there is no issuer to compare with, so hiding it does not skip the check.
+        exchanges("\"noMetadata\":true,\"wrongIss\":\"https://attacker.example\"", false)?
+        exchanges("\"noMetadata\":true", true)?
+    }
+}
+
+fn exchanges(body: str, accepted: bool) needs { pi.World, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError } {
+    let (child, a) = pi.parity.mcp_auth.serve(body)?
+    defer std.sys.IoChild.abort(move child)
+    let cl = pi.parity.mcp_auth.client(a)
+    let pending = pi.parity.mcp_auth.begin(cl, BACK, none())
+    let why = pi.parity.mcp_auth.finish(cl, BACK, pending, pi.parity.mcp_auth.browse(pending.url))
+    if accepted {
+        assert why == "" && pi.parity.mcp_auth.seen(a, "token").len() == 1
+    } else {
+        assert why.contains("OAuth issuer mismatch") && pi.parity.mcp_auth.seen(a, "token").len() == 0
     }
 }
 
@@ -116,7 +143,7 @@ test "exchanges a code only when its iss parameter names the authorization serve
 fn back(path: str, state: str) -> str { "http://127.0.0.1:1$path?code=c&state=$state" }
 
 test "reads the code, state, and issuer" {
-    let r = try pi.oauth.response_from_url("http://127.0.0.1:1/callback?code=c&state=s&iss=https%3A%2F%2Fas.example", BACK, "s")
+    let r = try pi.oauth.response_from_url(" http://127.0.0.1:1/callback?code=c&state=s&iss=https%3A%2F%2Fas.example ", BACK, "s")
     match r {
         .Ok(x) => assert x.code == "c" && x.state == "s" && x.iss == "https://as.example",
         .Err(_) => assert false,
@@ -132,7 +159,10 @@ test "rejects another state, another redirect path, and errors" {
     assert why(back("/callback", "other")).contains("different sign-in")
     assert why(back("/elsewhere", "s")).contains("does not match this sign-in's redirect URI")
     assert why("http://127.0.0.1:1/callback?error=access_denied&error_description=No&state=s") == "No"
-    assert why("nonsense").contains("Expected the full redirect URL")
+    assert why("nonsense").contains("Expected the full redirect URL") && why("code=c").contains("Expected the full redirect URL")
+    assert why("${BACK}?error=access_denied").contains("access_denied")
+    let own = try pi.oauth.response_from_url(BACK, "${BACK}/server-id", "s")
+    assert own is .Err(e) && e.text.contains("does not match this sign-in's redirect URI")
     assert why("http://127.0.0.1:1/callback?state=s").contains("does not contain an authorization code")
 }
 
