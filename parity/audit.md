@@ -93,3 +93,29 @@ ai-core, ai-openai and ai-anthropic-google after a third pass:
   `ctx.modelRegistry.complete` ignores the caller's `apiKey` and `headers` and does not route a virtual model.
 - The "still weaker" rows that stayed as they are differ in form, need a fault that a test cannot inject, or add
   no assertion a user would miss.
+
+## The weaker rows of editor, render, ui, ai-*, subagents, 9router and modes (26 December)
+
+A row that is not "equal" now says why in the third column of its ledger.
+
+| Ledger | Weaker before | Now equal | Still weaker | Set to na |
+|---|---|---|---|---|
+| editor | 5 | 4 | 1 | 0 |
+| render | 8 | 6 | 2 | 0 |
+| ui | 17 | 14 | 3 | 0 |
+| own-subagent | 63 | 53 | 5 | 5 |
+| own-9router | 2 | 2 | 0 | 0 |
+| own-mode | 1 | 0 | 1 | 0 |
+| ai-core | 4 | 0 | 4 | 0 |
+| ai-openai | 3 | 0 | 3 | 0 |
+| ai-anthropic-google | 8 | 0 | 8 | 0 |
+
+- Many of the subagent rows already held their assertion; the ledger had not been updated.
+- Behaviors that were wrong, now fixed:
+  - the screen completed `@` names and paths with code of its own, not with the provider the tests drive: `@~/`,
+    `@../`, quoted paths and ranked search did not work;
+  - the running status in the editor border was accent and muted, not the border's color;
+  - subagent mail from an unknown task was accepted;
+  - a refused Anthropic message thread was asked again with the same body when an extension had replaced it.
+- Removed: `wave_notation`, which nothing called (its five cases are `na`).
+- Seen, not fixed: `ctx.ui.custom` drops `overlayOptions`, so there is no non-capturing overlay.
