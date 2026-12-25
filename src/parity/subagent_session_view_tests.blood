@@ -1,0 +1,297 @@
+/// `pi-core-subagent`'s `session-view.test.ts` and the pane's tail of `peek.test.ts`, driven by keys and child events.
+namespace pi.parity.subagent_session_view
+
+fn task(id: str, agent: str, status: str = "running", file: str = "") -> pi.subagent.Task {
+    pi.subagent.Task { id: id.clone(), agent: agent.clone(), task: "t", cwd: "/w", status: status.clone(), wave: 1, session_file: file.clone(), started_ms: 1 }
+}
+
+fn run_of(id: str, move tasks: Vec<pi.subagent.Task>) -> pi.subagent.Run { pi.subagent.Run { id: id.clone(), mode: "parallel", status: "running", tasks } }
+
+fn entry(id: str, parent: str, message: str) -> str {
+    "{\"type\":\"message\",\"id\":\"$id\",\"parentId\":\"$parent\",\"timestamp\":\"2026-01-01T00:00:00.000Z\",\"message\":$message}"
+}
+
+fn session(messages: Vec<str>) -> str {
+    let lines: Vec<str> = [r#"{"type":"session","version":3,"id":"s","timestamp":"2026-01-01T00:00:00.000Z","cwd":"/w"}"#]
+    let parent = ""
+    for i in 0..messages.len() {
+        lines.push(entry("e$i", parent, messages[i]))
+        parent = "e$i"
+    }
+    "${std.text.join(lines, "\n")}\n"
+}
+
+const ASKED: str = r#"{"role":"user","content":"say hi","timestamp":1}"#;
+
+const ANSWER: str = r#"{"role":"assistant","api":"a","provider":"prov","model":"mod-1","usage":{"input":1200,"output":300,"cacheRead":800,"cacheWrite":0,"totalTokens":2300,"cost":{"input":0.001,"output":0.003,"cacheRead":0,"cacheWrite":0,"total":0.004}},"content":[{"type":"thinking","thinking":"pondering the void"},{"type":"text","text":"hello from child"},{"type":"toolCall","id":"c1","name":"bash","arguments":{"command":"echo ok"}}],"stopReason":"toolUse","timestamp":2}"#;
+
+const RESULT: str = r#"{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"ok"}],"isError":false,"timestamp":3}"#;
+
+/// A screen with `tasks` and the view of the first open on `messages`.
+fn viewing(move tasks: Vec<pi.subagent.Task>, messages: Vec<str>) -> pi.tui.Ui needs { pi.Crew } {
+    let u = pi.tui.blank()
+    u.cols = 80
+    u.rows = 30
+    u.style.width = 80
+    let m = pi.model.none()
+    m.provider = "prov"
+    m.id = "mod-1"
+    m.context = 100000
+    u.models = [m]
+    u.subs.runs = [run_of("other", [task("a", "decoy", "completed")]), run_of("r", tasks)]
+    u.subs.pane = 2
+    u.subs.at_run = "r"
+    u.subs.at_task = "a"
+    u.subs.session = session(messages)
+    u.peek_draw()
+    u
+}
+
+fn raw(mut u: pi.tui.Ui, busy: bool = false, now: u64 = 9000) -> Vec<str> { u.subs.pane_lines(u.style.theme, u.cols, u.rows, busy, now) }
+
+fn screen(mut u: pi.tui.Ui, busy: bool = false, now: u64 = 9000) -> str {
+    let out: Vec<str> = []
+    for l in raw(mut u, busy, now) { out.push(pi.ansi.clean(l).trim_end().clone()) }
+    std.text.join(out, "\n")
+}
+
+fn press(mut u: pi.tui.Ui, data: str) needs { pi.World, std.tasks.Tasks } {
+    let _ = u.press(data)
+    u.peek_draw()
+}
+
+fn click(mut u: pi.tui.Ui, what: str) -> bool needs { pi.World } {
+    let lines = screen(mut u).split("\n")
+    let .Some(at) = lines.find_index({ l => l.contains(what) }) else { return false }
+    u.dock_click(at)
+}
+
+fn alpha() -> Vec<pi.subagent.Task> { [task("a", "alpha", "running", "/w/a.jsonl"), task("b", "beta", "queued")] }
+
+test "the session view has the leader bar, the crumb, the footer and the working line" {
+    provide { pi.World } {
+        let u = viewing(alpha(), [ASKED, ANSWER, RESULT])
+        assert raw(mut u).len() == 30
+        let got = screen(mut u, true)
+        assert got.contains("◀ Leader ● working · esc back · tab agent · pgup/pgdn scroll")
+        assert got.contains("subagent: alpha running · 1/3") && !got.contains("decoy")
+        assert got.contains("say hi") && got.contains("hello from child") && got.contains("echo ok")
+        assert got.contains("prov ▪ mod-1") && got.contains("↑1.2k") && got.contains("cost $0.004")
+        assert got.contains("2.0% ▪ 2.0k/100k") && got.contains("░")
+        assert got.contains("alpha is working… 8s")
+        assert screen(mut u).contains("○ idle")
+    }
+}
+
+test "ctrl+t folds the thinking of the session view, and a click opens the block" {
+    provide { pi.World } {
+        let u = viewing(alpha(), [ASKED, ANSWER, RESULT])
+        assert screen(mut u).contains("pondering the void")
+        press(mut u, "\x14")
+        assert screen(mut u).contains("Thinking...") && !screen(mut u).contains("pondering the void")
+        assert !u.style.hide_thinking
+        assert click(mut u, "Thinking...")
+        assert screen(mut u).contains("pondering the void")
+    }
+}
+
+test "the session view sends a message of two lines, tells what became of it, and tabs on" {
+    provide { pi.World } {
+        let u = viewing(alpha(), [ASKED, ANSWER, RESULT])
+        for c in ["h", "e", "y"] { press(mut u, c) }
+        press(mut u, "\x1b[13;2u")
+        for c in ["q", "h"] { press(mut u, c) }
+        assert screen(mut u).contains("hey") && screen(mut u).contains("qh")
+        press(mut u, "\r")
+        assert u.subs.actions.len() == 1 && u.subs.actions[0].task == "a" && u.subs.actions[0].text == "hey\nqh"
+        let board = std.sync.Shared.new_mutex(pi.subagent.Board { runs: u.subs.runs.clone() })
+        let now = pi.now_ms()
+        u.subs.sync(board)
+        std.sync.Shared.release_mutex(move board)
+        assert screen(mut u, false, now).contains("alpha: sent")
+        assert !screen(mut u, false, now + 60000).contains("alpha: sent")
+        press(mut u, "\x1b[A")
+        assert screen(mut u).contains("qh")
+        press(mut u, "\t")
+        assert screen(mut u).contains("subagent: beta") && screen(mut u).contains("(agent has not started yet)")
+        press(mut u, "\x1b")
+        assert u.subs.pane == 0
+    }
+}
+
+test "a finished agent's view says typing resumes it" {
+    provide { pi.World } {
+        let u = viewing([task("a", "alpha", "completed", "/w/a.jsonl")], [ASKED])
+        assert screen(mut u).contains("end of session · typing resumes it") && !screen(mut u).contains("is working")
+    }
+}
+
+test "the wheel and the page keys scroll the session view" {
+    provide { pi.World } {
+        let u = viewing(alpha(), [ASKED])
+        let lines: Vec<str> = []
+        for i in 0..80 { lines.push("row ${i}.") }
+        u.subs.show(lines)
+        assert screen(mut u).contains("row 79.")
+        u.subs.scroll(true, 3)
+        assert screen(mut u).contains("↑ 3 lines above live") && !screen(mut u).contains("row 79.")
+        let _ = u.subs.key("\x1b[5~", pi.keys.Mode {}, true)
+        assert screen(mut u).contains("↑ ${3 + u.subs.viewport} lines above live")
+        let _ = u.subs.key("\x1b[F", pi.keys.Mode {}, true)
+        assert screen(mut u).contains("row 79.")
+    }
+}
+
+fn update(event: str) -> str { "{\"type\":\"message_update\",\"assistantMessageEvent\":$event}" }
+
+test "the answer and the thinking of a running subagent stream into its view" {
+    provide { pi.World } {
+        let u = viewing(alpha(), [ASKED])
+        let b = pi.subagent.Board { runs: [run_of("r", alpha())] }
+        let _ = b.heard("r", "a", update(r#"{"type":"thinking_delta","contentIndex":0,"delta":"weighing it"}"#), 1)
+        let _ = b.heard("r", "a", update(r#"{"type":"text_delta","contentIndex":1,"delta":"half an "}"#), 1)
+        let _ = b.heard("r", "a", update(r#"{"type":"text_delta","contentIndex":1,"delta":"answer"}"#), 1)
+        u.subs.runs = b.runs.clone()
+        u.peek_draw()
+        assert screen(mut u).contains("weighing it") && screen(mut u).contains("half an answer")
+        let _ = b.heard("r", "a", r#"{"type":"message_end","message":{"role":"assistant","content":[]}}"#, 1)
+        u.subs.runs = b.runs.clone()
+        u.subs.session = session([ASKED, r#"{"role":"assistant","content":[{"type":"text","text":"whole answer"}],"stopReason":"stop","timestamp":2}"#])
+        u.peek_draw()
+        assert screen(mut u).contains("whole answer") && !screen(mut u).contains("half an")
+    }
+}
+
+const CALL: str = r#"{"role":"assistant","content":[{"type":"toolCall","id":"c1","name":"codemode","arguments":{"code":"// @title: Check the child\ntext(1)"}}],"stopReason":"toolUse","timestamp":1}"#;
+
+test "a live call of a child counts its time, and ends as cancelled" {
+    provide { pi.World } {
+        let u = viewing(alpha(), [ASKED])
+        let began = pi.now_ms() - 8100
+        u.subs.session = session([ASKED, std.text.replace(CALL, "\"timestamp\":1", "\"timestamp\":$began")])
+        u.peek_draw()
+        assert screen(mut u).contains("Check the child · running 8s")
+        let tasks = alpha()
+        tasks[0].status = "aborted"
+        tasks[0].ended_ms = began + 8500
+        u.subs.runs = [run_of("r", tasks)]
+        u.peek_draw()
+        let got = screen(mut u)
+        assert got.contains("Check the child · cancelled · 8") && !got.contains("failed")
+    }
+}
+
+fn pane(move tasks: Vec<pi.subagent.Task>) -> pi.subagent.View {
+    let v = pi.subagent.View { runs: [run_of("r", tasks)] }
+    v.show_pane()
+    v
+}
+
+fn key(mut v: pi.subagent.View, data: str, times: u64 = 1) { for _ in 0..times { let _ = v.key(data, pi.keys.Mode {}, true) } }
+
+fn shown(mut v: pi.subagent.View) -> str needs { std.sys.Env } {
+    let t = pi.theme.system(pi.theme.Terminal {}, 1.0, "", true)
+    pi.ansi.clean(std.text.join(v.pane_lines(t, 100, 40, false, 9), "\n"))
+}
+
+const RIGHT: str = "\x1b[C";
+
+fn reads(count: u64) -> str {
+    let messages: Vec<str> = []
+    for i in 0..count { messages.push("{\"role\":\"assistant\",\"content\":[{\"type\":\"toolCall\",\"id\":\"c$i\",\"name\":\"read\",\"arguments\":{\"path\":\"file-$i.\"}}]}") }
+    session(messages)
+}
+
+test "the pane counts the agents, tails one with the right arrow and goes back" {
+    provide { pi.World } {
+        let v = pane([task("a", "rev-a", "running", "/w/a.jsonl"), task("b", "rev-b")])
+        assert shown(mut v).contains("Subagents 1/2") && shown(mut v).contains("→ tail")
+        key(mut v, "j")
+        assert shown(mut v).contains("Subagents 2/2")
+        key(mut v, "k")
+        key(mut v, "x")
+        assert shown(mut v).contains("abort rev-a?  y / n")
+        key(mut v, "n")
+        key(mut v, RIGHT)
+        v.session = session([ASKED, r#"{"role":"assistant","content":[{"type":"text","text":"<think>hidden</think>real answer"},{"type":"toolCall","id":"c1","name":"read","arguments":{"path":"/very/long/way/down/to/src/app.ts"}},{"type":"toolCall","id":"c2","name":"bash","arguments":{"command":"ls   -la\n/tmp"}}]}"#, r#"{"role":"toolResult","toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"no such file"}],"isError":true}"#])
+        let got = shown(mut v)
+        assert got.contains("Subagents › rev-a running 1/2") && got.contains("· real answer") && !got.contains("hidden")
+        assert got.contains("→ read …/to/src/app.ts") && got.contains("→ bash ls -la /tmp") && got.contains("✗ read: no such file")
+        key(mut v, "\x1b")
+        assert v.pane == 1 && shown(mut v).contains("rev-b")
+        key(mut v, "\x1b")
+        assert v.pane == 0
+    }
+}
+
+test "the pane's tail is live, scrolls back and says how far, and stays there as the child writes" {
+    provide { pi.World } {
+        let v = pane([task("a", "a", "running", "/w/a.jsonl")])
+        key(mut v, RIGHT)
+        v.session = reads(40)
+        assert shown(mut v).contains("file-39.") && !shown(mut v).contains("file-21.") && !shown(mut v).contains("older")
+        key(mut v, "k")
+        assert shown(mut v).contains("↑ 1 older · G / end → live") && !shown(mut v).contains("file-39.")
+        key(mut v, "k", 4)
+        key(mut v, "j")
+        assert shown(mut v).contains("↑ 4 older")
+        v.session = reads(42)
+        assert shown(mut v).contains("↑ 6 older") && shown(mut v).contains("file-35.")
+        key(mut v, "G")
+        assert shown(mut v).contains("file-41.") && !shown(mut v).contains("older")
+        key(mut v, "g")
+        assert shown(mut v).contains("file-0.")
+        key(mut v, "k", 200)
+        assert shown(mut v).contains("file-0.")
+        key(mut v, "j", 200)
+        assert shown(mut v).contains("file-41.") && !shown(mut v).contains("older")
+        key(mut v, "k", 3)
+        key(mut v, "\x1b[D")
+        key(mut v, RIGHT)
+        v.session = reads(42)
+        assert !shown(mut v).contains("older")
+    }
+}
+
+test "the pane's tail says when there is nothing yet" {
+    provide { pi.World } {
+        let v = pane([task("a", "a", "running", "/w/a.jsonl")])
+        key(mut v, RIGHT)
+        v.session = session([])
+        assert shown(mut v).contains("(no activity yet)")
+        let waiting = pane([task("a", "a", "queued")])
+        key(mut waiting, RIGHT)
+        assert shown(mut waiting).contains("(no session file — agent has not started yet)")
+    }
+}
+
+test "an abort from the pane names the agent, and a pane with no agents is only a notice" {
+    provide { pi.World } {
+        let v = pane([task("a", "rev-a")])
+        let board = std.sync.Shared.new_mutex(pi.subagent.Board { runs: v.runs.clone() })
+        key(mut v, "x")
+        key(mut v, "y")
+        v.sync(board)
+        std.sync.Shared.release_mutex(move board)
+        assert v.notes.len() == 1 && v.notes[0].0 == "Aborted subagent rev-a."
+        let u = pi.tui.blank()
+        let _ = u.press("\x1b[97;6u")
+        assert u.subs.pane == 0
+        assert u.ready.any({ l => l.contains("No subagents in this session.") })
+    }
+}
+
+test "the widget marks an agent that is talking, and its collapsed line shows usage as the footer does" {
+    provide { pi.World } {
+        let theme = pi.theme.system(pi.theme.Terminal {}, 1.0, "", true)
+        let talking = task("a", "alpha")
+        talking.activity = "Send_agent_message done"
+        talking.usage = pi.message.Usage { input: 12600, output: 261 }
+        let v = pi.subagent.View { runs: [run_of("r", [talking])] }
+        assert pi.ansi.clean(std.text.join(v.widget(theme, 100, 9), "\n")).contains("alpha ⇄")
+        v.collapsed = true
+        let line = v.widget(theme, 100, 9)[0].clone()
+        assert pi.ansi.clean(line).contains("in ↑12.6k | out ↓261")
+        assert line.contains(theme.fg("success", "↓261"))
+    }
+}
