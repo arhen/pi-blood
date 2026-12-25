@@ -975,6 +975,24 @@ export default function (pi) {
 		assert.equal(said(seen[0].body.messages[0]), "half typed draft");
 		assert.match(s, /still here/);
 	},
+	async "terminal: a prompt does not wait for a cache refresh in flight"() {
+		const at = setup({
+			".pi-blood/models.json": { providers: { anthropic: { modelOverrides: { "claude-opus-5-5": { promptCache: { short: 11 } } } } } },
+			".pi-blood/settings.json": { cacheWarming: "idle" },
+		});
+		let asked = 0;
+		// The refresh, capped at one token, is never answered.
+		script = (sent) => (sent.max_tokens === 1 ? { hang: true } : { text: asked++ ? "SECOND-ANSWER" : "first", input: 200000 });
+		seen = [];
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "hello\\r", "@3", "?", "again\\r", "@2", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /Warming cache/);
+		assert.match(s, /SECOND-ANSWER/);
+		assert.equal(seen.filter((r) => r.body.max_tokens === 1).length >= 1, true, s);
+	},
 	async "terminal: a start without any key waits for /login"() {
 		const at = setup({});
 		const env = { PATH: process.env.PATH, HOME: process.env.HOME, PI: pi };
