@@ -203,6 +203,38 @@ async function until(done, why) {
 }
 
 const tests = {
+	async "goal: a compaction in the middle of a run does not lose its replies"() {
+		for (const limited of [true, false]) {
+			const at = setup({
+				".pi-blood/models.json": { providers: { anthropic: { modelOverrides: { "claude-opus-5-5": { contextWindow: 30000 } } } } },
+				".pi-blood/settings.json": { compaction: { reserveTokens: 20000, keepRecentTokens: 1 }, retry: { enabled: false } },
+				"work/big.txt": "lorem ipsum dolor sit amet\n".repeat(1500),
+			});
+			const leader = [{ text: "one" }, { text: "two" }, { text: "three" }, { calls: [["read", { path: "big.txt" }]] },
+				...(limited ? [{ status: 400, error: "You have hit your ChatGPT usage limit" }] : [{ calls: [["update_goal", { status: "complete" }]] }, { text: "done" }])];
+			let asked = 0;
+			seen = [];
+			script = (sent) => JSON.stringify(sent.system).includes("summariz") ? { text: "SUMMARY" } : (asked++, leader.shift());
+			const child = start(at, ["--mode", "rpc", ...M]);
+			let out = "";
+			child.stdout.on("data", (d) => (out += d));
+			child.stdin.write('{"id":1,"type":"prompt","message":"/goal ship it"}\n');
+			const last = limited ? '"statusText":"Goal hit usage limits' : '"statusText":"Goal complete"';
+			await until(() => out.includes(last) && out.split('"type":"agent_settled"').length > 4, () => out.slice(-3000));
+			// A request that wrongly follows at once would be here by now.
+			await new Promise((ok) => setTimeout(ok, 500));
+			child.stdin.end();
+			await new Promise((ok) => child.on("close", ok));
+			const lines = out.trim().split("\n").map((l) => JSON.parse(l));
+			assert.ok(lines.some((l) => l.type === "compaction_end"), "compacted");
+			assert.equal(asked, limited ? 5 : 6);
+			const goal = lines.filter((l) => l.type === "entry_appended" && l.entry.customType === "goal").at(-1).entry.data.goal;
+			assert.equal(goal.status, limited ? "usageLimited" : "complete");
+			assert.equal(goal.tokensUsed, (limited ? 4 : 6) * 15);
+			const roles = lines.filter((l) => l.type === "agent_end").at(-1).messages.map((m) => m.role).filter((r) => r !== "system");
+			assert.deepEqual(roles, ["user", "assistant", "toolResult", ...(limited ? ["assistant"] : ["assistant", "toolResult", "assistant"])]);
+		}
+	},
 	async "goal: two automatic turns, then marked complete, in print and RPC mode"() {
 		const turns = [{ text: "one" }, { text: "two" }, { calls: [["update_goal", { status: "complete" }]] }, { text: "done" }];
 		const at = setup();
