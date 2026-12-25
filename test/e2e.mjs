@@ -6,6 +6,7 @@ import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, re
 import { loadavg, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
+import { serve } from "./meet-server.mjs";
 
 // Time limits tell an end from a hang; a busy machine gets more, but stays below the 30 s that the commands sleep.
 const SLOW = Math.min(5, Math.max(1, loadavg()[0] / 6));
@@ -138,13 +139,13 @@ function start(at, args, env = {}) {
 	child.stdin.on("error", () => {});
 	return child;
 }
-async function run(at, args, { input = "", env } = {}) {
+async function run(at, args, { input = "", env, limit = 30000 } = {}) {
 	const child = start(at, args, env);
 	let out = "", err = "";
 	child.stdout.on("data", (d) => (out += d));
 	child.stderr.on("data", (d) => (err += d));
 	child.stdin.end(input);
-	const timer = setTimeout(() => child.kill("SIGKILL"), 30000);
+	const timer = setTimeout(() => child.kill("SIGKILL"), limit);
 	const code = await new Promise((ok) => child.on("close", ok));
 	clearTimeout(timer);
 	return { out, err, code };
@@ -185,6 +186,78 @@ const mcpServer = () => {
 };
 `;
 
+
+// Calls that must run at the same time: each waits until all others of its group have started.
+const MEETINGS = {
+	"two commands": ["bash", "bash"],
+	"two calls of one stdio server": ["s1", "s1"],
+	"two stdio servers": ["s1", "s2"],
+	"two calls of one HTTP server": ["w1", "w1"],
+	"two HTTP servers": ["w1", "w2"],
+	"a command and stdio": ["bash", "s1"],
+	"a command and HTTP": ["bash", "w1"],
+	"stdio and HTTP": ["s1", "w1"],
+	"an extension and a command": ["ext_shell", "bash"],
+	"an extension and stdio": ["ext_shell", "s1"],
+	"an extension and HTTP": ["ext_args", "w1"],
+	"one of each kind": ["bash", "s1", "w1", "ext_shell"],
+};
+const SH = `: > "$0/$1"; d=$0; me=$1; shift; for i in $(seq 160); do ok=1; for o in "$@"; do [ -e "$d/$o" ] || ok=; done; [ "$ok" ] && echo "met $me" && exit; sleep 0.05; done; echo "alone $me"`;
+const MEET_EXT = `const SH = ${JSON.stringify(SH)};
+const q = (s) => "'" + s.replaceAll("'", "'\\\\''") + "'";
+export default function (pi) {
+	const tool = (name, execute) => pi.registerTool({ name, description: "Meet", parameters: { type: "object" }, execute });
+	tool("ext_shell", async ({ dir, me, others }) => (await pi.exec(["sh", "-c", SH, dir, me, ...others].map(q).join(" "))).output.trim());
+	tool("ext_args", async ({ dir, me, others }) => (await pi.exec("sh", ["-c", SH, dir, me, ...others])).stdout.trim());
+}`;
+// Returns the calls of each group and what every call must answer.
+function meetings(dir) {
+	return Object.entries(MEETINGS).map(([title, kinds], g) => {
+		const names = kinds.map((_, i) => `g${g}c${i}`);
+		const calls = kinds.map((kind, i) => {
+			const me = names[i], others = names.filter((n) => n !== me);
+			if (kind === "bash") return ["bash", { command: ["sh", "-c", SH, dir, me, ...others].map((s) => "'" + s.replaceAll("'", "'\\''") + "'").join(" ") }];
+			if (kind.startsWith("ext")) return [kind, { dir, me, others }];
+			return [`mcp__${kind}__meet`, { me, others }];
+		});
+		return { title, calls, expect: names.map((n) => "met " + n) };
+	});
+}
+async function overlap(direct) {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meet-"));
+	homes.push(dir);
+	const web = createServer((req, res) => {
+		let body = "";
+		req.on("data", (d) => (body += d)).on("end", async () => {
+			if (req.method !== "POST") return res.writeHead(405).end();
+			const m = JSON.parse(body);
+			if (m.id === undefined) return res.writeHead(202).end();
+			res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(await serve(m, dir)));
+		});
+	});
+	await new Promise((ok) => web.listen(0, "127.0.0.1", ok));
+	const url = `http://127.0.0.1:${web.address().port}/mcp`;
+	const stdio = { command: process.execPath, args: [join(root, "test/meet-server.mjs"), dir], exposure: "direct" };
+	const at = setup({ ".pi-blood/extensions/meet.js": MEET_EXT, ".pi-blood/mcp.json": { mcpServers: { s1: stdio, s2: stdio, w1: { url, exposure: "direct" }, w2: { url, exposure: "direct" } } } });
+	const all = meetings(dir);
+	try {
+		if (direct) plays(...all.map((m) => ({ calls: m.calls })), { text: "ok" });
+		else {
+			const code = `const out = []; for (const calls of ${JSON.stringify(all.map((m) => m.calls))}) { const got = await Promise.all(calls.map(([name, args]) => tools[name](args))); out.push(got.map((r) => String(r.content?.[0]?.text ?? r.output ?? r).trim())); } return out;`;
+			plays({ calls: [["codemode", { code }]] }, { text: "ok" });
+		}
+		const r = await run(at, ["-p", ...M, "go"], { limit: 150000 });
+		assert.equal(r.code, 0, r.err);
+		let got;
+		if (direct) got = all.map((_, i) => lastResult(i + 1).map((c) => (typeof c === "string" ? c : c.map((b) => b.text).join("")).trim()));
+		else {
+			const text = lastResult()[0];
+			assert.match(text, /^Script completed/, text + r.err);
+			got = JSON.parse(text.split("Output:\n")[1]);
+		}
+		assert.deepEqual(Object.fromEntries(all.map((m, i) => [m.title, got[i]])), Object.fromEntries(all.map((m) => [m.title, m.expect])));
+	} finally { web.close(); web.closeAllConnections(); }
+}
 
 // Subagents: the leader and its children share the model server, so replies are picked by who asks.
 const isChild = (sent) => JSON.stringify(sent.system ?? "").includes("You are running as a subagent");
@@ -568,6 +641,8 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.match(r.err, /HTTP 400: bad thing/);
 		assert.equal(seen.length, 1);
 	},
+	"side by side: the calls of one reply meet, whatever runs them": () => overlap(true),
+	"side by side: the calls of one script meet, whatever runs them": () => overlap(false),
 	async "mcp: codemode reaches stdio, http and stateless servers together"() {
 		const http = spawn(process.execPath, [mcpServer, "http", "8931"], { env: { ...process.env, AUTH: "Bearer zed" } });
 		await new Promise((r) => setTimeout(r, 400));
