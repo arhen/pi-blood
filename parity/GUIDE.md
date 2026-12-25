@@ -45,6 +45,13 @@ Sign-in stays compact: `pi auth login` and `/login` without an argument list the
 an API key sits behind one "Other provider (API key)" entry. One module, `src/login.blood`, holds sign-in, storage and
 refresh for all of them, on the callback server and PKCE code that `src/oauth.blood` already has for MCP.
 
+## Codemode is the way to tools (user decision, 25 December)
+
+The `codemode.mode` setting is `only` by default; upstream's default is `on`, which the setting still selects. In
+`only`, a direct call of a tool that is not declared does not run and gets the script that makes it, the harness says
+how to use scripts, and the `codemode` calls of one reply run side by side. The reason: fewer tokens and chained
+calls. Tests of upstream's cases set `on` where they go through settings.
+
 ## First-party features (user decision, 24 December)
 
 Five of the user's own pi extensions become part of pi-blood itself, written in Blood, not run as extensions:

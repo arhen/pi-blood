@@ -108,7 +108,10 @@ async function router() {
 const NINE_FILES = { ".pi-blood/9router-model-metadata.json": { ts: Date.now(), data: {} } };
 
 const homes = [];
-function setup(files = {}) {
+// The cases upstream has too run in upstream's `codemode.mode`; `mode: ""` leaves our default, `only`.
+function setup(files = {}, mode = "on") {
+	const settings = files[".pi-blood/settings.json"] ?? {};
+	if (mode && typeof settings !== "string") files = { ...files, ".pi-blood/settings.json": { ...settings, codemode: { mode, ...settings.codemode } } };
 	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
 	homes.push(home);
 	const cwd = join(home, "work");
