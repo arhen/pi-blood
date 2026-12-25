@@ -68,17 +68,26 @@ fn hung(a: pi.parity.mcp_auth.Auth, path: str) -> bool needs { pi.World, std.tas
     std.text.join(pi.parity.mcp_auth.seen(a, "stalled"), " ").contains(path)
 }
 
+fn renews(cl: pi.oauth.Client) -> str needs { pi.World, std.tasks.Tasks } { pi.parity.mcp_auth.refresh(cl, "access-1", none()) }
+
+/// Three holders of the same sign-in, whose `access-1` is rejected one after another: only one thread
+/// sends requests here, so another process that refreshes meanwhile is played by `joins`.
+fn at_once(a: pi.parity.mcp_auth.Auth) needs { pi.World, std.tasks.Tasks, std.test.Asserts } {
+    let first = pi.parity.mcp_auth.client(a)
+    for cl in [pi.parity.mcp_auth.client(a), pi.parity.mcp_auth.client(a), pi.parity.mcp_auth.client(a)] { assert renews(cl) == "" }
+    // The server rotates refresh tokens: a second refresh with refresh-1 would fail with invalid_grant.
+    assert refreshes(a) == 1
+    assert pi.parity.mcp_auth.token_of(first, "access_token") == "access-2"
+    assert pi.parity.mcp_auth.token_of(first, "refresh_token") == "refresh-2"
+    assert !locked(first)
+}
+
 test "refreshes once when several processes find the same token rejected" {
     provide { pi.World } {
         let (child, a) = pi.parity.mcp_auth.serve("")?
         defer std.sys.IoChild.abort(move child)
-        let cl = pi.parity.mcp_auth.client(a)
-        signed_in(cl)
-        // The server rotates refresh tokens: a second refresh with refresh-1 would fail with invalid_grant.
-        for _ in 0..3 { assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == "" }
-        assert refreshes(a) == 1
-        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-2"
-        assert !locked(cl)
+        signed_in(pi.parity.mcp_auth.client(a))
+        at_once(a)
         // One that arrives while another process refreshes takes what that one saves.
         let (other, b) = pi.parity.mcp_auth.serve("")?
         defer std.sys.IoChild.abort(move other)
@@ -126,14 +135,15 @@ test "waits for a running refresh to save the new tokens" {
 test "shares one refresh between concurrent 401s when refresh tokens rotate" {
     provide { pi.World } {
         // Invalid resource metadata falls back to the server origin instead of failing discovery.
-        let (child, a) = pi.parity.mcp_auth.serve("\"badServers\":true")?
+        let (child, a) = pi.parity.mcp_auth.serve("\"badServers\":true,\"expiresIn\":3600")?
         defer std.sys.IoChild.abort(move child)
         let cl = pi.parity.mcp_auth.client(a)
         signed_in(cl)
-        for _ in 0..2 { assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == "" }
+        at_once(a)
+        // A late rejection of the old token must not refresh again.
+        assert pi.parity.mcp_auth.refresh(cl, "access-1", none()) == ""
         assert refreshes(a) == 1
-        assert pi.parity.mcp_auth.token_of(cl, "access_token") == "access-2"
-        assert pi.parity.mcp_auth.token_of(cl, "refresh_token") == "refresh-2"
+        assert pi.parity.mcp_auth.stored(cl).expires > pi.now_ms() + 3500000
     }
 }
 
@@ -235,5 +245,22 @@ test "uses pi's document by default when authorization responses name their issu
         signed_in(cl)
         assert pi.parity.mcp_auth.seen(a, "registration").len() == 1
         assert pi.parity.mcp_auth.client_id_of(cl) != "${cl.documents.base}/client.json"
+        assert pi.parity.mcp_auth.begin(cl, pi.parity.mcp_auth.LOOPBACK, none()).url == ""
+        assert pi.parity.mcp_auth.seen(a, "authorization").len() == 1 && refreshes(a) == 1
+        // Where the program is the one the documents name, as upstream's is, the default uses them.
+        let (other, b) = pi.parity.mcp_auth.serve("\"cimd\":true,\"iss\":true")?
+        defer std.sys.IoChild.abort(move other)
+        let auto = pi.parity.mcp_auth.client(b)
+        auto.documents = pi.oauth.Documents { base: "https://pi.dev/oauth" }
+        let document = "https://pi.dev/oauth/client.json"
+        let pending = pi.parity.mcp_auth.sign_in(auto, pi.parity.mcp_auth.LOOPBACK, none())
+        assert pi.parity.mcp_auth.param(pending.url, "client_id") == document
+        assert pending.redirect == pi.parity.mcp_auth.LOOPBACK
+        assert pi.parity.mcp_auth.seen(b, "registration").len() == 0
+        assert pi.parity.mcp_auth.stored(auto).client == ""
+        assert pi.parity.mcp_auth.begin(auto, pi.parity.mcp_auth.LOOPBACK, none()).url == ""
+        assert pi.parity.mcp_auth.seen(b, "authorization").len() == 1
+        assert pi.parity.mcp_auth.each(b, "token", "client_id") == "$document $document"
+        assert pi.parity.mcp_auth.each(b, "token", "grant_type") == "authorization_code refresh_token"
     }
 }

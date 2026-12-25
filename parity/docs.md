@@ -36,12 +36,20 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 | `setWidget` `placement: "belowEditor"` | docs/rpc-extension-ui.md:144 | Fixed: "a widget placed belowEditor is drawn under the editor" |
 | `get_commands` `sourceInfo` | docs/rpc-commands.md:826 | Prompts and skills: "rpc get_commands says where a prompt template comes from", "rpc get_commands gives a skill its scope". Extension commands: "rpc get_commands names the file of an extension command" |
 
+## virtual-models.md, themes.md, mcp.md
+
+| Item | Upstream | State |
+|---|---|---|
+| `--model` names a virtual model an extension registers | docs/virtual-models.md:5 | Fixed: "--model names a virtual model that an extension registers" (it chose `openrouter/auto` for `router/auto`) |
+| hot reload of the active `<dir>/themes/<name>.json` | docs/themes.md:68 | Fixed: "saving the active theme file asks for a reload, a half written one waits" |
+| client ID metadata document | docs/mcp.md (OAuth) | Differs: pi's documents name "pi", so pi-blood registers a client as `pi-blood` |
+
 ## What was checked
 
-- Run: `pi mcp add/list/remove` against `test/mcp-server.mjs`; `thinkingBudgets` and project settings; the display settings on drawn output.
+- Run with the built program, a mock model and a temporary HOME: skills, prompt templates, session flags, compaction (manual, automatic, off), packages (install, list, filter, remove, `-e`, `-l`), themes, virtual models; `/mcp` exposure and enable/disable (screen and command, global file and project override), `clientName`/`clientRegistration`/`authServerMetadataUrl` against `test/fake-auth.mjs`, extension-registered servers, `mcp.log` rotation.
 - Run by the reviewer against upstream: MCP stdio, HTTP, OAuth, stateless protocol, exposure, resources, the tool flags, and the codemode limits and helpers.
-- Not run: exposure and enable/disable from the `/mcp` screen, `clientRegistration`/`clientName`/`authServerMetadataUrl`, extension-registered servers, `mcp.log` rotation (all present in the source); flags of cli.md (all parsed; `--approve` is not an `mcp` option, as upstream); slash commands (only `/changelog` absent, out of scope); keybinding ids, RPC command names, event types, models.json fields.
-- Not reached: the behavior described in skills.md, prompt-templates.md, themes.md, sessions.md, compaction.md, packages.md and virtual-models.md beyond their ported upstream tests.
+- By name in the source only: keybinding ids, RPC command names, event types, models.json fields, flags of cli.md.
+- Not reached: package changelogs and dependencies (packages.md:80), branch summaries on the screen (compaction.md:169), `/export` and `/share` (sessions.md:72).
 
 ## Ported rows, sampled
 
