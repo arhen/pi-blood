@@ -116,10 +116,7 @@ async function router() {
 const NINE_FILES = { ".pi-blood/9router-model-metadata.json": { ts: Date.now(), data: {} } };
 
 const homes = [];
-// The cases upstream has too run in upstream's `codemode.mode`; `mode: ""` leaves our default, `files`.
-function setup(files = {}, mode = "on") {
-	const settings = files[".pi-blood/settings.json"] ?? {};
-	if (mode && typeof settings !== "string") files = { ...files, ".pi-blood/settings.json": { ...settings, codemode: { mode, ...settings.codemode } } };
+function setup(files = {}) {
 	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
 	homes.push(home);
 	const cwd = join(home, "work");
@@ -693,61 +690,18 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.equal(types[0], "session");
 		assert.equal(types.at(-1), "agent_settled");
 	},
-	async "codemode files mode: read, edit and write are direct, the rest is refused with its script, on every provider API"() {
-		for (const [api, id] of [["anthropic-messages"], ["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
-			const models = id ? { ".pi-blood/models.json": { providers: { mine: { baseUrl: base + "/v1", api, apiKey: "secret", models: [{ id }] } } } } : {};
-			const at = setup({ ...models, "work/a.txt": "FIRST" }, "");
-			const model = id ? ["--model", "mine/" + id] : M;
-			plays({ calls: [["read", { path: "a.txt" }], ["bash", { command: "echo no > made.txt" }]] }, script_of("return (await tools.bash({ command: 'echo ran' })).output"), { text: "done" });
-			const r = await run(at, ["--mode", "json", ...model, "go"]);
-			assert.equal(r.code, 0, r.err);
-			assert.deepEqual(declaredNames(seen[0].body), ["codemode", "edit", "read", "write"], api);
-			assert.match(JSON.stringify(seen[0].body), /called inside a `codemode` script/, api);
-			assert.ok(!existsSync(join(at.cwd, "made.txt")), api);
-			const second = JSON.stringify(seen[1].body);
-			assert.ok(second.includes("FIRST") && second.includes('return await tools.bash({ command: \\"echo no > made.txt\\" });'), second);
-			assert.match(JSON.stringify(seen[2].body), /ran\\/, api);
-			const refused = r.out.trim().split("\n").map((l) => JSON.parse(l)).find((e) => e.type === "tool_execution_end" && e.toolName === "bash" && !e.parentToolCallId);
-			assert.equal(refused.isError, true, api);
-		}
-	},
-	async "codemode files mode: a session with direct calls resumes on every provider API"() {
-		for (const [api, id] of [["anthropic-messages"], ["openai-completions", "a"], ["openai-responses", "b"], ["google-generative-ai", "c"]]) {
-			const models = id ? { ".pi-blood/models.json": { providers: { mine: { baseUrl: base + "/v1", api, apiKey: "secret", models: [{ id }] } } } } : {};
-			const at = setup(models);
-			const model = id ? ["--model", "mine/" + id] : M;
-			plays({ calls: [["bash", { command: "echo OLDCALL" }]] }, { text: "first" });
-			assert.equal((await run(at, ["-p", ...model, "one"])).out, "first\n");
-			writeFileSync(join(at.dir, "settings.json"), "{}");
-			plays({ calls: [["bash", { command: "echo no" }]] }, { text: "second" });
-			const r = await run(at, ["-p", ...model, "-c", "two"]);
-			assert.equal(r.out, "second\n", r.err);
-			// Anthropic keeps a removed tool in the list and says mid-conversation that it is gone.
-			if (api !== "anthropic-messages") assert.deepEqual(declaredNames(seen[0].body), ["codemode", "edit", "read", "write"], api);
-			assert.match(JSON.stringify(seen[0].body), /echo OLDCALL/, api);
-			assert.match(JSON.stringify(seen[1].body), /Tool bash did not run/, api);
-		}
-	},
-	async "codemode files mode: without codemode the tools run directly"() {
-		for (const off of [["--exclude-tools", "codemode"], ["--tools", "read,bash"]]) {
-			const at = setup({}, "");
-			plays({ calls: [["bash", { command: "echo yes > made.txt" }]] }, { text: "done" });
-			assert.equal((await run(at, ["-p", ...M, ...off, "go"])).code, 0);
-			assert.ok(declaredNames(seen[0].body).includes("bash"), off.join());
-			assert.ok(existsSync(join(at.cwd, "made.txt")), off.join());
-		}
-	},
-	async "codemode files mode: a subagent has the leader's mode within the tools its run allows"() {
-		for (const [mode, expected] of [["", ["codemode", "read"]], ["on", ["ask_parent", "codemode", "find", "grep", "ls", "notify_parent", "poll_agent_messages", "read", "send_agent_message"]]]) {
-			const at = setup({}, mode);
-			team([script_of('return await tools.subagent({ agent: "a", task: "TASK-A", autoAwait: true })'), { text: "done" }], () => ({ text: "answer A" }));
-			const r = await run(at, ["-p", ...M, "go"]);
-			assert.equal(r.code, 0, r.err);
-			assert.deepEqual(declaredNames(seen.find((q) => isChild(q.body)).body), expected, "mode " + mode);
-		}
+	async "prompt: codemode is preferred by one rule, a direct bash runs, and the prompt stays short"() {
+		const at = setup({});
+		plays({ calls: [["bash", { command: "echo direct > made.txt; cat made.txt" }]] }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).out, "done\n");
+		assert.match(JSON.stringify(lastResult()), /direct/);
+		const system = seen[0].body.system.map((s) => s.text).join("\n");
+		assert.equal(system.split("Prefer codemode for tool calls").length, 2);
+		assert.equal(system.split("tools.subagent(").length, 2);
+		assert.ok(system.length - 6 * at.dir.length < 3600, "the system prompt has " + system.length + " characters");
 	},
 	async "parallel scripts: the codemode calls of one reply meet, and each keeps its own output, errors, store and calls"() {
-		const at = setup({}, "");
+		const at = setup({});
 		// Each leaves a mark and waits for the others': only scripts that run at the same time get through.
 		const meet = (me, other) => "await tools.bash({ command: 'touch " + me + "; for i in $(seq 200); do [ -e " + other + " ] && exit 0; sleep 0.05; done; exit 1' }).then((r) => { if (r.exit_code) throw new Error('alone " + me + "') })";
 		const one = meet("a", "b") + "; const seen = load('k'); store('k', 'one'); store('only', 1); return ['one', seen]";
@@ -767,7 +721,7 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.equal(new Set(nested.map((e) => e.parentToolCallId)).size, 3);
 	},
 	async "parallel scripts: PI_CODEMODE_MAX_WORKERS limits how many run at once, and the rest wait in order"() {
-		const at = setup({}, "");
+		const at = setup({});
 		const code = (command) => "return (await tools.bash({ command: '" + command + "' })).exit_code";
 		plays({ calls: ["sleep 0.3; test ! -e two && echo 1 >> log", "touch two; echo 2 >> log", "echo 3 >> log"].map((c) => ["codemode", { code: code(c) }]) }, { text: "done" });
 		assert.equal((await run(at, ["-p", ...M, "go"], { env: { PI_CODEMODE_MAX_WORKERS: "1" } })).code, 0);
@@ -775,7 +729,7 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		for (const text of lastResult()) assert.match(text, /\n0$/);
 	},
 	async "parallel scripts: a script that computes, hangs or times out does not stop the others"() {
-		const at = setup({}, "");
+		const at = setup({});
 		const wait = "return (await tools.bash({ command: 'for i in $(seq 200); do [ -e spinning ] && break; sleep 0.05; done; cat spinning' })).output";
 		const spin = '// @options: {"timeout_ms": 4000}\nawait tools.bash({ command: "echo met > spinning" }); for (;;) {}';
 		const never = "await new Promise(() => {})";
@@ -787,7 +741,7 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.match(hung, /Script failed/);
 	},
 	async "parallel scripts: a change behind one script's command does not hold up another's, and one file's changes keep their order"() {
-		const at = setup({}, "");
+		const at = setup({});
 		const until = (file) => "for i in $(seq 200); do [ -e " + file + " ] && exit 0; sleep 0.05; done; exit 1";
 		// The first script's write of a.txt waits for its command, which waits for the second script's write of b.
 		const first = "const [r] = await Promise.all([tools.bash({ command: 'touch s; " + until("b") + "' }), tools.write({ path: 'a.txt', content: 'first' })]); return r.exit_code";
@@ -800,14 +754,14 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 	async "parallel scripts: a sequential tool runs one call at a time across all of them"() {
 		const one = `export default (pi) => { let busy = false; pi.registerTool({ name: "one", description: "One at a time", executionMode: "sequential", parameters: { type: "object", properties: {} },
 			execute: async () => { if (busy) return "overlap"; busy = true; await pi.exec("sleep", ["0.2"]); busy = false; return "alone"; } }); };`;
-		const at = setup({ ".pi-blood/extensions/one.js": one }, "");
+		const at = setup({ ".pi-blood/extensions/one.js": one });
 		const code = "return await Promise.all([tools.one({}), tools.one({})])";
 		plays({ calls: [code, code, code].map((c) => ["codemode", { code: c }]) }, { text: "done" });
 		assert.equal((await run(at, ["-p", ...M, "go"])).code, 0);
 		for (const text of lastResult()) assert.match(text, /\["alone","alone"\]$/);
 	},
 	async "parallel scripts: a quick script's end is told while a slow one still runs"() {
-		const at = setup({}, "");
+		const at = setup({});
 		// The slow one waits for a mark that the client leaves only once it has heard the quick one end.
 		const slow = "return (await tools.bash({ command: 'for i in $(seq 200); do [ -e heard ] && exit 0; sleep 0.05; done; exit 1' })).exit_code";
 		plays({ calls: [slow, "return 'quick'"].map((code) => ["codemode", { code }]) }, { text: "done" });
@@ -825,7 +779,7 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.match(lastResult()[0], /\n0$/);
 	},
 	async "parallel scripts: abort stops all of them"() {
-		const at = setup({}, "");
+		const at = setup({});
 		const sleeping = "await tools.bash({ command: 'echo $$ > a; sleep 30' })";
 		plays({ calls: [sleeping, "await tools.bash({ command: 'touch b' }); for (;;) {}"].map((code) => ["codemode", { code }]) }, { text: "done" });
 		const child = start(at, ["--mode", "rpc", ...M]);
@@ -2205,6 +2159,21 @@ export default (pi) => {
 		assert.match(out, /◀ Leader/, out);
 		assert.match(out, /digger is working/, out);
 		await until(() => seen.some((q) => isChild(q.body) && texts(q.body).includes("look deeper")), () => "the child never heard it: " + out);
+	},
+	async "subagent: the mouse wheel scrolls an open session on the full screen"() {
+		const at = setup({ ".pi-blood/settings.json": { tuiMode: "fullscreen", fullscreenWheelScrollLines: 3 } });
+		const long = Array.from({ length: 90 }, (_, i) => `line ${i}.`).join("\n\n");
+		team([script_of('// @title: Start a digger\nreturn await tools.subagent({ agent: "digger", task: "DIG" })'), { text: "waiting" }, { text: "noted" }], () => ({ text: long }));
+		const steps = ["@1", "go\\r", "@3", "/subagents peek\\r", "@0.5", "\\r", "@1", "?", "\\x1b[<64;10;10M", "@0.4", "\\x1b[<64;10;10M", "@0.4", "?", "\\x1b[<65;10;10M", "@0.4", "\\x1b[<65;10;10M", "@0.4", "?", "\\x1b", "\\x03", "\\x03", "@0.3"];
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
+		running.add(child);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stderr.on("data", (d) => (out += d));
+		await new Promise((ok) => child.on("close", ok));
+		running.delete(child);
+		assert.match(out, /◀ Leader/, out);
+		assert.match(out, /6 lines above live/, out);
 	},
 	async "subagent: a failed task is resumed in its session, and the runs come back with the session"() {
 		const at = setup();

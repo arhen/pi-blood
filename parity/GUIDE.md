@@ -45,13 +45,11 @@ Sign-in stays compact: `pi auth login` and `/login` without an argument list the
 an API key sits behind one "Other provider (API key)" entry. One module, `src/login.blood`, holds sign-in, storage and
 refresh for all of them, on the callback server and PKCE code that `src/oauth.blood` already has for MCP.
 
-## Codemode is the way to tools (user decision, 25 December)
+## A compact prompt (user decision, 25 December)
 
-The `codemode.mode` setting has a third value, `files`, which is the default here (upstream's is `on`): requests
-declare `codemode`, `read`, `edit` and `write`; a direct call of any other tool does not run and gets the script that
-makes it; the harness says how to use scripts; and the `codemode` calls of one reply run side by side. The reason:
-fewer tokens and chained calls. `on` and `only` keep upstream's behavior (a direct call runs in `only`), and tests of
-upstream's cases set them.
+pi's short system prompt is part of what makes it good. Add a line only when the model needs it on every request;
+what it needs now and then belongs in a tool's own description, in `api()` or in the installed docs. Codemode is
+preferred by one rule, never forced: direct calls run. `codemode.mode` is upstream's: `on` (default) and `only`.
 
 ## First-party features (user decision, 24 December)
 

@@ -1,0 +1,211 @@
+namespace pi.flow
+
+// How the text of an answer comes onto the screen while it streams: some words at a time, each group fading in from
+// dim to its own color. A long backlog makes the groups larger, so the screen never falls far behind the model.
+
+/// Milliseconds between two groups, and how long one takes to fade in.
+const EVERY: u64 = 70
+const FADE: u64 = 320
+/// Bytes of a group at least, and how long a word whose end has not arrived waits.
+const GROUP: u64 = 24
+const PATIENCE: u64 = 250
+/// How much of its color a group starts with.
+const FIRST: f64 = 0.25
+
+pub struct Flow {
+    on: bool = false,
+    /// Bytes of the text that show.
+    shown: u64 = 0,
+    last: u64 = 0,
+    /// Where each group that still fades starts, and when it came.
+    groups: Vec<(u64, u64)> = [],
+}
+
+fn blank(b: u8) -> bool { b == ' ' || b == '\n' || b == '\t' }
+
+/// Whether a character may start at byte `at`.
+fn boundary(text: str, at: u64) -> bool { at >= text.len() || text.byte(at) < 128 || text.byte(at) >= 192 }
+
+/// The end of the next group, or `shown` to wait for more.
+fn next(f: Flow, text: str, now: u64) -> u64 {
+    let left = text.len() - f.shown
+    let end = f.shown + std.num.max<u64>(GROUP, left / 3)
+    if end < text.len() {
+        for at in end..std.num.min<u64>(text.len(), end + 32) { if blank(text.byte(at)) { return at } }
+        while !boundary(text, end) { end += 1 }
+        return end
+    }
+    let at = text.len()
+    while at > f.shown { at -= 1; if blank(text.byte(at)) && at > f.shown { return at } }
+    // One word so far, or a script without spaces.
+    if left >= GROUP || now >= f.last + PATIENCE { text.len() } else { f.shown }
+}
+
+pub fn Flow.step(mut f: Flow, text: str, now: u64) {
+    if !f.on { f.shown = text.len(); return }
+    f.groups.retain({ g => now < g.1 + FADE })
+    if f.shown >= text.len() || now < f.last + EVERY { return }
+    let end = next(f, text, now)
+    if end == f.shown { return }
+    f.groups.push((f.shown, now))
+    f.shown = end
+    f.last = now
+}
+
+/// The text is over or another begins.
+pub fn Flow.reset(mut f: Flow) { f.shown = 0; f.groups.clear() }
+
+/// Bytes of the text that change no more.
+pub fn Flow.still(f: Flow) -> u64 { if f.groups.len() > 0 { f.groups[0].0 } else { f.shown } }
+
+/// Whether the character that starts with `b` counts. Markdown's own marks do not reach the screen.
+fn counts(b: u8) -> bool { !blank(b) && b != '*' && b != '`' && b != '#' && !(b >= 128 && b < 192) }
+
+fn count(s: str) -> u64 {
+    let n: u64 = 0
+    for i in 0..s.len() { if counts(s.byte(i)) { n += 1 } }
+    n
+}
+
+pub struct Tones {
+    text: pi.color.Color = pi.color.Color.Indexed { index: 7 },
+    back: pi.color.Color = pi.color.Color.Indexed { index: 0 },
+    truecolor: bool = false,
+}
+
+/// The color an escape selects; `.None` when it leaves the color alone.
+fn selected(code: str, text: pi.color.Color) -> Option<(str, pi.color.Color)> {
+    if code == "\x1b[0m" || code == "\x1b[m" || code == "\x1b[39m" { return .Some(("\x1b[39m", text)) }
+    let parts = code[..code.len() - 1].clone().split(";")
+    if code.starts_with("\x1b[38;2;") && parts.len() == 5 {
+        let n = parts.map({ p => std.num.parse_u64(p) ?? 0 })
+        return .Some((code.clone(), pi.color.Color.Direct { rgb: pi.color.Rgb { r: n[2].to_f64(), g: n[3].to_f64(), b: n[4].to_f64() } }))
+    }
+    if code.starts_with("\x1b[38;5;") && parts.len() == 3 { return .Some((code.clone(), pi.color.Color.Indexed { index: std.num.parse_u64(parts[2]) ?? 7 })) }
+    .None
+}
+
+fn blend(c: pi.color.Color, back: pi.color.Color, amount: f64) -> pi.color.Color {
+    let a = pi.color.to_rgb(back)
+    let b = pi.color.to_rgb(c)
+    pi.color.Color.Direct { rgb: pi.color.Rgb { r: a.r + (b.r - a.r) * amount, g: a.g + (b.g - a.g) * amount, b: a.b + (b.b - a.b) * amount } }
+}
+
+/// Dims the end of `lines`, the drawn text, where its groups still fade.
+pub fn Flow.fade(f: Flow, text: str, move lines: Vec<str>, tones: Tones, now: u64) -> Vec<str> {
+    // Characters from the end of the text to the start of each group, and the group's strength.
+    let tails: Vec<(u64, f64)> = []
+    for g in f.groups {
+        if now >= g.1 + FADE { continue }
+        let part = (now - std.num.min<u64>(now, g.1)).to_f64() / FADE.to_f64()
+        tails.push((count(text[g.0..f.shown].clone()), FIRST + (1.0 - FIRST) * part))
+    }
+    if tails.len() == 0 { return lines }
+    let left: u64 = 0
+    let i = lines.len()
+    while i > 0 && left < tails[0].0 {
+        i -= 1
+        let here = count(pi.ansi.strip(lines[i]))
+        lines[i] = faded(lines[i], left + here, tails, tones)
+        left += here
+    }
+    lines
+}
+
+/// `line`, whose first character is the `left`th from the end.
+fn faded(line: str, left: u64, tails: Vec<(u64, f64)>, tones: Tones) -> str {
+    let out = ""
+    let plain = "\x1b[39m"
+    let color = tones.text
+    let level: f64 = 1.0
+    let rest = left
+    let at: u64 = 0
+    while at < line.len() {
+        let n = pi.ansi.ansi_len(line, at)
+        if n > 0 {
+            let code = line[at..at + n].clone()
+            out.push(code)
+            if selected(code, tones.text) is .Some((own, c)) {
+                plain = own.clone()
+                color = c
+                if level < 1.0 { out.push(pi.color.ansi(blend(color, tones.back, level), tones.truecolor, false)) }
+            }
+            at += n
+            continue
+        }
+        let end = at + 1
+        while !boundary(line, end) { end += 1 }
+        if counts(line.byte(at)) {
+            let want: f64 = 1.0
+            for t in tails { if t.0 >= rest { want = t.1 } }
+            if want != level {
+                level = want
+                out.push(if level < 1.0 { pi.color.ansi(blend(color, tones.back, level), tones.truecolor, false) } else { plain.clone() })
+            }
+            if rest > 0 { rest -= 1 }
+        }
+        out.push(line[at..end].clone())
+        at = end
+    }
+    if level < 1.0 { out.push(plain) }
+    out
+}
+
+fn flowing() -> Flow { Flow { on: true } }
+
+fn tones() -> Tones {
+    Tones { text: pi.color.Color.Direct { rgb: pi.color.Rgb { r: 200.0, g: 200.0, b: 200.0 } }, back: pi.color.Color.Direct { rgb: pi.color.Rgb { r: 0.0, g: 0.0, b: 0.0 } }, truecolor: true }
+}
+
+test "flow: words come in groups, and one that has not ended waits" {
+    let f = flowing()
+    f.step("Hel", 1000)
+    assert f.shown == 3
+    f.reset()
+    f.last = 1000
+    f.step("Hel", 1100)
+    assert f.shown == 0
+    f.step("Hello brave wor", 1100)
+    assert f.shown == "Hello brave".len()
+    f.step("Hello brave world and", 1120)
+    assert f.shown == "Hello brave".len()
+    f.step("Hello brave world and", 1171)
+    assert f.shown == "Hello brave world".len()
+    f.step("Hello brave world and", 1500)
+    assert f.shown == "Hello brave world and".len()
+}
+
+test "flow: a long backlog comes in large groups and is on screen within a second" {
+    let f = flowing()
+    let text = std.text.repeat("some words here ", 500)
+    let now: u64 = 1000
+    while f.shown < text.trim_end().len() { f.step(text, now); now += 16 }
+    assert now < 2700
+}
+
+test "flow: text without spaces is cut between characters" {
+    let f = flowing()
+    let text = std.text.repeat("文字", 100)
+    let now: u64 = 1000
+    while f.shown < text.len() { f.step(text, now); assert boundary(text, f.shown); now += 16 }
+}
+
+test "flow: only the newest text is dim, it reaches its own color, and the words never change" {
+    let f = flowing()
+    let text = "one **two** three four and five six"
+    f.groups = [(0, 1000), ("one **two** three four".len(), 1200)]
+    f.shown = text.len()
+    let drawn: Vec<str> = ["one \x1b[1mtwo\x1b[22m three", "\x1b[38;2;10;200;30mfour\x1b[39m and five six"]
+    let early = f.fade(text, drawn.clone(), tones(), 1200)
+    for i in 0..drawn.len() { assert pi.ansi.strip(early[i]) == pi.ansi.strip(drawn[i]) }
+    assert early[1].contains("\x1b[38;2;50;50;50mand five six\x1b[39m")
+    let later = f.fade(text, drawn.clone(), tones(), 1400)
+    assert later[0] == drawn[0] && !later[1].contains("50;50;50") && later[1] != drawn[1]
+    assert f.fade(text, drawn.clone(), tones(), 1600) == drawn
+}
+
+test "flow: without motion all of the text shows at once" {
+    let f = Flow {}
+    f.step("some text that is long enough for two groups", 1000)
+    assert f.shown == 44 && f.still() == 44
+}
