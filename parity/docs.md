@@ -58,7 +58,8 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 - Run with the built program, a mock model and a temporary HOME: skills, prompt templates, session flags, compaction (manual, automatic, off), packages (install, list, filter, remove, `-e`, `-l`), themes, virtual models; `/mcp` exposure and enable/disable (screen and command, global file and project override), `clientName`/`clientRegistration`/`authServerMetadataUrl` against `test/fake-auth.mjs`, extension-registered servers, `mcp.log` rotation.
 - Run by the reviewer against upstream: MCP stdio, HTTP, OAuth, stateless protocol, exposure, resources, the tool flags, and the codemode limits and helpers.
 - By name in the source only: keybinding ids, RPC command names, event types, models.json fields, flags of cli.md.
-- Not reached: package changelogs and dependencies (packages.md:80), branch summaries on the screen (compaction.md:169), `/export` and `/share` (sessions.md:72).
+- Package changelogs, branch summaries on the screen, `/export` (HTML, JSONL) and `/share` (gist, with a fake `gh`): test/e2e.mjs "a package update shows its changelog, ...". Collapsed summaries now say what upstream says. Package dependencies are installed by the package manager's npm and git commands (src/packages.blood; unit tests only). `/share` to Radius was not run against a server.
+- extensions.md run here: handler composition, input, before_agent_start, tool_call, tool_result, session_before_switch, ctx.signal and ctx members, notify, newSession setup, compact, widgets. Not run beyond the ported cases: Custom Tools rendering, Custom UI (overlays, custom editor, autocomplete), Theme Colors, Remote Execution, Output Truncation, State Management, project_trust.
 
 ## Gaps a row had hidden
 

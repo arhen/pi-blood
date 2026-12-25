@@ -1489,6 +1489,43 @@ export default (pi) => {
 			assert.match(JSON.stringify(seen.at(-1)?.body.messages), /R0lGODlhAQABAAAAADs=/, got.out + got.err);
 		}
 	},
+	async "terminal: a package update shows its changelog, a branch summary shows, and /export and /share write"() {
+		const at = setup({
+			".pi-blood/settings.json": { packages: ["./pkg"] },
+			".pi-blood/pkg/package.json": { name: "logged", version: "1.0.0", pi: { extensions: ["./e.js"] } },
+			".pi-blood/pkg/e.js": "export default () => {}",
+			".pi-blood/pkg/CHANGELOG.md": "## [1.0.0]\n\n- the first\n",
+			// Never the real gh: this one answers in its place.
+			"bin/gh": '#!/bin/sh\n[ "$1" = gist ] && echo https://gist.example/u/abc123\nexit 0\n',
+		});
+		chmodSync(join(at.home, "bin/gh"), 0o755);
+		const env = { ...process.env, PI: pi, PATH: join(at.home, "bin") + ":" + process.env.PATH, PI_SKIP_VERSION_CHECK: "1" };
+		const tui = async (...steps) => {
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			child.stderr.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			return s;
+		};
+		const quit = ["\\x03", "\\x03", "@0.3"];
+		assert.doesNotMatch(await tui("@1.0", "?", ...quit), /Extension updated/);
+		writeFileSync(join(at.dir, "pkg/package.json"), JSON.stringify({ name: "logged", version: "1.1.0", pi: { extensions: ["./e.js"] } }));
+		writeFileSync(join(at.dir, "pkg/CHANGELOG.md"), "## [1.1.0]\n\n- the second\n\n## [1.0.0]\n\n- the first\n");
+		const updated = await tui("@1.0", "?", ...quit);
+		assert.match(updated, /Extension updated: logged 1\.1\.0[\s\S]*the second/, updated);
+		assert.doesNotMatch(updated, /the first/);
+
+		plays({ text: "first" }, { text: "second" }, { text: "SUMMED-UP" });
+		const s = await tui("ask\\r", "@0.5", "again\\r", "@0.5", "/tree\\r", "@0.5", "\\x1b[A", "@0.1", "\\r", "@0.4", "\\x1b[B", "@0.1", "\\r", "@0.8", "?", "\\x15", "\\x0f", "@0.3", "?",
+			"\\x15/export\\r", "@0.8", "?", "/export out.jsonl\\r", "@0.8", "?", "/share\\r", "@1.5", "?", ...quit);
+		assert.match(s, /Branch summary \([\s\S]*Branch Summary[\s\S]*SUMMED-UP/, s);
+		assert.match(s, /Session exported to:\s+[\s\S]*?\.html/, s);
+		assert.match(s, /Session exported to:\s+\S*out\.jsonl/, s);
+		assert.match(s, /Share URL: \S+#abc123[\s\S]*Gist: https:\/\/gist\.example\/u\/abc123/, s);
+		assert.ok(readdirSync(at.cwd).some((f) => f.endsWith(".html")));
+		assert.match(readFileSync(join(at.cwd, "out.jsonl"), "utf8"), /branch_summary/);
+	},
 	async "terminal: /llama searches Hugging Face while the user types"() {
 		const asked = [];
 		const hub = createServer((req, res) => {
