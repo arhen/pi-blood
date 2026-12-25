@@ -1644,6 +1644,18 @@ export default (pi) => {
 		assert.match(s, /SECOND-ANSWER/);
 		assert.equal(seen.filter((r) => r.body.max_tokens === 1).length >= 1, true, s);
 	},
+	async "terminal: auth login reads the key without showing it"() {
+		const at = setup({});
+		const env = { PATH: process.env.PATH, HOME: process.env.HOME, PI: pi, ARGS: "auth login groq" };
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), "-", at.home, "@0.5", "sk-entered-key\\r", "@0.5", "?", "@0.3"], { env });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stderr.on("data", (d) => (out += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(out, /Enter groq API key:|API key/);
+		assert.ok(!out.includes("sk-entered-key"), out);
+		assert.match(readFileSync(join(at.home, ".pi-blood/auth.json"), "utf8"), /sk-entered-key/);
+	},
 	async "terminal: a start without any key waits for /login"() {
 		const at = setup({});
 		const env = { PATH: process.env.PATH, HOME: process.env.HOME, PI: pi };
