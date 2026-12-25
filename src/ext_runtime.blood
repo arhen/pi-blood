@@ -9,7 +9,7 @@ const RUNTIME: str = r#"(function (send, info) {
 	// Names that differ only in - and _ share a namespace.
 	const spaceOf = (name) => String(name).replace(/-/g, "_");
 	const messageRenderers = new Map(), entryRenderers = new Map(), toolRenderers = [], markdownTransformers = [];
-	let commands = [], shortcuts = [], order = [];
+	let commands = [], shortcuts = [], order = [], ranks = [];
 	let next = 1;
 	// Registrations of a file that fails to load never reach the host.
 	let held = null;
@@ -172,7 +172,7 @@ const RUNTIME: str = r#"(function (send, info) {
 	};
 	let editor, editorFactory;
 	const paintEditor = () => {
-		if (editor) screen("editorComponent", { lines: editor.render(width()).map(String), text: editor.getText?.() });
+		if (editor) screen("editorComponent", { lines: editor.render(width()).map(String), text: editor.getText?.(), embed: !!editor.embedWorkingStatus });
 	};
 	const listening = () => tell(inputs.size || editor ? "hears" : "deaf", "terminal_input");
 	const themeOf = ({ name, path, fg, bg }) => {
@@ -421,6 +421,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			apis: api ? Object.keys(api) : streamSimple || stream ? [...new Set(models.map((m) => m.api))] : [],
 			streamSimple: api || streamSimple || stream ? (model, context, options) => own(model).streamSimple(model, context, options) : undefined,
 			resolveAuth: auth.apiKey?.resolve,
+			apiKeyLogin: auth.apiKey?.login,
 			oauth: signIn && { name: signIn.name, login: signIn.login, refreshToken: signIn.refresh, getApiKey: async (credential) => (await signIn.toAuth(credential)).apiKey },
 			images, classifiers,
 			refreshModels: refreshModels && (async (context) => { await refreshModels(context); return getModels().map(({ provider, ...model }) => model); }),
@@ -554,7 +555,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			need(typeof tool.parameters === "object" && tool.parameters !== null && !Array.isArray(tool.parameters), "Tool \"" + tool.name + "\" registered by extension \"" + file + "\" must define an object parameter schema.");
 			// The first extension to name a tool keeps it.
 			const owner = tools.get(tool.name)?.file ?? file;
-			if (owner !== file) { tell("conflict", "Extension " + file + ': Tool "' + tool.name + '" conflicts with ' + owner); return; }
+			if (owner !== file && !(ranks.indexOf(file) >= 0 && ranks.indexOf(file) < ranks.indexOf(owner))) { tell("conflict", "Extension " + file + ': Tool "' + tool.name + '" conflicts with ' + owner); return; }
 			tools.set(tool.name, { tool, file });
 			if (tool.renderCall || tool.renderResult) tell("renders");
 			if (tool.directCallError) tell("direct");
@@ -725,9 +726,9 @@ const RUNTIME: str = r#"(function (send, info) {
 			const merged = { ...providers.get(name) };
 			for (const [key, value] of Object.entries(config)) if (value !== undefined) merged[key] = value;
 			providers.set(name, merged);
-			const { streamSimple, oauth, getDefaultModelId, images, classifiers, resolveAuth, apis, ...plain } = merged;
+			const { streamSimple, oauth, getDefaultModelId, images, classifiers, resolveAuth, apiKeyLogin, apis, ...plain } = merged;
 			const implemented = (map, method) => Object.entries(map ?? {}).filter(([, impl]) => typeof impl?.[method] === "function").map(([api]) => api);
-			plain.hooks = { apis, images: implemented(images, "generateImages"), classifiers: implemented(classifiers, "classify"), stream: typeof streamSimple === "function", recommend: typeof getDefaultModelId === "function", models: typeof merged.refreshModels === "function" || typeof oauth?.modifyModels === "function", oauth: oauth ? { name: String(oauth.name ?? name), isSubscription: oauth.isSubscription === true } : undefined };
+			plain.hooks = { apis, images: implemented(images, "generateImages"), classifiers: implemented(classifiers, "classify"), stream: typeof streamSimple === "function", recommend: typeof getDefaultModelId === "function", keyLogin: typeof apiKeyLogin === "function", models: typeof merged.refreshModels === "function" || typeof oauth?.modifyModels === "function", oauth: oauth ? { name: String(oauth.name ?? name), isSubscription: oauth.isSubscription === true } : undefined };
 			action("provider", { name, config: plain });
 		},
 		unregisterProvider: (name) => { providers.delete(name); action("provider", { name }); },
@@ -996,6 +997,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			return got;
 		};
 		return {
+			show,
 			signal: signalOf(),
 			onAuth: ({ url, instructions }) => show(instructions ? url + "\n" + instructions : url),
 			onDeviceCode: ({ userCode, verificationUri, openBrowserOnConfirm, copyCodeOnConfirm }) => show("Open " + verificationUri + " and enter code: " + userCode + (openBrowserOnConfirm === false ? "\x1fno-browser" : "") + (copyCodeOnConfirm === false ? "\x1fno-copy" : "")),
@@ -1003,6 +1005,16 @@ const RUNTIME: str = r#"(function (send, info) {
 			onPrompt: ({ message, placeholder }) => prompt(message, placeholder),
 			onManualCodeInput: () => prompt("Paste the redirect URL or code"),
 			onSelect: async ({ message, options }) => { const label = await answer(ui.select([...said, message].join("\n"), options.map((o) => o.label))); return options.find((o) => o.label === label)?.id; },
+		};
+	};
+	// The `AuthInteraction` of a provider object's `apiKey.login`, over the same conversation.
+	const keyInteraction = () => {
+		const c = loginCallbacks();
+		return {
+			signal: c.signal,
+			prompt: (p) => p.type === "select" ? c.onSelect(p) : p.type === "manual_code" ? c.onManualCodeInput() : c.onPrompt(p),
+			notify: (e) => e.type === "auth_url" ? c.onAuth(e) : e.type === "device_code" ? c.onDeviceCode(e) : e.type !== "info" ? c.onProgress(e.message)
+				: c.show([e.message, ...(e.links ?? []).map((l) => l.label ? l.label + ": " + l.url : l.url)].join("\n")),
 		};
 	};
 	// What `streamSimple` gave: a finished message, or pi's assistant message events.
@@ -1092,7 +1104,8 @@ const RUNTIME: str = r#"(function (send, info) {
 			const lines = await render?.(value, { expanded, keyText, keyHint, toolName: name, theme, toolCallId: id, state: drawStates.get(id) ?? {}, args: args ?? (kind === "call" ? value : undefined) });
 			if (lines === undefined || lines === null) return "";
 			const text = [lines].flat().join("\n");
-			return text === "" ? "\0" : text;
+			const bare = kind !== "message" && renderers(name)?.renderShell === "self" ? "\x02" : "";
+			return text === "" ? "\0" : bare + text;
 		},
 		// `callable` names the tools other tools may call.
 		direct(name, callable) {
@@ -1159,6 +1172,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			}
 			if (ask.op === "refresh") return signed(await oauth.refreshToken(ask.credential, signalOf()));
 			if (ask.op === "login") return signed(await oauth.login(loginCallbacks()));
+			if (ask.op === "login_key") return await config.apiKeyLogin(keyInteraction());
 			return streamed(await config.streamSimple(ask.model, ask.context, { ...ask.options, signal: signalOf(), onPayload: async () => undefined, onResponse: async () => {} }), ask.model);
 		},
 		async route(name, request) {
@@ -1191,6 +1205,13 @@ const RUNTIME: str = r#"(function (send, info) {
 		},
 	};
 	delete globalThis.__send;
+	// Files loaded later, after a project was trusted, take their place in front of the ones already there.
+	Object.defineProperty(globalThis, "__order", { value: (files) => {
+		ranks = files;
+		const by = (a, b) => files.indexOf(a.file) - files.indexOf(b.file);
+		for (const list of [commands, shortcuts, toolRenderers, markdownTransformers, ...handlers.values()]) list.sort(by);
+		sendCommands();
+	} });
 	Object.defineProperty(globalThis, "__load", { value: async (id, file, body) => {
 		const before = { commands, shortcuts, state: state.tools };
 		held = [];
