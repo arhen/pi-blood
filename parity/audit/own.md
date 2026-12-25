@@ -96,6 +96,21 @@ Differences no test covers (O = `packages/core/pi-core-subagent/src`):
 10. `subagent_models` writes `price: unavailable` where the original writes
     `unavailable (provider did not report rates)` (O `format.ts` `priceTag`).
 
+### Checked against the running program (25 December)
+
+- Confirmed and fixed: 1, 2, 3 (with history, ctrl+t, wheel and working line), 4, 5, 6, 7, 8, 10. Also found and
+  fixed: `concurrency` below 0 gave 3 where the original gives 1; a `/goal` or `/9router-*` notice sent during a run
+  was not shown on the screen.
+- 3, completion: wrong. The original's child editor has no completion source.
+- 9: wrong for codemode. The wave notation and task plan are `renderCall` of a direct tool call; a nested codemode
+  call shows its name and arguments only, and there is no direct mode here.
+- manager.ts, child.ts, worktree.ts, agentfile.ts, runtime.ts and schemas.ts read against ours: no other difference a
+  user or the leading model would notice. Ours keeps an inline prompt on resume and never deletes an unknown
+  worktree directory; both on purpose. delivery.ts and models.ts were left to their ported cases.
+- Test-only rows not strengthened: `manager.test.ts:222`, `:230` (not visible), `manager-semantics` 116, 155, 174,
+  `routes` 87, 327, `state` 263, 270, `selection-regression` 149, 155; `surface` 47, 56, 92 keep their inputs
+  because upstream's own validation coerces them.
+
 ## 9router (`add/pi-add-9router`)
 
 21 rows read: 19 equal, 2 weaker (test only). Source read whole.
@@ -109,6 +124,9 @@ Differences no test covers (O = `packages/core/pi-core-subagent/src`):
    (`src/ninerouter_screen.blood:40-41`).
 4. `/9router-*` typed during a run waits for the turn to end, as for `/goal`.
 5. A `9router-config` entry of an old session does not restore the config (the original migrates it).
+
+25 December: 2, 3 and 4 confirmed and fixed (4: status, reload and commands with an argument apply at the run's next
+turn; the ones that open a menu still wait). 1 is on purpose. 5 left.
 
 ## Not reached
 
