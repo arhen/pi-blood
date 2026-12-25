@@ -259,6 +259,59 @@ async function overlap(direct) {
 	} finally { web.close(); web.closeAllConnections(); }
 }
 
+// A call's end is told when it ends: the slow first call of each group only ends once it has seen the second one's end,
+// which an extension handler writes down.
+const ENDS = { command: "bash", stdio: "s1", "stdio beside it": "s1", HTTP: "w1" };
+const ENDED_EXT = `export default function (pi) {
+	pi.on("tool_execution_end", async (e) => {
+		const sign = e.result.content[0]?.text.trim();
+		if (/^end\\d$/.test(sign)) await pi.exec(": > \\"$ENDED/" + sign + "\\"");
+	});
+}`;
+async function ends(direct) {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meet-"));
+	homes.push(dir);
+	const web = createServer((req, res) => {
+		let body = "";
+		req.on("data", (d) => (body += d)).on("end", async () => {
+			if (req.method !== "POST") return res.writeHead(405).end();
+			const m = JSON.parse(body);
+			if (m.id === undefined) return res.writeHead(202).end();
+			res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(await serve(m, dir)));
+		});
+	});
+	await new Promise((ok) => web.listen(0, "127.0.0.1", ok));
+	const stdio = { command: process.execPath, args: [join(root, "test/meet-server.mjs"), dir], exposure: "direct" };
+	const at = setup({ ".pi-blood/extensions/meet.js": MEET_EXT, ".pi-blood/extensions/ended.js": ENDED_EXT, ".pi-blood/mcp.json": { mcpServers: { s1: stdio, s2: stdio, w1: { url: `http://127.0.0.1:${web.address().port}/mcp`, exposure: "direct" } } } });
+	// The slow call waits for the file the handler writes when the quick one ends.
+	const call = (kind, me, others) => kind === "bash" ? ["bash", { command: `: > "${dir}/${me}"; for i in $(seq 160); do ls "${dir}/${others[0]}" >/dev/null 2>&1 && echo "met ${me}" && exit; sleep 0.05; done; echo "alone ${me}"` }]
+		: kind.startsWith("ext") ? [kind, { dir, me, others }] : [`mcp__${kind}__meet`, { me, others }];
+	const groups = Object.entries(ENDS).filter(([, kind]) => kind !== "codemode");
+	const all = groups.map(([, kind], i) => [call(kind, "slow" + i, ["end" + i]), ["bash", { command: "echo end" + i }]]);
+	try {
+		if (direct) plays(...all.map((calls) => ({ calls })), { text: "ok" });
+		else plays({ calls: [["codemode", { code: `const out = []; for (const calls of ${JSON.stringify(all)}) { const got = await Promise.all(calls.map(([name, args]) => tools[name](args))); out.push(String(got[0].content?.[0]?.text ?? got[0].output ?? got[0]).trim()); } return out;` }]] }, { text: "ok" });
+		const r = await run(at, ["--mode", "json", ...M, "go"], { env: { ENDED: dir }, limit: 150000 });
+		assert.equal(r.code, 0, r.err);
+		let got;
+		if (direct) got = all.map((_, i) => [lastResult(i + 1)[0]].map((c) => (typeof c === "string" ? c : c.map((b) => b.text).join("")).trim())[0]);
+		else {
+			const text = lastResult()[0];
+			assert.match(text, /^Script completed/, text + r.err);
+			got = JSON.parse(text.split("Output:\n")[1]);
+		}
+		assert.deepEqual(Object.fromEntries(groups.map(([title], i) => [title, got[i]])), Object.fromEntries(groups.map(([title], i) => [title, "met slow" + i])));
+		// Each end is told once, and the results keep the order of the calls.
+		const events = r.out.trim().split("\n").map((l) => JSON.parse(l));
+		const told = events.filter((e) => e.type === "tool_execution_end").map((e) => e.toolCallId);
+		assert.equal(new Set(told).size + (direct ? (all.length - 1) * 2 : 0), told.length, told.join());
+		if (direct) {
+			assert.equal(told.length, all.length * 2, told.join());
+			assert.deepEqual(events.filter((e) => e.type === "message_end" && e.message.role === "toolResult").map((e) => e.message.toolCallId), all.flatMap(() => ["t0", "t1"]));
+		}
+	} finally { web.close(); web.closeAllConnections(); }
+}
+
 // Subagents: the leader and its children share the model server, so replies are picked by who asks.
 const isChild = (sent) => JSON.stringify(sent.system ?? "").includes("You are running as a subagent");
 const texts = (sent) => JSON.stringify(sent.messages);
@@ -283,6 +336,29 @@ async function until(done, why) {
 }
 
 const tests = {
+	async "goal and modes on screen: completion, colors, the model picker and a rename"() {
+		const at = setup({ ".pi-blood/modes.json": { review: { color: "#ff0000" }, zed: { enabled: false } } });
+		plays({ hang: true });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home,
+			"/goal a", "@0.5", "?", "\x03", "/mode ", "@0.5", "?", "\x03",
+			"/mode\\r", "@1", "sgr:review", "sgr:default", "?", "\x1b", "@0.5",
+			"/mode review\\r", "@0.3", "\\r", "@0.5", "/mode edit\\r", "@0.3", "\\r", "@0.5", "\\r", "@0.5",
+			"\x1b[B", "\x1b[B", "\x1b[B", "\\r", "@0.7", "?", "\x1b", "@0.5",
+			"/mode edit\\r", "@0.3", "\\r", "@0.5", "\\r", "@0.5", "\x1b[A", "\x1b[A", "\\r", "@0.5", "2\\r", "@0.7", "?", "\x1b", "@0.5",
+			"/goal ship it\\r", "@1.5", "sgr:Pursuing goal", "/goal pause\\r", "@0.3", "\\r", "@1", "sgr:Goal paused", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.doesNotMatch(s, /pause the current goal/, "completion matches the start of the word");
+		assert.match(s, /default[^\n]*\n[^\n]*review[^\n]*\n[^\n]*zed[^\n]*\n[^\n]*list[^\n]*\n[^\n]*new/, s);
+		assert.match(s, /\[sgr review=38;2;255;0;0\]/, s);
+		assert.doesNotMatch(s, /\[sgr default=38;2;255;0;0\]/, s);
+		assert.match(s, /type to filter models[\s\S]*\d+ model\(s\) • ↑↓ move • enter select • esc cancel/, s);
+		assert.match(s, /Mode "review2" active/, s);
+		const color = (text) => s.match(new RegExp(`\\[sgr ${text}=([^\\]]*)`))[1];
+		assert.notEqual(color("Pursuing goal"), color("Goal paused"), s);
+	},
 	async "goal: pause, clear and the summary take effect while a turn runs"() {
 		const WAIT = { calls: [["bash", { command: "until [ -e go ]; do sleep 0.05; done" }]] };
 		for (const [command, status] of [["/goal pause", "Goal paused (/goal resume)"], ["/goal clear", undefined]]) {
@@ -401,8 +477,21 @@ const tests = {
 		child.stdin.end();
 		await new Promise((ok) => child.on("close", ok));
 	},
+	async "goal: its tools stay with --no-builtin-tools"() {
+		const at = setup();
+		plays({ calls: [["update_goal", { status: "complete" }]] }, { text: "done" });
+		const r = await run(at, ["-p", ...M, "--no-builtin-tools", "/goal ship it"]);
+		assert.equal(r.out.trim(), "done", r.err);
+		assert.deepEqual(seen[0].body.tools.map((t) => t.name).filter((n) => n.includes("goal") || n === "read").sort(), ["create_goal", "get_goal", "update_goal"]);
+	},
+	async "mode: the standby line reaches an RPC client"() {
+		const at = setup({ ".pi-blood/modes.json": { review: {} } });
+		const r = await run(at, ["--mode", "rpc", ...M, "--start-mode", "review"], { input: '{"type":"prompt","message":"/mode off"}\n' });
+		const widgets = r.out.trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.method === "setWidget" && l.widgetKey === "pi-mode-standby");
+		assert.deepEqual(widgets.map((w) => w.widgetLines), [["review standby"], undefined], r.out);
+	},
 	async "goal: it pauses before the first turn when update_goal is off"() {
-		for (const flags of [["--tools", "read"], ["--no-builtin-tools"], ["--exclude-tools", "update_goal"]]) {
+		for (const flags of [["--tools", "read"], ["--exclude-tools", "update_goal"]]) {
 			const at = setup();
 			plays({ text: "must not run" });
 			const r = await run(at, ["--mode", "json", ...M, ...flags, "/goal ship it"]);
@@ -643,6 +732,8 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 	},
 	"side by side: the calls of one reply meet, whatever runs them": () => overlap(true),
 	"side by side: the calls of one script meet, whatever runs them": () => overlap(false),
+	"side by side: each call of a reply ends for itself": () => ends(true),
+	"side by side: each call of a script ends for itself": () => ends(false),
 	async "mcp: codemode reaches stdio, http and stateless servers together"() {
 		const http = spawn(process.execPath, [mcpServer, "http", "8931"], { env: { ...process.env, AUTH: "Bearer zed" } });
 		await new Promise((r) => setTimeout(r, 400));
