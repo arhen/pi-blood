@@ -973,6 +973,19 @@ export default function (pi) {
 			for (const [cursor, reverse] of counts) assert.ok(shown ? cursor > 0 && reverse === 0 : cursor === 0 && reverse > 0, `${shown} ${tuiMode} ${JSON.stringify(counts)}`);
 		}
 	},
+	async "terminal: /bug asks for the description, the transcript, a summary and the delivery"() {
+		const at = setup({});
+		plays({ text: "hi there" }, { text: "What went wrong: it broke" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1", "hello\\r", "@1", "/bug\\r", "@0.5", "?", "it broke\\r", "@0.5", "?", "j", "\\r", "@0.5", "?", "\\r", "@0.5", "?", "j", "\\r", "@2", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		for (const part of [/What went wrong\? \(optional\)/, /Include the session transcript\?/, /Attach a summary written by [^?\n]*instead\?/, /Description: it broke[\s\S]*Summary: written by/, /Writing summary|Bug report exported to:/]) assert.match(s, part);
+		assert.match(s, /Bug report exported to:/);
+		assert.ok(seen.length === 2 && JSON.stringify(seen[1].body).includes("<user-report>"), s);
+		assert.equal(readdirSync(at.cwd).filter((f) => /^pi-blood-bug-report-.*\.zip$/.test(f)).length, 1);
+	},
 	async "terminal: ctrl+z stops pi, and continuing it brings the screen back"() {
 		const at = setup({});
 		plays({ text: "still here" });
