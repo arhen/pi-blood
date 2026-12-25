@@ -22,6 +22,7 @@ for hide in true false; do for s in "$@"; do
 		PI_OFFLINE=1 PI="$dir/$who" python3 -I "$here/frames.py" record "http://127.0.0.1:$port" "$h" >"$dir/$s-$hide-$who.out" 2>&1 & runs+=($!)
 	done
 	wait "${runs[@]}"; kill $mock; wait $mock 2>/dev/null; : >"$dir/up"
+	[ -z "${KEEP:-}" ] || cp "$dir/$s-$hide-"*.out "$KEEP/"
 	echo "=== $s, hidden thinking $hide"; python3 -I "$here/frames.py" compare "$dir/$s-$hide-real.out" "$dir/$s-$hide-blood.out" || bad=1
 done; done
 exit $bad
