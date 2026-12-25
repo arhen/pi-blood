@@ -252,6 +252,59 @@ async function overlap(direct) {
 	} finally { web.close(); web.closeAllConnections(); }
 }
 
+// A call's end is told when it ends: the slow first call of each group only ends once it has seen the second one's end,
+// which an extension handler writes down.
+const ENDS = { command: "bash", stdio: "s1", "stdio beside it": "s1", HTTP: "w1" };
+const ENDED_EXT = `export default function (pi) {
+	pi.on("tool_execution_end", async (e) => {
+		const sign = e.result.content[0]?.text.trim();
+		if (/^end\\d$/.test(sign)) await pi.exec(": > \\"$ENDED/" + sign + "\\"");
+	});
+}`;
+async function ends(direct) {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meet-"));
+	homes.push(dir);
+	const web = createServer((req, res) => {
+		let body = "";
+		req.on("data", (d) => (body += d)).on("end", async () => {
+			if (req.method !== "POST") return res.writeHead(405).end();
+			const m = JSON.parse(body);
+			if (m.id === undefined) return res.writeHead(202).end();
+			res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(await serve(m, dir)));
+		});
+	});
+	await new Promise((ok) => web.listen(0, "127.0.0.1", ok));
+	const stdio = { command: process.execPath, args: [join(root, "test/meet-server.mjs"), dir], exposure: "direct" };
+	const at = setup({ ".pi-blood/extensions/meet.js": MEET_EXT, ".pi-blood/extensions/ended.js": ENDED_EXT, ".pi-blood/mcp.json": { mcpServers: { s1: stdio, s2: stdio, w1: { url: `http://127.0.0.1:${web.address().port}/mcp`, exposure: "direct" } } } });
+	// The slow call waits for the file the handler writes when the quick one ends.
+	const call = (kind, me, others) => kind === "bash" ? ["bash", { command: `: > "${dir}/${me}"; for i in $(seq 160); do ls "${dir}/${others[0]}" >/dev/null 2>&1 && echo "met ${me}" && exit; sleep 0.05; done; echo "alone ${me}"` }]
+		: kind.startsWith("ext") ? [kind, { dir, me, others }] : [`mcp__${kind}__meet`, { me, others }];
+	const groups = Object.entries(ENDS).filter(([, kind]) => kind !== "codemode");
+	const all = groups.map(([, kind], i) => [call(kind, "slow" + i, ["end" + i]), ["bash", { command: "echo end" + i }]]);
+	try {
+		if (direct) plays(...all.map((calls) => ({ calls })), { text: "ok" });
+		else plays({ calls: [["codemode", { code: `const out = []; for (const calls of ${JSON.stringify(all)}) { const got = await Promise.all(calls.map(([name, args]) => tools[name](args))); out.push(String(got[0].content?.[0]?.text ?? got[0].output ?? got[0]).trim()); } return out;` }]] }, { text: "ok" });
+		const r = await run(at, ["--mode", "json", ...M, "go"], { env: { ENDED: dir }, limit: 150000 });
+		assert.equal(r.code, 0, r.err);
+		let got;
+		if (direct) got = all.map((_, i) => [lastResult(i + 1)[0]].map((c) => (typeof c === "string" ? c : c.map((b) => b.text).join("")).trim())[0]);
+		else {
+			const text = lastResult()[0];
+			assert.match(text, /^Script completed/, text + r.err);
+			got = JSON.parse(text.split("Output:\n")[1]);
+		}
+		assert.deepEqual(Object.fromEntries(groups.map(([title], i) => [title, got[i]])), Object.fromEntries(groups.map(([title], i) => [title, "met slow" + i])));
+		// Each end is told once, and the results keep the order of the calls.
+		const events = r.out.trim().split("\n").map((l) => JSON.parse(l));
+		const told = events.filter((e) => e.type === "tool_execution_end").map((e) => e.toolCallId);
+		assert.equal(new Set(told).size + (direct ? (all.length - 1) * 2 : 0), told.length, told.join());
+		if (direct) {
+			assert.equal(told.length, all.length * 2, told.join());
+			assert.deepEqual(events.filter((e) => e.type === "message_end" && e.message.role === "toolResult").map((e) => e.message.toolCallId), all.flatMap(() => ["t0", "t1"]));
+		}
+	} finally { web.close(); web.closeAllConnections(); }
+}
+
 // Subagents: the leader and its children share the model server, so replies are picked by who asks.
 const isChild = (sent) => JSON.stringify(sent.system ?? "").includes("You are running as a subagent");
 const texts = (sent) => JSON.stringify(sent.messages);
@@ -586,6 +639,8 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 	},
 	"side by side: the calls of one reply meet, whatever runs them": () => overlap(true),
 	"side by side: the calls of one script meet, whatever runs them": () => overlap(false),
+	"side by side: each call of a reply ends for itself": () => ends(true),
+	"side by side: each call of a script ends for itself": () => ends(false),
 	async "mcp: codemode reaches stdio, http and stateless servers together"() {
 		const http = spawn(process.execPath, [mcpServer, "http", "8931"], { env: { ...process.env, AUTH: "Bearer zed" } });
 		await new Promise((r) => setTimeout(r, 400));
