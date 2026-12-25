@@ -87,6 +87,26 @@ const model = createServer((req, res) => {
 await new Promise((ok) => model.listen(0, "127.0.0.1", ok));
 const base = `http://127.0.0.1:${model.address().port}`;
 
+// A fake 9router, answering from the same script as the model server.
+async function router() {
+	const asked = [];
+	const server = createServer((req, res) => {
+		let body = "";
+		req.on("data", (d) => (body += d)).on("end", () => {
+			if (req.method === "GET") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ object: "list", data: [{ id: "cc/claude-opus-5-6" }, { id: "cc/small" }] }));
+			const sent = JSON.parse(body);
+			const child = JSON.stringify(sent.messages).includes("You are running as a subagent");
+			const commands = child ? execFileSync("ps", ["-axww", "-o", "command"], { encoding: "utf8" }).split("\n").filter((l) => l.includes("--no-extensions") && l.includes("cc/small")) : [];
+			asked.push({ child, body: sent, auth: req.headers.authorization, commands });
+			res.writeHead(200, { "content-type": "text/event-stream" }).end(shapes.completions((typeof script === "function" ? script(sent, child) : script.shift()) ?? { text: "(script ran out)" }));
+		});
+	});
+	await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+	return { url: `http://127.0.0.1:${server.address().port}`, asked, close: () => { server.close(); server.closeAllConnections(); } };
+}
+// A fresh models.dev copy, so that discovery asks nothing else.
+const NINE_FILES = { ".pi-blood/9router-model-metadata.json": { ts: Date.now(), data: {} } };
+
 const homes = [];
 function setup(files = {}) {
 	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
@@ -1180,6 +1200,107 @@ export default function (pi) {
 		assert.match(got, /answered/);
 		assert.match(got, /Task task_1 \(a\): Model not found: nope\/x/);
 		assert.equal(seen.filter((q) => isChild(q.body)).length, 1);
+	},
+	async "9router: ids with a slash work in --model, /model, a mode and its subagents, and the key stays out of their arguments"() {
+		const nine = await router();
+		const at = setup({ ...NINE_FILES, ".pi-blood/modes.json": { r: { model: "9router/cc/claude-opus-5-6", subagentModel: "9router/cc/small" } } });
+		const env = { NINE_ROUTER_BASE_URL: nine.url, NINE_ROUTER_API_KEY: "nine-env-key" };
+		plays({ text: "hello" });
+		let r = await run(at, ["-p", "--model", "9router/cc/claude-opus-5-6", "hi"], { env });
+		assert.equal(r.code, 0, r.err);
+		assert.equal(r.out.trim(), "hello");
+		assert.deepEqual([nine.asked[0].body.model, nine.asked[0].auth, nine.asked[0].body.max_tokens > 0, "reasoning_effort" in nine.asked[0].body], ["cc/claude-opus-5-6", "Bearer nine-env-key", true, false]);
+		r = await run(at, ["-p", "--model", "9router/cc/claude-opus-5-6", "/model 9router/cc/small"], { env });
+		assert.match(r.out, /Model: 9router\/cc\/small/, r.err);
+		r = await run(at, ["--list-models"], { env });
+		assert.match(r.out + r.err, /9router\/cc\/claude-opus-5-6 /);
+		for (const [level, effort] of [["high", "high"], ["off", "none"]]) {
+			nine.asked.length = 0;
+			plays({ text: "ok" });
+			r = await run(at, ["-p", "--model", "9router/cc/small", "--thinking", level, "hi"], { env: { ...env, NINE_ROUTER_ENABLE_REASONING: "on" } });
+			assert.equal(nine.asked[0]?.body.reasoning_effort, effort, r.err);
+		}
+		r = await run(at, ["--mode", "rpc"], { env, input: '{"type":"prompt","message":"/9router-status"}\n' });
+		assert.match(r.out, /9router connected — 2 models available/, r.err);
+		assert.match(r.out, /API Key: +nine●+-key/);
+		for (const [key, extra] of [["nine-env-key", []], ["nine-argv-key", ["--model", "9router/cc/claude-opus-5-6", "--api-key", "nine-argv-key"]]]) {
+			nine.asked.length = 0;
+			const leader = [script_of('return await tools.subagent({ agent: "a", task: "TASK-A", autoAwait: true })'), { text: "done" }];
+			script = (sent, child) => (child ? { text: "answer A" } : leader.shift());
+			r = await run(at, ["-p", "--start-mode", "r", ...extra, "go"], { env });
+			assert.equal(r.code, 0, r.err);
+			const child = nine.asked.find((q) => q.child);
+			assert.deepEqual([child.body.model, child.auth], ["cc/small", "Bearer " + key]);
+			assert.equal(nine.asked[0].body.model, "cc/claude-opus-5-6");
+			assert.ok(child.commands.length > 0 && !child.commands.some((c) => c.includes(key)), child.commands.join("\n"));
+		}
+		nine.close();
+	},
+	async "subagent: --api-key reaches a child in neither its arguments nor its commands' environment"() {
+		const nine = await router();
+		for (const [model, key, env] of [
+			["anthropic/claude-opus-5-5", "ordinary-argv-key", {}],
+			["9router/cc/small", "nine-argv-key", { NINE_ROUTER_BASE_URL: nine.url }],
+		]) {
+			const at = setup(NINE_FILES);
+			const leader = [script_of('return await tools.subagent({ agent: "a", task: "TASK-A", tools: ["bash"], autoAwait: true })'), { text: "done" }];
+			const commands = [];
+			let asked = 0, printed = "";
+			seen = [];
+			nine.asked.length = 0;
+			script = (sent) => {
+				if (!JSON.stringify([sent.system, sent.messages]).includes("You are running as a subagent")) return leader.shift() ?? { text: "(leader done)" };
+				commands.push(...execFileSync("ps", ["-axww", "-o", "command"], { encoding: "utf8" }).split("\n").filter((l) => l.includes("--no-extensions") && l.includes(at.home)));
+				if (asked++ === 0) return { calls: [["bash", { command: "env; echo ENV-END" }]] };
+				printed = JSON.stringify(sent.messages.at(-1));
+				return { text: "answer A" };
+			};
+			const r = await run(at, ["-p", "--model", model, "--api-key", key, "go"], { env });
+			assert.equal(r.code, 0, r.err);
+			const auth = model.startsWith("9router/") ? nine.asked.filter((q) => q.child).map((q) => q.auth.replace("Bearer ", "")) : seen.filter((q) => isChild(q.body)).map((q) => q.headers["x-api-key"]);
+			assert.deepEqual(auth, [key, key]);
+			assert.ok(commands.length > 0 && !commands.some((c) => c.includes(key)), commands.join("\n"));
+			assert.match(printed, /PI_BLOOD_SUBAGENT=1.*ENV-END/);
+			assert.ok(!printed.includes(key) && !printed.includes("PI_BLOOD_RUN_KEY"), printed);
+		}
+		nine.close();
+	},
+	async "9router: unset it lists nothing; down it keeps the cached models and says so once"() {
+		const bare = setup();
+		let r = await run(bare, ["--list-models"]);
+		assert.doesNotMatch(r.out + r.err, /9router/i);
+		assert.ok(!existsSync(join(bare.dir, "9router-discovery-cache.json")));
+		const nine = await router();
+		const at = setup(NINE_FILES);
+		const env = { NINE_ROUTER_BASE_URL: nine.url };
+		r = await run(at, ["--list-models"], { env });
+		assert.match(r.out + r.err, /cc\/small/);
+		nine.close();
+		plays({ text: "still here" });
+		r = await run(at, ["-p", ...M, "hi"], { env });
+		assert.equal(r.code, 0, r.err);
+		assert.equal(r.err.match(/9router disconnected/g)?.length, 1, r.err);
+		r = await run(at, ["--list-models"], { env });
+		assert.match(r.out + r.err, /cc\/small/);
+	},
+	async "terminal: 9router says how many models it has, and /9router-models switches to one"() {
+		const nine = await router();
+		const at = setup(NINE_FILES);
+		plays({ text: "from nine" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.0", "?", "/9router-models\\r", "@0.5", "?", "\\x1b[B", "\\r", "@0.5", "hi\\r", "@1.5", "?", "/9router-config\\r", "@0.5", "\\r", "@0.5", "\\r", "@0.3", "typed-nine-key\\r", "@1.5", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi, NINE_ROUTER_BASE_URL: nine.url } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		nine.close();
+		assert.match(s, /9router connected — 2 models available/);
+		assert.match(s, /cc\/small \(128k ctx \/ 4096 out/);
+		assert.equal(nine.asked.at(-1)?.body.model, "cc/small", s);
+		assert.deepEqual(JSON.parse(readFileSync(join(at.dir, "9router-config.json"), "utf8")), { baseUrl: nine.url, apiKey: "typed-nine-key", enableReasoning: false });
+		assert.equal(statSync(join(at.dir, "9router-config.json")).mode & 0o777, 0o600);
+		assert.match(s, /9router connection updated — 2 models/);
+		assert.doesNotMatch(s, /typed-nine-key/);
+		assert.match(s, /--- exited 0/);
 	},
 };
 
