@@ -302,7 +302,7 @@ pub fn Agent.reload(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     a.models.override_key = key
     a.models.override_provider = owner
     for p in a.models.problems { a.host.notes.push(p.clone()) }
-    a.reapply_mode()
+    if a.mode.begun && !a.start_mode.trim().is_empty() { a.apply_start_mode() } else { a.reapply_mode() }
     if a.defer_start { a.defer_start = false } else { a.started() }
 }
 
@@ -470,34 +470,44 @@ fn Agent.ask(mut a: Agent, forced: str, io: Io) -> pi.message.Reply needs { pi.W
     a.message_event(io, "message_start", pi.message.Message.Assistant { reply: blank })
     let using = a.model.clone()
     let why = a.extension_auth(using.provider)
-    // The stream cannot run handlers while it runs; they hear each update when it has ended.
-    let tap = std.sync.Channel.new<str>(0)
-    let heard = a.host.ext.hears("message_update")
-    let out = io.share()
-    defer out.close()
-    if heard { out.tap.push_linear(move tap.sink()) }
-    let got = if !why.is_empty() { pi.message.Reply { api: using.api.clone(), provider: using.provider.clone(), model: using.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
-        else if a.extension_stream(using, q, out) is .Some(own) { own.clone() }
-        else { let (streamed, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, out); streamed.clone() }
+    let got = a.request(using, q, why, io)
     if got.loosen && !io.stop.is_cancelled() {
         q.payload = ""
         q.loose_strict = true
         a.provider_hooks(mut q)
-        let (next, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, out)
+        let next = a.request(using, q, why, io)
         let found = got.diagnostics.clone()
         for d in next.diagnostics { found.push(d.clone()) }
         got = pi.provider.after(got, next)
         got.diagnostics = found
     }
-    if heard {
-        let said = std.bytes.Bytes.new()
-        pi.message.Message.Assistant { reply: got.clone() }.put(mut said)
-        a.updates_heard(tap, "message_update", ",\"message\":${said.to_str() ?? "{}"}")
-    }
-    std.sync.Channel.release(move tap)
     pi.cache_warmer.began(mut a, q)
     if got.diagnostics.any({ d => d.contains("_strict_tools_fallback") }) { a.loose_session = a.session.id.clone() }
-    a.provider_heard(got)
+    a.billed(got)
+    got
+}
+
+/// One request and its reply. Handlers, transformers and call renderers run between the pieces of the response.
+fn Agent.request(mut a: Agent, using: pi.model.Model, q: pi.provider.Ask, why: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    let updates = std.sync.Channel.new<str>(0)
+    let width = if a.host.columns == 0 { 0 } else { a.host.columns - 2 * pi.settings.Settings.load(a.host.dir).output_pad() }
+    let heard = a.host.stream_begin(width)
+    let out = io.share()
+    defer out.close()
+    if heard { out.tap.push_linear(move updates.sink()) }
+    let got = if !why.is_empty() { pi.message.Reply { api: using.api.clone(), provider: using.provider.clone(), model: using.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
+        else if a.extension_stream(using, q, out) is .Some(own) { own.clone() }
+        else {
+            // The tap borrows `a.host`, so what the call also needs is taken out of `a` for its length.
+            let sockets = std.mem.replace(mut a.sockets, pi.codex_ws.Pool.new())
+            let models = std.mem.replace(mut a.models, pi.model.Registry { custom: [], auth: std.json.Value.Null, problems: [], override_key: "" })
+            let (streamed, _) = pi.login.stream_live(mut sockets, models, using, q, out, { mut r => if heard { a.host.stream_step(mut r, updates, std.sys.Clock.now()) } })
+            std.mem.replace(mut a.sockets, move sockets).close()
+            a.models = move models
+            streamed.clone()
+        }
+    if heard { a.host.stream_end(mut got, updates) }
+    std.sync.Channel.release(move updates)
     got
 }
 
@@ -846,6 +856,7 @@ fn Agent.drain(mut a: Agent, steer: std.sync.Channel<str>, io: Io) needs { pi.Wo
 }
 
 pub fn Agent.receive(mut a: Agent, line: str, io: Io) needs { pi.World, std.tasks.Tasks } {
+    if goal_steered(line) is .Some(command) { a.goal_command(command["/goal".len()..].trim(), io); return }
     let (response, rest) = split_awaited(line)
     let (follow, item) = parse_line(rest)
     let text = item.text.clone()
