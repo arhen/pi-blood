@@ -1347,6 +1347,24 @@ export default (pi) => {
 		assert.match(sent, /INJECTED user/);
 		assert.match(JSON.stringify(seen[1].body.messages.at(-1)), /A:two.*not that/);
 	},
+	async "extensions: a tool that only waits for its signal runs until the user stops it"() {
+		const at = setup({ ".pi-blood/extensions/w.js": `export default (pi) => pi.registerTool({ name: "wait", description: "Waits", parameters: { type: "object" },
+  execute: (id, params, signal) => new Promise((ok) => signal.addEventListener("abort", () => { pi.notify("heard the stop"); ok({ content: [{ type: "text", text: "stopped" }] }); })) });` });
+		plays({ calls: [["wait", {}]] }, { text: "done" });
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write('{"type":"prompt","message":"go"}\n');
+		await until(() => out.includes("tool_execution_start"), () => out.slice(-2000));
+		await new Promise((ok) => setTimeout(ok, 400));
+		assert.ok(!out.includes("tool_execution_end"), out.slice(-2000));
+		child.stdin.write('{"type":"abort"}\n');
+		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(out, /heard the stop/);
+		assert.doesNotMatch(out, /can never settle/);
+	},
 	async "extensions: switchSession within the project goes on in the handler; to another project it ends there, without an error"() {
 		const at = setup({ ".pi-blood/extensions/go.js": `export default (pi) => {
   pi.registerCommand("go", { handler: async (args, ctx) => { const r = await ctx.switchSession(args, { withSession: async (n) => n.ui.notify("with") }); return "after " + r.cancelled; } });
