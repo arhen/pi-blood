@@ -47,3 +47,45 @@ test "supports withSession for switchSession" {
         assert said(h) == ["user:target", "assistant:target reply", "user:switch callback message", "assistant:switch reply"]
     }
 }
+
+test "rebinds before withSession, targets the replacement session, and invalidates stale pi/ctx" {
+    provide { pi.World } {
+        // The counter outlives the instances, as the upstream test's closure does.
+        let extension = r#"export default function (pi) {
+  const events = globalThis.events ??= [], instance = globalThis.instances = (globalThis.instances ?? 0) + 1;
+  pi.on("session_start", () => { events.push("start:" + instance); });
+  pi.on("session_shutdown", () => { events.push("shutdown:" + instance); });
+  pi.registerCommand("repro", { handler: async (_args, ctx) => {
+    const old = { ctx, pi, file: ctx.sessionManager.getSessionFile() };
+    await ctx.newSession({ parentSession: old.file, withSession: async (replaced) => {
+      events.push("with:" + instance);
+      events.push("moved:" + (replaced.sessionManager.getSessionFile() !== old.file));
+      for (const use of [() => old.ctx.sessionManager.getSessionFile(), () => old.pi.sendUserMessage("stale message")]) {
+        try { use(); events.push("fresh"); } catch (error) { events.push(error.message.split(".")[0]); }
+      }
+      await replaced.sendUserMessage("Hello from the new session!");
+    } });
+  } });
+  pi.registerCommand("seen", { handler: async () => events.join("|") });
+}"#
+        let steps: Vec<(str, str)> = [("", prompt("s", "seed")), ("\"agent_settled\"", prompt("r", "/repro")), ("\"agent_settled\"", "{\"id\":\"m\",\"type\":\"get_messages\"}"), ("\"id\":\"m\"", prompt("e", "/seen"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { extension, saved: true, turns: [text("seed reply"), text("hello reply")], steps, until: "\"command_result\"" })?
+        let stale = "This extension ctx is stale after session replacement or reload"
+        assert h.lines.any({ l => l.contains("start:1|shutdown:1|start:2|with:1|moved:true|$stale|$stale") })
+        assert said(h) == ["user:Hello from the new session!", "assistant:hello reply"]
+    }
+}
+
+test "runs beforeSessionInvalidate after session_shutdown and before rebindSession" {
+    provide { pi.World } {
+        let extension = r#"export default function (pi) {
+  const phases = globalThis.phases ??= [];
+  pi.on("session_shutdown", (event, ctx) => { phases.push("shutdown " + (ctx.cwd.length > 0)); globalThis.old = ctx; });
+  pi.on("session_start", () => { if (globalThis.old) { try { globalThis.old.cwd; phases.push("fresh"); } catch (error) { phases.push("stale"); } } });
+  pi.registerCommand("seen", { handler: async () => phases.join("|") });
+}"#
+        let steps: Vec<(str, str)> = [("", "{\"id\":\"n\",\"type\":\"new_session\"}"), ("\"id\":\"n\"", prompt("e", "/seen"))]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { extension, saved: true, turns: [], steps, until: "\"command_result\"" })?
+        assert h.lines.any({ l => l.contains("shutdown true|stale") })
+    }
+}

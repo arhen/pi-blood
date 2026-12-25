@@ -492,7 +492,8 @@ const RUNTIME: str = r#"(function (send, info) {
 			model: () => state.model, scopedModels: () => state.scopedModels, thinkingLevel: () => state.thinking, mode: () => state.mode,
 			hasUI: () => state.hasUI, signal: () => signal,
 		})) Object.defineProperty(ctx, name, { get: read, enumerable: true });
-		return ctx;
+		const mine = generation;
+		return new Proxy(ctx, { get: (target, key) => { current(mine); return target[key]; } });
 	};
 	// The replacement happens once the handler returns; `withSession` runs in the session it leads to.
 	const replacing = (op, request, options) => {
@@ -526,10 +527,17 @@ const RUNTIME: str = r#"(function (send, info) {
 
 	// An extension whose factory failed keeps its `pi`, which no longer does anything.
 	const failed = new Set();
-	const guard = (file, members) => Object.freeze(Object.fromEntries(Object.entries(members).map(([key, member]) => {
-		if (key === "events") return [key, guard(file, member)];
-		if (typeof member !== "function") return [key, member];
+	// A new session loads the extensions anew: what the earlier instances hold on to is refused.
+	let generation = 0;
+	const loaded = [];
+	const STALE = "This extension ctx is stale after session replacement or reload. Do not use a captured pi or command ctx after ctx.newSession(), ctx.fork(), ctx.switchSession(), or ctx.reload(). For newSession, fork, and switchSession, move post-replacement work into withSession and use the ctx passed to withSession. For reload, do not use the old ctx after await ctx.reload().";
+	const current = (mine) => { if (mine !== generation) throw new Error(STALE); };
+	const guard = (file, members, mine = generation) => Object.freeze(Object.fromEntries(Object.entries(members).map(([key, member]) => {
+		if (key === "events") return [key, guard(file, member, mine)];
+		// The tool makers touch no session.
+		if (typeof member !== "function" || key.startsWith("create")) return [key, member];
 		return [key, (...args) => {
+			current(mine);
 			if (failed.has(file)) throw new Error('Extension "' + file + '" failed to load and its API is no longer active.');
 			return member(...args);
 		}];
@@ -1011,6 +1019,24 @@ const RUNTIME: str = r#"(function (send, info) {
 	};
 	const drawStates = new Map();
 	const run = {
+		// Another session is in front: every extension starts over, in the same VM so that what `withSession` closed
+		// over still runs.
+		async renew() {
+			generation++;
+			state.tools = state.tools.filter((t) => !tools.has(t.name));
+			for (const map of [tools, handlers, flags, bus, servers, registered, routers, waiting, messageRenderers, entryRenderers, statuses]) map.clear();
+			for (const list of [toolRenderers, markdownTransformers, completers]) list.length = 0;
+			commands = []; shortcuts = []; order = [];
+			inputs.clear(); branchWatchers.clear(); surfaces.clear();
+			for (const kind in painted) delete painted[kind];
+			editor = editorFactory = undefined;
+			screen("reset", {});
+			for (const [file, body] of loaded) {
+				try { await (await body(api(file)))(api(file)); }
+				catch (error) { report(file, "load", error); }
+			}
+			sendCommands();
+		},
 		// One call of a tool's `operations`; what it throws goes back as a value, with its `code`.
 		async operation(key, { method, args }) {
 			const own = running.get(key);
@@ -1169,6 +1195,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			const made = await body(api(file));
 			need(typeof made === "function", "Extension does not export a valid factory function: it needs `export default function (pi) { ... }`");
 			await made(api(file));
+			loaded.push([file, body]);
 			for (const message of held) post(...message);
 			held = null;
 			post("result", id, true, "");
