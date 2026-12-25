@@ -18,6 +18,12 @@ const mcpServer = join(root, "test/mcp-server.mjs");
 // An installed `claude` must never run here: it would use the user's account.
 process.env.PATH = process.env.PATH.split(":").filter((dir) => !existsSync(join(dir, "claude"))).join(":");
 
+// `done`'s value, or a text that names what did not come.
+const within = (done, what) => new Promise((ok) => {
+	const late = setTimeout(() => ok("no " + what + " in time"), 30000 * SLOW);
+	done.then((value) => (clearTimeout(late), ok(value)));
+});
+
 // The model: replies come from `script`, one per request; requests are kept in `seen`.
 let script = [];
 let seen = [];
@@ -80,6 +86,7 @@ const model = createServer((req, res) => {
 		if (r.status) return res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: r.error } }));
 		const shape = req.url.startsWith("/radius/") ? "gateway" : req.url.includes("/messages") ? "anthropic" : req.url.includes("/responses") ? "responses" : req.url.includes("GenerateContent") ? "google" : "completions";
 		res.writeHead(200, { "content-type": "text/event-stream" });
+		if (r.stream) return void r.stream(res);
 		if (r.hang) return void res.write(shapes[shape]({ text: "partial" }).split("event: content_block_stop")[0]);
 		res.end(shapes[shape](r));
 	});
@@ -1214,6 +1221,96 @@ export default function (pi) {
 		await new Promise((ok) => child.on("close", ok));
 		assert.match(s, /SHOWN question/);
 		assert.match(s, /a SHOWN .*answer/);
+		assert.match(s, /--- exited 0/);
+	},
+	async "extension handlers run while the reply streams"() {
+		const note = `export default (pi) => {
+			pi.on("provider_stream_event", (e, ctx) => ctx.ui.setStatus("s", "raw " + (e.data.choices?.[0]?.delta?.content ?? "-")));
+			pi.on("message_update", async (e, ctx) => {
+				const said = e.assistantMessageEvent.delta;
+				if (e.assistantMessageEvent.type !== "text_delta") return;
+				ctx.ui.setStatus("s", "heard " + said + "|" + e.message.content[0].text);
+				if (said === "a") throw new Error("boom");
+				if (said === "c") await pi.exec("true");
+				if (said === "f") await new Promise(() => {});
+			});
+		};`;
+		const delta = (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
+		for (const [pieces, gated] of [["abcde", 3], ["f", 1]]) {
+			const at = setup({ ".pi-blood/extensions/note.js": note, ".pi-blood/models.json": { providers: { lan: { baseUrl: base + "/v1", apiKey: "x", api: "openai-completions", models: [{ id: "m" }] } } } });
+			let open;
+			// The next piece is sent only once the handler of the last one has spoken.
+			plays({ stream: async (res) => {
+				for (const [i, piece] of [...pieces].entries()) {
+					const heard = i < gated ? new Promise((ok) => (open = { piece, ok })) : null;
+					res.write(delta(piece));
+					await heard;
+				}
+				if (pieces !== "f") res.end(sse([{ choices: [{ delta: {}, finish_reason: "stop" }] }, "[DONE]"]));
+			} });
+			const child = start(at, ["--mode", "rpc", "--model", "lan/m"]);
+			const notes = [];
+			let rest = "", ended;
+			const end = new Promise((ok) => (ended = ok));
+			let err = "";
+			const lines_ = [];
+			child.stderr.on("data", (d) => (err += d));
+			const closed = new Promise((ok) => child.on("close", (code, signal) => ok(`pi ended (${signal ?? code})`)));
+			child.stdout.on("data", (d) => {
+				const lines = (rest + d).split("\n");
+				rest = lines.pop();
+				for (const line of lines) {
+					lines_.push(line.slice(0, 200));
+					const got = JSON.parse(line);
+					if (got.method === "setStatus") {
+						notes.push(got.statusText);
+						if (got.statusText.startsWith("heard " + open?.piece + "|")) {
+							open.ok();
+							// The handler of "f" never returns: Esc still ends the reply.
+							if (open.piece === "f") child.stdin.write('{"type":"abort"}\n');
+						}
+					}
+					if (got.type === "agent_end") ended();
+				}
+			});
+			child.stdin.write('{"type":"prompt","message":"go"}\n');
+			const why = await within(Promise.race([end, closed]), "agent_end");
+			const report = () => `${pieces}: ${why}\nstderr: ${err}\n${lines_.slice(-8).join("\n")}`;
+			if (why) { child.kill("SIGKILL"); assert.fail(report()); }
+			child.stdin.end();
+			await within(closed, "exit").then((text) => text.startsWith("pi ended") || (child.kill("SIGKILL"), assert.fail(report())));
+			const heard = notes.filter((n) => n.startsWith("heard "));
+			if (pieces === "f") assert.deepEqual(heard, ["heard f|f"]);
+			else {
+				assert.deepEqual(heard.map((n) => n[6]), [..."abcde"]);
+				assert.deepEqual(heard.slice(0, 3), ["heard a|a", "heard b|ab", "heard c|abc"]);
+				assert.deepEqual(notes.filter((n) => n.startsWith("raw ")).map((n) => n.slice(4)).filter((n) => n !== "-"), [..."abcde"]);
+				assert.ok(notes.indexOf("raw b") < notes.indexOf("heard b|ab"));
+			}
+		}
+	},
+	async "terminal: a growing reply and tool call are drawn by extensions"() {
+		const at = setup({ ".pi-blood/extensions/md.js": `export default (pi) => {
+			pi.registerMarkdownTransformer((text, c) => c.isStreaming ? text.replaceAll("partial", "GROWING") : text);
+			pi.registerTool({ name: "note", description: "n", parameters: { type: "object" }, execute: async () => ({ content: [] }), renderCall: (args) => "DRAWN " + args.what });
+		};` });
+		const event = (e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
+		plays({ stream: (res) => res.write([
+			{ type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial words" } },
+		].map(event).join("")) }, { stream: (res) => res.write([
+			{ type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t0", name: "note", input: {} } },
+			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"what":"half' } },
+		].map(event).join("")) });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "one\\r", "@1.5", "?", "\\x1b", "@0.5", "two\\r", "@1.5", "?", "\\x1b", "@0.5", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		if (await within(new Promise((ok) => child.on("close", () => ok())), "the screen test")) { child.kill("SIGKILL"); assert.fail(s.slice(-3000)); }
+		assert.match(s, /GROWING words/);
+		assert.match(s, /DRAWN half/);
 		assert.match(s, /--- exited 0/);
 	},
 	// Upstream ends what runs when it is told to stop: interactive-mode, print-mode and rpc-mode signal handlers.
