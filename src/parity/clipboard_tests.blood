@@ -123,9 +123,10 @@ test "Linux skips the native writer" {
     provide { pi.World } {
         let dir = scratch()
         fake(dir, "pbcopy", "cat >/dev/null")
-        fake(dir, "xclip", "cat >/dev/null")
+        fake(dir, "xclip", "cat > \"$$d/written\"")
         assert pi.clipboard.copy(machine(dir, "linux", [("DISPLAY", ":0")]), "hello").ok
-        assert names(dir) == ["xclip"]
+        assert log(dir) == ["xclip -selection clipboard"]
+        assert std.sys.Fs.read_text("$dir/written")? == "hello"
         clean(dir)
     }
 }
@@ -148,8 +149,8 @@ test "PI_CLIPBOARD_OSC52=1 emits OSC 52 after a successful %s copy" {
             let dir = scratch()
             for name in ["pbcopy", "xclip"] { fake(dir, name, "cat >/dev/null") }
             let done = pi.clipboard.copy(machine(dir, os, [("PI_CLIPBOARD_OSC52", "1"), ("DISPLAY", ":0")]), "hello")
-            assert done.ok && !done.osc.is_empty()
-            assert names(dir).len() == 1
+            assert done.ok && done.osc == "\x1b]52;c;aGVsbG8=\x07"
+            assert log(dir) == [if os == "darwin" { "pbcopy " } else { "xclip -selection clipboard" }]
             clean(dir)
         }
     }
@@ -159,7 +160,8 @@ test "a rejected native write falls back to pbcopy" {
     provide { pi.World } {
         let dir = scratch()
         fake(dir, "pbcopy", "cat > \"$$d/written\"")
-        assert pi.clipboard.copy(machine(dir, "darwin", []), "hello").ok
+        let done = pi.clipboard.copy(machine(dir, "darwin", []), "hello")
+        assert done.ok && done.osc.is_empty() && log(dir) == ["pbcopy "]
         assert std.sys.Fs.read_text("$dir/written")? == "hello"
         clean(dir)
     }
@@ -181,7 +183,8 @@ test "tries xclip and xsel after wl-copy fails" {
         let dir = scratch()
         for name in ["wl-copy", "xclip"] { fake(dir, name, "cat >/dev/null\nexit 1") }
         fake(dir, "xsel", "cat >/dev/null")
-        assert pi.clipboard.copy(machine(dir, "linux", [("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]), "hello").ok
+        let done = pi.clipboard.copy(machine(dir, "linux", [("WAYLAND_DISPLAY", "wayland-0"), ("DISPLAY", ":0")]), "hello")
+        assert done.ok && done.osc.is_empty()
         assert names(dir) == ["wl-copy", "xclip", "xsel"]
         clean(dir)
     }
@@ -190,8 +193,9 @@ test "tries xclip and xsel after wl-copy fails" {
 test "local Linux failure does not report an unverified OSC 52 write as success" {
     provide { pi.World } {
         let dir = scratch()
+        for name in ["xclip", "xsel"] { fake(dir, name, "cat >/dev/null\nexit 1") }
         let done = pi.clipboard.copy(machine(dir, "linux", [("DISPLAY", ":0")]), "hello")
-        assert !done.ok && done.osc.is_empty()
+        assert !done.ok && done.osc.is_empty() && names(dir) == ["xclip", "xsel"]
         assert done.error == "Clipboard unavailable: install `xclip` or `xsel`, or check X11 access"
         clean(dir)
     }
@@ -200,8 +204,9 @@ test "local Linux failure does not report an unverified OSC 52 write as success"
 test "display-less Linux falls back to OSC 52" {
     provide { pi.World } {
         let dir = scratch()
+        for name in ["pbcopy", "wl-copy", "xclip", "xsel"] { fake(dir, name, "cat >/dev/null") }
         let done = pi.clipboard.copy(machine(dir, "linux", []), "hello")
-        assert done.ok && !done.osc.is_empty()
+        assert done.ok && done.osc == "\x1b]52;c;aGVsbG8=\x07" && names(dir).len() == 0
         clean(dir)
     }
 }
@@ -393,27 +398,44 @@ test "${backend}: command image present=%s stops fallback" {
     }
 }
 
+/// Whether the picture that only the X server holds is found. The server takes one connection.
+fn asked_native(dir: str, held: bool) -> bool needs { pi.World, std.tasks.Tasks } {
+    let offers: Vec<(str, Vec<u8>)> = []
+    if held { offers.push(("image/png", png())) }
+    let found = false
+    let failed = true
+    pi.parity.native_clipboard_linux.with_server(offers, false, "", { display =>
+        if pi.clipboard.read_image(machine(dir, "linux", [("DISPLAY", display.clone())])) is .Ok(p) { failed = false; found = p.is_some() }
+    })
+    assert !failed
+    found
+}
+
 fn nothing(found: Result<Option<pi.clipboard.Picture>, str>) -> bool {
     match found { .Ok(p) => p.is_none(), .Err(_) => false }
 }
 
 test "X11 does not probe image types when TARGETS fails" {
     provide { pi.World } {
-        let dir = scratch()
-        fake(dir, "xclip", "case \"$$*\" in *TARGETS*) exit 1;; *) printf hello;; esac")
-        assert nothing(pi.clipboard.read_image(machine(dir, "linux", [("DISPLAY", ":0")])))
-        assert log(dir) == ["xclip -selection clipboard -t TARGETS -o"]
-        clean(dir)
+        for held in [false, true] {
+            let dir = scratch()
+            fake(dir, "xclip", "case \"$$*\" in *TARGETS*) exit 1;; *) printf hello;; esac")
+            assert asked_native(dir, held) == held
+            assert log(dir) == ["xclip -selection clipboard -t TARGETS -o"]
+            clean(dir)
+        }
     }
 }
 
 test "X11 does not probe unadvertised image types" {
     provide { pi.World } {
-        let dir = scratch()
-        fake(dir, "xclip", "case \"$$*\" in *TARGETS*) printf 'image/png\\n';; *image/png*) exit 1;; *) printf hello;; esac")
-        assert nothing(pi.clipboard.read_image(machine(dir, "linux", [("DISPLAY", ":0")])))
-        assert log(dir) == ["xclip -selection clipboard -t TARGETS -o", "xclip -selection clipboard -t image/png -o"]
-        clean(dir)
+        for held in [false, true] {
+            let dir = scratch()
+            fake(dir, "xclip", "case \"$$*\" in *TARGETS*) printf 'image/png\\n';; *image/png*) exit 1;; *) printf hello;; esac")
+            assert asked_native(dir, held) == held
+            assert log(dir) == ["xclip -selection clipboard -t TARGETS -o", "xclip -selection clipboard -t image/png -o"]
+            clean(dir)
+        }
     }
 }
 
@@ -435,7 +457,7 @@ test "WSL: tries PowerShell before a broken native X11 bridge" {
         fake(dir, "wl-paste", "exit 1")
         fake(dir, "xclip", "exit 1")
         fake(dir, "wslpath", "echo \"$$2\" > \"$$d/file\"\nprintf '%s\\n' \"C:\\\\Users\\\\O'Hare\\\\clip.png\"")
-        fake(dir, "powershell.exe", "$PNG > \"$$(cat \"$$d/file\")\"\necho ok")
+        fake(dir, "powershell.exe", "[ -z \"$${PI_WSL_CLIPBOARD_IMAGE_PATH+x}\" ] || exit 1\n$PNG > \"$$(cat \"$$d/file\")\"\necho ok")
         let found = pi.clipboard.read_image(machine(dir, "linux", [("WSL_DISTRO_NAME", "Ubuntu")]))
         let .Ok(.Some(p)) = found else { assert false; return }
         assert p.bytes == png() && p.mime == "image/png"
@@ -445,19 +467,20 @@ test "WSL: tries PowerShell before a broken native X11 bridge" {
 }
 
 /// osascript that writes the PNG to the file its script names, or says the pasteboard is empty.
-fn pasteboard(dir: str, holds: bool) needs { pi.World, std.tasks.Tasks } {
-    let body = if holds { "f=$$(printf '%s\\n' \"$$2\" | sed -n 's/.*POSIX file \"\\(.*\\)\"/\\1/p')\n[ \"$$(ls -l \"$$f\" | cut -c1-10)\" = -rw------- ] || exit 1\n$PNG > \"$$f\"\necho ok" } else { "echo empty" }
+fn pasteboard(dir: str, holds: bool, bytes: bool = true) needs { pi.World, std.tasks.Tasks } {
+    let write = if bytes { "$PNG > \"$$f\"" } else { ":" }
+    let body = if holds { "f=$$(printf '%s\\n' \"$$2\" | sed -n 's/.*POSIX file \"\\(.*\\)\"/\\1/p')\n[ \"$$(ls -l \"$$f\" | cut -c1-10)\" = -rw------- ] || exit 1\n$write\necho ok" } else { "echo empty" }
     fake(dir, "osascript", body)
 }
 
 test "${platform}: reads native image %j once" {
     provide { pi.World } {
-        for holds in [true, false] {
+        for (holds, filled) in [(true, true), (false, true), (true, false)] {
             let dir = scratch()
-            pasteboard(dir, holds)
+            pasteboard(dir, holds, filled)
             let found = pi.clipboard.read_image(machine(dir, "darwin", []))
             let .Ok(got) = found else { assert false; return }
-            if holds {
+            if holds && filled {
                 let .Some(p) = got else { assert false; return }
                 assert p.bytes == png() && p.mime == "image/png"
             } else { assert got.is_none() }

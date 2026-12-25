@@ -39,8 +39,9 @@ had what the audit missed, or the difference is one of form. "Still weaker" rows
 | Ledger | Strengthened | Finding wrong | Set to pending | Still weaker, read | Not reached |
 |---|---|---|---|---|---|
 | session | 36 | 2 | 2 | 13 | 10 |
-| models | 29 | 8 | 0 | 14 | 6 |
-| files | 11 | 8 | 0 | 16 | 0 |
+| models | 36 | 13 | 0 | 10 | 0 |
+| files | 19 | 9 | 0 | 7 | 0 |
+| media | 14 | 1 | 0 | 4 | 0 |
 | packages | 10 | 3 | 0 | 8 | 0 |
 | settings | 8 | 2 | 0 | 5 | 0 |
 | extensions | 1 | 4 | 1 | 5 | 0 |
@@ -67,7 +68,6 @@ had what the audit missed, or the difference is one of form. "Still weaker" rows
 Weaker rows that were not reached:
 
 - session: coding-agent:agent-session-concurrent:181, coding-agent:agent-session-tree-navigation:175, coding-agent:interactive-mode-compaction:116, coding-agent:interactive-mode-compaction:248, coding-agent:agent-session-boundaries:747, coding-agent:5943-session-start-notify:386, coding-agent:5943-session-start-notify:419, coding-agent:5943-session-start-notify:443, coding-agent:9154-prompt-during-tree-navigation:32, coding-agent:9340-9777-auto-compaction-cancellation:78
-- models: coding-agent:model-runtime-modify-models-compat:371, coding-agent:radius:207, coding-agent:remote-catalog-provider:400, coding-agent:7443-model-command-cached-match:20, coding-agent:virtual-models:80, coding-agent:virtual-models:233
 
 ai-core, ai-openai and ai-anthropic-google after a third pass:
 
@@ -140,3 +140,11 @@ config and tools had none.
   has no 5 s forced exit; a failed write to the terminal is not classified as a lost terminal.
 - Seen: an extension tool that waits only for its abort signal fails at once ("waiting on a promise that can never
   settle").
+
+## Third pass over models, media and files (26 December)
+
+- Each row still weaker in these three ledgers has its reason in the third column.
+- Fixed: the outline of an HTML export named a tool result `[read]`, not `[read: path:lines]`; the run time of a
+  bash command was counted from after the spawn.
+- Left: `ctx.modelRegistry.complete` does not route a virtual model or take the caller's `apiKey` and `headers`; RPC holds an
+  extension's command sent during a run until the run ends.
