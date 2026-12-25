@@ -385,6 +385,29 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.equal((await run(at, ["remove", "./pack"])).code, 0);
 		assert.equal((await run(at, ["list"])).out, "No packages installed.\n");
 	},
+	async "only the user can read a session, also in a folder an older version left open"() {
+		const at = setup({ ".pi-blood/sessions/old/x.txt": "" });
+		chmodSync(join(at.dir, "sessions"), 0o755);
+		plays({ text: "one" }, { text: "two" });
+		const mode = (path) => statSync(path).mode & 0o777;
+		for (const args of [["-p", ...M, "hi"], ["-p", "-c", ...M, "more"]]) {
+			const r = await run(at, args);
+			assert.equal(r.code, 0, r.err);
+			assert.equal(mode(join(at.dir, "sessions")), 0o700);
+			const files = readdirSync(join(at.dir, "sessions"), { recursive: true }).filter((f) => f.endsWith(".jsonl"));
+			assert.equal(files.length, 1);
+			assert.equal(mode(join(at.dir, "sessions", files[0])), 0o600);
+		}
+	},
+	async "https to a private address the user configured is tried"() {
+		const at = setup({ ".pi-blood/models.json": { providers: { lan: { baseUrl: "https://127.0.0.1:1", apiKey: "x", api: "openai-completions", models: [{ id: "m" }] } } }, ".pi-blood/settings.json": { retry: { enabled: false } }, ".pi-blood/mcp.json": { mcpServers: { corp: { url: "https://127.0.0.2:1/mcp" } } } });
+		const model = await run(at, ["-p", "--no-mcp", "--model", "lan/m", "hi"]);
+		assert.match(model.err, /Connection error/);
+		assert.ok(!model.err.includes("private address"), model.err);
+		const mcp = await run(at, ["mcp", "list"]);
+		assert.match(mcp.out, /corp: failed/);
+		assert.ok(!mcp.out.includes("private address"), mcp.out);
+	},
 	async "print mode answers and saves a session that continues"() {
 		const at = setup();
 		plays({ text: "hello there" }, { text: "again" });
