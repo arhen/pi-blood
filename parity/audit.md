@@ -44,9 +44,9 @@ had what the audit missed, or the difference is one of form. "Still weaker" rows
 | packages | 10 | 3 | 0 | 8 | 0 |
 | settings | 8 | 2 | 0 | 5 | 0 |
 | extensions | 1 | 4 | 1 | 5 | 0 |
-| ai-core | 55 | 5 | 0 | 9 | 34 |
-| ai-openai | 4 | 0 | 0 | 11 | 0 |
-| ai-anthropic-google | 12 | 5 | 0 | 15 | 2 |
+| ai-core | 90 | 9 | 0 | 4 | 0 |
+| ai-openai | 11 | 1 | 0 | 3 | 0 |
+| ai-anthropic-google | 20 | 6 | 0 | 8 | 0 |
 
 - Further weak rows found among `equal` rows: 2 of 11 read assertion by assertion (`file-mutation-queue` 5,
   `model-runtime-images` 6). Both are in `model-runtime-images` (93, 386) and are marked weaker.
@@ -68,5 +68,19 @@ Weaker rows that were not reached:
 
 - session: coding-agent:agent-session-concurrent:181, coding-agent:agent-session-tree-navigation:175, coding-agent:interactive-mode-compaction:116, coding-agent:interactive-mode-compaction:248, coding-agent:agent-session-boundaries:747, coding-agent:5943-session-start-notify:386, coding-agent:5943-session-start-notify:419, coding-agent:5943-session-start-notify:443, coding-agent:9154-prompt-during-tree-navigation:32, coding-agent:9340-9777-auto-compaction-cancellation:78
 - models: coding-agent:model-runtime-modify-models-compat:371, coding-agent:radius:207, coding-agent:remote-catalog-provider:400, coding-agent:7443-model-command-cached-match:20, coding-agent:virtual-models:80, coding-agent:virtual-models:233
-- ai-core: ai:constrained-sampling:401, ai:error-body:278, ai:images-models:202, ai:images-models:347, ai:oauth-device-code:68, ai:oauth-device-code:98, ai:oauth-callback-server:54, ai:oauth-callback-server:121, ai:oauth-callback-server:176, ai:providers:512, ai:stream:395, ai:stream:399, ai:stream:407, ai:stream:411, ai:stream:684, ai:stream:688, ai:stream:692, ai:stream:696, ai:stream:1579, ai:streaming-json:514, ai:streaming-json:589, ai:streaming-json:752, ai:streaming-json:763, ai:streaming-json:799, ai:streaming-tool-arguments:341, ai:streaming-tool-arguments:362, ai:validation-probes:703, ai:models-runtime:356, ai:models-runtime:498, ai:models-runtime:626, ai:models-runtime:1190, ai:models-runtime:1237, ai:models-runtime:1299, ai:models-runtime:1323
-- ai-anthropic-google: ai:mistral-http-transport:40, ai:radius-oauth:400
+
+ai-core, ai-openai and ai-anthropic-google after a third pass:
+
+- Still weaker, ai-core: providers:724 (the two refreshes are two processes), sse:13 (raw lines are not kept),
+  streaming-json:349 (a lone surrogate is no `str`), system-message-replay:126 (deprecated upstream).
+- Still weaker, ai-openai: openai-codex-oauth:78 and 181 (the code's lifetime and interval are shown nowhere),
+  openrouter-images:18 (a replaced request body of an image call).
+- Still weaker, ai-anthropic-google: anthropic-message-threads:350 and 532, anthropic-strict-tool-fallback:321,
+  bedrock-convert-messages:330 (one text per tool result), bedrock-error-metadata:173, mistral-http-transport:402
+  (a split inside one UTF-8 character), radius-oauth:97 and 192 (only the screen offers a choice to leave).
+- Findings that were wrong: the other writer of an OAuth refresh can only be another process, since two tasks of
+  one program cannot share the lock; a request env, a change list of the streaming parser and a redirect
+  catcher of the host app are SDK options the program never sets.
+- Held as pi-blood does it, not as upstream: streamed tool arguments cost time linear in their length, but about
+  1250 bytes allocated for each character (4100 for one huge array), where upstream holds 200.
+- Ledger: validation-probes:703 named the 10,000-value enum test; it now names the table of reviewer probes.

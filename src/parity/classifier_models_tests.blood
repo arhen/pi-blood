@@ -17,9 +17,13 @@ fn run(m: pi.model.Model, ctx: str, reply: str) -> pi.parity.media_mock.Run need
 }
 
 /// A registry over an agent directory that holds only `auth`.
+/// Never asks a real gateway for its list, whatever keys `auth` holds.
 fn registry(dir: str, auth: str) -> pi.model.Registry needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     std.sys.write_text("$dir/auth.json", auth)?
-    pi.model.Registry.load(dir)
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("PI_OFFLINE", "1")
+        pi.model.Registry.load(dir)
+    }
 }
 
 fn scratch() -> std.test.TempDir needs { pi.World } fails { std.sys.IoError } { std.test.TempDir.with_prefix("pi-classify")? }
@@ -143,6 +147,17 @@ test "resolves auth through the provider and merges it into image requests; expl
             let done = pi.parity.media_mock.run(m, DRAW, o, [served(r#"{"output":[]}"#)], true)?
             assert done.out.stop == pi.message.Stop.Stop && pi.parity.media_mock.head(done).contains("authorization: bearer ${o.api_key}")
         }
+        // Without a stored key the environment's one reaches the request, and an explicit one still wins.
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("RADIUS_API_KEY", "env-key")
+            let none = registry(dir.path(), "{}")?
+            for (given, want) in [("", "env-key"), ("explicit-key", "explicit-key")] {
+                let o = pi.classify.authorized(none, m, pi.classify.Options { api_key: given.clone(), max_retries: 0 })
+                assert o.api_key == want
+                let done = pi.parity.media_mock.run(m, DRAW, o, [served(r#"{"output":[]}"#)], true)?
+                assert done.out.stop == pi.message.Stop.Stop && pi.parity.media_mock.head(done).contains("authorization: bearer $want")
+            }
+        }
     }
 }
 
@@ -241,5 +256,25 @@ test "supports dynamic providers listing image models via refresh" {
         let classifiers = pi.classify.listed(r, "classifier", "radius")
         assert ids(classifiers) == ["judge"] && classifiers[0].api == "pi-decision" && classifiers[0].context == 8000 && classifiers[0].input == 1000
         assert pi.classify.listed(r, "classifier", "opencode").len() == pi.classify.models("classifier", "opencode").len()
+    }
+    // The same list fetched: one request, and chat and image models are kept.
+    provide { pi.World } {
+        let dir = scratch()?
+        defer { let _ = try dir.close() }
+        let (listener, base) = pi.parity.login.open()?
+        defer std.sys.Net.close_quiet(move listener)
+        provide { std.sys.Env.Test } {
+            pi.parity.login.point(base)
+            assert pi.login.save_key(dir.path(), "radius", "k") == ""
+            let body = "{\"baseUrl\":\"https://gw.example/v1\",\"models\":[{\"id\":\"chat\",\"name\":\"Chat\",\"reasoning\":false,\"input\":[\"text\"],\"cost\":{},\"contextWindow\":1000,\"maxTokens\":100}],\"images\":[{\"id\":\"listed\",\"name\":\"Listed\",\"input\":[\"text\"],\"output\":[\"image\"],\"cost\":{}}]}"
+            scope {
+                let server = fork { pi.parity.login.serve(listener, [(200u16, body.clone())]) }
+                assert pi.radius.refresh(dir.path()) == ""
+                assert std.tasks.Task.join_ok(move server).len() == 1
+            }
+            let r = pi.model.Registry.offline(dir.path())
+            assert ids(pi.classify.listed(r, "image", "radius")) == ["listed"]
+            assert r.all().find_index({ m => m.provider == "radius" && m.id == "chat" }).is_some()
+        }
     }
 }
