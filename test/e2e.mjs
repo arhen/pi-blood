@@ -642,6 +642,45 @@ export default function (pi) {
 		child.stdin.end();
 		assert.equal(await new Promise((ok) => child.on("close", ok)), 0);
 	},
+	async "rpc: abort ends a compaction whose token refresh is unanswered, and the new token is still saved"() {
+		let answer, first = true;
+		const asked = new Promise((got) => { answer = got; });
+		// The start gets a token that has run out again; the compaction's refresh stays unanswered.
+		const gateway = createServer((req, res) => { req.resume(); req.on("end", () => {
+			if (!first) return answer(res);
+			first = false;
+			res.writeHead(200, { "content-type": "application/json" });
+			res.end(JSON.stringify({ access_token: "old", refresh_token: "old-refresh", expires_in: 1 }));
+		}); });
+		await new Promise((ok) => gateway.listen(0, "127.0.0.1", ok));
+		const url = `http://127.0.0.1:${gateway.address().port}`;
+		const said = (id, parentId, role, text) => JSON.stringify({ type: "message", id, parentId, timestamp: "2026-01-01T00:00:00.000Z", message: { role, content: [{ type: "text", text }], timestamp: 1, ...(role === "assistant" ? { api: "anthropic-messages", provider: "radius", model: "m", stopReason: "stop", usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } } : {}) } });
+		const at = setup({
+			".pi-blood/auth.json": { radius: { type: "oauth", access: "old", refresh: "old-refresh", expires: 0 } },
+			".pi-blood/radius-models.json": { source: url, checkedAt: Date.now(), baseUrl: `${url}/v1`, models: [{ id: "m", name: "m", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 100 }] },
+			".pi-blood/settings.json": { compaction: { keepRecentTokens: 1 } },
+		});
+		writeFileSync(join(at.home, "old.jsonl"), [JSON.stringify({ type: "session", version: 3, id: "s", timestamp: "2026-01-01T00:00:00.000Z", cwd: at.cwd }), said("u1", null, "user", "one"), said("a1", "u1", "assistant", "two"), said("u2", "a1", "user", "three"), said("a2", "u2", "assistant", "four")].join("\n") + "\n");
+		const child = start(at, ["--mode", "rpc", "--session", join(at.home, "old.jsonl"), "--model", "radius/m"], { PI_RADIUS_GATEWAY: url, PI_OFFLINE: "" });
+		const lines = [];
+		let held = "";
+		child.stdout.on("data", (d) => { held += d; const all = held.split("\n"); held = all.pop(); for (const l of all) lines.push(JSON.parse(l)); });
+		const until = async (test) => { const end = Date.now() + 15000; for (;;) { const hit = lines.find(test); if (hit) return hit; assert.ok(Date.now() < end, "timed out: " + JSON.stringify(lines.slice(-3))); await new Promise((r) => setTimeout(r, 20)); } };
+		child.stdin.write(JSON.stringify({ id: "1", type: "compact" }) + "\n");
+		const token = await asked;
+		child.stdin.write(JSON.stringify({ id: "2", type: "abort" }) + "\n");
+		assert.equal((await until((l) => l.type === "compaction_end")).aborted, true);
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		// pi has left; the refresh it started still ends and saves.
+		token.writeHead(200, { "content-type": "application/json" });
+		token.end(JSON.stringify({ access_token: "new", refresh_token: "new-refresh", expires_in: 3600 }));
+		const saved = () => JSON.parse(readFileSync(join(at.dir, "auth.json"), "utf8")).radius.refresh;
+		for (const end = Date.now() + 10000; saved() !== "new-refresh" && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+		assert.equal(saved(), "new-refresh");
+		gateway.close();
+		gateway.closeAllConnections();
+	},
 	async "extension dialogs, user_bash and shutdown over rpc"() {
 		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
   pi.on("session_start", async (e, ctx) => pi.appendEntry("started", await ctx.ui.input("name?")));
