@@ -517,8 +517,9 @@ test "mode advisor without a subagent answers as a labelled one-shot with thinki
 
 test "mode advisor effort is sent, clamped to the model's ceiling" {
     provide { pi.World } {
-        let (requests, _) = advised(r#""advisorModel":"fake/capped","advisorThinking":"high""#, pi.parity.loop_kit.text("advice")) ?? return
-        assert requests[1].contains("\"budget_tokens\"") || requests[1].contains("\"effort\":\"high\"")
+        let (requests, said) = advised(r#""advisorModel":"fake/capped","advisorThinking":"high""#, pi.parity.loop_kit.text("advice")) ?? return
+        assert requests[1].contains("\"thinking\":{\"type\":\"enabled\",\"budget_tokens\":15360")
+        assert said.ends_with("\"thinking\":\"high\",\"via\":\"direct\"}")
         let (over, result) = advised(r#""advisorModel":"fake/capped","advisorThinking":"max""#, pi.parity.loop_kit.text("advice")) ?? return
         assert !over[1].contains("\"effort\":\"max\"")
         assert result.ends_with("\"thinking\":\"xhigh\",\"via\":\"direct\"}")
@@ -623,39 +624,12 @@ test "mode subagent thinking fills the gaps, leaving explicit values alone" {
 
 test "mode subagent thinking patched in single mode" { assert routed(fill("", "medium"), item("a")) == [" medium"] }
 
-/// The model and level a run made for `input` gives its task, with the mode `m` on.
-fn made(mode_body: str, input: str) -> str needs { pi.World, std.tasks.Tasks } {
-    let dir = temp() ?? return "no dir"
-    defer drop(dir)
-    let a = agent(dir, "{\"m\":$mode_body}")
-    defer a.close()
-    let _ = switched(mut a, "m")
-    a.host.agents.push_linear(std.sync.Shared.new_mutex(pi.subagent.Board {}))
-    pi.subagent.lead(mut a)
-    a.lend_mode()
-    let call = pi.subagent.read_call(json(input))
-    let c = match call { .Ok(c) => c.clone(), .Err(why) => return why.clone() }
-    let run = pi.subagent.make_run(a.host, c)
-    match run { .Ok(r) => "${r.tasks[0].provider}/${r.tasks[0].model} ${r.tasks[0].thinking}", .Err(why) => why.clone() }
-}
-
-test "mode-forced subagent thinking clamps to the forced model's ceiling" {
-    provide { pi.World } {
-        assert made(r#"{"subagentModel":"fake/capped","subagentThinking":"max"}"#, item("a", ",\"model\":\"fake/lead\",\"thinking\":\"high\"")) == "fake/capped xhigh"
-    }
-}
-
-test "mode leader-pinned subagent pairs clamp too when the mode allows overrides" {
-    provide { pi.World } {
-        assert made(r#"{"leaderOverride":true}"#, item("a", ",\"model\":\"fake/capped\",\"thinking\":\"max\"")) == "fake/capped xhigh"
-    }
-}
-
 /// A child that speaks as much of `--mode rpc` as the supervisor reads. With a file `fail` its answer fails.
 fn child(dir: str) -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let script = r##"#!/bin/sh
 printf '%s\n' "$@" >> "DIR/argv"
 read state; read prompt
+printf '%s\n' "$prompt" > "DIR/stdin"
 reply() { printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"%s"}],"usage":{"input":100,"output":20,"totalTokens":120},"stopReason":"%s","errorMessage":"%s"}}\n' "$1" "$2" "$3"; }
 if [ -e "DIR/fail" ]; then reply "" error "child broke"; else reply "advisor says hi" stop ""; fi
 echo '{"type":"agent_settled"}'
@@ -668,10 +642,11 @@ cat >/dev/null
     "$dir/child.sh"
 }
 
-struct Delegated { out: str, failed: bool, argv: Vec<str>, running: bool, input: u64 }
+struct Delegated { out: str, failed: bool, argv: Vec<str>, running: bool, usage: pi.message.Usage, details: str, task: str }
 
 /// Runs one tool call of a leader in the mode `m`, whose children are [[child]]. `turns` answers the one-shot call.
-fn delegated(mode_body: str, tool: str, args: str, files: Vec<(str, str)> = [], turns: Vec<pi.parity.ai_mock.Turn> = []) -> Delegated needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+/// With `led` the call comes from a turn of the leader, and `turns` also holds its replies.
+fn delegated(mode_body: str, tool: str, args: str, files: Vec<(str, str)> = [], turns: Vec<pi.parity.ai_mock.Turn> = [], led: bool = false) -> Delegated needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let _ = try std.sys.Net.set_nonblocking(listener, true)
@@ -688,17 +663,23 @@ fn delegated(mode_body: str, tool: str, args: str, files: Vec<(str, str)> = [], 
     a.host.agents.push_linear(board.share())
     // A reload offers these once there is a board.
     for d in move pi.subagent.leader_tools() { a.host.offer(move d) }
-    pi.subagent.lead(mut a)
-    a.lend_mode()
+    let asked = turns.clone()
+    if led { asked = [pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("t1", tool.clone(), args.clone())] })]; for t in turns { asked.push(t.clone()) } }
+    else { pi.subagent.lead(mut a); a.lend_mode() }
     let done = std.sync.Atomic.new(false)
     let steer = std.sync.Channel.new<str>(0)
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
     let got: Vec<pi.tool.Outcome> = []
     let over = std.sync.WaitFlag.new()
     defer std.sync.WaitFlag.close(move over)
     scope {
-        let server = fork { pi.parity.loop_kit.served(listener, turns, [], steer, done) }
+        let server = fork { pi.parity.loop_kit.served(listener, asked, [], steer, done) }
         let supervisor = fork { pi.subagent.supervise(board.share(), over) }
-        got = a.host.batch([pi.tool.Call { id: "1", name: tool.clone(), args: args.clone() }], false, 0)
+        if led {
+            a.run("delegate", [], io, steer)
+            for m in a.messages { if m is .Result { text, failed, usage, .. } { got.push(if failed { pi.tool.bad(text) } else { pi.tool.ok(text) }) } }
+        } else { got = a.host.batch([pi.tool.Call { id: "1", name: tool.clone(), args: args.clone() }], false, 0) }
         done.store(true, std.sync.Ordering.Release)
         std.sync.Shared.with_mutex(board, { mut b => b.closed = true })
         std.tasks.Task.join_ok(move supervisor)
@@ -708,7 +689,10 @@ fn delegated(mode_body: str, tool: str, args: str, files: Vec<(str, str)> = [], 
     let running = std.sync.Shared.with_mutex(board, { mut b => b.runs.any({ r => r.tasks.any({ t => !t.done() }) }) })
     std.sync.Shared.release_mutex(move board)
     let argv = (std.sys.Fs.read_text("$dir/argv") ?? "").split("\n").map({ l => l.clone() })
-    Delegated { out: got[0].text.clone(), failed: got[0].failed, argv, running, input: got[0].usage.input }
+    let task = std.sys.Fs.read_text("$dir/stdin") ?? ""
+    io.close()
+    std.tasks.CancelSource.close(move stop)
+    Delegated { out: got[0].text.clone(), failed: got[0].failed, argv, running, usage: got[0].usage, details: got[0].details.clone(), task }
 }
 
 fn flag(d: Delegated, name: str) -> str {
@@ -722,9 +706,18 @@ test "mode advisor prefers a read-only subagent run, untouched by the mode's sub
     provide { pi.World } {
         let d = delegated(r#"{"advisorModel":"fake/capped","advisorThinking":"max","subagentModel":"fake/worker","subagentThinking":"low"}"#, "advisor", ASK) ?? return
         assert d.out == "<advisor model=\"fake/capped\" via=\"subagent\">\nadvisor says hi\n</advisor>"
-        assert d.input == 100
+        assert d.usage.input == 100 && d.usage.output == 20 && d.usage.total() == 120
+        assert d.task.contains("q?")
+        assert d.details == "{\"model\":\"fake/capped\",\"thinking\":\"xhigh\",\"via\":\"subagent\"}"
         assert flag(d, "--provider") == "fake" && flag(d, "--model") == "capped" && flag(d, "--thinking") == "xhigh"
         assert flag(d, "--tools").starts_with("read,grep,find,ls,codemode,")
+    }
+}
+
+test "mode enforcement skips calls nested under an advisor execution" {
+    provide { pi.World } {
+        let d = delegated(r#"{"advisorModel":"fake/capped","subagentModel":"fake/worker","subagentThinking":"low"}"#, "advisor", ASK) ?? return
+        assert flag(d, "--model") == "capped" && flag(d, "--thinking") == "off"
     }
 }
 
@@ -755,6 +748,8 @@ test "mode advisor does not take a substituted or failed run" {
     assert pi.mode.unusable(pi.subagent.Advice { ok: false, text: "advisor run aborted" }, "p/m") == "advisor run aborted"
 }
 
+fn spawning(spec: str) -> str { "{\"code\":${pi.tool.quoted("return await tools.subagent($spec)")}}" }
+
 fn script() -> str { "{\"code\":${pi.tool.quoted("return await tools.subagent({agent:'w',task:'do it',model:'fake/lead',thinking:'high',autoAwait:true})")}}" }
 
 /// The one-token request that checks a model other than the leader's before a child starts on it.
@@ -764,22 +759,38 @@ fn lead_mode(more: str) -> str { "{\"subagentModel\":\"fake/worker\",\"subagentT
 
 test "mode leader override off: a codemode tools.subagent call is enforced" {
     provide { pi.World } {
-        let d = delegated(lead_mode(""), "codemode", script(), [], [probe()]) ?? return
+        let d = delegated(lead_mode(""), "codemode", script(), [], [probe(), pi.parity.loop_kit.text("done")], true) ?? return
         assert flag(d, "--model") == "worker" && flag(d, "--thinking") == "low"
     }
 }
 
 test "mode leader override on: the leader's explicit model and effort win" {
     provide { pi.World } {
-        let d = delegated(lead_mode(",\"leaderOverride\":true"), "codemode", script()) ?? return
+        let d = delegated(lead_mode(",\"leaderOverride\":true"), "codemode", script(), [], [pi.parity.loop_kit.text("done")], true) ?? return
         assert flag(d, "--model") == "lead" && flag(d, "--thinking") == "high"
     }
 }
 
 test "mode leader override on: a task without a model still gets the mode default" {
     provide { pi.World } {
-        let d = delegated(lead_mode(",\"leaderOverride\":true"), "codemode", "{\"code\":${pi.tool.quoted("return await tools.subagent({agent:'w',task:'do it',autoAwait:true})")}}", [], [probe()]) ?? return
+        let d = delegated(lead_mode(",\"leaderOverride\":true"), "codemode", "{\"code\":${pi.tool.quoted("return await tools.subagent({agent:'w',task:'do it',autoAwait:true})")}}", [], [probe(), pi.parity.loop_kit.text("done")], true) ?? return
         assert flag(d, "--model") == "worker" && flag(d, "--thinking") == "low"
+    }
+}
+
+test "mode-forced subagent thinking clamps to the forced model's ceiling" {
+    provide { pi.World } {
+        let call = spawning("{tasks:[{agent:'a',task:'t',model:'fake/lead',thinking:'high'}],autoAwait:true}")
+        let d = delegated(r#"{"subagentModel":"fake/capped","subagentThinking":"max"}"#, "codemode", call, [], [probe(), pi.parity.loop_kit.text("done")], true) ?? return
+        assert flag(d, "--model") == "capped" && flag(d, "--thinking") == "xhigh"
+    }
+}
+
+test "mode leader-pinned subagent pairs clamp too when the mode allows overrides" {
+    provide { pi.World } {
+        let call = spawning("{tasks:[{agent:'a',task:'t',model:'fake/capped',thinking:'max'}],autoAwait:true}")
+        let d = delegated(r#"{"leaderOverride":true}"#, "codemode", call, [], [probe(), pi.parity.loop_kit.text("done")], true) ?? return
+        assert flag(d, "--model") == "capped" && flag(d, "--thinking") == "xhigh"
     }
 }
 
