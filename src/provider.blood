@@ -323,21 +323,26 @@ fn after(earlier: pi.message.Reply, later: pi.message.Reply) -> pi.message.Reply
 /// Streams one reply. `on_event` gets each `assistantMessageEvent` with the usage so far. Returns the
 /// reply and whether trying again may help.
 pub fn stream(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    stream_live(m, q, key, io, { _ => () })
+}
+
+/// [[stream]], with `tap` called for each piece of the response.
+pub fn stream_live(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io, tap: |mut pi.message.Reply| -> ()) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
     let there = m.clone()
     // What a model can do depends on where it really is.
     if m.api == "anthropic-messages" { there.base = base_of(m) }
-    let (reply, retryable) = answer(there, q, key, io)
+    let (reply, retryable) = answer(there, q, key, io, { mut r => tap(mut r) })
     reply.duration_ms = .Some(pi.now_ms() - reply.at_ms)
     (reply, retryable)
 }
 
-fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io, tap: |mut pi.message.Reply| -> ()) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
     let f = pi.stream.Fold { r: pi.message.Reply { api: m.api.clone(), provider: m.provider.clone(), model: m.id.clone(), at_ms: pi.now_ms() } }
     if m.api == pi.virtual_models.API { f.refuse("Virtual model ${m.provider}/${m.id} must be routed before streaming"); return (f.r.clone(), false) }
     if "pi-image pi-decision typesafe-system-one openai-decisions".split(" ").contains(m.api) { f.refuse("${m.provider}/${m.id} is not a chat model"); return (f.r.clone(), false) }
     pi.proxy.secure(base_of(m))
     if m.api == "openai-codex-responses" { pi.proxy.scope(prepare(q).env, base_of(m)) }
-    if m.api == pi.bedrock.API { return pi.bedrock.answer(m, prepare(q), key, io, mut f) }
+    if m.api == pi.bedrock.API { return pi.bedrock.answer(m, prepare(q), key, io, mut f, { mut r => tap(mut r) }) }
     let chat = m.api == "openai-completions"
     f.chat.openrouter = m.provider == "openrouter" || m.base.contains("openrouter.ai")
     let responses = m.api == "openai-responses" || m.api == pi.azure.RESPONSES
@@ -391,13 +396,13 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
         if q.env.is_empty() && !pi.bedrock.stored_env(m.provider).is_empty() {
             let again = q.clone()
             again.env = pi.bedrock.stored_env(m.provider)
-            return answer(m, again, key, io)
+            return answer(m, again, key, io, { mut r => tap(mut r) })
         }
         let billed = if pi.vertex.api_key(key).is_empty() { pi.vertex.quota_project() } else { "" }
         if !billed.is_empty() && !q.headers.any({ h => h.0 == "x-goog-user-project" }) {
             let again = q.clone()
             again.headers.push(("x-goog-user-project", billed))
-            return answer(m, again, key, io)
+            return answer(m, again, key, io, { mut r => tap(mut r) })
         }
         if pi.vertex.url(m, key, pi.vertex.setup(q.env)) is .Err(why) { f.refuse(why.clone()); return (f.r.clone(), false) }
         if pi.vertex.api_key(key).is_empty() {
@@ -452,6 +457,7 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
                 else { pi.openai.fold(mut f, ev.data)? }
                 for e in f.events { io.update(f.r.usage, e) }
                 f.events.clear()
+                tap(mut f.r)
                 if io.stop.is_cancelled() { stopped = true; break }
                 if m.api == "pi-messages" && f.ended { break }
                 // The backend can keep the connection open after the reply.
@@ -496,9 +502,11 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
     }
     if !problem.is_empty() { f.settle(); f.refuse(problem) }
     if !rethread.0.is_empty() && !io.stop.is_cancelled() {
+        // What the refused request answered is told before what the next one does.
+        tap(mut f.r)
         let again = q.clone()
         again.thread = rethread.0.clone()
-        let (reply, retry) = stream(m, again, key, io)
+        let (reply, retry) = stream_live(m, again, key, io, { mut r => tap(mut r) })
         let out = after(f.r, reply)
         out.diagnostics.push(pi.anthropic_threads.diagnostic(rethread.1, rethread.2, pi.now_ms()))
         return (out, retry)
@@ -508,9 +516,11 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
         f.r.loosen = true
         f.r.diagnostics.push(loosened.clone())
     } else if !loosened.is_empty() && !io.stop.is_cancelled() {
+        // What the refused request answered is told before what the next one does.
+        tap(mut f.r)
         let again = q.clone()
         again.loose_strict = true
-        let (reply, retry) = stream(m, again, key, io)
+        let (reply, retry) = stream_live(m, again, key, io, { mut r => tap(mut r) })
         let out = after(f.r, reply)
         out.diagnostics.push(loosened.clone())
         return (out, retry)
@@ -526,7 +536,7 @@ fn answer(m: pi.model.Model, q: Ask, key: str, io: pi.agent.Io) -> (pi.message.R
             .Again => {
                 let again = q.clone()
                 again.retried += 1
-                let (reply, retry) = stream(m, again, key, io)
+                let (reply, retry) = stream_live(m, again, key, io, { mut r => tap(mut r) })
                 return (after(f.r, reply), retry)
             }
             .TooLong(limit) => f.r.error = if codex { limit.clone() } else { "$limit. ${f.r.error}" }
