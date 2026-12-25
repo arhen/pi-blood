@@ -1,0 +1,44 @@
+# Documented features the upstream tests barely cover
+
+One line per documented item that was missing or differs. Upstream paths are under `coding-agent/`.
+Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise.
+
+## settings.md
+
+| Item | Upstream | State |
+|---|---|---|
+| `thinkingBudgets` | docs/settings.md:16 | Fixed: "thinking budgets setting is what the model is asked for" |
+| project `settings.json` in each request (transport, timeouts, budgets) | docs/settings.md:3 | Fixed: "a project's settings.json changes a request only when the project is trusted" |
+| `terminal.showImages`, `terminal.imageWidthCells` | docs/settings.md:118 | Fixed: "terminal.showImages and terminal.imageWidthCells shape an inline image" |
+| `showHardwareCursor`, `PI_HARDWARE_CURSOR` | docs/settings.md:117 | Fixed: "showHardwareCursor shows the terminal's cursor in place of the drawn one, in both screen modes"; test/e2e.mjs "terminal: showHardwareCursor ..." |
+| `terminal.clearOnShrink`, `PI_CLEAR_ON_SHRINK` | docs/settings.md:120 | Fixed: "terminal.clearOnShrink clears the screen when the content shrinks" |
+| `editorPaddingX`, `autocompleteMaxVisible` | docs/settings.md:114 | Fixed: "editorPaddingX and autocompleteMaxVisible reach the editor" |
+| `markdown.codeBlockIndent`, `markdown.showLinkUrls` | docs/settings.md:128 | Fixed: "markdown.codeBlockIndent and markdown.showLinkUrls change a rendered reply". The Senja look draws code behind a bar and takes no indent |
+| `/settings` rows for the settings above and `treeFilterMode` | src/modes/interactive/components/settings-selector.ts:819 | Added |
+| `warnings.anthropicExtraUsage` | docs/settings.md:176 | Differs: subscription tokens are refused, so the warning has no case |
+| `collapseChangelog` | docs/settings.md:174 | Differs: pi-blood shows no changelog |
+| `enableAnalytics`, `trackingId` | docs/settings.md:175 | Out of scope |
+
+## environment-variables.md
+
+| Item | Upstream | State |
+|---|---|---|
+| `PI_CODING_AGENT=true` in child processes | src/cli/setup.ts:6 | Fixed: "child processes see PI_CODING_AGENT" |
+| `PI_TUI_WRITE_LOG` | ../tui/src/terminal.ts:184 | Fixed: "PI_TUI_WRITE_LOG receives what is drawn"; frames only, not the setup codes |
+| `PI_CODEMODE_MAX_WORKERS` | src/extensions/codemode/execute.ts:69 | Missing: pi-blood does not limit codemode workers |
+| `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` | docs/environment-variables.md | Differs: `PI_BLOOD_DIR`, `PI_BLOOD_SESSION_DIR` |
+
+## json.md, rpc-commands.md, rpc-extension-ui.md
+
+| Item | Upstream | State |
+|---|---|---|
+| `thinking_level_changed` event | docs/json.md:124 | Fixed: "rpc emits thinking_level_changed before its response". Changes from RPC commands and extensions; print JSON mode changes no level itself |
+| `setWidget` `placement: "belowEditor"` | docs/rpc-extension-ui.md:144 | Fixed: "a widget placed belowEditor is drawn under the editor" |
+| `get_commands` `sourceInfo` | docs/rpc-commands.md:826 | Prompts and skills: "rpc get_commands says where a prompt template comes from", "rpc get_commands gives a skill its scope". Missing: extension commands have none |
+
+## What was checked
+
+- Run: `pi mcp add/list/remove` against `test/mcp-server.mjs`; `thinkingBudgets` and project settings; the display settings on drawn output.
+- Run by the reviewer against upstream: MCP stdio, HTTP, OAuth, stateless protocol, exposure, resources, the tool flags, and the codemode limits and helpers.
+- Not run: exposure and enable/disable from the `/mcp` screen, `clientRegistration`/`clientName`/`authServerMetadataUrl`, extension-registered servers, `mcp.log` rotation (all present in the source); flags of cli.md (all parsed; `--approve` is not an `mcp` option, as upstream); slash commands (only `/changelog` absent, out of scope); keybinding ids, RPC command names, event types, models.json fields.
+- Not reached: the behavior described in skills.md, prompt-templates.md, themes.md, sessions.md, compaction.md, packages.md and virtual-models.md beyond their ported upstream tests.
