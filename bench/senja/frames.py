@@ -1,4 +1,4 @@
-"""record <base-url> <home>: drives $PI through one prompt and prints its screens. compare <real> <blood>: tells them apart."""
+"""record <base-url> <home>: drives $PI through one prompt and prints its screens. compare <blood> <real>...: tells them apart."""
 import os, re, sys
 MARK = "@@FRAME@@\n"
 def record(base, home):
@@ -11,7 +11,9 @@ def record(base, home):
     # A read can end inside an escape sequence or a frame: leave what is unfinished for the next screen.
     put('    s = raw.decode("utf8", "replace")\n', '    s = raw.decode("utf8", "replace")\n    s = __import__("re").sub(r"\\x1b(\\[[0-9;?<>=]*|\\][^\\x07]*)?$", "", s)\n')
     put('if s == "?": print(screen()); continue', 'if s == "?":\n        for _ in range(20):\n            if raw.count(b"\\x1b[?2026h") <= raw.count(b"\\x1b[?2026l"): break\n            pump(0.01)\n        print("@@FRAME@@"); print(screen()); continue')
-    sys.argv = ["tui.py", base, home, "@2", "go\\r"] + ["@0.15", "?"] * int(os.environ.get("FRAMES", "60"))
+    steps = ["@0.15", "?"] * int(os.environ.get("FRAMES", "60"))
+    if os.environ.get("ESC"): steps.insert(2 * int(os.environ["ESC"]), "\\x1b")
+    sys.argv = ["tui.py", base, home, "@2", "go\\r"] + steps
     exec(compile(s, path, "exec"), {"__name__": "__main__"})
 def frames(path):
     out = []
@@ -26,16 +28,16 @@ def frames(path):
         while f and not f[-1]: f.pop()
         if f and (not out or out[-1] != f): out.append(f)
     return out
-def compare(real, blood):
+def compare(blood, real, *more):
     a, b = frames(real), frames(blood)
     if not a or not b:
         print("no frames:", "real" if not a else "blood"); print(open(real if not a else blood, errors="replace").read()[-600:]); return 1
     # What has streamed so far differs by chance; the shape of a frame does not.
     shape = lambda f: "\n".join(re.sub(r"(•|[├└]─) .* · preparing", r"\1 X · preparing", l) for l in f)
-    known, bad = {shape(f) for f in a}, 0
+    known, bad = {shape(f) for r in (real, *more) for f in frames(r)}, 0
     for i, f in enumerate(b):
         if shape(f) not in known: bad += 1; print(f"--- frame {i} is none of pi's:\n" + "\n".join(f))
     if a[-1] != b[-1]: bad += 1; print("--- pi ends with:\n" + "\n".join(a[-1]))
     print(f"{len(b)} frames, {bad} differ"); return bad > 0
 if sys.argv[1] == "record": record(*sys.argv[2:4])
-else: sys.exit(compare(*sys.argv[2:4]))
+else: sys.exit(compare(*sys.argv[2:]))
