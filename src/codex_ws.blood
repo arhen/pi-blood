@@ -166,7 +166,7 @@ fn error_code(v: std.json.Value) -> Option<str> {
 }
 
 /// One request over one connection. Keeps the connection in `p` when the reply ended well.
-fn attempt(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io, mut f: pi.stream.Fold, mut started: bool) -> Problem needs { pi.World, std.tasks.Tasks } {
+fn attempt(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io, mut f: pi.stream.Fold, mut started: bool, tap: |mut pi.message.Reply| -> ()) -> Problem needs { pi.World, std.tasks.Tasks } {
     let account = pi.codex.account_id(key)
     let session = if q.cache == "none" { "" } else { q.session.clone() }
     let kept = if session.is_empty() { Option<Socket>.None } else { p.take(session, account) }
@@ -214,6 +214,7 @@ fn attempt(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.
         if (try pi.codex.fold(mut f, data)) is .Err(_) { f.refuse("The provider sent malformed JSON.") }
         for e in f.events { io.update(f.r.usage, e) }
         f.events.clear()
+        tap(mut f.r)
         if code is .Some(c) { problem = Problem.Refused(c.clone()) }
     }
     if problem is .None && !session.is_empty() && f.r.stop != pi.message.Stop.Error && !f.r.response_id.is_empty() {
@@ -236,11 +237,16 @@ fn attempt(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.
 
 /// `pi.provider.stream` for a Codex model: over a WebSocket unless `q.transport` is "sse".
 pub fn stream(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+    stream_live(mut p, m, q, key, io, { _ => () })
+}
+
+/// [[stream]], with `tap` called for each piece of the response.
+pub fn stream_live(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io, tap: |mut pi.message.Reply| -> ()) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
     let session = if q.cache == "none" { "" } else { q.session.clone() }
-    if m.api != "openai-codex-responses" || q.transport == "sse" || pi.codex.account_id(key).is_empty() { return pi.provider.stream(m, q, key, io) }
+    if m.api != "openai-codex-responses" || q.transport == "sse" || pi.codex.account_id(key).is_empty() { return pi.provider.stream_live(m, q, key, io, { mut r => tap(mut r) }) }
     if !session.is_empty() && p.failed.contains(session) {
         p.stats.fallbacks += 1
-        return pi.provider.stream(m, q, key, io)
+        return pi.provider.stream_live(m, q, key, io, { mut r => tap(mut r) })
     }
     let started = false
     let lost = false
@@ -252,17 +258,17 @@ pub fn stream(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: 
         let unfit = pi.grammar.problem(m, q.tools, q.messages)
         if !unfit.is_empty() { f.refuse(unfit); return (f.r.clone(), false) }
         let began = false
-        let problem = attempt(mut p, m, q, key, io, mut f, mut began)
+        let problem = attempt(mut p, m, q, key, io, mut f, mut began, { mut r => tap(mut r) })
         started = started || began
         match problem {
             .Refused(code) => {
                 if code == "previous_response_not_found" && !lost { lost = true; continue }
                 if code == "websocket_connection_limit_reached" && !began && !limited { limited = true; continue }
                 // Only a connection that is too old is worth another transport.
-                if code == "websocket_connection_limit_reached" && !began { return give_up(mut p, m, q, key, io, session, f.r.error) }
+                if code == "websocket_connection_limit_reached" && !began { return give_up(mut p, m, q, key, io, session, f.r.error, { mut r => tap(mut r) }) }
             }
             .Broken(why) => {
-                if !began { return give_up(mut p, m, q, key, io, session, why) }
+                if !began { return give_up(mut p, m, q, key, io, session, why, { mut r => tap(mut r) }) }
                 note(mut p, session, why)
                 f.settle()
                 f.refuse(why)
@@ -286,8 +292,8 @@ fn note(mut p: Pool, session: str, why: str) {
     p.stats.last_error = why.clone()
 }
 
-fn give_up(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io, session: str, why: str) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
+fn give_up(mut p: Pool, m: pi.model.Model, q: pi.provider.Ask, key: str, io: pi.agent.Io, session: str, why: str, tap: |mut pi.message.Reply| -> ()) -> (pi.message.Reply, bool) needs { pi.World, std.tasks.Tasks } {
     note(mut p, session, why)
     if !session.is_empty() { p.stats.fallbacks += 1 }
-    pi.provider.stream(m, q, key, io)
+    pi.provider.stream_live(m, q, key, io, { mut r => tap(mut r) })
 }

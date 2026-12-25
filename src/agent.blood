@@ -471,24 +471,44 @@ fn Agent.ask(mut a: Agent, forced: str, io: Io) -> pi.message.Reply needs { pi.W
     a.message_event(io, "message_start", pi.message.Message.Assistant { reply: blank })
     let using = a.model.clone()
     let why = a.extension_auth(using.provider)
-    // The stream cannot run handlers while it runs; they hear each update when it has ended.
-    let tap = std.sync.Channel.new<str>(0)
-    let heard = a.host.ext.hears("message_update")
-    let out = io.share()
-    defer out.close()
-    if heard { out.tap.push_linear(move tap.sink()) }
-    let got = if !why.is_empty() { pi.message.Reply { api: using.api.clone(), provider: using.provider.clone(), model: using.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
-        else if a.extension_stream(using, q, out) is .Some(own) { own.clone() }
-        else { let (streamed, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, out); streamed.clone() }
-    if heard {
-        let said = std.bytes.Bytes.new()
-        pi.message.Message.Assistant { reply: got.clone() }.put(mut said)
-        a.updates_heard(tap, "message_update", ",\"message\":${said.to_str() ?? "{}"}")
+    let got = a.request(using, q, why, io)
+    if got.loosen && !io.stop.is_cancelled() {
+        q.payload = ""
+        q.loose_strict = true
+        a.provider_hooks(mut q)
+        let next = a.request(using, q, why, io)
+        let found = got.diagnostics.clone()
+        for d in next.diagnostics { found.push(d.clone()) }
+        got = pi.provider.after(got, next)
+        got.diagnostics = found
     }
-    std.sync.Channel.release(move tap)
     pi.cache_warmer.began(mut a, q)
     if got.diagnostics.any({ d => d.contains("_strict_tools_fallback") }) { a.loose_session = a.session.id.clone() }
-    a.provider_heard(got)
+    a.billed(got)
+    got
+}
+
+/// One request and its reply. Handlers, transformers and call renderers run between the pieces of the response.
+fn Agent.request(mut a: Agent, using: pi.model.Model, q: pi.provider.Ask, why: str, io: Io) -> pi.message.Reply needs { pi.World, std.tasks.Tasks } {
+    let updates = std.sync.Channel.new<str>(0)
+    let width = if a.host.columns == 0 { 0 } else { a.host.columns - 2 * pi.settings.Settings.load(a.host.dir).output_pad() }
+    let heard = a.host.stream_begin(width)
+    let out = io.share()
+    defer out.close()
+    if heard { out.tap.push_linear(move updates.sink()) }
+    let got = if !why.is_empty() { pi.message.Reply { api: using.api.clone(), provider: using.provider.clone(), model: using.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
+        else if a.extension_stream(using, q, out) is .Some(own) { own.clone() }
+        else {
+            // The tap borrows `a.host`, so what the call also needs is taken out of `a` for its length.
+            let sockets = std.mem.replace(mut a.sockets, pi.codex_ws.Pool.new())
+            let models = std.mem.replace(mut a.models, pi.model.Registry { custom: [], auth: std.json.Value.Null, problems: [], override_key: "" })
+            let (streamed, _) = pi.login.stream_live(mut sockets, models, using, q, out, { mut r => if heard { a.host.stream_step(mut r, updates, std.sys.Clock.now()) } })
+            std.mem.replace(mut a.sockets, move sockets).close()
+            a.models = move models
+            streamed.clone()
+        }
+    if heard { a.host.stream_end(mut got, updates) }
+    std.sync.Channel.release(move updates)
     got
 }
 
@@ -531,7 +551,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
     }
     let got: Vec<pi.tool.Outcome> = []
     if cut {
-        for c in calls { got.push(pi.tool.bad("${c.name} was not run: the reply hit the output token limit, so its arguments may be incomplete.")) }
+        for c in calls { got.push(pi.tool.bad("Tool call \"${c.name}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.")) }
     } else {
         a.host.session = a.session.id.clone()
         // Handlers of the calls read the session as it is now.
@@ -554,7 +574,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
             else { got.push(ran[next].clone()); next += 1 }
         }
         a.host.unwatch()
-        if heard { a.updates_heard(tap, "tool_execution_update", "") }
+        if heard { a.updates_heard(tap, "tool_execution_update") }
         std.sync.Channel.release(move tap)
     }
     let stop = calls.len() > 0 && got.all({ o => o.terminate })

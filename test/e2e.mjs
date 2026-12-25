@@ -6,6 +6,7 @@ import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, re
 import { loadavg, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
+import { serve } from "./meet-server.mjs";
 
 // Time limits tell an end from a hang; a busy machine gets more, but stays below the 30 s that the commands sleep.
 const SLOW = Math.min(5, Math.max(1, loadavg()[0] / 6));
@@ -17,6 +18,12 @@ const pi = join(root, "pi");
 const mcpServer = join(root, "test/mcp-server.mjs");
 // An installed `claude` must never run here: it would use the user's account.
 process.env.PATH = process.env.PATH.split(":").filter((dir) => !existsSync(join(dir, "claude"))).join(":");
+
+// `done`'s value, or a text that names what did not come.
+const within = (done, what) => new Promise((ok) => {
+	const late = setTimeout(() => ok("no " + what + " in time"), 30000 * SLOW);
+	done.then((value) => (clearTimeout(late), ok(value)));
+});
 
 // The model: replies come from `script`, one per request; requests are kept in `seen`.
 let script = [];
@@ -80,6 +87,7 @@ const model = createServer((req, res) => {
 		if (r.status) return res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify({ error: { message: r.error } }));
 		const shape = req.url.startsWith("/radius/") ? "gateway" : req.url.includes("/messages") ? "anthropic" : req.url.includes("/responses") ? "responses" : req.url.includes("GenerateContent") ? "google" : "completions";
 		res.writeHead(200, { "content-type": "text/event-stream" });
+		if (r.stream) return void r.stream(res);
 		if (r.hang) return void res.write(shapes[shape]({ text: "partial" }).split("event: content_block_stop")[0]);
 		res.end(shapes[shape](r));
 	});
@@ -131,13 +139,13 @@ function start(at, args, env = {}) {
 	child.stdin.on("error", () => {});
 	return child;
 }
-async function run(at, args, { input = "", env } = {}) {
+async function run(at, args, { input = "", env, limit = 30000 } = {}) {
 	const child = start(at, args, env);
 	let out = "", err = "";
 	child.stdout.on("data", (d) => (out += d));
 	child.stderr.on("data", (d) => (err += d));
 	child.stdin.end(input);
-	const timer = setTimeout(() => child.kill("SIGKILL"), 30000);
+	const timer = setTimeout(() => child.kill("SIGKILL"), limit);
 	const code = await new Promise((ok) => child.on("close", ok));
 	clearTimeout(timer);
 	return { out, err, code };
@@ -178,6 +186,78 @@ const mcpServer = () => {
 };
 `;
 
+
+// Calls that must run at the same time: each waits until all others of its group have started.
+const MEETINGS = {
+	"two commands": ["bash", "bash"],
+	"two calls of one stdio server": ["s1", "s1"],
+	"two stdio servers": ["s1", "s2"],
+	"two calls of one HTTP server": ["w1", "w1"],
+	"two HTTP servers": ["w1", "w2"],
+	"a command and stdio": ["bash", "s1"],
+	"a command and HTTP": ["bash", "w1"],
+	"stdio and HTTP": ["s1", "w1"],
+	"an extension and a command": ["ext_shell", "bash"],
+	"an extension and stdio": ["ext_shell", "s1"],
+	"an extension and HTTP": ["ext_args", "w1"],
+	"one of each kind": ["bash", "s1", "w1", "ext_shell"],
+};
+const SH = `: > "$0/$1"; d=$0; me=$1; shift; for i in $(seq 160); do ok=1; for o in "$@"; do [ -e "$d/$o" ] || ok=; done; [ "$ok" ] && echo "met $me" && exit; sleep 0.05; done; echo "alone $me"`;
+const MEET_EXT = `const SH = ${JSON.stringify(SH)};
+const q = (s) => "'" + s.replaceAll("'", "'\\\\''") + "'";
+export default function (pi) {
+	const tool = (name, execute) => pi.registerTool({ name, description: "Meet", parameters: { type: "object" }, execute });
+	tool("ext_shell", async ({ dir, me, others }) => (await pi.exec(["sh", "-c", SH, dir, me, ...others].map(q).join(" "))).output.trim());
+	tool("ext_args", async ({ dir, me, others }) => (await pi.exec("sh", ["-c", SH, dir, me, ...others])).stdout.trim());
+}`;
+// Returns the calls of each group and what every call must answer.
+function meetings(dir) {
+	return Object.entries(MEETINGS).map(([title, kinds], g) => {
+		const names = kinds.map((_, i) => `g${g}c${i}`);
+		const calls = kinds.map((kind, i) => {
+			const me = names[i], others = names.filter((n) => n !== me);
+			if (kind === "bash") return ["bash", { command: ["sh", "-c", SH, dir, me, ...others].map((s) => "'" + s.replaceAll("'", "'\\''") + "'").join(" ") }];
+			if (kind.startsWith("ext")) return [kind, { dir, me, others }];
+			return [`mcp__${kind}__meet`, { me, others }];
+		});
+		return { title, calls, expect: names.map((n) => "met " + n) };
+	});
+}
+async function overlap(direct) {
+	const dir = mkdtempSync(join(tmpdir(), "pi-meet-"));
+	homes.push(dir);
+	const web = createServer((req, res) => {
+		let body = "";
+		req.on("data", (d) => (body += d)).on("end", async () => {
+			if (req.method !== "POST") return res.writeHead(405).end();
+			const m = JSON.parse(body);
+			if (m.id === undefined) return res.writeHead(202).end();
+			res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(await serve(m, dir)));
+		});
+	});
+	await new Promise((ok) => web.listen(0, "127.0.0.1", ok));
+	const url = `http://127.0.0.1:${web.address().port}/mcp`;
+	const stdio = { command: process.execPath, args: [join(root, "test/meet-server.mjs"), dir], exposure: "direct" };
+	const at = setup({ ".pi-blood/extensions/meet.js": MEET_EXT, ".pi-blood/mcp.json": { mcpServers: { s1: stdio, s2: stdio, w1: { url, exposure: "direct" }, w2: { url, exposure: "direct" } } } });
+	const all = meetings(dir);
+	try {
+		if (direct) plays(...all.map((m) => ({ calls: m.calls })), { text: "ok" });
+		else {
+			const code = `const out = []; for (const calls of ${JSON.stringify(all.map((m) => m.calls))}) { const got = await Promise.all(calls.map(([name, args]) => tools[name](args))); out.push(got.map((r) => String(r.content?.[0]?.text ?? r.output ?? r).trim())); } return out;`;
+			plays({ calls: [["codemode", { code }]] }, { text: "ok" });
+		}
+		const r = await run(at, ["-p", ...M, "go"], { limit: 150000 });
+		assert.equal(r.code, 0, r.err);
+		let got;
+		if (direct) got = all.map((_, i) => lastResult(i + 1).map((c) => (typeof c === "string" ? c : c.map((b) => b.text).join("")).trim()));
+		else {
+			const text = lastResult()[0];
+			assert.match(text, /^Script completed/, text + r.err);
+			got = JSON.parse(text.split("Output:\n")[1]);
+		}
+		assert.deepEqual(Object.fromEntries(all.map((m, i) => [m.title, got[i]])), Object.fromEntries(all.map((m) => [m.title, m.expect])));
+	} finally { web.close(); web.closeAllConnections(); }
+}
 
 // Subagents: the leader and its children share the model server, so replies are picked by who asks.
 const isChild = (sent) => JSON.stringify(sent.system ?? "").includes("You are running as a subagent");
@@ -597,6 +677,8 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.match(r.err, /HTTP 400: bad thing/);
 		assert.equal(seen.length, 1);
 	},
+	"side by side: the calls of one reply meet, whatever runs them": () => overlap(true),
+	"side by side: the calls of one script meet, whatever runs them": () => overlap(false),
 	async "mcp: codemode reaches stdio, http and stateless servers together"() {
 		const http = spawn(process.execPath, [mcpServer, "http", "8931"], { env: { ...process.env, AUTH: "Bearer zed" } });
 		await new Promise((r) => setTimeout(r, 400));
@@ -889,6 +971,56 @@ export default function (pi) {
 			assert.deepEqual((want ? want.split(" ") : []).filter((k) => !seenEvents.get(name).has(k)), [], name);
 		}
 	},
+	async "extensions: a message an extension sends reaches the model as it was, in every mode"() {
+		const files = () => ({ ".pi-blood/extensions/say.js": `export default (pi) => {
+  let followed = false;
+  pi.on("tool_call", () => { if (!followed) pi.sendUserMessage("/follow me", { deliverAs: "followUp" }); followed = true; });
+  pi.registerCommand("send", { handler: async () => { pi.sendUserMessage("/sent as is"); } });
+}` });
+		const user = (body) => body.messages.filter((m) => m.role === "user").map((m) => said(m));
+		const check = (at, mode, screen = "") => {
+			const asked = JSON.stringify(seen.map((s) => s.body));
+			assert.doesNotMatch(asked, /\\u000e|\\u0001/, mode);
+			assert.doesNotMatch(screen, /[\x0e\x01]/, mode);
+			const sessions = join(at.dir, "sessions");
+			const kept = readdirSync(sessions, { recursive: true }).filter((f) => f.endsWith(".jsonl")).map((f) => readFileSync(join(sessions, f), "utf8")).join("");
+			assert.match(kept, /\/sent as is/, mode);
+			assert.doesNotMatch(kept, /\\u000e|\\u0001/, mode);
+			// The command's message starts a run; the follow-up it sends arrives once, after the reply.
+			assert.equal(user(seen.at(-1).body).filter((t) => t === "/follow me").length, 1, mode);
+			assert.ok(user(seen.at(-1).body).includes("/sent as is"), mode);
+		};
+		const turns = () => plays({ calls: [["bash", { command: "true" }]] }, { text: "after the tool" }, { text: "followed up" });
+
+		let at = setup(files());
+		turns();
+		const printed = await run(at, ["-p", ...M, "/send"]);
+		assert.equal(printed.code, 0, printed.err);
+		check(at, "print", printed.out);
+
+		at = setup(files());
+		turns();
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write(JSON.stringify({ id: "1", type: "prompt", message: "/send" }) + "\n");
+		for (const end = Date.now() + 10000 * SLOW; !out.includes("followed up") || !out.includes("agent_settled");) { assert.ok(Date.now() < end, out.slice(-500)); await new Promise((ok) => setTimeout(ok, 50)); }
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		assert.doesNotMatch(out, /\\u000e|\\u0001/);
+		check(at, "rpc");
+
+		at = setup(files());
+		turns();
+		const tui = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "/send\\r", "@1.5", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let screen = "";
+		tui.stdout.on("data", (d) => (screen += d));
+		tui.stderr.on("data", (d) => (screen += d));
+		await new Promise((ok) => tui.on("close", ok));
+		assert.match(screen, /followed up/);
+		assert.match(screen, /\/sent as is/);
+		check(at, "terminal", screen);
+	},
 	async "extension dialogs, user_bash and shutdown over rpc"() {
 		const at = setup({ ".pi-blood/extensions/ui.js": `export default (pi) => {
   pi.on("session_start", async (e, ctx) => pi.appendEntry("started", await ctx.ui.input("name?")));
@@ -1091,6 +1223,19 @@ export default function (pi) {
 			for (const [cursor, reverse] of counts) assert.ok(shown ? cursor > 0 && reverse === 0 : cursor === 0 && reverse > 0, `${shown} ${tuiMode} ${JSON.stringify(counts)}`);
 		}
 	},
+	async "terminal: /bug asks for the description, the transcript, a summary and the delivery"() {
+		const at = setup({});
+		plays({ text: "hi there" }, { text: "What went wrong: it broke" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1", "hello\\r", "@1", "/bug\\r", "@0.5", "?", "it broke\\r", "@0.5", "?", "j", "\\r", "@0.5", "?", "\\r", "@0.5", "?", "j", "\\r", "@2", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		for (const part of [/What went wrong\? \(optional\)/, /Include the session transcript\?/, /Attach a summary written by [^?\n]*instead\?/, /Description: it broke[\s\S]*Summary: written by/, /Writing summary|Bug report exported to:/]) assert.match(s, part);
+		assert.match(s, /Bug report exported to:/);
+		assert.ok(seen.length === 2 && JSON.stringify(seen[1].body).includes("<user-report>"), s);
+		assert.equal(readdirSync(at.cwd).filter((f) => /^pi-blood-bug-report-.*\.zip$/.test(f)).length, 1);
+	},
 	async "terminal: ctrl+z stops pi, and continuing it brings the screen back"() {
 		const at = setup({});
 		plays({ text: "still here" });
@@ -1237,6 +1382,96 @@ export default function (pi) {
 		await new Promise((ok) => child.on("close", ok));
 		assert.match(s, /SHOWN question/);
 		assert.match(s, /a SHOWN .*answer/);
+		assert.match(s, /--- exited 0/);
+	},
+	async "extension handlers run while the reply streams"() {
+		const note = `export default (pi) => {
+			pi.on("provider_stream_event", (e, ctx) => ctx.ui.setStatus("s", "raw " + (e.data.choices?.[0]?.delta?.content ?? "-")));
+			pi.on("message_update", async (e, ctx) => {
+				const said = e.assistantMessageEvent.delta;
+				if (e.assistantMessageEvent.type !== "text_delta") return;
+				ctx.ui.setStatus("s", "heard " + said + "|" + e.message.content[0].text);
+				if (said === "a") throw new Error("boom");
+				if (said === "c") await pi.exec("true");
+				if (said === "f") await new Promise(() => {});
+			});
+		};`;
+		const delta = (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
+		for (const [pieces, gated] of [["abcde", 3], ["f", 1]]) {
+			const at = setup({ ".pi-blood/extensions/note.js": note, ".pi-blood/models.json": { providers: { lan: { baseUrl: base + "/v1", apiKey: "x", api: "openai-completions", models: [{ id: "m" }] } } } });
+			let open;
+			// The next piece is sent only once the handler of the last one has spoken.
+			plays({ stream: async (res) => {
+				for (const [i, piece] of [...pieces].entries()) {
+					const heard = i < gated ? new Promise((ok) => (open = { piece, ok })) : null;
+					res.write(delta(piece));
+					await heard;
+				}
+				if (pieces !== "f") res.end(sse([{ choices: [{ delta: {}, finish_reason: "stop" }] }, "[DONE]"]));
+			} });
+			const child = start(at, ["--mode", "rpc", "--model", "lan/m"]);
+			const notes = [];
+			let rest = "", ended;
+			const end = new Promise((ok) => (ended = ok));
+			let err = "";
+			const lines_ = [];
+			child.stderr.on("data", (d) => (err += d));
+			const closed = new Promise((ok) => child.on("close", (code, signal) => ok(`pi ended (${signal ?? code})`)));
+			child.stdout.on("data", (d) => {
+				const lines = (rest + d).split("\n");
+				rest = lines.pop();
+				for (const line of lines) {
+					lines_.push(line.slice(0, 200));
+					const got = JSON.parse(line);
+					if (got.method === "setStatus") {
+						notes.push(got.statusText);
+						if (got.statusText.startsWith("heard " + open?.piece + "|")) {
+							open.ok();
+							// The handler of "f" never returns: Esc still ends the reply.
+							if (open.piece === "f") child.stdin.write('{"type":"abort"}\n');
+						}
+					}
+					if (got.type === "agent_end") ended();
+				}
+			});
+			child.stdin.write('{"type":"prompt","message":"go"}\n');
+			const why = await within(Promise.race([end, closed]), "agent_end");
+			const report = () => `${pieces}: ${why}\nstderr: ${err}\n${lines_.slice(-8).join("\n")}`;
+			if (why) { child.kill("SIGKILL"); assert.fail(report()); }
+			child.stdin.end();
+			await within(closed, "exit").then((text) => text.startsWith("pi ended") || (child.kill("SIGKILL"), assert.fail(report())));
+			const heard = notes.filter((n) => n.startsWith("heard "));
+			if (pieces === "f") assert.deepEqual(heard, ["heard f|f"]);
+			else {
+				assert.deepEqual(heard.map((n) => n[6]), [..."abcde"]);
+				assert.deepEqual(heard.slice(0, 3), ["heard a|a", "heard b|ab", "heard c|abc"]);
+				assert.deepEqual(notes.filter((n) => n.startsWith("raw ")).map((n) => n.slice(4)).filter((n) => n !== "-"), [..."abcde"]);
+				assert.ok(notes.indexOf("raw b") < notes.indexOf("heard b|ab"));
+			}
+		}
+	},
+	async "terminal: a growing reply and tool call are drawn by extensions"() {
+		const at = setup({ ".pi-blood/extensions/md.js": `export default (pi) => {
+			pi.registerMarkdownTransformer((text, c) => c.isStreaming ? text.replaceAll("partial", "GROWING") : text);
+			pi.registerTool({ name: "note", description: "n", parameters: { type: "object" }, execute: async () => ({ content: [] }), renderCall: (args) => "DRAWN " + args.what });
+		};` });
+		const event = (e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`;
+		plays({ stream: (res) => res.write([
+			{ type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+			{ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial words" } },
+		].map(event).join("")) }, { stream: (res) => res.write([
+			{ type: "message_start", message: { usage: { input_tokens: 1, output_tokens: 1 } } },
+			{ type: "content_block_start", index: 0, content_block: { type: "tool_use", id: "t0", name: "note", input: {} } },
+			{ type: "content_block_delta", index: 0, delta: { type: "input_json_delta", partial_json: '{"what":"half' } },
+		].map(event).join("")) });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "one\\r", "@1.5", "?", "\\x1b", "@0.5", "two\\r", "@1.5", "?", "\\x1b", "@0.5", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		if (await within(new Promise((ok) => child.on("close", () => ok())), "the screen test")) { child.kill("SIGKILL"); assert.fail(s.slice(-3000)); }
+		assert.match(s, /GROWING words/);
+		assert.match(s, /DRAWN half/);
 		assert.match(s, /--- exited 0/);
 	},
 	// Upstream ends what runs when it is told to stop: interactive-mode, print-mode and rpc-mode signal handlers.
@@ -1496,7 +1731,7 @@ export default function (pi) {
 		running.delete(child);
 		assert.match(out, /Subagents \(0\/1\)/, out);
 		assert.match(out, /digger \[anthropic/, out);
-		assert.match(out, /╭ Subagents/, out);
+		assert.match(out, /│ Subagents 1\/1/, out);
 		assert.match(out, /◀ Leader/, out);
 		assert.match(out, /digger is working/, out);
 		await until(() => seen.some((q) => isChild(q.body) && texts(q.body).includes("look deeper")), () => "the child never heard it: " + out);

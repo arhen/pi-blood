@@ -13,8 +13,24 @@ pub struct Leader {
 
 pub const NAMESPACE: str = "subagents";
 
-/// The note in the system prompt; the reference is what `describeNamespace("subagents")` shows.
-pub const NOTE: str = "Delegate work to subagents from codemode scripts: spawn with await tools.subagent(args). If its signature is unknown, inspect only describeTool(\"subagent\") once, then reuse it; describeNamespace(\"subagents\") is the optional full reference.";
+/// The delegation rules of the leader's system prompt while codemode is on and `subagent` is not turned off; the last
+/// one stands while any of the nine is on.
+pub const NOTE: str = "Codemode subagents: call active tools as tools.<name>(args); spawn with await tools.subagent(args). If its signature is unknown, inspect only text(await describeTool(\"subagent\")) once, then reuse it. Other helpers: describeTool(exactName) only when needed. No broad search or tool-list dump required; describeNamespace(\"subagents\") is optional full reference.";
+
+const RULES: Vec<str> = [
+    "`model` is optional: omit it to inherit your current session model, or name one (agent-file `model` frontmatter wins) to pin the run. Call tools.subagent_models() for the exact references, thinking levels, and prices this session may use.",
+    "Use tools.subagent when independent review, testing, research, or parallel analysis improves quality.",
+    "Batch every sub-task in ONE call: tools.subagent({ tasks: [...] }) — never multiple parallel tools.subagent calls.",
+    "Declare ordering with `needs` edges on the tasks, never by splitting into separate calls; dependents receive upstream outputs automatically — do not restate them. Prefer flat `tasks` (plain parallel); add `needs` only when ordering genuinely matters.",
+    "Define each agent inline: invented name, focused system prompt, read-only by default (write:true to edit). Agent files are matched by description/goal, not name; a match is authoritative (body/model), and only per-call tools/write override its tools.",
+    "Write agents work in an isolated git worktree; review the branch diff and merge with `git merge --no-ff <branch>` when done.",
+    "After spawning, call tools.subagent_status({ runId }) ONCE to confirm the tasks started; fix or respawn a task that died on spawn.",
+    "End each task with a runnable check, e.g. 'Verify: bun test'. A subagent's claim of success is not evidence.",
+    "When you have no work left, end your turn — completion notifies you. tools.await_subagent/autoAwait only when this turn must consume the result immediately.",
+    "A failed task keeps its session file and branch: tools.resume_subagent({ runId, taskId }) revives it; respawn only when it never started.",
+];
+
+pub const ABOUT: str = "Isolated background subagents with a dependency-graph scheduler, git-worktree isolation and intercom.";
 
 const REFERENCE: str = r#"Isolated subagents with their own context, session and optional git worktree. Delegate independent review, testing, research or parallel analysis.
 
@@ -62,13 +78,13 @@ fn subagent_schema() -> str {
 }
 
 fn def(name: str, about: str, schema: str) -> pi.tool.Def {
-    pi.tool.Def { name: name.clone(), about: about.clone(), schema: schema.clone(), runner: pi.tool.Runner.Meta, reach: pi.tool.Reach.Deferred, space: NAMESPACE, space_about: "$NOTE\n$REFERENCE" }
+    pi.tool.Def { name: name.clone(), about: about.clone(), schema: schema.clone(), runner: pi.tool.Runner.Meta, reach: pi.tool.Reach.Deferred, space: NAMESPACE, space_about: REFERENCE, guidelines: [NOTE] }
 }
 
 /// The leader's tools.
 pub fn leader_tools() -> Vec<pi.tool.Def> {
     let run = object(RUN_ID, "\"runId\"")
-    [
+    let all: Vec<pi.tool.Def> = [
         def("subagent", "Run isolated subagents in the background; returns a runId, and completion notifies you. One call is one agent (`agent` + `task`) or many (`tasks`, `chain`, or `needs` edges).", subagent_schema()),
         def("subagent_models", "The models a subagent task may name: the exact `model` value, thinking levels, context window and catalog price.", object("", "")),
         def("subagent_status", "Status of a run without waiting, with each child's session file. Call it once after spawning.", run),
@@ -79,6 +95,11 @@ pub fn leader_tools() -> Vec<pi.tool.Def> {
         def("resume_subagent", "Revive a failed or aborted task in its session, with its context and branch. `model` swaps the model, `message` replaces the default recap prompt. A task that never started cannot be resumed.", object("$RUN_ID,\"taskId\":{\"type\":\"string\"},\"message\":{\"type\":\"string\"},\"model\":{\"type\":\"string\"},\"thinking\":$THINKING", "\"runId\",\"taskId\"")),
         def("subagent_cancel", "Abort a running or queued run. Its children are stopped.", run),
     ]
+    let rules: Vec<str> = []
+    for r in RULES { rules.push(r.clone()) }
+    rules.push(NOTE.clone())
+    all[0].guidelines = move rules
+    all
 }
 
 /// The talk tools a child is given.
@@ -265,10 +286,14 @@ fn resume_outcome(mut h: pi.host.Host, run: str, task: str, args: std.json.Value
     let level: str = if given.is_empty() { t.thinking.clone() } else { given.clone() }
     // The model the task had is gone: it is revived and fails at once, without a child.
     let gone = ""
-    let model: Option<pi.model.Model> = if asked.is_empty() && t.model.is_empty() { .None } else {
-        match resolve_model(h.leader, if asked.is_empty() { "${t.provider}/${t.model}" } else { asked.clone() }) {
+    // A matching agent file's model wins over the one asked for here, as when the task was spawned.
+    let file = agent_file(t.agent, t.task, t.cwd, h.home)
+    let filed: str = if file is .Some(f) { f.model.clone() } else { "" }
+    let wanted: str = if !filed.is_empty() { filed.clone() } else if !asked.is_empty() { asked.clone() } else if t.model.is_empty() { "" } else { "${t.provider}/${t.model}" }
+    let model: Option<pi.model.Model> = if wanted.is_empty() { .None } else {
+        match resolve_model(h.leader, wanted) {
             .Ok(m) => .Some(m.clone()),
-            .Err(why) => { if !asked.is_empty() { return pi.tool.bad(why) }; gone = why.clone(); .None }
+            .Err(why) => { if filed.is_empty() && !asked.is_empty() { return pi.tool.bad(why) }; gone = why.clone(); .None }
         }
     }
     let kept = level.clone()
@@ -503,5 +528,6 @@ pub fn waiting(a: pi.agent.Agent) -> bool {
 /// While the leader is idle, what waits starts a turn of its own.
 pub fn idle(mut a: pi.agent.Agent) {
     let text = notices(a, false)
-    if !text.is_empty() { a.host.ext.say.push(text) }
+    // Upstream's subagents are an extension, so `input` handlers hear these as sent by one.
+    if !text.is_empty() { a.host.ext.say.push("${pi.ext.SAID}$text") }
 }
