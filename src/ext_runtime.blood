@@ -4,7 +4,7 @@ namespace pi.ext
 const RUNTIME: str = r#"(function (send, info) {
 	"use strict";
 	const post = (...message) => send(JSON.stringify(message));
-	const routers = new Map(), providers = new Map();
+	const routers = new Map(), providers = new Map(), waiting = new Map();
 	const tools = new Map(), handlers = new Map(), pending = new Map(), flags = new Map(), bus = new Map(), servers = new Map();
 	// Names that differ only in - and _ share a namespace.
 	const spaceOf = (name) => String(name).replace(/-/g, "_");
@@ -233,18 +233,71 @@ const RUNTIME: str = r#"(function (send, info) {
 			return { success: true };
 		},
 	});
+	const byId = () => new Map(state.entries.map((e) => [e.id, e]));
+	const branchOf = (fromId) => {
+		const entries = byId(), branch = [];
+		for (let e = entries.get(fromId ?? state.leaf); e; e = entries.get(e.parentId)) branch.unshift(e);
+		return branch;
+	};
+	const labelled = () => {
+		const labels = new Map();
+		for (const e of state.entries) {
+			if (e.type !== "label") continue;
+			if (e.label) labels.set(e.targetId, e); else labels.delete(e.targetId);
+		}
+		return labels;
+	};
+	const contextEntries = () => { const entries = byId(); return (state.contextIds ?? []).map((id) => entries.get(id)); };
+	// What one entry gives the model, as upstream's `sessionEntryToContextMessages`.
+	const contextMessages = (e) => {
+		const timestamp = Date.parse(e.timestamp);
+		if (e.type === "message") return [e.message];
+		if (e.type === "custom_message") return [{ role: "custom", customType: e.customType, content: e.content, display: e.display, details: e.details, timestamp }];
+		if (e.type === "branch_summary" && e.summary) return [{ role: "branchSummary", summary: e.summary, fromId: e.fromId, timestamp }];
+		if (e.type === "compaction") return [...e.systemMessage ? [e.systemMessage] : [], { role: "compactionSummary", summary: e.summary, tokensBefore: e.tokensBefore, timestamp }];
+		return [];
+	};
+	const projection = () => {
+		const used = contextEntries();
+		const edits = new Map(used.filter((e) => e.type === "context_edit").map((e) => [e.targetId, e]));
+		const entries = used.map((sourceEntry, i) => {
+			// An older compaction kept inside the newest one's range contributes nothing.
+			let messages = sourceEntry.type === "compaction" && i > 0 ? [] : contextMessages(sourceEntry);
+			const edit = edits.get(sourceEntry.id);
+			if (edit) messages = edit.replacement === null ? [] : messages.map((message) => {
+				if (!["user", "assistant", "toolResult", "custom"].includes(message.role)) return message;
+				const { content } = edit.replacement;
+				return { ...message, content: (message.role === "assistant" || message.role === "toolResult") && typeof content === "string" ? [{ type: "text", text: content }] : content };
+			});
+			return { sourceEntry, messages };
+		});
+		return { entries, messages: entries.flatMap((e) => e.messages), ...state.contextSettings };
+	};
 	const sessionManager = Object.freeze({
 		getSessionId: () => state.sessionId,
 		getSessionFile: () => state.sessionFile,
 		getSessionName: () => state.sessionName,
+		getSessionDir: () => state.sessionDir ?? "",
+		getHeader: () => state.header ?? null,
 		getEntries: () => state.entries.slice(),
-		getBranch: () => {
-			const byId = new Map(state.entries.map((e) => [e.id, e]));
-			const branch = [];
-			for (let e = byId.get(state.leaf); e; e = byId.get(e.parentId)) branch.unshift(e);
-			return branch;
-		},
+		getEntry: (id) => byId().get(id),
+		getBranch: branchOf,
 		getLeafId: () => state.leaf,
+		getLeafEntry: () => byId().get(state.leaf),
+		getLabel: (id) => labelled().get(id)?.label,
+		getTree: () => {
+			const labels = labelled(), roots = [];
+			const nodes = new Map(state.entries.map((entry) => [entry.id, { entry, children: [], label: labels.get(entry.id)?.label, labelTimestamp: labels.get(entry.id)?.timestamp }]));
+			for (const node of nodes.values()) {
+				const parent = node.entry.parentId === node.entry.id ? undefined : nodes.get(node.entry.parentId);
+				(parent ? parent.children : roots).push(node);
+			}
+			for (const node of nodes.values()) node.children.sort((a, b) => Date.parse(a.entry.timestamp) - Date.parse(b.entry.timestamp));
+			return roots;
+		},
+		buildContextEntries: contextEntries,
+		buildSessionProjection: projection,
+		buildSessionContext: () => { const { entries, ...context } = projection(); return context; },
 		getCwd: () => info.cwd,
 	});
 	const modelAuth = async (model) => {
@@ -393,6 +446,11 @@ const RUNTIME: str = r#"(function (send, info) {
 		find: (provider, id) => state.models.find((m) => m.provider === provider && m.id === id),
 		getAvailable: () => state.models.slice(),
 		getAll: () => state.models.slice(),
+		getProvider: (provider) => {
+			const own = providers.get(provider), models = () => state.models.filter((m) => m.provider === provider);
+			if (!own && !models().length && !info.providerNames[provider]) return undefined;
+			return Object.freeze({ id: provider, name: own?.name ?? info.providerNames[provider] ?? provider, baseUrl: own?.baseUrl ?? models()[0]?.baseUrl, headers: own?.headers, getModels: models, stream, streamSimple: stream });
+		},
 		getApiKeyAndHeaders: modelAuth,
 		complete, completeSimple: complete, stream, streamSimple: stream,
 	});
@@ -486,7 +544,8 @@ const RUNTIME: str = r#"(function (send, info) {
 		},
 		registerPendingNamespace(namespace, ready) {
 			need(typeof namespace?.name === "string" && typeof ready?.then === "function", "registerPendingNamespace needs a namespace and a promise");
-			const arrived = () => tell("arrived", namespace.name);
+			const arrived = () => { waiting.delete(namespace.name); tell("arrived", namespace.name); };
+			waiting.set(namespace.name, { namespace: { ...namespace }, ready });
 			tell("pending", namespace.name, namespace.description ?? "");
 			ready.then(arrived, arrived);
 		},
@@ -614,6 +673,8 @@ const RUNTIME: str = r#"(function (send, info) {
 			return { name: t.name, description: t.description, annotations: t.annotations, promptGuidelines: own?.tool.promptGuidelines,
 				sourceInfo: { path: own ? own.file : "builtin:" + t.name, source: own ? "extension" : "builtin", scope: "temporary", origin: "top-level" } };
 		}),
+		getSettings: () => JSON.parse(JSON.stringify(state.settings ?? {})),
+		getPendingNamespaces: () => [...waiting.values()],
 		getCallableToolNames: () => state.tools.filter((t) => t.callable).map((t) => t.name),
 		setActiveTools: (names) => {
 			const byName = new Map(state.tools.map((t) => [t.name, t]));

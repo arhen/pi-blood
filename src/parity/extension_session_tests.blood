@@ -1,0 +1,96 @@
+/// Upstream: `ReadonlySessionManager`, `modelRegistry.getProvider`, `pi.getSettings` and `pi.getPendingNamespaces`.
+namespace pi.parity.extension_session
+
+fn entry(kind: str, id: str, parent: str, second: u64, more: str) -> str {
+    "{\"type\":\"$kind\",\"id\":\"$id\",\"parentId\":${if parent.is_empty() { "null" } else { pi.tool.quoted(parent) }},\"timestamp\":\"2025-01-01T00:00:0$second.000Z\",$more}"
+}
+
+fn said(id: str, parent: str, second: u64, role: str, text: str) -> str {
+    let more = if role == "assistant" { ",\"api\":\"anthropic-messages\",\"provider\":\"mock\",\"model\":\"mock-model\",\"stopReason\":\"stop\"" } else { "" }
+    entry("message", id, parent, second, "\"message\":{\"role\":\"$role\",\"content\":[{\"type\":\"text\",\"text\":\"$text\"}]$more,\"timestamp\":1}")
+}
+
+/// Runs `body` as a tool of an extension on the session `lines` and gives the JSON it returned.
+fn probe(body: str, lines: Vec<str>, settings: str = "{}") -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let extension = "export default function (pi) {\n  pi.registerTool({ name: \"probe\", description: \"probe\", parameters: { type: \"object\" }, async execute(args, ctx) {\n$body\n  } });\n}"
+    let turns: Vec<pi.parity.ai_mock.Turn> = [pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("a", "probe", "{}")] }), pi.parity.loop_kit.text("done")]
+    let all: Vec<str> = [pi.parity.session_kit.header()]
+    for l in lines { all.push(l.clone()) }
+    let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: move turns, extension, session: std.text.join(all, "\n"), files: [("settings.json", settings.clone())] })?
+    let out = ""
+    for m in r.messages { if m is .Result { text, .. } { out = text.clone() } }
+    std.json.Value.parse(out) ?? std.json.Value.Str(out)
+}
+
+fn text_of(v: std.json.Value, key: str) -> str { pi.tool.raw_at(v, key) }
+
+test "gives an extension every member of the read-only session manager, with compaction, labels and context edits applied" {
+    provide { pi.World } {
+        let lines: Vec<str> = [
+            said("m1", "", 1, "user", "one"),
+            said("m2", "m1", 2, "assistant", "two"),
+            said("m3", "m2", 3, "user", "three"),
+            entry("custom_message", "c1", "m3", 4, "\"customType\":\"note\",\"content\":\"noted\",\"display\":true"),
+            entry("compaction", "k1", "c1", 5, "\"summary\":\"sum\",\"firstKeptEntryId\":\"m3\",\"tokensBefore\":7"),
+            entry("context_edit", "e1", "k1", 6, "\"targetId\":\"m3\",\"replacement\":{\"content\":\"edited\"}"),
+            entry("label", "l1", "e1", 7, "\"targetId\":\"m2\",\"label\":\"here\""),
+        ]
+        let got = probe(r#"
+const s = ctx.sessionManager;
+const context = s.buildSessionContext();
+const projection = s.buildSessionProjection();
+const flat = (nodes) => nodes.flatMap((n) => [n.entry.id + (n.label ? ":" + n.label : ""), ...flat(n.children)]);
+return JSON.stringify({
+  header: s.getHeader().id,
+  entry: [s.getEntry("m2").message.role, s.getEntry("nope") === undefined],
+  label: [s.getLabel("m2"), s.getLabel("m1") === undefined],
+  branch: s.getBranch("m3").map((e) => e.id),
+  contextEntries: s.buildContextEntries().slice(0, 4).map((e) => e.id),
+  messages: context.messages.slice(0, 3).map((m) => [m.role, m.summary ?? (typeof m.content === "string" ? m.content : m.content[0].text)]),
+  model: context.model,
+  thinking: context.thinkingLevel,
+  owners: projection.entries.slice(0, 3).map((p) => [p.sourceEntry.id, p.messages.length]),
+  tree: flat(s.getTree()).slice(0, 3),
+  dir: typeof s.getSessionDir(),
+});"#, lines)?
+        assert text_of(got, "header") == "\"sess\""
+        assert text_of(got, "entry") == "[\"assistant\",true]"
+        assert text_of(got, "label") == "[\"here\",true]"
+        assert text_of(got, "branch") == "[\"m1\",\"m2\",\"m3\"]"
+        assert text_of(got, "contextEntries") == "[\"k1\",\"m3\",\"c1\",\"e1\"]"
+        assert text_of(got, "messages") == "[[\"compactionSummary\",\"sum\"],[\"user\",\"edited\"],[\"custom\",\"noted\"]]"
+        assert text_of(got, "model") == "{\"provider\":\"mock\",\"modelId\":\"mock-model\"}"
+        assert text_of(got, "thinking") == "\"off\""
+        assert text_of(got, "owners") == "[[\"k1\",1],[\"m3\",1],[\"c1\",1]]"
+        assert text_of(got, "tree") == "[\"m1\",\"m2:here\",\"m3\"]"
+        assert text_of(got, "dir") == "\"string\""
+    }
+}
+
+test "gives an extension a provider, a copy of the merged settings and the namespaces still pending" {
+    provide { pi.World } {
+        let got = probe(r#"
+pi.registerProvider("mine", { name: "Mine", baseUrl: "https://mine.test/v1" });
+const provider = ctx.modelRegistry.getProvider("mine");
+const settings = pi.getSettings();
+settings.retry.baseDelayMs = 99;
+let arrive;
+const ready = new Promise((ok) => { arrive = ok; });
+pi.registerPendingNamespace({ name: "later", description: "comes later" }, ready);
+const before = pi.getPendingNamespaces().map((p) => [p.namespace.name, p.ready === ready]);
+arrive();
+await ready;
+return JSON.stringify({
+  provider: [provider.id, provider.name, provider.baseUrl, ctx.modelRegistry.getProvider("anthropic").name],
+  unknown: ctx.modelRegistry.getProvider("nobody") === undefined,
+  delay: [settings.retry.baseDelayMs, pi.getSettings().retry.baseDelayMs],
+  before,
+  after: pi.getPendingNamespaces().length,
+});"#, [], "{\"retry\":{\"baseDelayMs\":1}}")?
+        assert text_of(got, "provider") == "[\"mine\",\"Mine\",\"https://mine.test/v1\",\"Anthropic\"]"
+        assert text_of(got, "unknown") == "true"
+        assert text_of(got, "delay") == "[99,1]"
+        assert text_of(got, "before") == "[[\"later\",true]]"
+        assert text_of(got, "after") == "0"
+    }
+}
