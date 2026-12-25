@@ -18,6 +18,12 @@ const mcpServer = join(root, "test/mcp-server.mjs");
 // An installed `claude` must never run here: it would use the user's account.
 process.env.PATH = process.env.PATH.split(":").filter((dir) => !existsSync(join(dir, "claude"))).join(":");
 
+// `done`'s value, or a text that names what did not come.
+const within = (done, what) => new Promise((ok) => {
+	const late = setTimeout(() => ok("no " + what + " in time"), 30000 * SLOW);
+	done.then((value) => (clearTimeout(late), ok(value)));
+});
+
 // The model: replies come from `script`, one per request; requests are kept in `seen`.
 let script = [];
 let seen = [];
@@ -1106,19 +1112,19 @@ export default function (pi) {
 	},
 	async "extension handlers run while the reply streams"() {
 		const note = `export default (pi) => {
-			pi.on("provider_stream_event", (e, ctx) => ctx.ui.notify("raw " + (e.data.choices?.[0]?.delta?.content ?? "-")));
+			pi.on("provider_stream_event", (e, ctx) => ctx.ui.setStatus("s", "raw " + (e.data.choices?.[0]?.delta?.content ?? "-")));
 			pi.on("message_update", async (e, ctx) => {
 				const said = e.assistantMessageEvent.delta;
 				if (e.assistantMessageEvent.type !== "text_delta") return;
-				ctx.ui.notify("heard " + said + "|" + e.message.content[0].text);
+				ctx.ui.setStatus("s", "heard " + said + "|" + e.message.content[0].text);
 				if (said === "a") throw new Error("boom");
 				if (said === "c") await pi.exec("true");
 				if (said === "f") await new Promise(() => {});
 			});
 		};`;
 		const delta = (content) => `data: ${JSON.stringify({ choices: [{ delta: { content } }] })}\n\n`;
-		for (const [pieces, gated] of [["abcde", 3], ["fg", 1]]) {
-			const at = setup({ ".pi-blood/extensions/note.js": note });
+		for (const [pieces, gated] of [["abcde", 3], ["f", 1]]) {
+			const at = setup({ ".pi-blood/extensions/note.js": note, ".pi-blood/models.json": { providers: { lan: { baseUrl: base + "/v1", apiKey: "x", api: "openai-completions", models: [{ id: "m" }] } } } });
 			let open;
 			// The next piece is sent only once the handler of the last one has spoken.
 			plays({ stream: async (res) => {
@@ -1127,20 +1133,25 @@ export default function (pi) {
 					res.write(delta(piece));
 					await heard;
 				}
-				if (pieces !== "fg") res.end(sse([{ choices: [{ delta: {}, finish_reason: "stop" }] }, "[DONE]"]));
+				if (pieces !== "f") res.end(sse([{ choices: [{ delta: {}, finish_reason: "stop" }] }, "[DONE]"]));
 			} });
-			const child = start(at, ["--mode", "rpc", "--model", "openai/gpt-4o-mini"]);
+			const child = start(at, ["--mode", "rpc", "--model", "lan/m"]);
 			const notes = [];
 			let rest = "", ended;
 			const end = new Promise((ok) => (ended = ok));
+			let err = "";
+			const lines_ = [];
+			child.stderr.on("data", (d) => (err += d));
+			const closed = new Promise((ok) => child.on("close", (code, signal) => ok(`pi ended (${signal ?? code})`)));
 			child.stdout.on("data", (d) => {
 				const lines = (rest + d).split("\n");
 				rest = lines.pop();
 				for (const line of lines) {
+					lines_.push(line.slice(0, 200));
 					const got = JSON.parse(line);
-					if (got.method === "notify" && /^(raw|heard) /.test(got.message)) {
-						notes.push(got.message);
-						if (got.message.startsWith("heard " + open?.piece + "|")) {
+					if (got.method === "setStatus") {
+						notes.push(got.statusText);
+						if (got.statusText.startsWith("heard " + open?.piece + "|")) {
 							open.ok();
 							// The handler of "f" never returns: Esc still ends the reply.
 							if (open.piece === "f") child.stdin.write('{"type":"abort"}\n');
@@ -1150,11 +1161,13 @@ export default function (pi) {
 				}
 			});
 			child.stdin.write('{"type":"prompt","message":"go"}\n');
-			await end;
+			const why = await within(Promise.race([end, closed]), "agent_end");
+			const report = () => `${pieces}: ${why}\nstderr: ${err}\n${lines_.slice(-8).join("\n")}`;
+			if (why) { child.kill("SIGKILL"); assert.fail(report()); }
 			child.stdin.end();
-			await new Promise((ok) => child.on("close", ok));
+			await within(closed, "exit").then((text) => text.startsWith("pi ended") || (child.kill("SIGKILL"), assert.fail(report())));
 			const heard = notes.filter((n) => n.startsWith("heard "));
-			if (pieces === "fg") assert.deepEqual(heard, ["heard f|f"]);
+			if (pieces === "f") assert.deepEqual(heard, ["heard f|f"]);
 			else {
 				assert.deepEqual(heard.map((n) => n[6]), [..."abcde"]);
 				assert.deepEqual(heard.slice(0, 3), ["heard a|a", "heard b|ab", "heard c|abc"]);
@@ -1182,7 +1195,7 @@ export default function (pi) {
 		let s = "";
 		child.stdout.on("data", (d) => (s += d));
 		child.stderr.on("data", (d) => (s += d));
-		await new Promise((ok) => child.on("close", ok));
+		if (await within(new Promise((ok) => child.on("close", () => ok())), "the screen test")) { child.kill("SIGKILL"); assert.fail(s.slice(-3000)); }
 		assert.match(s, /GROWING words/);
 		assert.match(s, /DRAWN half/);
 		assert.match(s, /--- exited 0/);
