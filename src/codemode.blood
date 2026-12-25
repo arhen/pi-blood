@@ -109,18 +109,18 @@ fn setup_call(setup: Setup) -> str {
     "(${pi.prelude.SANDBOX}, __send, ${pi.tool.quoted(jsons(tools))}, ${pi.tool.quoted(jsons(globals))}, ${pi.tool.quoted(setup.store)}, ${pi.tool.quoted(jsons(pending))})"
 }
 
-pub fn Script.start(setup: Setup, code: str, limit_ms: u64) -> Script needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+pub fn Script.start(setup: Setup, code: str, limit_ms: u64) -> Script needs { pi.World, std.tasks.Tasks } {
     let s = Script.new(limit_ms)
     s.begin(setup, code)
     s
 }
 
-fn Script.new(limit_ms: u64) -> Script needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+fn Script.new(limit_ms: u64) -> Script needs { pi.World, std.tasks.Tasks } {
     Script { vm: pi.js.Vm.new(MEMORY, QUEUE), began: std.sys.Clock.now(), limit_ms }
 }
 
 /// Runs the script up to its first wait.
-fn Script.begin(mut s: Script, setup: Setup, code: str) needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+fn Script.begin(mut s: Script, setup: Setup, code: str) needs { pi.World, std.tasks.Tasks } {
     let .Some(vm) = s.vm else { s.fail(Failure { kind: "sandbox", message: "Not enough memory for a script sandbox" }); return }
     if s.limit_ms > 0 { vm.deadline(s.limit_ms) }
     try {
@@ -135,7 +135,7 @@ fn Script.fail(mut s: Script, move failure: Failure) {
     s.report.failure = failure
 }
 
-fn Script.threw(mut s: Script, text: str, stack: str) needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+fn Script.threw(mut s: Script, text: str, stack: str) needs { pi.World, std.tasks.Tasks } {
     // A script that reported before it was interrupted keeps its report.
     let _ = s.collect()
     // The VM's clock is in whole milliseconds, so it can stop a script just before `timed_out` says so.
@@ -149,7 +149,7 @@ fn Script.threw(mut s: Script, text: str, stack: str) needs { pi.Crew, std.tasks
     s.fail(Failure { kind: "script", name, message, stack: if frames.is_empty() { text.clone() } else { "$text\n$frames" } })
 }
 
-fn Script.timed_out(s: Script) -> bool needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+fn Script.timed_out(s: Script) -> bool needs { pi.World, std.tasks.Tasks } {
     s.limit_ms > 0 && std.sys.Clock.now() - s.began >= s.limit_ms * 1000000
 }
 
@@ -166,7 +166,7 @@ fn str_of(v: std.json.Value, i: u64) -> str {
 fn preview(args: str) -> str { if pi.schema.code_points(args) > 200 { "${pi.discovery.take(args, 197)}..." } else { args.clone() } }
 
 /// Takes what the script sent since the last look; returns the calls among it.
-fn Script.collect(mut s: Script) -> Vec<Ask> needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+fn Script.collect(mut s: Script) -> Vec<Ask> needs { pi.World, std.tasks.Tasks } {
     let asks: Vec<Ask> = []
     let .Some(vm) = s.vm else { return asks }
     while vm.next() is .Some(raw) {
@@ -202,13 +202,13 @@ fn Script.collect(mut s: Script) -> Vec<Ask> needs { pi.Crew, std.tasks.Tasks, p
     asks
 }
 
-fn Script.resume(mut s: Script, text: str) needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+fn Script.resume(mut s: Script, text: str) needs { pi.World, std.tasks.Tasks } {
     let .Some(vm) = s.vm else { return }
     if (try vm.recv(text)) is .Err(e) { s.threw(e.text, e.stack) }
 }
 
 /// The calls the script now waits for; none when it has finished.
-pub fn Script.next(mut s: Script) -> Vec<Ask> needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+pub fn Script.next(mut s: Script) -> Vec<Ask> needs { pi.World, std.tasks.Tasks } {
     let asks = s.collect()
     if asks.len() == 0 && !s.finished {
         // Nothing is waited for: the script waits on a promise that cannot settle.
@@ -220,7 +220,7 @@ pub fn Script.next(mut s: Script) -> Vec<Ask> needs { pi.Crew, std.tasks.Tasks, 
     asks
 }
 
-pub fn Script.answer(mut s: Script, answers: Vec<Answer>) needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+pub fn Script.answer(mut s: Script, answers: Vec<Answer>) needs { pi.World, std.tasks.Tasks } {
     if s.finished { return }
     for a in answers {
         for i in 0..s.report.calls.len() { if s.report.calls[i].id == a.id { s.report.calls[i].ms = a.ms } }
@@ -240,7 +240,7 @@ pub fn Script.answer(mut s: Script, answers: Vec<Answer>) needs { pi.Crew, std.t
     s.resume(jsons(parts))
 }
 
-pub fn Script.close(s: Script) needs { pi.Crew, std.tasks.Tasks, pi.js.Sys } {
+pub fn Script.close(s: Script) needs { pi.World, std.tasks.Tasks } {
     if s.vm is .Some(vm) { vm.free() }
 }
 
@@ -300,6 +300,89 @@ fn said(o: pi.tool.Outcome, id: u64, name: str) -> Answer {
     Answer { id, value: pi.tool.quoted(o.text) }
 }
 
+/// Runs what the script waits for: tools together, then lookups.
+fn serve(mut h: pi.host.Host, asks: Vec<Ask>, cat: pi.discovery.Catalog, limit_ns: u64) -> Vec<Answer> needs { pi.World, std.tasks.Tasks } {
+    let out: Vec<Answer> = []
+    let calls: Vec<pi.tool.Call> = []
+    for a in asks {
+        if !a.global { calls.push(pi.tool.Call { id: "${a.id}", name: a.name.clone(), args: a.args.clone() }) }
+    }
+    if calls.len() > 0 {
+        let got = h.nested(calls, limit_ns)
+        for i in 0..calls.len() {
+            let id = std.text.parse_u64(calls[i].id) ?? 0
+            let answer = said(got[i], id, calls[i].name)
+            answer.ms = got[i].ms
+            out.push(answer)
+        }
+    }
+    let cat = cat
+    if asks.find_index({ a => a.global && !pi.segment.runs(a.args).is_empty() }) is .Some(_) {
+        let all: Vec<str> = [pi.discovery.texts(cat)]
+        for a in asks { if a.global { all.push(a.args.clone()) } }
+        cat.words = pi.segment.dictionary(std.text.join(all, " "))
+    }
+    for a in asks {
+        if !a.global { continue }
+        if MODEL_CALLS.split(" ").contains(a.name) { continue }
+        if pi.codemode_models.NAMES.split(" ").contains(a.name) {
+            out.push(match pi.codemode_models.call(h.dir, a.name, a.args, h.ext.provided) {
+                .Ok(done) => Answer { id: a.id, value: done.value.clone() }
+                .Err(why) => Answer { id: a.id, ok: false, value: why.clone() }
+            })
+            continue
+        }
+        let args = std.json.Value.parse(a.args) ?? std.json.Value.Null
+        let reply = if LOOKUPS.split(" ").contains(a.name) {
+            pi.discovery.answer(cat, a.name, args)
+        } else {
+            pi.discovery.Reply { error: "${a.name} is not available" }
+        }
+        out.push(if reply.error.is_empty() { Answer { id: a.id, value: reply.value.clone() } } else { Answer { id: a.id, ok: false, value: reply.error.clone() } })
+    }
+    h.model_calls(asks, mut out)
+    out
+}
+
+const MODEL_CALLS: str = "models.classify models.generateImages";
+
+/// Runs the script's calls to models, at most four at once as upstream does.
+fn pi.host.Host.model_calls(mut h: pi.host.Host, asks: Vec<Ask>, mut out: Vec<Answer>) needs { pi.World, std.tasks.Tasks } {
+    let stop = h.stop.share()
+    defer std.tasks.CancelSource.close(move stop)
+    let ids: Vec<u64> = []
+    let calls: Vec<pi.codemode_models.Checked> = []
+    for a in asks {
+        if !a.global || !MODEL_CALLS.split(" ").contains(a.name) { continue }
+        match pi.codemode_models.check(h.dir, h.session, a.name, a.args, stop, h.label_tokens, h.ext.provided) {
+            .Ok(c) => {
+                let ready = c.clone()
+                // The extension's implementation runs here: only this task reaches its VM.
+                if !ready.own.is_empty() && !stop.is_cancelled() { ready.ready = .Err(h.own_outcome(ready)) }
+                ids.push(a.id)
+                calls.push(move ready)
+            }
+            .Err(why) => out.push(Answer { id: a.id, ok: false, value: why.clone() })
+        }
+    }
+    if calls.len() == 0 { return }
+    let got: Vec<(pi.classify.Outcome, u64)> = []
+    scope(max_concurrency = 4) {
+        let running = Vec.new_linear<std.tasks.Task<(pi.classify.Outcome, u64), std.tasks.NoError>>()
+        for i in 0..calls.len() { running.push_linear(fork { calls[i].run(stop) }) }
+        running.drain_with { move t => got.push(std.tasks.Task.join_ok(move t)) }
+    }
+    for i in 0..calls.len() {
+        let (outcome, ms) = got[i].clone()
+        for (key, token) in outcome.label_tokens {
+            if !h.label_tokens.any({ known => known.0 == key }) { h.label_tokens.push((key.clone(), token.clone())) }
+        }
+        let done = calls[i].done(outcome, ms)
+        if done.ran is .Some(ran) { h.ran.push(ran.clone()) }
+        out.push(Answer { id: ids[i], value: done.value.clone() })
+    }
+}
+
 /// Whether the call is to a tool that a pending namespace may still bring.
 fn pi.host.Host.awaits(h: pi.host.Host, a: Ask) -> bool {
     !a.global && h.find(a.name) is .None && h.ext.pending.any({ p => a.name.starts_with("${p.0}__") })
@@ -312,6 +395,61 @@ fn watch(vm: Option<pi.js.Vm>, stop: std.tasks.CancelSource, done: std.sync.Wait
         let _ = stop.token().wait_timeout(20000000)
         if stop.is_cancelled() { vm.abort(); return }
     }
+}
+
+fn execute(mut h: pi.host.Host, src: Source, pending: Vec<str>) -> Report needs { pi.World, std.tasks.Tasks } {
+    let setup = Setup { store: h.store_json(), pending: pending.clone() }
+    let cat = catalog(h)
+    for t in cat.tools {
+        let declared = pi.declare.Tool { name: t.name.clone(), about: t.about.clone(), input: t.input.clone(), output: t.output.clone() }
+        setup.tools.push(Declared { name: t.name.clone(), about: pi.declare.sample(declared) })
+    }
+    let lookups = LOOKUPS.split(" ")
+    for name in lookups { setup.globals.push(Global { name: name.clone() }) }
+    for name in pi.codemode_models.NAMES.split(" ") { setup.globals.push(Global { name: name.clone() }) }
+    let stop = h.stop.share()
+    defer std.tasks.CancelSource.close(move stop)
+    let done = std.sync.WaitFlag.new()
+    let s = Script.new(src.timeout_ms)
+    defer s.close()
+    scope {
+        let vm = s.vm
+        let watcher = fork { watch(vm, stop, done) }
+        s.begin(setup, src.code)
+        // Calls to tools of a pending namespace that are not there yet.
+        let held: Vec<Ask> = []
+        loop {
+            // With calls held back, a script that sends nothing new is still waiting for them.
+            let new = if held.len() == 0 { s.next() } else { s.collect() }
+            let waiting = new.len() == 0
+            let asks: Vec<Ask> = []
+            let later: Vec<Ask> = []
+            for a in held { if h.awaits(a) && !waiting { later.push(a.clone()) } else { asks.push(a.clone()) } }
+            for a in new { if h.awaits(a) { later.push(a.clone()) } else { asks.push(a.clone()) } }
+            held = move later
+            if asks.len() == 0 && held.len() == 0 { break }
+            let spent = (std.sys.Clock.now() - s.began) / 1000000
+            let limit_ns: u64 = if src.timeout_ms > spent { (src.timeout_ms - spent) * 1000000 } else if src.timeout_ms > 0 { 1 } else { 0 }
+            let answers = serve(mut h, asks, cat, limit_ns)
+            if stop.is_cancelled() { s.abort(); break }
+            s.answer(answers)
+        }
+        done.notify_all()
+        std.tasks.Task.join_ok(move watcher)
+    }
+    std.sync.WaitFlag.close(move done)
+    // A loop interrupted by the user reads as a thrown "interrupted".
+    if stop.is_cancelled() && !s.report.failure.kind.is_empty() {
+        s.report.failure = Failure { kind: "aborted", message: "Execution aborted" }
+    }
+    let report = std.mem.replace(mut s.report, Report {})
+    for ran in h.ran {
+        report.calls.push(Called { id: 0, name: ran.name.clone(), status: ran.status.clone(), args: "${ran.provider}/${ran.model}", error: pi.discovery.take(ran.error, 500), cost: ran.usage.cost(), ms: ran.ms })
+        report.images_made += ran.images
+        if !ran.usage_json.is_empty() { h.spent.push((ran.provider.clone(), ran.model.clone(), ran.usage_json.clone(), ran.usage)) }
+    }
+    h.ran.clear()
+    report
 }
 
 // ---- the result ----
@@ -399,9 +537,12 @@ fn failure_text(f: Failure, calls: Vec<Called>) -> str {
     "Script error:\n$head\n\n$summary"
 }
 
-/// What the model gets of a script that ran from `began` to `ended`.
-fn result(mut h: pi.host.Host, src: Source, move report: Report, began: u64, ended: u64) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
-    let r = move report
+/// Runs a script. Calls it makes together also run together.
+pub fn run(mut h: pi.host.Host, input: str) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let src = try { parse(input)? } catch { Bad { text } => return pi.tool.bad(text) }
+    let pending = h.connect_for(src.code)
+    let began = std.sys.Clock.now()
+    let r = execute(mut h, src, pending)
     let ok = r.failure.kind.is_empty()
     if ok {
         h.keep(r.writes)
@@ -433,7 +574,7 @@ fn result(mut h: pi.host.Host, src: Source, move report: Report, began: u64, end
         shown.push(saved.get(i.text) ?? "")
         images.push(pi.tool.Image { data: i.text.clone(), mime: i.mime.clone() })
     }
-    let tenths = (ended - began) / 100000000
+    let tenths = (std.sys.Clock.now() - began) / 100000000
     let text = "Script ${if ok { "completed" } else { "failed" }}\nWall time ${tenths / 10}.${tenths % 10} seconds\nOutput:\n${join_texts(shown)}"
     let nested: Vec<pi.tool.Nested> = []
     for c in r.calls { nested.push(pi.tool.Nested { name: c.name.clone(), status: c.status.clone(), args: c.args.clone(), error: c.error.clone(), cost: c.cost, ms: c.ms }) }
