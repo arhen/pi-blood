@@ -33,6 +33,7 @@ const shapes = {
 	anthropic(r) {
 		const out = [{ type: "message_start", message: { usage: { input_tokens: r.input ?? 10, output_tokens: 1 } } }];
 		let i = 0;
+		if (r.think) out.push({ type: "content_block_start", index: i, content_block: { type: "thinking", thinking: "" } }, { type: "content_block_delta", index: i, delta: { type: "thinking_delta", thinking: r.think } }, { type: "content_block_delta", index: i, delta: { type: "signature_delta", signature: "s" } }, { type: "content_block_stop", index: i++ });
 		if (r.text) out.push({ type: "content_block_start", index: i, content_block: { type: "text", text: "" } }, { type: "content_block_delta", index: i, delta: { type: "text_delta", text: r.text } }, { type: "content_block_stop", index: i++ });
 		for (const [name, args] of r.calls ?? []) out.push({ type: "content_block_start", index: i, content_block: { type: "tool_use", id: "t" + i, name, input: {} } }, { type: "content_block_delta", index: i, delta: { type: "input_json_delta", partial_json: JSON.stringify(args) } }, { type: "content_block_stop", index: i++ });
 		out.push({ type: "message_delta", delta: { stop_reason: r.calls ? "tool_use" : "end_turn" }, usage: { output_tokens: 5 } }, { type: "message_stop" });
@@ -1757,13 +1758,22 @@ export default (pi) => {
 		assert.equal(r.err, "");
 	},
 	async "terminal: what a session_start handler says during a reload stays on screen"() {
-		const at = setup({ ".pi-blood/extensions/n.js": `export default (pi) => pi.on("session_start", (e, ctx) => ctx.ui.notify("notify:" + e.reason, "error"))` });
-		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@0.5", "/reload\r", "@2", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		// The reload's handler changes a setting and takes a while.
+		const at = setup({ ".pi-blood/extensions/n.js": `export default (pi) => pi.on("session_start", async (e, ctx) => { ctx.ui.notify("notify:" + e.reason, "error"); if (e.reason === "reload") await pi.exec("sh", ["-c", "echo '{\\"hideThinkingBlock\\":true}' > \\"$HOME/.pi-blood/settings.json\\"; sleep 4"]) })` });
+		plays({ think: "secret musing", text: "the answer" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@0.5", "go\r", "@2", "?", "cursor", "/reload\r", "@1.5", "zzz", "@0.5", "?", "cursor", "@5", "qqq", "@0.5", "?", "\x03", "@0.6", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
 		let s = "";
 		child.stdout.on("data", (d) => (s += d));
 		child.stderr.on("data", (d) => (s += d));
 		await new Promise((ok) => child.on("close", ok));
-		assert.match(s, /notify:reload/);
+		const [before, during, after] = s.split(/\[cursor[^\]]*\]/);
+		assert.match(before, /secret musing/);
+		// The chat is back and the notice shown, while what is typed waits for the end of the reload.
+		assert.match(during, /the answer/);
+		assert.match(during, /notify:reload/);
+		assert.doesNotMatch(during, /zzz/);
+		assert.match(after, /qqq/);
+		assert.doesNotMatch(after, /zzz|secret musing/);
 		assert.match(s, /--- exited 0/);
 	},
 	async "terminal: an extension draws header, footer and editor, and hears the keys"() {
