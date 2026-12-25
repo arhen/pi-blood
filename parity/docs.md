@@ -25,7 +25,7 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 |---|---|---|
 | `PI_CODING_AGENT=true` in child processes | src/cli/setup.ts:6 | Fixed: "child processes see PI_CODING_AGENT" |
 | `PI_TUI_WRITE_LOG` | ../tui/src/terminal.ts:184 | Fixed: "PI_TUI_WRITE_LOG receives what is drawn"; frames only, not the setup codes |
-| `PI_CODEMODE_MAX_WORKERS` | src/extensions/codemode/execute.ts:69 | Missing: pi-blood does not limit codemode workers |
+| `PI_CODEMODE_MAX_WORKERS` | src/extensions/codemode/execute.ts:69 | Differs: it has no effect. One process runs one agent (`src/main.blood`, the only `Agent.new`), its `codemode` calls run one after another (`Host.batch` runs `.Meta` tools in turn with `mut h`), a script cannot start a script, and subagents are processes of their own. So at most one script runs at a time in a process |
 | `PI_CODING_AGENT_DIR`, `PI_CODING_AGENT_SESSION_DIR` | docs/environment-variables.md | Differs: `PI_BLOOD_DIR`, `PI_BLOOD_SESSION_DIR` |
 
 ## json.md, rpc-commands.md, rpc-extension-ui.md
@@ -34,7 +34,7 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 |---|---|---|
 | `thinking_level_changed` event | docs/json.md:124 | Fixed: "rpc emits thinking_level_changed before its response". Changes from RPC commands and extensions; print JSON mode changes no level itself |
 | `setWidget` `placement: "belowEditor"` | docs/rpc-extension-ui.md:144 | Fixed: "a widget placed belowEditor is drawn under the editor" |
-| `get_commands` `sourceInfo` | docs/rpc-commands.md:826 | Prompts and skills: "rpc get_commands says where a prompt template comes from", "rpc get_commands gives a skill its scope". Missing: extension commands have none |
+| `get_commands` `sourceInfo` | docs/rpc-commands.md:826 | Prompts and skills: "rpc get_commands says where a prompt template comes from", "rpc get_commands gives a skill its scope". Extension commands: "rpc get_commands names the file of an extension command" |
 
 ## What was checked
 
@@ -42,3 +42,7 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 - Run by the reviewer against upstream: MCP stdio, HTTP, OAuth, stateless protocol, exposure, resources, the tool flags, and the codemode limits and helpers.
 - Not run: exposure and enable/disable from the `/mcp` screen, `clientRegistration`/`clientName`/`authServerMetadataUrl`, extension-registered servers, `mcp.log` rotation (all present in the source); flags of cli.md (all parsed; `--approve` is not an `mcp` option, as upstream); slash commands (only `/changelog` absent, out of scope); keybinding ids, RPC command names, event types, models.json fields.
 - Not reached: the behavior described in skills.md, prompt-templates.md, themes.md, sessions.md, compaction.md, packages.md and virtual-models.md beyond their ported upstream tests.
+
+## Ported rows, sampled
+
+60 random rows compared assertion by assertion: 9 asserted less than upstream. 8 now assert it (`provider_stream_event` also gained `provider`, `api` and `model`); `mcp/test/client.test.ts:486` is pending (`discoverError`).
