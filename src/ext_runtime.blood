@@ -127,15 +127,95 @@ const RUNTIME: str = r#"(function (send, info) {
 		getSuggestions: async () => found.items.length ? found : null,
 		shouldTriggerFileCompletion: () => true,
 	});
+	// What only the terminal screen does; RPC clients and print runs have no such thing.
+	const onScreen = () => state.hasUI && state.mode === "tui";
+	const screen = (method, request) => { if (onScreen()) show(method, request); };
+	const width = () => state.columns || 80;
+	const statuses = new Map(), branchWatchers = new Set(), inputs = new Set();
+	const painted = {};
+	const surfaces = new Map();
+	// Header and footer components: drawn again when asked and after each event, sent when their lines change.
+	const paint = () => {
+		for (const [kind, component] of surfaces) {
+			let lines;
+			try { lines = component.render(width()).map(String); }
+			catch (error) { surfaces.delete(kind); report("extension", kind, error); continue; }
+			const key = JSON.stringify(lines);
+			if (painted[kind] !== key) { painted[kind] = key; screen(kind, { lines }); }
+		}
+	};
+	const footerData = Object.freeze({
+		getGitBranch: () => state.gitBranch ?? null,
+		getExtensionStatuses: () => new Map(statuses),
+		getAvailableProviderCount: () => new Set(state.models.map((m) => m.provider)).size,
+		onBranchChange: (callback) => { branchWatchers.add(callback); return () => branchWatchers.delete(callback); },
+	});
+	const component = (factory, ...more) => factory(Object.freeze({ requestRender: () => { paint(); paintEditor(); }, get columns() { return width(); } }), theme, ...more);
+	const surface = (kind, factory) => {
+		if (!onScreen()) return;
+		try { surfaces.get(kind)?.dispose?.(); } catch {}
+		surfaces.delete(kind);
+		delete painted[kind];
+		if (!factory) return screen(kind, {});
+		surfaces.set(kind, component(factory, footerData));
+		paint();
+	};
+	let editor, editorFactory;
+	const paintEditor = () => {
+		if (editor) screen("editorComponent", { lines: editor.render(width()).map(String), text: editor.getText?.() });
+	};
+	const listening = () => tell(inputs.size || editor ? "hears" : "deaf", "terminal_input");
+	const themeOf = ({ name, path, fg, bg }) => {
+		const code = (map, color) => { need(color in map, "Unknown theme color: " + color); return map[color]; };
+		return Object.freeze({
+			name, path: path || undefined,
+			fg: (color, text) => code(fg, color) + text + "\x1b[39m",
+			bg: (color, text) => code(bg, color) + text + "\x1b[49m",
+			getFgAnsi: (color) => code(fg, color), getBgAnsi: (color) => code(bg, color),
+			bold: sgr(1, 22), italic: sgr(3, 23), underline: sgr(4, 24), inverse: sgr(7, 27), strikethrough: sgr(9, 29),
+		});
+	};
 	const ui = Object.freeze({
 		theme,
+		getEditorText: () => onScreen() ? state.editorText ?? "" : "",
+		pasteToEditor: (text) => onScreen() ? show("paste_to_editor", { text: String(text) }) : show("set_editor_text", { text: String(text) }),
+		getToolsExpanded: () => onScreen() && !!state.toolsExpanded,
+		setToolsExpanded: (expanded) => { state.toolsExpanded = !!expanded; screen("setToolsExpanded", { expanded: !!expanded }); },
+		setWorkingIndicator: (options) => screen("setWorkingIndicator", { frames: options?.frames?.map(String), intervalMs: options?.intervalMs }),
+		setHiddenThinkingLabel: (label) => screen("setHiddenThinkingLabel", label === undefined ? {} : { label: String(label) }),
+		getAllThemes: () => onScreen() ? (state.themeInfo ?? []).map(({ name, path }) => ({ name, path: path || undefined })) : [],
+		getTheme: (name) => {
+			const found = onScreen() ? state.themeInfo?.find((t) => t.name === name) : undefined;
+			return found && themeOf(found);
+		},
+		setHeader: (factory) => surface("setHeader", factory),
+		setFooter: (factory) => surface("setFooter", factory),
+		onTerminalInput: (handler) => {
+			need(typeof handler === "function", "onTerminalInput needs a handler function");
+			if (!onScreen()) return () => {};
+			inputs.add(handler);
+			listening();
+			return () => { inputs.delete(handler); listening(); };
+		},
+		setEditorComponent: (factory) => {
+			if (!onScreen()) return;
+			const typed = editor?.getText?.() ?? state.editorText;
+			editor = factory && component(factory, keybindings);
+			editorFactory = factory;
+			listening();
+			if (!editor) return screen("editorComponent", {});
+			if (typed) editor.setText?.(typed);
+			editor.onSubmit = (text) => screen("submit_editor", { text: String(text) });
+			paintEditor();
+		},
+		getEditorComponent: () => editorFactory,
 		notify: (message, type) => post("notify", String(message)),
 		select: async (title, options, opts) => (await ask("select", { title, options: options.map(String) }, opts))?.value,
 		confirm: async (title, message, opts) => (await ask("confirm", { title, message: message ?? "" }, opts))?.confirmed === true,
 		input: async (title, placeholder, opts) => (await ask("input", { title, placeholder }, opts))?.value,
 		editor: async (title, prefill) => (await ask("editor", { title, prefill }))?.value,
 		custom,
-		setStatus: (key, text) => show("setStatus", { statusKey: key, statusText: text }),
+		setStatus: (key, text) => { if (text === undefined) statuses.delete(key); else statuses.set(key, String(text)); show("setStatus", { statusKey: key, statusText: text }); },
 		setWidget: (key, lines) => show("setWidget", { widgetKey: key, widgetLines: lines }),
 		setTitle: (title) => show("setTitle", { title }),
 		addAutocompleteProvider: (factory) => {
@@ -145,8 +225,9 @@ const RUNTIME: str = r#"(function (send, info) {
 		},
 		setWorkingVisible: (visible) => show("setWorkingVisible", { visible: !!visible }),
 		setWorkingMessage: (message) => show("setWorkingMessage", { message: message ?? "" }),
-		setEditorText: (text) => show("set_editor_text", { text }),
-		setTheme: (name) => {
+		setEditorText: (text) => { state.editorText = String(text); editor?.setText?.(String(text)); paintEditor(); show("set_editor_text", { text }); },
+		setTheme: (theme) => {
+			const name = typeof theme === "string" ? theme : theme?.name;
 			if (!state.themes.includes(name)) return { success: false, error: "Theme not found: " + name };
 			action("theme", { name });
 			return { success: true };
@@ -668,6 +749,27 @@ const RUNTIME: str = r#"(function (send, info) {
 			return event.text !== text || event.images !== images ? { action: "transform", text: event.text, images: event.images } : { action: "continue" };
 		},
 		// A handler that fails must not let the call through.
+		// Keys of the terminal: the listeners first, then the editor an extension put in place of ours.
+		async terminal_input(event) {
+			let data = event.data;
+			for (const handler of [...inputs]) {
+				try {
+					const got = handler(data);
+					if (got?.consume) return { consumed: true };
+					if (got?.data !== undefined) data = got.data;
+				} catch (error) { report("extension", "terminal_input", error); }
+			}
+			if (editor) {
+				if (event.text !== (editor.getText?.() ?? event.text)) editor.setText?.(event.text);
+				typed = { data, name: event.name };
+				let passed;
+				try { passed = editor.handleInput?.(data, event.name); }
+				catch (error) { report("extension", "editor", error); passed = false; }
+				paintEditor();
+				if (passed !== false) return { consumed: true };
+			}
+			return data === event.data ? {} : { data };
+		},
 		async tool_call(event, ctx) {
 			const before = JSON.stringify(event.input);
 			for (const { file, handler } of snapshot("tool_call")) {
@@ -1011,8 +1113,9 @@ const RUNTIME: str = r#"(function (send, info) {
 			return;
 		}
 		if (kind === "state") {
-			const stopped = state.stopped;
+			const stopped = state.stopped, branch = state.gitBranch;
 			Object.assign(state, b);
+			if (state.gitBranch !== branch) for (const callback of [...branchWatchers]) { try { callback(); } catch (error) { report("extension", "branch", error); } }
 			if (state.stopped && !stopped) {
 				state.aborted = true;
 				for (const listener of [...aborts]) { aborts.delete(listener); try { listener(); } catch (error) { report("extension", "abort", error); } }
@@ -1021,7 +1124,11 @@ const RUNTIME: str = r#"(function (send, info) {
 		}
 		if (kind === "tick") return void run.timer(a);
 		state.aborted = state.stopped === true;
-		try { post("result", id, true, JSON.stringify(await run[kind](a, b, c)) ?? ""); }
+		try {
+			const got = JSON.stringify(await run[kind](a, b, c)) ?? "";
+			paint();
+			post("result", id, true, got);
+		}
 		// A tool that throws tells the model its message only, as upstream does.
 		catch (error) { post("result", id, false, kind === "tool" ? error?.message ?? String(error) : describe(error)); }
 	} });

@@ -888,6 +888,46 @@ export default function (pi) {
 		assert.match(s, /got Bo/);
 		assert.match(s, /--- exited 0/);
 	},
+	async "terminal: an extension draws header, footer and editor, and hears the keys"() {
+		const at = setup({ ".pi-blood/extensions/screen.js": `export default (pi) => {
+  pi.on("session_start", (e, ctx) => {
+    ctx.ui.setHeader((tui, theme) => ({ render: () => ["MY-HEADER " + ctx.ui.getAllThemes().some((t) => t.name === "dark") + " " + (ctx.ui.getTheme("dark").fg("accent", "x") !== "x")] }));
+    ctx.ui.setFooter((tui, theme, data) => ({ render: () => ["MY-FOOTER " + data.getExtensionStatuses().size] }));
+    ctx.ui.onTerminalInput((data) => data === "q" ? { data: "Z" } : data === "x" ? { consume: true } : undefined);
+  });
+  pi.registerShortcut("ctrl+y", { handler: async (ctx) => {
+    ctx.ui.setToolsExpanded(true);
+    ctx.ui.notify("typed=" + ctx.ui.getEditorText() + " open=" + ctx.ui.getToolsExpanded());
+    ctx.ui.setEditorText("");
+    ctx.ui.pasteToEditor("pasted-in");
+  } });
+  pi.registerCommand("ed", { handler: async (args, ctx) => {
+    ctx.ui.setEditorComponent(() => {
+      let text = "";
+      return {
+        render: () => ["EDIT[" + text + "]"], getText: () => text, setText: (t) => { text = t; },
+        handleInput(data, name) { if (name === "ctrl+c") return false; if (data === "\\r") { this.onSubmit(text); text = ""; } else text += data; },
+      };
+    });
+    return "editor " + typeof ctx.ui.getEditorComponent();
+  } });
+}` });
+		plays({ text: "submitted answer" });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "?", "a", "@0.2", "q", "@0.2", "x", "@0.2", "b", "@0.2", "\x19", "@0.6", "?", "\x03", "@0.3", "/ed\r", "@0.6", "h", "@0.2", "i", "@0.5", "?", "\r", "@1.0", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /MY-HEADER true true/);
+		assert.match(s, /MY-FOOTER 0/);
+		assert.match(s, /typed=aZb open=true/);
+		assert.match(s, /pasted-in/);
+		assert.match(s, /editor function/);
+		assert.match(s, /EDIT\[hi\]/);
+		assert.match(JSON.stringify(seen.at(-1)), /"hi"/);
+		assert.match(s, /submitted answer/);
+		assert.match(s, /--- exited 0/);
+	},
 	async "terminal: /llama searches Hugging Face while the user types"() {
 		const asked = [];
 		const hub = createServer((req, res) => {
