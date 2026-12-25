@@ -1,0 +1,378 @@
+/// Upstream: `operations` of the built-in tools (tools.test.ts, grep-operations.test.ts, read-streaming.test.ts,
+/// 5208-late-bash-output.test.ts, 6104-find-root-relativization.test.ts), used from an extension.
+namespace pi.parity.extension_operations
+
+/// Helpers of every probe: `missing`/`failed` throw as operations do, `run` gives a tool's text or its error.
+const PRELUDE: str = r#"
+const dir = pi.cwd;
+const coded = (message, code) => Object.assign(new Error(message), { code });
+const run = async (tool, args, signal) => {
+  try {
+    const got = await tool.execute(args, signal ? { signal } : undefined);
+    return { text: got.content[0].text, details: got.details };
+  } catch (error) { return { error: error.message }; }
+};
+const edits = [{ oldText: "before", newText: "after" }];
+"#;
+
+/// Runs `body` as the `execute` of an extension's tool and gives what it returned.
+fn probe(body: str, files: Vec<(str, str)> = []) -> std.json.Value needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let extension = "export default function (pi) {\n$PRELUDE\npi.registerTool({ name: \"probe\", description: \"probe\", parameters: { type: \"object\" }, async execute() {\n$body\n} }); }"
+    let turns: Vec<pi.parity.ai_mock.Turn> = [pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("a", "probe", "{}")] }), pi.parity.loop_kit.text("done")]
+    let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: move turns, extension, files: files.clone() })?
+    let out = ""
+    for m in r.messages { if m is .Result { text, .. } { out = text.clone() } }
+    std.json.Value.parse(out) ?? std.json.Value.Str(out)
+}
+
+/// The JSON of the returned value is what `want` reads as.
+fn same(got: std.json.Value, want: str) -> bool needs { std.sys.Stdio } {
+    let w = std.json.Value.parse(want) ?? std.json.Value.Null
+    let ok = got.encode() == w.encode()
+    if !ok { std.sys.Stdio.eprintln("got  ${got.encode()}\nwant ${w.encode()}") }
+    ok
+}
+
+test "accepts a deprecated readFile hook of grep operations without calling it, synchronous and asynchronous, and works without one" {
+    provide { pi.World } {
+        let got = probe(r#"
+const expected = "file.txt-1- before\nfile.txt:2: needle\nfile.txt-3- after";
+const out = [];
+let calls = 0;
+for (const readFile of [() => { calls++; return "custom context"; }, async () => { calls++; return "custom context"; }, undefined]) {
+  const tool = pi.createGrepTool(dir + "/w", { operations: { isDirectory: () => true, readFile } });
+  out.push((await run(tool, { pattern: "needle", context: 1 })).text === expected);
+}
+return [out, calls];"#, [("w/file.txt", "before\nneedle\nafter\n")])?
+        assert same(got, "[[true,true,true],0]")
+    }
+}
+
+test "should include the original error message for unknown edit access errors" {
+    provide { pi.World } {
+        let got = probe(r#"
+const tool = pi.createEditTool(dir, { operations: { access: async () => { throw new Error("disk offline"); }, readFile: async () => "hello\n", writeFile: async () => {} } });
+return (await run(tool, { path: "broken.txt", edits: [{ oldText: "hello", newText: "world" }] })).error;"#)?
+        assert got.as_str() == .Some("Could not edit file: broken.txt. Error: disk offline.")
+    }
+}
+
+test "should reject a null exit code from custom operations" {
+    provide { pi.World } {
+        let got = probe(r#"
+const operations = { exec: async (command, cwd, { onData }) => { onData("partial\n"); return { exitCode: null }; } };
+return (await run(pi.createBashTool(dir, { operations }), { command: "remote" })).error;"#)?
+        assert got.as_str() == .Some("partial\n\n\nCommand terminated without an exit code")
+    }
+}
+
+test "should expose local bash operations for extension reuse" {
+    provide { pi.World } {
+        let got = probe(r#"
+const chunks = [];
+const done = await pi.createLocalBashOperations().exec("echo $TEST_LOCAL_BASH_OPS", dir, { onData: (data) => chunks.push(data), env: { TEST_LOCAL_BASH_OPS: "from-local-ops", PATH: "/usr/bin:/bin" } });
+return [done.exitCode, chunks.join("").trim()];"#)?
+        assert same(got, "[0,\"from-local-ops\"]")
+    }
+}
+
+test "local bash operations reject an aborted signal, a timeout and a missing working directory" {
+    provide { pi.World } {
+        let got = probe(r#"
+const ops = pi.createLocalBashOperations(), out = [];
+const stop = new AbortController();
+stop.abort();
+for (const [cwd, options] of [[dir, { signal: stop.signal }], [dir, { timeout: 0.05 }], ["/nonexistent", {}]]) {
+  try { await ops.exec("sleep 30", cwd, { onData() {}, ...options }); out.push("ran"); }
+  catch (error) { out.push(error.message.split("\n")[0]); }
+}
+return out;"#)?
+        assert same(got, "[\"aborted\",\"timeout:0.05\",\"Working directory does not exist: /nonexistent\"]")
+    }
+}
+
+test "custom bash operations get the command, directory, timeout and environment, and word aborts and timeouts" {
+    provide { pi.World } {
+        let got = probe(r#"
+const seen = [];
+const make = (thrown) => pi.createBashTool(dir, { commandPrefix: "set -e", operations: { exec: async (command, cwd, { onData, signal, timeout, env }) => {
+  seen.push([command, cwd === dir, timeout, typeof env.PATH, !!env.PI_SESSION_ID, typeof signal.addEventListener]);
+  onData("remote ");
+  onData(new Uint8Array([111, 107, 10]));
+  if (thrown) throw new Error(thrown);
+  return { exitCode: 0 };
+} } });
+return [await run(make(), { command: "ls", timeout: 7 }), await run(make("aborted"), { command: "a" }), await run(make("timeout:5"), { command: "b" }), await run(make("no route"), { command: "c" }), seen[0]];"#)?
+        assert same(got, "[{\"text\":\"remote ok\\n\"},{\"error\":\"remote ok\\n\\n\\nCommand aborted\"},{\"error\":\"remote ok\\n\\n\\nCommand timed out after 5 seconds\"},{\"error\":\"no route\"},[\"set -e\\nls\",true,7,\"string\",true,\"function\"]]")
+    }
+}
+
+test "ignores output callbacks after bash operations resolve" {
+    provide { pi.World } {
+        let got = probe(r#"
+const operations = { exec: async (command, cwd, { onData }) => { onData("before\n"); setTimeout(() => onData("late\n"), 0); return { exitCode: 0 }; } };
+return (await run(pi.createBashTool(dir, { operations }), { command: "late-output" })).text.trim();"#)?
+        assert got.as_str() == .Some("before")
+    }
+}
+
+test "should ask custom glob operations for one result past the limit" {
+    provide { pi.World } {
+        let got = probe(r#"
+const limits = [];
+const make = (results) => pi.createFindTool(dir, { operations: { exists: () => true, glob: (pattern, cwd, options) => { limits.push(options.limit); return results.slice(0, options.limit); } } });
+const exact = await run(make(["a.txt", "b.txt"]), { pattern: "*.txt", limit: 2 });
+const over = await run(make(["a.txt", "b.txt", "c.txt"]), { pattern: "*.txt", limit: 2 });
+return [exact, over.text, over.details, limits];"#)?
+        assert same(got, "[{\"text\":\"a.txt\\nb.txt\"},\"a.txt\\nb.txt\\n\\n[2 results limit reached]\",{\"resultLimitReached\":2},[3,3]]")
+    }
+}
+
+test "relativizes custom glob results against a root search path, outside it and under /" {
+    provide { pi.World } {
+        let got = probe(r#"
+const find = async (cwd, results) => (await run(pi.createFindTool(cwd, { operations: { exists: () => true, glob: () => results } }), { pattern: "**" })).text;
+return [
+  await find("/", ["/home/user/project/", "/home/user/project/file.txt"]),
+  await find("/", ["/home/user/file.txt"]),
+  await find("/", ["/home/user/project/"]),
+  await find("/workspace/project", ["/tmp/results/file.txt"]),
+  await find("/workspace/project", ["/tmp/results/dir/"]),
+  await find("/home/user", ["/home/user/file\\"]),
+];"#)?
+        assert same(got, "[\"home/user/project/\\nhome/user/project/file.txt\",\"home/user/file.txt\",\"home/user/project/\",\"../../tmp/results/file.txt\",\"../../tmp/results/dir/\",\"file\\\\\"]")
+    }
+}
+
+test "reads through custom operations, asking them about each spelling" {
+    provide { pi.World } {
+        let got = probe(r#"
+const asked = [], plain = dir + "/my notes.md";
+const tool = pi.createReadTool(dir, { operations: {
+  access: async (path) => { asked.push(path.slice(dir.length + 1)); if (path !== plain) throw coded("missing", "ENOENT"); },
+  readFile: async (path) => "read " + (path === plain ? "plain" : path),
+} });
+return [(await run(tool, { path: "my\u00A0notes.md" })).text, asked];"#)?
+        assert same(got, "[\"read plain\",[\"my\u{a0}notes.md\",\"my notes.md\"]]")
+    }
+}
+
+test "a file custom operations can't reach, for edit" {
+    provide { pi.World } {
+        let got = probe(r#"
+let wrote = 0;
+const written = "my 10.00 AM.md";
+const tool = pi.createEditTool(dir, { operations: {
+  access: async (path) => { if (path === dir + "/" + written) throw new Error("disk offline"); },
+  readFile: async () => "before: sibling", writeFile: async () => { wrote++; },
+} });
+return [(await run(tool, { path: written, edits })).error.includes("disk offline"), wrote];"#)?
+        assert same(got, "[true,0]")
+    }
+}
+
+test "a file where a folder is expected ends a custom edit's lookup" {
+    provide { pi.World } {
+        let got = probe(r#"
+const writes = [];
+const tool = pi.createEditTool(dir, { operations: {
+  access: async (path) => { if (path === dir + "/meeting\u3000notes.md") throw coded("not a directory", "ENOTDIR"); },
+  readFile: async () => "before", writeFile: async (path) => { writes.push(path); },
+} });
+return [(await run(tool, { path: "meeting\u3000notes.md", edits })).error.includes("ENOTDIR"), writes];"#)?
+        assert same(got, "[true,[]]")
+    }
+}
+
+test "reports a probe that failed on the spelling it failed on, never as a miss" {
+    provide { pi.World } {
+        let got = probe(r#"
+const check = (path) => { throw path === dir + "/meeting\u3000notes.md" ? coded("missing", "ENOENT") : coded("disk offline", "EIO"); };
+const edit = pi.createEditTool(dir, { operations: { access: async (path) => check(path), readFile: async () => "", writeFile: async () => {} } });
+const grep = pi.createGrepTool(dir, { operations: { isDirectory: check } });
+return [(await run(edit, { path: "meeting\u3000notes.md", edits })).error, (await run(grep, { pattern: "a", path: "meeting\u3000notes.md" })).error.replace(dir, "DIR")];"#)?
+        assert same(got, "[\"Could not edit file: meeting notes.md. Error code: EIO.\",\"Could not check DIR/meeting notes.md: disk offline\"]")
+    }
+}
+
+test "asks nothing more once aborted right after a call with a single spelling (read, ls, find, grep)" {
+    provide { pi.World } {
+        let got = probe(r#"
+const asked = [];
+const check = (path) => { asked.push(path); return true; };
+const operations = { exists: check, isDirectory: check, stat: (path) => { check(path); return { isDirectory: () => true }; }, readdir: (path) => { check(path); return []; }, glob: () => [] };
+const runs = [
+  [pi.createReadTool(dir, { operations: { access: async (path) => void check(path), readFile: async () => "" } }), { path: "file.md" }],
+  [pi.createLsTool(dir, { operations }), { path: "." }],
+  [pi.createFindTool(dir, { operations }), { pattern: "*.txt", path: "." }],
+  [pi.createGrepTool(dir, { operations: { isDirectory: check } }), { pattern: "needle", path: "." }],
+];
+const out = [];
+for (const [tool, args] of runs) {
+  const controller = new AbortController();
+  const running = run(tool, args, controller.signal);
+  controller.abort();
+  out.push(/aborted/i.test((await running).error));
+}
+return [out, asked];"#)?
+        assert same(got, "[[true,true,true,true],[]]")
+    }
+}
+
+test "asks custom operations as methods of their object" {
+    provide { pi.World } {
+        let got = probe(r#"
+const operations = {
+  root: dir + "/my dir",
+  exists(path) { return this.root === path; },
+  async access(path) { if (path !== this.root) throw coded("missing", "ENOENT"); },
+  readdir: () => [], stat: () => ({ isDirectory: () => true }), glob: () => [],
+  readFile: async () => "before", writeFile: async () => {},
+};
+const out = [];
+for (const path of ["my dir", "my\u00A0dir"]) {
+  for (const [make, args] of [[pi.createReadTool, { path }], [pi.createEditTool, { path, edits }], [pi.createLsTool, { path }], [pi.createFindTool, { pattern: "*", path }]]) {
+    out.push((await run(make(dir, { operations }), args)).error ?? "ok");
+  }
+}
+return out;"#)?
+        assert same(got, "[\"ok\",\"ok\",\"ok\",\"ok\",\"ok\",\"ok\",\"ok\",\"ok\"]")
+    }
+}
+
+test "asks once about a path with a single spelling" {
+    provide { pi.World } {
+        let got = probe(r#"
+const checks = [];
+const check = (path) => { checks.push(path); return true; };
+const operations = { exists: check, access: async (path) => { check(path); }, readdir: () => [], stat: () => ({ isDirectory: () => true }), glob: () => [], readFile: async () => "before", writeFile: async () => {} };
+const out = [];
+for (const [path, tool, args] of [
+  ["a", pi.createReadTool(dir, { operations }), { path: "a" }],
+  ["a", pi.createEditTool(dir, { operations }), { path: "a", edits }],
+  [".", pi.createLsTool(dir, { operations }), { path: "." }],
+  [".", pi.createFindTool(dir, { operations }), { pattern: "*", path: "." }],
+  [".", pi.createGrepTool(dir, { operations: { isDirectory: check } }), { pattern: "before", path: "." }],
+]) {
+  checks.length = 0;
+  await run(tool, args);
+  const want = path === "." ? dir : dir + "/" + path;
+  // `stat` of the folder is not a check of the spelling.
+  out.push(checks.length === 1 && checks[0] === want);
+}
+return out;"#, [("a", "before")])?
+        assert same(got, "[true,true,true,true,true]")
+    }
+}
+
+test "a found spelling's probe answers for the tool: one check per spelling" {
+    provide { pi.World } {
+        let got = probe(r#"
+const asked = [], plain = dir + "/my notes.md";
+const tool = pi.createEditTool(dir, { operations: { access: async (path) => { asked.push(path.slice(dir.length + 1)); if (path !== plain) throw coded("missing", "ENOENT"); }, readFile: async () => "before", writeFile: async () => {} } });
+await run(tool, { path: "my\u00A0notes.md", edits });
+return asked;"#)?
+        assert same(got, "[\"my\u{a0}notes.md\",\"my notes.md\"]")
+    }
+}
+
+test "custom operations are asked nothing once aborted, and no further spelling after an abort" {
+    provide { pi.World } {
+        let got = probe(r#"
+const out = [];
+for (const before of [true, false]) {
+  const asked = [], controller = new AbortController();
+  const tool = pi.createEditTool(dir, { operations: { access: async (path) => { asked.push(path); controller.abort(); throw coded("missing", "ENOENT"); }, readFile: async () => "", writeFile: async () => {} } });
+  if (before) controller.abort();
+  const got = await run(tool, { path: "meeting\u3000notes.md", edits }, controller.signal);
+  out.push([/aborted/i.test(got.error), asked.length]);
+}
+return out;"#)?
+        assert same(got, "[[true,0],[true,1]]")
+    }
+}
+
+test "uses readFile for operations without createReadStream and for fractional or negative ranges" {
+    provide { pi.World } {
+        let got = probe(r#"
+const text = "one\ntwo\nthree\nfour";
+const plain = { readFile: async () => text, access: async () => {} };
+const streamed = { ...plain, createReadStream: async function* () { for (const c of text) yield c; }, readFile: async () => { throw new Error("readFile must not be used when createReadStream is present"); } };
+const both = { ...streamed, readFile: plain.readFile };
+const read = async (operations, offset, limit) => { const got = await run(pi.createReadTool(dir, { operations }), { path: "f", offset, limit }); return got.error ?? got.text; };
+const out = [];
+for (const [offset, limit] of [[undefined, undefined], [2, 1], [9, undefined]]) out.push(await read(plain, offset, limit), await read(streamed, offset, limit));
+for (const [offset, limit] of [[2.5, 1], [undefined, -1], [1, 1.5]]) out.push(await read(both, offset, limit));
+return out;"#)?
+        let all = "one\\ntwo\\nthree\\nfour"
+        let two = "two\\n\\n[2 more lines in file. Use offset=3 to continue.]"
+        let past = "Offset 9 is beyond end of file (4 lines total)"
+        assert same(got, "[\"$all\",\"$all\",\"$two\",\"$two\",\"$past\",\"$past\",\"two\\n\\n[1.5 more lines in file. Use offset=3.5 to continue.]\",\"one\\ntwo\\nthree\\n\\n[5 more lines in file. Use offset=0 to continue.]\",\"one\\n\\n[2.5 more lines in file. Use offset=2.5 to continue.]\"]")
+    }
+}
+
+test "stops consuming the stream when aborted" {
+    provide { pi.World } {
+        let got = probe(r#"
+const controller = new AbortController();
+let chunks = 0, closed = false, own = false;
+const operations = { readFile: async () => "", access: async () => {}, async *createReadStream(path, { signal }) {
+  own = signal === controller.signal;
+  try {
+    while (true) {
+      chunks++;
+      if (chunks === 3) controller.abort();
+      yield "line\n";
+    }
+  } finally { closed = true; }
+} };
+const got = await run(pi.createReadTool(dir, { operations }), { path: "f" }, controller.signal);
+return [got.error, own, closed, chunks];"#)?
+        assert same(got, "[\"Operation aborted\",true,true,3]")
+    }
+}
+
+test "custom operations are used for every file of write, edit and ls, and images pass as bytes" {
+    provide { pi.World } {
+        let got = probe(r#"
+const made = [], disk = new Map([["/remote/a.txt", "before\r\nsame\r\n"]]);
+const operations = {
+  mkdir: async (path) => { made.push(path); },
+  writeFile: async (path, content) => { disk.set(path, content); },
+  readFile: async (path) => disk.get(path) ?? new Uint8Array([71, 73, 70, 56, 57, 97, 1, 0, 1, 0, 0, 0, 0, 59]),
+  access: async () => {},
+  exists: (path) => true,
+  stat: (path) => ({ isDirectory: () => path === "/remote" || path.endsWith("sub") }),
+  readdir: () => ["b", "Sub".toLowerCase(), "a.txt"],
+  detectImageMimeType: async (path) => path.endsWith(".gif") ? "image/gif" : null,
+};
+const make = (create) => create("/remote", { operations, autoResizeImages: false });
+const wrote = await run(make(pi.createWriteTool), { path: "new.txt", content: "hi" });
+const edited = await run(make(pi.createEditTool), { path: "a.txt", edits: [{ oldText: "before", newText: "after" }] });
+const image = await make(pi.createReadTool).execute({ path: "x.gif" });
+const listed = await run(make(pi.createLsTool), { path: "." });
+return [wrote.text, made, disk.get("/remote/new.txt"), edited.text, disk.get("/remote/a.txt"), listed.text, image.content[0].text, image.content[1].mimeType, image.content[1].data];"#)?
+        assert same(got, "[\"Successfully wrote to new.txt\",[\"/remote\"],\"hi\",\"Successfully replaced 1 block(s) in a.txt.\",\"after\\r\\nsame\\r\\n\",\"a.txt\\nb\\nsub/\",\"Read image file x.gif [image/gif]\",\"image/gif\",\"R0lGODlhAQABAAAAADs=\"]")
+    }
+}
+
+test "preserves both parallel edits through custom operations" {
+    provide { pi.World } {
+        let got = probe(r#"
+let file = "one two";
+const operations = { access: async () => {}, readFile: async () => file, writeFile: async (path, content) => { file = content; } };
+const tool = pi.createEditTool(dir, { operations });
+await Promise.all([tool.execute({ path: "f", edits: [{ oldText: "one", newText: "1" }] }), tool.execute({ path: "f", edits: [{ oldText: "two", newText: "2" }] })]);
+return file;"#)?
+        assert got.as_str() == .Some("1 2")
+    }
+}
+
+test "keeps the built-in tool definitions aligned with their prompt contributions, and session-environment guidance conditional" {
+    provide { pi.World } {
+        let got = probe(r#"
+const made = [pi.createReadTool, pi.createBashTool, pi.createEditTool, pi.createWriteTool, pi.createGrepTool, pi.createFindTool, pi.createLsTool].map((make) => make(dir));
+return [made.map((t) => t.promptSnippet), made.map((t) => t.promptGuidelines ?? []), pi.createBashTool(dir, { exposeSessionEnvironment: false }).promptGuidelines === undefined];"#)?
+        assert same(got, "[[\"Read file contents\",\"Execute bash commands (ls, grep, find, etc.)\",\"Make precise file edits with exact text replacement, including multiple disjoint edits in one call\",\"Create or overwrite files\",\"Search file contents for patterns (respects .gitignore)\",\"Find files by glob pattern (respects .gitignore)\",\"List directory contents\"],[[\"Use read to examine files instead of cat or sed.\"],[\"You can inspect PI_* environment variables for current model and session details.\"],[\"Use edit for targeted changes. Batch changes to one file in a single call.\",\"Each edits[].oldText must exactly and uniquely match the original file. Keep matches short and non-overlapping; merge nearby changes without including large unchanged regions.\"],[\"Use write only for new files or complete rewrites.\"],[],[],[]],true]")
+    }
+}

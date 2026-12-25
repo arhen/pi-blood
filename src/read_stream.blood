@@ -101,13 +101,20 @@ pub fn read(path: str, offset: u64, limit: Option<u64>, shown: str, shrink: bool
     let mime = pi.images.sniff(chunk)
     if !mime.is_empty() { return image(path, mime, if shown.is_empty() { path } else { shown }, shrink, limits) }
 
+    of_pieces(move chunk, left, { left => next(fd, left) }, offset, limit, if shown.is_empty() { path } else { shown }, stopped)
+}
+
+/// The read of a text given in pieces: `chunk` is the first, `more` gives the next of at most `left` bytes, and an
+/// empty one ends it.
+pub fn of_pieces(move chunk: Vec<u8>, left: u64, more: |u64| -> Result<Vec<u8>, str>, offset: u64, limit: Option<u64>, named: str, stopped: || -> bool) -> pi.tool.Outcome {
     let start = if offset == 0 { 0 } else { offset - 1 }
     let lines = Lines { start, end: if limit is .Some(n) { start + std.num.min<u64>(n, std.u64.MAX - start) } else { std.u64.MAX } }
     let carry: Vec<u8> = []
+    let remaining = left
     loop {
         if stopped() { return pi.tool.bad("Operation aborted") }
         if chunk.len() == 0 { break }
-        left -= chunk.len()
+        remaining -= std.num.min<u64>(chunk.len(), remaining)
         for i in 0..chunk.len() { carry.push(chunk[i]) }
         let d: [u8] = carry
         let cut = whole(d)
@@ -115,11 +122,52 @@ pub fn read(path: str, offset: u64, limit: Option<u64>, shown: str, shrink: bool
         let rest: Vec<u8> = []
         for i in cut..d.len() { rest.push(d[i]) }
         carry = rest
-        chunk = match next(fd, left) { .Ok(c) => c, .Err(why) => return pi.tool.bad(why) }
+        chunk = match more(remaining) { .Ok(c) => c, .Err(why) => return pi.tool.bad(why) }
     }
     feed(mut lines, std.text.from_utf8_lossy(carry))
     if lines.line >= lines.start && lines.line < lines.end { finish(mut lines) }
-    shown_text(lines, offset, limit, if shown.is_empty() { path } else { shown })
+    shown_text(lines, offset, limit, named)
+}
+
+/// A number as JavaScript prints it.
+fn number(x: f64) -> str {
+    if x >= 0.0 && x == x.floor() { "${x.to_u64()}" } else if x < 0.0 && x == x.floor() { "-${(0.0 - x).to_u64()}" } else { "$x" }
+}
+
+/// Whether `offset` or `limit` is not a count: upstream then slices the whole list of lines, as `ranged` does.
+pub fn odd(v: std.json.Value) -> bool {
+    for key in ["offset", "limit"] {
+        if v.get_view(key) is .Some(x) { if x.as_f64() is .Some(n) { if n != n.floor() || n < 0.0 { return true } } }
+    }
+    false
+}
+
+/// `lines.slice(start, start + limit)` with JavaScript's rules for fractional and negative bounds.
+pub fn ranged(text: str, offset: f64, limit: Option<f64>, named: str) -> pi.tool.Outcome {
+    let lines = text.split("\n")
+    let total = lines.len()
+    let all = total.to_f64()
+    let start = if offset == 0.0 { 0.0 } else if offset > 1.0 { offset - 1.0 } else { 0.0 }
+    if start >= all { return pi.tool.bad("Offset ${number(offset)} is beyond end of file ($total lines total)") }
+    let end = if limit is .Some(n) { if start + n < all { start + n } else { all } } else { all }
+    let from = start.to_u64()
+    let to = if end >= 0.0 { end.to_u64() } else if end <= 0.0 - all { 0 } else { total - (0.0 - end).to_u64() }
+    let kept = if to > from { std.text.join(lines[from..to].to_vec(), "\n") } else { "" }
+    let cut = pi.truncate.head(kept)
+    let out = kept[0..cut.end].clone()
+    let first = number(start + 1.0)
+    if cut.first_too_long {
+        return pi.tool.Outcome { text: "[Line $first is ${pi.truncate.size(lines[from].len())}, exceeds ${pi.truncate.size(pi.truncate.MAX_BYTES)} limit. Use bash: sed -n '${first}p' $named | head -c ${pi.truncate.MAX_BYTES}]", details: "{\"truncation\":${cut.json("")}}" }
+    }
+    if cut.truncated() {
+        let last = start + cut.lines.to_f64()
+        let why = if cut.by == pi.truncate.Limit.Lines { "" } else { " (${pi.truncate.size(pi.truncate.MAX_BYTES)} limit)" }
+        let details = "{\"truncation\":${cut.json(out)}}"
+        out.push("\n\n[Showing lines $first-${number(last)} of $total$why. Use offset=${number(last + 1.0)} to continue.]")
+        return pi.tool.Outcome { text: out, details }
+    }
+    if limit is .Some(_) { if end < all { out.push("\n\n[${number(all - end)} more lines in file. Use offset=${number(end + 1.0)} to continue.]") } }
+    pi.tool.Outcome { text: out }
 }
 
 fn shown_text(s: Lines, offset: u64, limit: Option<u64>, named: str) -> pi.tool.Outcome {
@@ -148,6 +196,10 @@ fn shown_text(s: Lines, offset: u64, limit: Option<u64>, named: str) -> pi.tool.
 
 fn image(path: str, mime: str, named: str, shrink: bool, limits: pi.images.Limits) -> pi.tool.Outcome needs { pi.Crew } {
     let raw = try { std.sys.Fs.read(path)? } catch { e => return pi.tool.bad(pi.tools.node_error(e, "access", path)) }
+    picture(move raw, mime, named, shrink, limits)
+}
+
+pub fn picture(move raw: Vec<u8>, mime: str, named: str, shrink: bool, limits: pi.images.Limits) -> pi.tool.Outcome needs { pi.Crew } {
     match pi.images.process(raw, mime, shrink, limits) {
         .Ok(p) => {
             let o = pi.tool.ok("Read image file $named [${p.mime}]")
