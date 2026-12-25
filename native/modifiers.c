@@ -25,3 +25,22 @@ static void broken_pipe(int sig) {
 
 /* A closed stdout ends with status 0; a child or socket that went away only fails the write. */
 int pi_quiet_broken_pipe(void) { return signal(SIGPIPE, broken_pipe) == SIG_ERR; }
+
+#include <errno.h>
+#include <sys/wait.h>
+
+/* For the test: a forked child writes to a pipe nobody reads, as its stdout or beside it. Returns how it ended. */
+int pi_test_broken_pipe(int as_stdout) {
+    int fd[2], status = -1;
+    if (pipe(fd)) return -1;
+    close(fd[0]);
+    pid_t child = fork();
+    if (child == 0) {
+        if (as_stdout) dup2(fd[1], 1);
+        long n = write(as_stdout ? 1 : fd[1], "x", 1);
+        _exit(n < 0 && errno == EPIPE ? 7 : 8);
+    }
+    close(fd[1]);
+    if (child < 0 || waitpid(child, &status, 0) != child) return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}

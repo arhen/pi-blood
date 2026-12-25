@@ -1276,6 +1276,35 @@ export default function (pi) {
 		}
 		nine.close();
 	},
+	async "subagent: --api-key reaches a child in neither its arguments nor its commands' environment"() {
+		const nine = await router();
+		for (const [model, key, env] of [
+			["anthropic/claude-opus-5-5", "ordinary-argv-key", {}],
+			["9router/cc/small", "nine-argv-key", { NINE_ROUTER_BASE_URL: nine.url }],
+		]) {
+			const at = setup(NINE_FILES);
+			const leader = [script_of('return await tools.subagent({ agent: "a", task: "TASK-A", tools: ["bash"], autoAwait: true })'), { text: "done" }];
+			const commands = [];
+			let asked = 0, printed = "";
+			seen = [];
+			nine.asked.length = 0;
+			script = (sent) => {
+				if (!JSON.stringify([sent.system, sent.messages]).includes("You are running as a subagent")) return leader.shift() ?? { text: "(leader done)" };
+				commands.push(...execFileSync("ps", ["-axww", "-o", "command"], { encoding: "utf8" }).split("\n").filter((l) => l.includes("--no-extensions") && l.includes(at.home)));
+				if (asked++ === 0) return { calls: [["bash", { command: "env; echo ENV-END" }]] };
+				printed = JSON.stringify(sent.messages.at(-1));
+				return { text: "answer A" };
+			};
+			const r = await run(at, ["-p", "--model", model, "--api-key", key, "go"], { env });
+			assert.equal(r.code, 0, r.err);
+			const auth = model.startsWith("9router/") ? nine.asked.filter((q) => q.child).map((q) => q.auth.replace("Bearer ", "")) : seen.filter((q) => isChild(q.body)).map((q) => q.headers["x-api-key"]);
+			assert.deepEqual(auth, [key, key]);
+			assert.ok(commands.length > 0 && !commands.some((c) => c.includes(key)), commands.join("\n"));
+			assert.match(printed, /PI_BLOOD_SUBAGENT=1.*ENV-END/);
+			assert.ok(!printed.includes(key) && !printed.includes("PI_BLOOD_RUN_KEY"), printed);
+		}
+		nine.close();
+	},
 	async "9router: unset it lists nothing; down it keeps the cached models and says so once"() {
 		const bare = setup();
 		let r = await run(bare, ["--list-models"]);
