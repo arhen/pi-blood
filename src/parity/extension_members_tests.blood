@@ -1,0 +1,87 @@
+/// Upstream's extension API that no upstream case in the ledger names: docs/extensions.md and types.ts.
+namespace pi.parity.extension_members
+
+/// The text of each tool result of a run of `extension` whose model makes `calls`.
+fn results(extension: str, calls: Vec<(str, str, str)>) -> Vec<str> needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let turns: Vec<pi.parity.ai_mock.Turn> = [pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: calls.clone() }), pi.parity.loop_kit.text("done")]
+    let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: move turns, extension: extension.clone() })?
+    let out: Vec<str> = []
+    for m in r.messages { if m is .Result { text, .. } { out.push(text.clone()) } }
+    out
+}
+
+test "prepares a call's arguments before they are checked" {
+    provide { pi.World } {
+        let extension = r#"export default function (pi) {
+  pi.registerTool({ name: "echo", description: "echo", parameters: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+    prepareArguments: (args) => args.old ? { text: args.old } : args, execute: async (args) => args.text });
+}"#
+        assert results(extension, [("a", "echo", "{\"old\":\"folded\"}")])? == ["folded"]
+    }
+}
+
+test "gives a tool the tools it can call, stops a nested call whose signal is aborted and hands over its updates" {
+    provide { pi.World } {
+        let extension = r#"export default function (pi) {
+  pi.registerTool({ name: "slow", description: "slow", parameters: { type: "object" }, execute: async (args, ctx, onUpdate) => { onUpdate("half"); return "whole"; } });
+  pi.registerTool({ name: "outer", description: "outer", parameters: { type: "object" }, execute: async (args, ctx) => {
+    const updates = [], stopped = new AbortController();
+    stopped.abort();
+    const nested = await ctx.executeTool("slow", {}, { onUpdate: (u) => updates.push(u.content[0].text) });
+    const aborted = await ctx.executeTool("slow", {}, { signal: stopped.signal });
+    const listed = ctx.tools.find((t) => t.name === "slow");
+    return JSON.stringify([listed.description, typeof listed.parameters, nested.result.content[0].text, updates, aborted.isError, typeof pi.getAllTools().find((t) => t.name === "slow").parameters, pi.getAllTools().find((t) => t.name === "read").exposure]);
+  } });
+}"#
+        assert results(extension, [("a", "outer", "{}")])? == [""]
+    }
+}
+
+test "sends the images of a user message an extension makes" {
+    provide { pi.World } {
+        let extension = r#"export default (pi) => pi.on('tool_call', () => { pi.sendUserMessage([{ type: "text", text: "look" }, { type: "image", data: "R0lGODlhAQABAAAAADs=", mimeType: "image/gif" }], { deliverAs: "steer" }) })"#
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { turns: [pi.parity.loop_kit.say(pi.parity.ai_mock.Say { calls: [("a", "bash", "{\"command\":\"true\"}")] }), pi.parity.loop_kit.text("seen")], extension })?
+        assert r.requests[1].contains("R0lGODlhAQABAAAAADs=") && r.requests[1].contains("\"look\"")
+    }
+}
+
+test "writes what setup gives into a new session before withSession, and hands compact's result over" {
+    provide { pi.World } {
+        let extension = r#"export default function (pi) {
+  const seen = [];
+  pi.registerCommand("fresh", { handler: async (args, ctx) => { await ctx.newSession({
+    setup: async (sm) => { sm.appendMessage({ role: "user", content: [{ type: "text", text: "carried over" }], timestamp: 1 }); },
+    withSession: async (next) => { seen.push(next.sessionManager.getEntries().some((e) => e.message?.content?.[0]?.text === "carried over")); },
+  }); } });
+  pi.on("session_before_compact", (event) => ({ compaction: { summary: "short", firstKeptEntryId: null, tokensBefore: 7 } }));
+  pi.registerCommand("shrink", { handler: async (args, ctx) => ctx.compact({ onComplete: (result) => pi.notify("done " + result.summary) }) });
+  pi.registerCommand("seen", { handler: async () => String(seen) });
+}"#
+        let steps: Vec<(str, str)> = [
+            ("", "{\"id\":\"f\",\"type\":\"prompt\",\"message\":\"/fresh\"}"),
+            ("\"command_result\"", "{\"id\":\"c\",\"type\":\"prompt\",\"message\":\"/shrink\"}"),
+            ("done short", "{\"id\":\"s\",\"type\":\"prompt\",\"message\":\"/seen\"}"),
+        ]
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { extension, saved: true, turns: [], steps, until: "\"text\":\"true\"" })?
+        for l in h.lines { if !l.contains("\"message_") && !l.contains("\"response\"") { std.sys.Stdio.eprintln(l) } }
+        assert h.lines.any({ l => l.contains("done short") })
+        assert h.lines.any({ l => l.contains("\"text\":\"true\"") })
+    }
+}
+
+test "completes a command's arguments with its getArgumentCompletions" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        std.sys.Fs.make_dir_all("$dir/extensions")?
+        std.sys.Fs.write_atomic("$dir/extensions/deploy.js", r#"export default (pi) => pi.registerCommand("deploy", {
+  getArgumentCompletions: (prefix) => ["dev", "prod"].filter((e) => e.startsWith(prefix)).map((value) => ({ value, label: value })),
+  handler: async () => {} });"#)?
+        let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), pi.model.Registry.load(dir), pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages"), "off", pi.session.Session.new("", dir, "", ""))
+        a.reload()
+        defer a.close()
+        let got = a.host.completions(pi.editor.Request { id: 1, lines: ["/deploy pr"], line: 0, col: 10 }, pi.editor.Suggestions { items: [], prefix: "pr" })
+        assert got.prefix == "pr" && got.items.map({ i => i.value.clone() }) == ["prod"]
+    }
+}
