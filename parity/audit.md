@@ -84,3 +84,12 @@ ai-core, ai-openai and ai-anthropic-google after a third pass:
 - Held as pi-blood does it, not as upstream: streamed tool arguments cost time linear in their length, but about
   1250 bytes allocated for each character (4100 for one huge array), where upstream holds 200.
 - Ledger: validation-probes:703 named the 10,000-value enum test; it now names the table of reviewer probes.
+
+## The unreached session and models rows (26 December)
+
+- All 16 read. Fixed: RPC `get_state` said `isCompacting: false` during an automatic compaction; the model list of an
+  extension's `oauth.modifyModels` did not follow `/login` and `/logout`.
+- Left: RPC `get_state` during a branch summary that an extension command starts says `isCompacting: false`;
+  `ctx.modelRegistry.complete` ignores the caller's `apiKey` and `headers` and does not route a virtual model.
+- The "still weaker" rows that stayed as they are differ in form, need a fault that a test cannot inject, or add
+  no assertion a user would miss.
