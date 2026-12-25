@@ -1250,6 +1250,30 @@ export default function (pi) {
 		}
 		nine.close();
 	},
+	async "subagent: --api-key goes to no child on another provider"() {
+		const nine = await router();
+		const at = setup(NINE_FILES);
+		const leader = [script_of('return await tools.subagent({ agent: "a", task: "TASK-A", model: "9router/cc/small", autoAwait: true })'), { text: "done" }];
+		script = (sent) => (sent.model === "cc/small" ? { text: "answer A" } : leader.shift());
+		const r = await run(at, ["-p", "--model", "anthropic/claude-opus-5-5", "--api-key", "leader-only-key", "go"], { env: { NINE_ROUTER_BASE_URL: nine.url, NINE_ROUTER_API_KEY: "nine-env-key" } });
+		assert.equal(r.code, 0, r.err);
+		assert.ok(nine.asked.some((q) => q.child));
+		assert.deepEqual([...new Set(nine.asked.map((q) => q.auth))], ["Bearer nine-env-key"]);
+		nine.close();
+	},
+	async "9router: a model that is missing because the router refused or is down says so"() {
+		const server = createServer((_, res) => res.writeHead(401).end("bad key"));
+		await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+		const env = { NINE_ROUTER_BASE_URL: `http://127.0.0.1:${server.address().port}`, NINE_ROUTER_API_KEY: "wrong" };
+		const ask = () => run(setup(NINE_FILES), ["-p", "--model", "9router/cc/small", "hi"], { env });
+		const refused = await ask();
+		server.close();
+		server.closeAllConnections();
+		const down = await ask();
+		assert.equal(refused.code, 1);
+		assert.match(refused.err, /Warning: 9router not configured — auth required \(9router returned 401: bad key\)[^]*not found/);
+		assert.match(down.err, /Warning: 9router disconnected — Unable to connect[^]*not found/);
+	},
 	async "subagent: --api-key reaches a child in neither its arguments nor its commands' environment"() {
 		const nine = await router();
 		for (const [model, key, env] of [

@@ -175,20 +175,30 @@ fn run_program(h: pi.host.Host, v: std.json.Value) -> pi.tools.Ran needs { pi.Cr
     got
 }
 
+fn outcome_json(o: pi.tool.Outcome) -> str {
+    let content: Vec<str> = ["{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}"]
+    for i in o.images { content.push("{\"type\":\"image\",\"data\":\"${i.data}\",\"mimeType\":\"${i.mime}\"}") }
+    let extra = "${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}${if o.details.is_empty() { "" } else { ",\"details\":${o.details}" }}"
+    "{\"content\":[${std.text.join(content, ",")}],\"isError\":${if o.failed { "true" } else { "false" }}$extra}"
+}
+
 /// The built-in tool itself, whatever replaced it, for one that an extension made with `pi.create...Tool`.
-fn run_builtin(h: pi.host.Host, v: std.json.Value) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+fn run_builtin(mut h: pi.host.Host, v: std.json.Value) -> (bool, str) needs { pi.World, std.tasks.Tasks } {
+    let ops = pi.tool.text_at(v, "ops")
+    if !ops.is_empty() { return (true, outcome_json(run_custom(mut h, v, ops))) }
     let name = pi.tool.text_at(v, "name")
     let dir = pi.tool.text_at(v, "cwd")
     let shell = if name == "bash" { h.command_shell() } else { pi.tools.Shell {} }
-    if v.get_view("env") is .Some(.Object { keys, values }) {
-        for i in 0..values.len() { shell.env.push((keys[i].clone(), values[i].as_str() ?? "")) }
+    if name == "bash" {
+        let path = pi.tool.text_at(v, "shellPath")
+        if !path.is_empty() { shell.path = path }
+        for pair in move environment(v) { shell.env.push(pair) }
     }
     let cwd = if dir.is_empty() { h.cwd.clone() } else { dir }
-    let job = pi.builtin.Job { at: 0, name: name.clone(), args: pi.tool.raw_at(v, "args"), cwd, home: h.home.clone(), limit_ns: 0, shell, shrink: h.shrink, limits: h.limits }
-    let o = pi.builtin.run_all([job], h.stop)[0].clone()
-    let content: Vec<str> = ["{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}"]
-    for i in o.images { content.push("{\"type\":\"image\",\"data\":\"${i.data}\",\"mimeType\":\"${i.mime}\"}") }
-    (true, "{\"content\":[${std.text.join(content, ",")}],\"isError\":${if o.failed { "true" } else { "false" }}${if o.details.is_empty() { "" } else { ",\"details\":${o.details}" }}}")
+    let shrink = pi.tool.flag_at(v, "autoResizeImages", h.shrink)
+    let limits = if v.get_view("resizeOptions") is .Some(_) { pi.images.Limits.read(pi.tool.raw_at(v, "resizeOptions")) } else { h.limits }
+    let job = pi.builtin.Job { at: 0, name: name.clone(), args: pi.tool.raw_at(v, "args"), cwd, home: h.home.clone(), limit_ns: 0, shell, shrink, limits }
+    (true, outcome_json(pi.builtin.run_all([job], h.stop)[0]))
 }
 
 /// Answers one request from an extension with whether it worked and its JSON value or error text.
@@ -198,7 +208,22 @@ fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World
         return match std.sys.Env.var(pi.tool.text_at(v, "name")) { .Some(s) => (true, pi.tool.quoted(s)), .None => (true, "null") }
     }
     if op == "fetch" { return fetch(v) }
-    if op == "builtin" { return run_builtin(h, v) }
+    if op == "builtin" { return run_builtin(mut h, v) }
+    if op == "shell_env" {
+        let out: Vec<str> = []
+        for (name, value) in h.command_shell().env { out.push("${pi.tool.quoted(name)}:${pi.tool.quoted(value)}") }
+        return (true, "{${std.text.join(out, ",")}}")
+    }
+    if op == "bash_result" {
+        let data: Vec<u8> = []
+        if v.get_view("chunks") is .Some(list) {
+            for i in 0..list.len() { if list.at_view(i) is .Some(c) { for b in bytes_of(c.to_owned()) { data.push(b) } } }
+        }
+        let exit: Option<u64> = .None
+        if v.get_view("exit") is .Some(x) { exit = x.as_u64() }
+        let o = pi.tools.reported(data, h.command_shell().env, exit, pi.tool.text_at(v, "thrown"), pi.tool.count_at(v, "ms", 0) * 1000000)
+        return (true, outcome_json(o))
+    }
     if op == "credential" {
         let provider = pi.tool.text_at(v, "provider")
         if provider == h.ext.api_key.1 && !h.ext.api_key.0.is_empty() { return (true, "{\"type\":\"api_key\",\"key\":${pi.tool.quoted(h.ext.api_key.0)}}") }
@@ -402,7 +427,7 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, 
                 if start(mut h, vm, n, raw, mut procs) is .Some(d) { return .Some(d) }
                 continue
             }
-            let (ok, text) = serve(mut h, op, raw)
+            let (ok, text) = if op == "local_exec" { local_exec(mut h, vm, n, raw) } else { serve(mut h, op, raw) }
             if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
             if settle(vm, n, ok, if ok { text } else { pi.tool.quoted(text) }) is .Some(d) { return .Some(d) }
         }
@@ -667,7 +692,7 @@ pub fn pi.host.Host.load_extension_files(mut h: pi.host.Host, paths: Vec<str>) n
     if h.exe.is_empty() { h.exe = pi.host.own(h.cwd) }
     let builtins: Vec<str> = []
     for d in pi.builtin.defs() {
-        builtins.push("${pi.tool.quoted(d.name)}:{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"parameters\":${d.schema},\"promptSnippet\":${pi.tool.quoted(d.snippet)},\"promptGuidelines\":[${std.text.join(d.guidelines.map({ g => pi.tool.quoted(g) }), ",")}]${if d.sampling.is_empty() { "" } else { ",\"constrainedSampling\":{\"type\":\"json_schema\",\"strict\":${pi.tool.quoted(d.sampling)}}" }}}")
+        builtins.push("${pi.tool.quoted(d.name)}:{\"name\":${pi.tool.quoted(d.name)},\"description\":${pi.tool.quoted(d.about)},\"parameters\":${d.schema},\"promptSnippet\":${pi.tool.quoted(pi.context.snippet(d.name))},\"promptGuidelines\":[${std.text.join(pi.context.guidelines(d.name).map({ g => pi.tool.quoted(g) }), ",")}]${if d.sampling.is_empty() { "" } else { ",\"constrainedSampling\":{\"type\":\"json_schema\",\"strict\":${pi.tool.quoted(d.sampling)}}" }}}")
     }
     let info = "{\"builtins\":{${std.text.join(builtins, ",")}},\"execPath\":${pi.tool.quoted(h.exe)},\"flags\":{${std.text.join(given, ",")}},\"keys\":{${std.text.join(keys, ",")}},\"cwd\":${pi.tool.quoted(h.cwd)},\"home\":${pi.tool.quoted(h.home)},\"dir\":${pi.tool.quoted(h.dir)},\"version\":\"${pi.VERSION}\"}"
     if (try vm.eval("$RUNTIME(__send, $info)", "pi-extensions.js")) is .Err(e) { h.notes.push(e.text.clone()); vm.free(); return }
