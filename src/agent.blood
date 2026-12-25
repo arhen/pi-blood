@@ -13,11 +13,13 @@ pub enum Out { Stdout, Queue, None }
 pub linear struct Io {
     out: Out,
     queue: Vec<std.sync.Sink<str>>,
+    /// Also gets every line, so that extensions can be told of the updates afterwards.
+    tap: Vec<std.sync.Sink<str>>,
     stop: std.tasks.CancelSource,
 }
 
 /// Cancelling `stop` ends the run.
-pub fn Io.new(out: Out, stop: std.tasks.CancelSource) -> Io { Io { out, queue: Vec.new_linear<std.sync.Sink<str>>(), stop: move stop.share() } }
+pub fn Io.new(out: Out, stop: std.tasks.CancelSource) -> Io { Io { out, queue: Vec.new_linear<std.sync.Sink<str>>(), tap: Vec.new_linear<std.sync.Sink<str>>(), stop: move stop.share() } }
 
 pub fn Io.queued(events: std.sync.Channel<str>, stop: std.tasks.CancelSource) -> Io {
     let io = Io.new(Out.Queue, stop)
@@ -29,23 +31,26 @@ pub fn Io.queued(events: std.sync.Channel<str>, stop: std.tasks.CancelSource) ->
 pub fn Io.share(io: Io) -> Io {
     let other = Io.new(io.out, io.stop)
     if io.out == Out.Queue { other.queue.push_linear(io.queue[0].share()) }
+    if io.tap.len_linear() > 0 { other.tap.push_linear(io.tap[0].share()) }
     other
 }
 
 pub fn Io.close(move io: Io) {
-    let Io { queue, stop, .. } = move io
+    let Io { queue, tap, stop, .. } = move io
     std.tasks.CancelSource.close(move stop)
     queue.drain_with { move s => std.sync.Sink.release(move s) }
+    tap.drain_with { move s => std.sync.Sink.release(move s) }
 }
 
 pub fn Io.emit(io: Io, line: str) needs { pi.Crew, std.tasks.Tasks } {
+    if io.tap.len_linear() > 0 { let _ = io.tap[0].try_send(line.clone()) }
     if io.out == Out.Stdout {
         if (try std.sys.Stdio.write_out("$line\n")) is .Err(_) { io.stop.cancel() }
     } else if io.out == Out.Queue { let _ = io.queue[0].try_send(line.clone()) }
 }
 
 pub fn Io.update(io: Io, u: pi.message.Usage, event: str) needs { pi.World, std.tasks.Tasks } {
-    if io.out == Out.None { return }
+    if io.out == Out.None && io.tap.len_linear() == 0 { return }
     let line = std.bytes.Bytes.new()
     line.push_str("{\"type\":\"message_update\",\"usage\":")
     u.put(mut line)
@@ -459,9 +464,21 @@ fn Agent.ask(mut a: Agent, forced: str, io: Io) -> pi.message.Reply needs { pi.W
     a.message_event(io, "message_start", pi.message.Message.Assistant { reply: blank })
     let using = a.model.clone()
     let why = a.extension_auth(using.provider)
+    // The stream cannot run handlers while it runs; they hear each update when it has ended.
+    let tap = std.sync.Channel.new<str>(0)
+    let heard = a.host.ext.hears("message_update")
+    let out = io.share()
+    defer out.close()
+    if heard { out.tap.push_linear(move tap.sink()) }
     let got = if !why.is_empty() { pi.message.Reply { api: using.api.clone(), provider: using.provider.clone(), model: using.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
-        else if a.extension_stream(using, q, io) is .Some(own) { own.clone() }
-        else { let (streamed, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, io); streamed.clone() }
+        else if a.extension_stream(using, q, out) is .Some(own) { own.clone() }
+        else { let (streamed, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, out); streamed.clone() }
+    if heard {
+        let said = std.bytes.Bytes.new()
+        pi.message.Message.Assistant { reply: got.clone() }.put(mut said)
+        a.updates_heard(tap, "message_update", ",\"message\":${said.to_str() ?? "{}"}")
+    }
+    std.sync.Channel.release(move tap)
     pi.cache_warmer.began(mut a, q)
     if got.diagnostics.any({ d => d.contains("_strict_tools_fallback") }) { a.loose_session = a.session.id.clone() }
     a.provider_heard(got)
@@ -514,7 +531,12 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
         // As a tool of an extension does through `ctx`.
         let own = calls.any({ c => a.host.defs.any({ d => d.name == c.name && d.runner == pi.tool.Runner.Extension }) })
         if own || a.host.ext.hears("tool_call") || a.host.ext.hears("tool_result") { a.sync() }
-        a.host.watch(io.share())
+        // As with `message_update`: handlers hear of a call's updates once the calls have run.
+        let tap = std.sync.Channel.new<str>(0)
+        let heard = a.host.ext.hears("tool_execution_update")
+        let shown = io.share()
+        if heard { shown.tap.push_linear(move tap.sink()) }
+        a.host.watch(move shown)
         // `claude` answers some calls itself; those must not run.
         let free: Vec<pi.tool.Call> = []
         for c in calls { if pi.claude_cli.refused(a.sockets.claude, c.id).is_none() { free.push(c.clone()) } }
@@ -525,6 +547,8 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
             else { got.push(ran[next].clone()); next += 1 }
         }
         a.host.unwatch()
+        if heard { a.updates_heard(tap, "tool_execution_update", "") }
+        std.sync.Channel.release(move tap)
     }
     let stop = calls.len() > 0 && got.all({ o => o.terminate })
     for i in 0..calls.len() { pi.images.fit(mut got[i], a.host.shrink, a.host.limits) }
@@ -628,7 +652,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
     if a.speed.unverified.contains(pi.senja_speed.key(a.model)) { let _ = a.speed.restore(pi.senja_speed.who(a.models.dir, a.model), true) }
     let system = a.base_system()
     a.system = system.clone()
-    let added = a.before_start(text, images, mut system, if custom.is_empty() { "user" } else { "custom" })
+    let added = a.before_start(text, images, mut system, custom)
     // What the handlers asked for holds for this run already.
     a.apply(io)
     // What a handler wrote stays for the whole run; our own prompt follows the tools.

@@ -63,6 +63,10 @@ struct Ui {
     subs: pi.subagent.View = pi.subagent.View {},
     peek: Peek = Peek {},
     editor: pi.editor.Editor = pi.editor.Editor {},
+    /// The terminal's cursor shows in place of the drawn one.
+    hardware: bool = false,
+    /// Cells an inline image may take, 0 for none.
+    image_width: u64 = 60,
     clipboard: Option<pi.clipboard.Machine> = .None,
     /// Reply text that is not on the scrollback yet.
     text: str = "",
@@ -81,6 +85,7 @@ struct Ui {
     viewed: bool = false,
     /// Where full redraws are logged; "" for nowhere.
     redraw_log: str = "",
+    write_log: str = "",
     /// The regular mode's screen, kept while the full screen has the terminal.
     inline_state: Option<pi.screen.Inline> = Option.None,
     queued: Vec<str> = [],
@@ -341,11 +346,23 @@ fn Ui.replaced(mut u: Ui, a: pi.agent.Agent, from: u64) needs { pi.World, std.ta
 }
 
 /// The settings that change how the chat is drawn, read again after a reload.
-fn Ui.restyle(mut u: Ui, set: pi.settings.Settings) {
+fn Ui.restyle(mut u: Ui, set: pi.settings.Settings) needs { pi.World } {
     u.style.pad = set.output_pad()
     u.style.hide_thinking = set.hide_thinking()
     u.style.mermaid = set.mermaid()
+    u.apply_display(set)
     u.double_escape = set.value(["doubleEscapeAction"]).as_str() ?? "tree"
+}
+
+/// The settings that shape the screen and the editor.
+pub fn Ui.apply_display(mut u: Ui, set: pi.settings.Settings) needs { pi.World } {
+    u.style.show_urls = set.show_link_urls()
+    u.style.code_indent = set.code_indent()
+    u.editor.padding = set.editor_padding()
+    u.editor.menu_rows = set.menu_rows()
+    u.hardware = set.hardware_cursor()
+    u.image_width = set.image_width()
+    u.full.s.inline.clear_on_shrink = set.clear_on_shrink()
 }
 
 /// A click on a row of the conversation: a run of thinking, or an item that folds, turns the other way.
@@ -471,8 +488,9 @@ fn goal_notice(text: str, st: pi.view.Style) -> Vec<str> {
 
 /// Draws the image where the terminal can, else says what it is.
 fn Ui.picture(mut u: Ui, mime: str, data: str) needs { pi.Crew } {
-    let view = pi.term_image.View { id: pi.term_image.image_id(std.sys.Clock.now()), cell: u.term.cell ?? pi.term_image.Cell {} }
-    let drawn = pi.term_image.lines(data, mime, .None, view, u.caps, u.style.width) { d =>
+    let caps = if u.image_width == 0 { pi.term_image.override_with(u.caps, pi.term_image.Overrides { images: .Some("") }) } else { u.caps.clone() }
+    let view = pi.term_image.View { max_columns: u.image_width, id: pi.term_image.image_id(std.sys.Clock.now()), cell: u.term.cell ?? pi.term_image.Cell {} }
+    let drawn = pi.term_image.lines(data, mime, .None, view, caps, u.style.width) { d =>
         if pi.images.convert_png(d, mime) is .Some(png) { .Some(png.data.clone()) } else { .None }
     }
     for l in move drawn { u.add(Item.Line { text: l.clone() }) }
@@ -1267,7 +1285,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         return (out, row, 0, true)
     }
     for l in u.subs.widget(u.style.theme, u.cols - 1, pi.now_ms()) { out.push(l.clone()); u.peek.rows += 1 }
-    for (_, lines) in u.ext.widgets { for l in lines { out.push(pi.ansi.fit(pi.ext_ui.styled(l), u.cols - 1)) } }
+    u.widgets(false, mut out)
     let level = u.facts.thinking.clone()
     let bash = u.editor.text().trim_start().starts_with("!")
     let token = if bash { "bashMode" } else { "thinking${std.text.upper(level[0..1])}${level[1..]}" }
@@ -1287,6 +1305,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         row = out.len() - 1
         col = 0
     } else { for l in screen.lines { out.push(l.clone()) } }
+    u.widgets(true, mut out)
     // The menu takes the footer's place.
     if !u.editor.showing_menu() {
         let lines = if u.ext.footer is .Some(own) { own.map({ l => pi.ansi.fit(pi.ext_ui.styled(l), u.cols - 1) }) } else if u.senja.off { pi.footer.render(u.facts, u.style.theme, u.cols - 1) } else { pi.senja.footer(u.facts, u.senja, u.style.theme, u.cols - 1, std.sys.Clock.now() / 1000000) }
@@ -1296,6 +1315,14 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
 }
 
 fn Ui.animating(u: Ui) -> bool { u.sel is .Some(s) && s.animated() }
+
+/// The extensions' widgets above or below the editor.
+fn Ui.widgets(u: Ui, below: bool, mut out: Vec<str>) {
+    for (key, lines) in u.ext.widgets {
+        if u.ext.below.contains(key) != below { continue }
+        for l in lines { out.push(pi.ansi.fit(pi.ext_ui.styled(l), u.cols - 1)) }
+    }
+}
 
 fn Ui.draw(mut u: Ui) needs { pi.Crew } {
     let size = try std.os.term_winsize(1)
@@ -1325,15 +1352,24 @@ fn Ui.draw(mut u: Ui) needs { pi.Crew } {
     let (lines, row, col, cursor) = u.live()
     // Before the terminal is set up there is nowhere to draw.
     if !u.full.active() { return }
+    let out = u.compose(lines, row, col, cursor)
+    let _ = try std.sys.Stdio.write_out(out)
+    pi.screen.log_write(u.write_log, out)
+    u.pacer.drew(began, pi.now_ms() - began, why)
+    if !u.redraw_log.is_empty() { pi.screen.log_redraws(u.redraw_log, u.full.s.take_redraws()) }
+}
+
+/// What to write for the lines of [[Ui.live]]. `cursor` asks for the terminal's cursor; the setting does so
+/// wherever a field drew its own, which the screen then drops.
+pub fn Ui.compose(mut u: Ui, lines: Vec<str>, row: u64, col: u64, cursor: bool) -> str needs { pi.Crew } {
     let live: Vec<str> = []
     let dock: Vec<str> = []
     for i in 0..lines.len() { if i < u.dock_at { live.push(lines[i].clone()) } else { dock.push(lines[i].clone()) } }
     if u.wipe { u.full.clear(); u.wipe = false }
-    let out = u.full.frame(u.ready, live, move dock, row - std.num.min<u64>(row, u.dock_at), col, cursor, pi.now_ms())
+    let shown = cursor || (u.hardware && row < lines.len() && lines[row].contains(pi.screen.FAKE_START))
+    let out = u.full.frame(u.ready, live, move dock, row - std.num.min<u64>(row, u.dock_at), col, shown, pi.now_ms())
     u.ready.clear()
-    let _ = try std.sys.Stdio.write_out(out)
-    u.pacer.drew(began, pi.now_ms() - began, why)
-    if !u.redraw_log.is_empty() { pi.screen.log_redraws(u.redraw_log, u.full.s.take_redraws()) }
+    out
 }
 
 fn Ui.why(u: Ui) -> pi.pacer.Why { if u.typed { .Input } else if u.viewed { .View } else { .Content } }
@@ -1694,6 +1730,7 @@ fn Ui.switch_mode(mut u: Ui, set: pi.settings.Settings, mode: str) needs { pi.Wo
         if u.inline_state.take() is .Some(state) { u.full.s.restore_render_state(state) }
         u.wipe = false
     }
+    u.apply_display(set)
 }
 
 /// Lets the full screen take its input first; returns whether the program gets it.
@@ -2829,6 +2866,8 @@ fn Ui.settings_menu(mut u: Ui, mut a: pi.agent.Agent, mut p: std.sys.Poller) nee
         if key == "notices" { u.notices_menu(a, mut p); continue }
         let written = pi.settings_screen.next(current_settings(a), key) ?? continue
         u.save(a, key.split("."), written)
+        u.apply_display(current_settings(a))
+        if key.starts_with("markdown.show") { u.redraw() }
         let value = std.text.replace(written, "\"", "")
         if key == "compaction.enabled" { a.auto_compact = value == "true"; u.facts.auto = a.auto_compact }
         if key == "hideThinkingBlock" { u.style.hide_thinking = value == "true"; u.redraw() }
@@ -3349,6 +3388,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
     u.status_setting = std.sys.Env.var("PI_PROGRAM_STATUS") ?? ""
     u.fallback = .Some(pi.terminal.fallback_size(std.sys.Env.var("COLUMNS") ?? "", std.sys.Env.var("LINES") ?? ""))
     if std.sys.Env.var("PI_TUI_DEBUG_REDRAW") == .Some("1") { u.redraw_log = a.host.dir.clone() }
+    u.write_log = pi.screen.write_log(std.sys.Env.var("PI_TUI_WRITE_LOG") ?? "")
     let early = current_settings(a)
     let asked = pi.args.parse(std.os.args()).tui_mode
     if (if asked.is_empty() { early.tui_mode() } else { asked }) == "fullscreen" {
@@ -3392,6 +3432,7 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
     u.double_escape = set.value(["doubleEscapeAction"]).as_str() ?? "tree"
     u.style.links = u.caps.hyperlinks
     u.style.mermaid = set.mermaid()
+    u.apply_display(set)
     u.draw()
     let listing = pi.listing.of(a, set.quiet_startup(), verbose)
     u.add(Item.Brand { shown: listing.header() })
