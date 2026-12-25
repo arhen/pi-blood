@@ -29,6 +29,9 @@ test "initializes the connection before exposing server information" {
         assert pi.parity.mcp_fake.at(got[0], "params protocolVersion") == "\"2025-11-25\""
         assert pi.parity.mcp_fake.at(got[0], "params clientInfo name") == "\"pi\""
         assert got[1] == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"
+        assert pi.parity.mcp_fake.at(got[0], "id") == "1"
+        assert pi.parity.mcp_fake.at(got[0], "params") == "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"roots\":{}},\"clientInfo\":{\"name\":\"pi\",\"version\":\"${pi.VERSION}\"}}"
+        assert s.caps == r#"{"tools":{"listChanged":true},"resources":{}}"#
         s.close()
     }
 }
@@ -112,10 +115,19 @@ test "renews the timeout on progress" {
         s.config.timeout_ms = 400
         assert pi.parity.mcp_fake.call(mut s, "slow", "{}") == "MCP request timed out after 400ms"
         s.close()
-        let p = pi.parity.mcp_fake.server(d, r#""on":{"tools/call":[{"before":[{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"$id","progress":1,"total":2}}],"delay":300,"result":{"content":[{"type":"text","text":"done"}]}}]}"#)
+        // The answer comes after the time of the request; only the progress halfway renews it.
+        let p = pi.parity.mcp_fake.server(d, r#""on":{"tools/call":[{"delay":4000,"between":[{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"$id","progress":1,"total":2}}],"result":{"content":[{"type":"text","text":"done"}]}}]}"#)
         assert pi.parity.mcp_fake.connect(mut p) == ""
-        p.config.timeout_ms = 450
-        assert pi.parity.mcp_fake.call(mut p, "slow", "{}") == text_result("done")
+        p.config.timeout_ms = 3000
+        let never = std.tasks.CancelSource.new()
+        defer std.tasks.CancelSource.close(move never)
+        let told: Vec<str> = []
+        let done = try { let id = p.send("tools/call", pi.mcp.call_params("slow", "{}"))?; pi.mcp.call_result(p.wait_telling(id, never, { (t: str) -> () => told.push(t.clone()) })?)? }
+        match done {
+            .Ok(r) => assert r.encode() == text_result("done"),
+            .Err(_) => assert false,
+        }
+        assert told == ["Progress 1/2"]
         p.close()
     }
 }
@@ -309,6 +321,15 @@ test "bounds the request that opens the connection with connectTimeoutMs" {
         s.config.timeout_ms = 300
         assert pi.parity.mcp_fake.connect(mut s) == "MCP request timed out after 300ms"
         s.close()
+        // A server started again after it refused `initialize` gets 10 seconds, however long its requests may take.
+        let e = pi.parity.mcp_fake.dir()
+        let again = pi.parity.mcp_fake.server(e, "\"modern\":true,\"once\":\"$e/once\",\"on\":{\"server/discover\":[{\"exit\":true},{\"silent\":true}]}")
+        again.config.timeout_ms = 120000
+        let began = std.sys.Clock.now()
+        assert !pi.parity.mcp_fake.connect(mut again).is_empty()
+        assert std.sys.Clock.now() - began < 60000000000
+        assert pi.parity.mcp_fake.methods(e) == "initialize server/discover server/discover notifications/cancelled"
+        again.close()
     }
 }
 
@@ -352,6 +373,8 @@ test "answers input requests and sends the request again until it completes" {
         assert pi.parity.mcp_fake.at(calls[1], "params name") == "\"needs-roots\"" && pi.parity.mcp_fake.at(calls[1], "params arguments") == r#"{"a":1}"#
         assert pi.parity.mcp_fake.at(calls[1], "params inputResponses") == answers && pi.parity.mcp_fake.at(calls[1], "params requestState") == "\"state-1\""
         assert pi.parity.mcp_fake.at(calls[0], "id") != pi.parity.mcp_fake.at(calls[1], "id")
+        for c in calls { assert pi.parity.mcp_fake.at(c, "params _meta") == "{\"progressToken\":${pi.parity.mcp_fake.at(c, "id")},${meta()[1..]}" }
+        assert pi.parity.mcp_fake.at(calls[0], "params name") == "\"needs-roots\"" && pi.parity.mcp_fake.at(calls[0], "params arguments") == r#"{"a":1}"#
         s.close()
     }
 }
@@ -404,7 +427,7 @@ test "reports transport errors without failing pending requests" {
         let s = pi.parity.mcp_fake.server(d, r#""on":{"tools/call":[{"before":["stray log line"],"result":{"content":[]}}]}"#)
         assert pi.parity.mcp_fake.connect(mut s) == ""
         assert pi.parity.mcp_fake.call(mut s, "wait", "") == r#"{"content":[]}"#
-        assert s.problems.len() == 1
+        assert s.problems.len() == 1 && s.problems[0].contains("stray log line")
         s.close()
     }
 }
@@ -419,6 +442,7 @@ test "notifies close listeners once when the transport drops" {
             .Ok(_) => assert false,
             .Err(e) => assert e.lost && e.text == "MCP connection closed",
         }
+        assert pi.parity.mcp_fake.call(mut s, "wait", "") == "MCP connection closed"
         s.close()
     }
 }
@@ -439,10 +463,18 @@ const LISTENS: str = r#""server/discover":[{"result":{"supportedVersions":["2026
 test "opens a stream, delivers its notifications, and ends it when closed" {
     provide { pi.World } {
         let d = pi.parity.mcp_fake.dir()
-        let s = modern(d, "$LISTENS,\"subscriptions/listen\":[{\"silent\":true}]")
+        let note = r#"{"jsonrpc":"2.0","method":"notifications/subscriptions/acknowledged","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"$id"},"notifications":{"toolsListChanged":true}}},{"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{"_meta":{"io.modelcontextprotocol/subscriptionId":"$id"}}}"#
+        let s = modern(d, "$LISTENS,\"subscriptions/listen\":[{\"silent\":true,\"before\":[$note]}]")
         assert pi.parity.mcp_fake.connect(mut s) == ""
         let id = s.listen
-        assert id > 0
+        assert id > 0 && !s.stale
+        std.sys.Clock.sleep(std.time.millis(300))
+        s.poll()
+        assert s.stale
+        let got = pi.parity.mcp_fake.received(d)
+        let asked = got[got.len() - 1].clone()
+        assert pi.parity.mcp_fake.at(asked, "params notifications") == r#"{"toolsListChanged":true}"#
+        assert pi.parity.mcp_fake.at(asked, "params _meta") == meta()
         s.close()
         assert has(pi.parity.mcp_fake.received(d), "\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":$id}")
     }

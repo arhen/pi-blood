@@ -88,9 +88,24 @@ test "rejects a line that exceeds the limit before its line ending arrives" {
 }
 
 test "cancels the stream when an event exceeds the limit" {
-    // The request fails, so its response stream is closed with it.
-    let (why, sent) = limited(128, "data: ${"x".repeat(512)}\n\n", "", 1)
-    assert why == "MCP SSE event exceeds 128 bytes" && sent == 1
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let big = "data: ${"x".repeat(512)}\n\n"
+        let (child, s, why) = open(d, "\"tools/call\":[{\"sse\":[${pi.tool.quoted(big)}],\"open\":true}]", false)?
+        defer std.sys.IoChild.abort(move child)
+        assert why == ""
+        s.max_message = 128
+        assert called(mut s, "big") == "MCP SSE event exceeds 128 bytes"
+        // The server keeps the response open; the client closes it.
+        let closed = false
+        for _ in 0..100 {
+            closed = (std.sys.Fs.read_text("$d/log") ?? "").contains("{\"closed\":\"big\"}")
+            if closed { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        assert closed
+        s.close()
+    }
 }
 
 test "handles JSON and SSE responses with session and protocol headers" {
@@ -192,7 +207,7 @@ test "reads only an excerpt of HTTP error bodies and cancels the rest" {
 test "decodes JSON responses split inside a BOM and a multi-byte character" {
     provide { pi.World } {
         let d = pi.parity.mcp_fake.dir()
-        let body = "{\"body\":\"\u{feff}{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"é€\\\"}]}}\"}"
+        let body = "{\"split\":\"\u{feff}{\\\"jsonrpc\\\":\\\"2.0\\\",\\\"id\\\":2,\\\"result\\\":{\\\"content\\\":[{\\\"type\\\":\\\"text\\\",\\\"text\\\":\\\"é€\\\"}]}}\"}"
         let (child, s, why) = open(d, "\"tools/call\":[$body]")?
         defer std.sys.IoChild.abort(move child)
         assert why == "" && pi.parity.mcp_fake.call(mut s, "echo", "{}") == r#"{"content":[{"type":"text","text":"é€"}]}"#
@@ -319,8 +334,16 @@ test "fails only the request whose SSE stream breaks" {
         defer std.sys.IoChild.abort(move child)
         defer s.close()
         assert why == ""
-        assert called(mut s, "broken").contains("MCP response stream failed")
-        assert called(mut s, "slow") == HELLO
+        // Both are under way when one breaks.
+        let calls: Vec<pi.mcp.Outgoing> = []
+        for name in ["slow", "broken"] { calls.push(pi.mcp.Outgoing { params: pi.mcp.call_params(name, "{}"), limit_ms: 5000 }) }
+        let stops = Vec.new_linear<std.tasks.CancelSource>()
+        stops.push_linear(std.tasks.CancelSource.new())
+        let got = s.send_all(calls, stops)
+        stops.drain_with { move c => std.tasks.CancelSource.close(move c) }
+        let ends: Vec<str> = []
+        for r in got { ends.push(match r.clone() { .Ok(id) => answer_of(mut s, id), .Err(e) => e.text.clone() }) }
+        assert ends[0] == HELLO && ends[1].contains("MCP response stream failed")
         assert s.problems.len() == 1
     }
 }
@@ -436,6 +459,7 @@ test "hands 401 and insufficient-scope 403 responses to the auth provider with t
             // The 403: more scope needs the user, so the built-in provider asks for a sign-in.
             assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == "MCP server \"test\" requires sign-in. Run /mcp to sign in."
             assert pi.oauth.challenge_of(s.challenge).scope == "admin"
+            save(d, url, "admin")
             s.bearer = "admin"
             assert pi.parity.mcp_fake.call(mut s, "echo", "{}") == HELLO
             s.close()
