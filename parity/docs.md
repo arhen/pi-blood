@@ -69,4 +69,4 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 
 ## Ported rows, sampled
 
-60 random rows compared assertion by assertion: 9 asserted less than upstream. 8 now assert it (`provider_stream_event` also gained `provider`, `api` and `model`); `mcp/test/client.test.ts:486` is pending (`discoverError`).
+60 random rows compared assertion by assertion: 9 asserted less than upstream. 8 now assert it (`provider_stream_event` also gained `provider`, `api` and `model`); `mcp/test/client.test.ts:486` is ported: `discoverError` is only read to tell a timeout apart.
