@@ -34,10 +34,11 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 |---|---|---|
 | `thinking_level_changed` event | docs/json.md:124 | Fixed: "rpc emits thinking_level_changed before its response". Changes from RPC commands and extensions; print JSON mode changes no level itself |
 | `setWidget` `placement: "belowEditor"` | docs/rpc-extension-ui.md:144 | Fixed: "a widget placed belowEditor is drawn under the editor" |
-| `get_commands` `sourceInfo` | docs/rpc-commands.md:826 | Fixed for prompts and skills: "rpc get_commands says where a prompt template comes from". Missing: extension commands have none; `origin` is always `top-level`, no `baseDir` |
+| `get_commands` `sourceInfo` | docs/rpc-commands.md:826 | Prompts and skills: "rpc get_commands says where a prompt template comes from", "rpc get_commands gives a skill its scope". Missing: extension commands have none |
 
 ## What was checked
 
 - Run: `pi mcp add/list/remove` against `test/mcp-server.mjs`; `thinkingBudgets` and project settings; the display settings on drawn output.
-- By name in the source, not run: mcp.md and codemode.md fields and messages (no gap found besides the worker limit); flags of cli.md (all parsed; `--approve` is not an `mcp` option, as upstream); slash commands (only `/changelog` absent, out of scope); keybinding ids, RPC command names, event types, models.json fields.
+- Run by the reviewer against upstream: MCP stdio, HTTP, OAuth, stateless protocol, exposure, resources, the tool flags, and the codemode limits and helpers.
+- Not run: exposure and enable/disable from the `/mcp` screen, `clientRegistration`/`clientName`/`authServerMetadataUrl`, extension-registered servers, `mcp.log` rotation (all present in the source); flags of cli.md (all parsed; `--approve` is not an `mcp` option, as upstream); slash commands (only `/changelog` absent, out of scope); keybinding ids, RPC command names, event types, models.json fields.
 - Not reached: the behavior described in skills.md, prompt-templates.md, themes.md, sessions.md, compaction.md, packages.md and virtual-models.md beyond their ported upstream tests.

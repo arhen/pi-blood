@@ -89,6 +89,9 @@ struct Ui {
     /// The regular mode's screen, kept while the full screen has the terminal.
     inline_state: Option<pi.screen.Inline> = Option.None,
     queued: Vec<str> = [],
+    /// An extension listens for keys, and the one in hand has been through it.
+    listens: bool = false,
+    heard: bool = false,
     /// Follow-ups the run takes once it has answered.
     later: Vec<str> = [],
     /// Prompts to send once the run ends.
@@ -198,9 +201,11 @@ struct Goto { to: str, summary: bool = false, focus: str = "" }
 const TREE_BUSY: str = "Wait for the current compaction or tree navigation to finish before navigating the session tree.";
 
 /// A device code sign-in that waits. Enter opens its page and copies the code, once.
-struct Device { url: str, code: str, note: str = "" }
+/// `browser`, `copy`: what confirming does; a provider of an extension may turn either off.
+struct Device { url: str, code: str, note: str = "", browser: bool = true, copy: bool = true }
 
 enum Act {
+    Typed { data: str },
     None,
     Submit { text: str },
     Quit,
@@ -464,7 +469,7 @@ fn Ui.draws_in(u: Ui, item: Item, style: pi.view.Style) -> Vec<str> {
         }
         .Line { text } => [text.clone()],
         .Calls { group } => pi.senja_rows.lines(group, style, u.width(), u.look),
-        .Brand { shown } => if !u.senja.off { pi.senja.header(pi.VERSION, style.theme, style.width) } else if shown { ["${pi.ansi.BOLD}${style.theme.fg("accent", "pi-blood")}\x1b[22m ${style.theme.fg("muted", "${pi.VERSION} · /help shows commands and keys")}"] } else { [] },
+        .Brand { shown } => if u.ext.header is .Some(lines) { lines.map({ l => pi.ansi.fit(pi.ext_ui.styled(l), style.width) }) } else if !u.senja.off { pi.senja.header(pi.VERSION, style.theme, style.width) } else if shown { ["${pi.ansi.BOLD}${style.theme.fg("accent", "pi-blood")}\x1b[22m ${style.theme.fg("muted", "${pi.VERSION} · /help shows commands and keys")}"] } else { [] },
         .Resources { listing } => pi.listing.draw(listing, style),
     }
 }
@@ -722,27 +727,31 @@ fn Ui.device_lines(u: Ui, d: Device, mut out: Vec<str>) {
     let width = u.cols - 1
     for l in move pi.ansi.wrap(printed(d.url), width, 0) { out.push(u.paint("accent", l)) }
     out.push(pi.ansi.fit(u.paint("warning", "Enter code: ${pi.ansi.clean(d.code)}"), width))
-    let hint = if d.note.is_empty() { "(${std.text.join(u.keys.keys("tui.select.confirm"), "/")} to open browser and copy code)" } else { d.note.clone() }
-    out.push(pi.ansi.fit(u.paint("dim", hint), width))
+    let what: str = if d.browser && d.copy { "open browser and copy code" } else if d.browser { "open browser" } else { "copy code" }
+    let hint = if !d.note.is_empty() { d.note.clone() } else if d.browser || d.copy { "(${std.text.join(u.keys.keys("tui.select.confirm"), "/")} to $what)" } else { "" }
+    if !hint.is_empty() { out.push(pi.ansi.fit(u.paint("dim", hint), width)) }
 }
 
 fn Ui.confirm_device(mut u: Ui) needs { pi.Crew, std.tasks.Tasks } {
     let d = (u.device.clone()) ?? return
     let note = "Browser open requested"
-    if u.clipboard.clone() is .Some(machine) {
+    if !d.copy {} else if u.clipboard.clone() is .Some(machine) {
         let done = pi.clipboard.copy(machine, d.code)
         if !done.osc.is_empty() { let _ = try std.sys.Stdio.write_out(done.osc) }
         note = if done.error.is_empty() { "Code copied to clipboard" } else { "Copy code manually" }
     }
-    pi.oauth.open_page(d.url, u.browser)
-    u.device = .Some(Device { url: d.url.clone(), code: d.code.clone(), note })
+    if d.browser { pi.oauth.open_page(d.url, u.browser) }
+    let done = d.clone()
+    done.note = note
+    u.device = .Some(done)
     u.dirty = true
 }
 
 fn Ui.notice(mut u: Ui, text: str) {
     if pi.login.device_asked(text) is .Some(d) {
         u.sign_url = ""
-        u.device = .Some(Device { url: d.0.clone(), code: d.1.clone() })
+        let said = d.1.split("\x1f")
+        u.device = .Some(Device { url: d.0.clone(), code: said[0].clone(), browser: !said.contains("no-browser"), copy: !said.contains("no-copy") })
         return
     }
     u.note(text, "warning")
@@ -1016,6 +1025,7 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
     }
     if kind == "extension_ui_request" {
         let (text, escape) = u.ext.take(v)
+        u.applies()
         u.editor.triggers = u.ext.triggers.clone()
         u.waiting()
         if !text.is_empty() { u.editor.set_text(text) }
@@ -1023,6 +1033,56 @@ fn Ui.event(mut u: Ui, line: str) needs { pi.Crew } {
         u.facts.statuses.clear()
         for (_, status) in u.ext.statuses { u.facts.statuses.push(status.clone()) }
     }
+}
+
+/// Does what an extension asked of the screen itself.
+fn Ui.applies(mut u: Ui) {
+    if u.ext.label.take() is .Some(label) {
+        u.style.thinking_label = if label.is_empty() { "Thinking..." } else { label }
+        u.redraw()
+    }
+    if u.ext.expand.take() is .Some(open) { u.expand(open) }
+    if !u.ext.paste.is_empty() {
+        let text = std.mem.replace(mut u.ext.paste, "")
+        u.editor.keys = u.keys.clone()
+        let _ = u.editor.input("\x1b[200~$text\x1b[201~")
+    }
+    if u.ext.mirror.take() is .Some(text) { if text != u.editor.text() { u.editor.set_text(text) } }
+    while u.ext.submitted.len() > 0 { u.follow.push(u.ext.submitted.remove(0) ?? break) }
+    if u.ext.redraw { u.ext.redraw = false; u.redraw() }
+    u.dirty = true
+}
+
+fn Ui.expand(mut u: Ui, open: bool) {
+    u.style.expanded = open
+    u.flips.retain({ f => u.log[f.0] is .Reply { .. } })
+    u.reset_rows()
+    u.redraw()
+}
+
+/// Hands a key to the extensions that listen, between runs; what they leave is pressed as usual.
+fn Ui.hear(mut u: Ui, mut a: pi.agent.Agent, data: str) -> Act needs { pi.World, std.tasks.Tasks } {
+    a.host.ext.typed = u.editor.expanded_text()
+    a.host.ext.expanded = u.style.expanded
+    let events = std.sync.Channel.new<str>(0)
+    let stop = std.tasks.CancelSource.new()
+    let io = pi.agent.Io.queued(events, stop)
+    a.host.screen.push_linear(move pi.agent.Io.queued(events, stop))
+    let name = pi.keys.parse(data, u.keys.mode) ?? ""
+    let got = a.ask_extensions("terminal_input", "{\"data\":${pi.tool.quoted(data)},\"name\":${pi.tool.quoted(name)},\"text\":${pi.tool.quoted(a.host.ext.typed)},\"width\":${u.cols}}")
+    a.flush(io)
+    io.close()
+    while a.host.screen.len() > 0 { let s = a.host.screen.pop_linear() ?? break; s.close() }
+    while events.try_recv() is .Ok(line) { u.event(line) }
+    std.sync.Channel.release(move events)
+    std.tasks.CancelSource.close(move stop)
+    u.dirty = true
+    if pi.tool.flag_at(got, "consumed", false) { return Act.None }
+    u.heard = true
+    let other = pi.tool.text_at(got, "data")
+    let act = u.press(if other.is_empty() { data } else { other })
+    u.heard = false
+    act
 }
 
 // ---- drawing ----
@@ -1174,7 +1234,7 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
         u.dock_at = out.len()
         let spin = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
         let at = (std.sys.Clock.now() / 80000000 % 10) * 3
-        u.editor.spinner = u.paint(if u.retry is .Some(_) { "warning" } else { "accent" }, spin[at..at + 3].clone())
+        u.editor.spinner = if u.ext.spinner(std.sys.Clock.now() / 1000000) is .Some(frame) { pi.ext_ui.styled(frame) } else { u.paint(if u.retry is .Some(_) { "warning" } else { "accent" }, spin[at..at + 3].clone()) }
         u.editor.status = u.paint("muted", u.running_label(std.sys.Clock.now()))
         u.mode_working(spin[at..at + 3].clone())
         // A chooser or dialog stands where the editor is, so the status then has a line of its own.
@@ -1234,15 +1294,21 @@ fn Ui.live(mut u: Ui) -> (Vec<str>, u64, u64, bool) needs { pi.Crew } {
     pi.mode.dress(mut u.editor, u.style.theme, u.mode.clone(), u.style.theme.fg_code(token), u.busy)
     u.editor.accent = u.style.theme.fg_code("accent")
     u.editor.dim = u.style.theme.fg_code("muted")
+    // While a run goes on keys do not reach an extension's editor, so ours takes over.
+    let own: Option<Vec<str>> = if u.busy { .None } else { u.ext.editor.clone() }
     let screen = u.editor.render(u.cols)
     let row = out.len() + screen.row
     let col = screen.col
     u.editor_top = out.len() - u.dock_at
-    for l in screen.lines { out.push(l.clone()) }
+    if own is .Some(lines) {
+        for l in lines { out.push(pi.ansi.fit(pi.ext_ui.styled(l), u.cols - 1)) }
+        row = out.len() - 1
+        col = 0
+    } else { for l in screen.lines { out.push(l.clone()) } }
     u.widgets(true, mut out)
     // The menu takes the footer's place.
     if !u.editor.showing_menu() {
-        let lines = if u.senja.off { pi.footer.render(u.facts, u.style.theme, u.cols - 1) } else { pi.senja.footer(u.facts, u.senja, u.style.theme, u.cols - 1, std.sys.Clock.now() / 1000000) }
+        let lines = if u.ext.footer is .Some(own) { own.map({ l => pi.ansi.fit(pi.ext_ui.styled(l), u.cols - 1) }) } else if u.senja.off { pi.footer.render(u.facts, u.style.theme, u.cols - 1) } else { pi.senja.footer(u.facts, u.senja, u.style.theme, u.cols - 1, std.sys.Clock.now() / 1000000) }
         for l in move lines { out.push(l) }
     }
     (out, row, col, false)
@@ -1352,6 +1418,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if u.busy && u.status == RELOADING && u.sel.is_none() && u.ext.top().is_none() { return Act.None }
     u.dirty = true
     let keys = u.keys.clone()
+    if u.listens && !u.heard && !u.busy && u.sel.is_none() && u.tree.is_none() && u.resume.is_none() && u.ext.top().is_none() { return Act.Typed { data: data.clone() } }
     if u.resume.is_some() {
         let k = u.resume.take() ?? return Act.None
         let event = k.input(data, pi.now_ms())
@@ -1376,9 +1443,11 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
         u.waiting()
         return if answer is .Some(line) { Act.Answer { line: line.clone() } } else { Act.None }
     }
-    if u.device is .Some(d) && keys.matches(data, "tui.select.confirm") && u.editor.text().is_empty() {
+    if u.device is .Some(d) && (d.browser || d.copy) && keys.matches(data, "tui.select.confirm") && u.editor.text().is_empty() {
         if !d.note.is_empty() { return Act.None }
-        u.device = .Some(Device { url: d.url.clone(), code: d.code.clone(), note: "Copying code..." })
+        let asked = d.clone()
+        asked.note = if d.copy { "Copying code..." } else { "Opening browser..." }
+        u.device = .Some(asked)
         return Act.Command { line: "/confirm-device" }
     }
     if u.subs.pane != 0 || u.subs.selected.is_some() {
@@ -1423,10 +1492,7 @@ fn Ui.press(mut u: Ui, data: str) -> Act needs { pi.Crew } {
     if keys.matches(data, "app.model.select") { return Act.Model }
     if !(u.busy && u.linked) && keys.matches(data, "app.message.copy") { return Act.Command { line: "/copy-key" } }
     if keys.matches(data, "app.tools.expand") {
-        u.style.expanded = !u.style.expanded
-        u.flips.retain({ f => u.log[f.0] is .Reply { .. } })
-        u.reset_rows()
-        u.redraw()
+        u.expand(!u.style.expanded)
         u.status_line("Tool output: ${if u.style.expanded { "expanded" } else { "collapsed" }}")
         return Act.None
     }
@@ -1852,6 +1918,7 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str
         // Some terminals drop the indicator unless it is repeated.
         if u.progressed > 0 && std.sys.Clock.now() - u.progressed >= 1000000000 { u.show_progress(true) }
         u.draw()
+        if u.ext.news(u.editor.expanded_text(), u.style.expanded) is .Some(said) { let _ = answers.try_send(said.clone()) }
         match u.step(mut p, FRAME_MS) {
             .Submit { text } => {
                 let warming = u.status == WARMING
@@ -2081,6 +2148,11 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     a.host.titles = !u.senja.off
     u.held = a.host.ext.markdown > 0
     u.status = status.clone()
+    u.ext.telling = a.host.ext.reads_screen
+    a.host.ext.typed = u.editor.expanded_text()
+    a.host.ext.expanded = u.style.expanded
+    // What was reloaded draws again, or is gone.
+    if status == RELOADING { u.ext = pi.ext_ui.Screen {}; u.applies() }
     u.began = std.sys.Clock.now()
     u.tree_settings(a)
     let session = a.session.id.clone()
@@ -2213,8 +2285,8 @@ fn Ui.refresh(mut u: Ui, a: pi.agent.Agent) needs { pi.World, std.tasks.Tasks } 
     for line in pi.commands.LIST.split("\n") { let at = line.find("=") ?? continue; u.offers.push((line[0..at].clone(), line[at + 1..].clone())) }
     u.ext_commands.clear()
     for (n, about) in a.host.ext.commands { u.offers.push((n.clone(), about.clone())); u.ext_commands.push(n.clone()) }
-    for t in a.res.templates { u.offers.push((t.name.clone(), t.about.clone())) }
-    for s in a.res.skills { if a.res.skill_commands { u.offers.push(("skill:${s.name}", s.about.clone())) } }
+    for t in a.res.templates { u.offers.push((t.name.clone(), "${a.res.tag(t.path)} ${t.about}".trim())) }
+    for s in a.res.skills { if a.res.skill_commands { u.offers.push(("skill:${s.name}", "${a.res.tag(s.path)} ${s.about}".trim())) } }
     u.shortcuts.clear()
     for (key, _) in pi.ext.bound(a.host.ext.shortcuts, a.host.ext.keys).0 { u.shortcuts.push(key.clone()) }
     u.report.name = a.name.clone()
@@ -3433,7 +3505,10 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
             }
             u.draw_custom(mut a)
             u.draw()
-            match u.step(mut p, std.num.min<u64>(due ?? 500, 500).to_i64()) {
+            u.listens = a.host.ext.hears("terminal_input")
+            let did = u.step(mut p, std.num.min<u64>(due ?? 500, 500).to_i64())
+            if did is .Typed { data } { did = u.hear(mut a, data) }
+            match did {
                 .Submit { text } => line = text.clone(),
                 .Quit => break,
                 .Complete => u.complete_extended(mut a),
