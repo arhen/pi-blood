@@ -2206,6 +2206,21 @@ export default (pi) => {
 		assert.match(out, /digger is working/, out);
 		await until(() => seen.some((q) => isChild(q.body) && texts(q.body).includes("look deeper")), () => "the child never heard it: " + out);
 	},
+	async "subagent: the mouse wheel scrolls an open session on the full screen"() {
+		const at = setup({ ".pi-blood/settings.json": { tuiMode: "fullscreen", fullscreenWheelScrollLines: 3 } });
+		const long = Array.from({ length: 90 }, (_, i) => `line ${i}.`).join("\n\n");
+		team([script_of('// @title: Start a digger\nreturn await tools.subagent({ agent: "digger", task: "DIG" })'), { text: "waiting" }, { text: "noted" }], () => ({ text: long }));
+		const steps = ["@1", "go\\r", "@3", "/subagents peek\\r", "@0.5", "\\r", "@1", "?", "\\x1b[<64;10;10M", "@0.4", "\\x1b[<64;10;10M", "@0.4", "?", "\\x1b[<65;10;10M", "@0.4", "\\x1b[<65;10;10M", "@0.4", "?", "\\x1b", "\\x03", "\\x03", "@0.3"];
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
+		running.add(child);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stderr.on("data", (d) => (out += d));
+		await new Promise((ok) => child.on("close", ok));
+		running.delete(child);
+		assert.match(out, /◀ Leader/, out);
+		assert.match(out, /6 lines above live/, out);
+	},
 	async "subagent: a failed task is resumed in its session, and the runs come back with the session"() {
 		const at = setup();
 		let fail = true;
