@@ -119,10 +119,18 @@ test "should continue with default compaction if extension throws error" {
 
 test "should call multiple extensions in order" {
     provide { pi.World } {
-        let one = "export default (pi) => { for (const n of [\"extension1\", \"extension2\"]) { pi.on(\"session_before_compact\", () => { pi.appendEntry(\"seen\", { type: n + \"-before\" }) }); pi.on(\"session_compact\", () => { pi.appendEntry(\"seen\", { type: n + \"-after\" }) }) } }"
-        let r = run(Case { extension: one })?
+        let hears: Vec<str> = []
+        for n in ["extension1", "extension2"] {
+            hears.push("export default (pi) => { pi.on('session_before_compact', () => { pi.appendEntry('seen', '$n-before') }); pi.on('session_compact', () => { pi.appendEntry('seen', '$n-after') }) }")
+        }
+        hears.push("export default (pi) => { pi.registerCommand('squeeze', { handler: (args, ctx) => ctx.compact() }); pi.on('session_before_compact', (e) => ({ compaction: { summary: 's', firstKeptEntryId: e.preparation.firstKeptEntryId, tokensBefore: 1 } })) }")
+        let long = "please remember this ".repeat(100)
+        let r = pi.parity.ext_kit.play(hears, [pi.parity.ext_kit.reply("one"), pi.parity.ext_kit.reply("two")], [long.clone(), long, "/squeeze"], "print", [], r#"{"compaction":{"keepRecentTokens":100}}"#)?
         let order: Vec<str> = []
-        for v in seen(r) { order.push(str_at(v, "type")) }
+        for raw in r.entries {
+            let v = std.json.Value.parse(raw) ?? continue
+            if pi.tool.text_at(v, "customType") == "seen" { order.push(pi.tool.text_at(v, "data")) }
+        }
         assert order == ["extension1-before", "extension2-before", "extension1-after", "extension2-after"]
     }
 }
@@ -242,6 +250,12 @@ test "aborts an in-progress manual compaction and waits until the session is idl
         let last = end(r)
         assert str_at(last, "reason") == "manual" && raw(last, "aborted") == "true"
         assert compactions(r) == 0
+        // The session is idle again and takes the next prompt.
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "message to compact"), pi.parity.session_kit.answer("a1", "u1", "assistant response to compact")])
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { session: past, turns: [pi.parity.ai_mock.stall("anthropic-messages", pi.parity.ai_mock.Say { text: "summary" }, 1), text("continued")], settings: SMALL, steps: [("", pi.parity.rpc_kit.command("c", "compact")), ("compaction_start", pi.parity.rpc_kit.command("a", "abort")), ("\"id\":\"c\"", pi.parity.rpc_kit.command("s", "get_state")), ("\"id\":\"s\"", pi.parity.rpc_kit.prompt("p", "next prompt")), ("agent_settled", pi.parity.rpc_kit.command("l", "get_last_assistant_text"))], until: "\"id\":\"l\"" })?
+        assert pi.parity.rpc_kit.at(h, "s", "isCompacting") == "false" && pi.parity.rpc_kit.at(h, "s", "isStreaming") == "false"
+        assert pi.tool.raw_at(pi.parity.rpc_kit.reply(h, "p"), "success") == "true"
+        assert pi.tool.text_at(pi.parity.rpc_kit.data(h, "l"), "text") == "continued"
     }
 }
 
@@ -337,7 +351,7 @@ test "uses model token settings for every compaction path" {
 
 /// An auto compaction of a model whose sign-in has expired, stopped once `marker` exists. `program` renews
 /// the token apart. Returns what the run reported and how long after the stop it took.
-fn stopped_at_auth(dir: str, marker: str, program: str) -> Vec<str> needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
+fn stopped_at_auth(dir: str, marker: str, program: str) -> (Vec<str>, u64) needs { pi.World, std.tasks.Tasks, std.sys.Env.TestControl } fails { std.sys.IoError } {
     std.sys.Env.Test.set("PI_REFRESH_PROGRAM", program)
     assert pi.login.save(dir, "radius", "{\"type\":\"oauth\",\"access\":\"old\",\"refresh\":\"r\",\"expires\":0}") == ""
     let m = pi.model.Model { provider: "radius", id: "m", name: "m", api: "anthropic-messages", base: "http://127.0.0.1:9", context: 200000, max_output: 100 }
@@ -350,20 +364,24 @@ fn stopped_at_auth(dir: str, marker: str, program: str) -> Vec<str> needs { pi.W
     defer std.tasks.CancelSource.close(move stop)
     let events = std.sync.Channel.new<str>(64)
     let io = pi.agent.Io.queued(events, stop)
-    scope {
+    let summing = a.compacting.share()
+    let compacting = scope {
         let esc = fork {
             let until = std.sys.Clock.now() + 8000000000
             while !(std.sys.Fs.exists(marker) ?? false) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
+            let during = summing.with({ c => c.load(std.sync.Ordering.Acquire) })
             stop.cancel()
+            during
         }
         let _ = pi.compact.run(mut a, "threshold", "", io)
         std.tasks.Task.join_ok(move esc)
     }
+    std.sync.Shared.release_atomic(move summing)
     io.close()
     let seen: Vec<str> = []
     loop { let .Ok(line) = events.try_recv() else { break }; seen.push(line.clone()) }
     std.sync.Channel.release(move events)
-    seen
+    (seen, compacting)
 }
 
 fn script(path: str, body: str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
@@ -380,7 +398,8 @@ test "cancels summarization authentication" {
         provide { std.sys.Env.Test } {
             // The token endpoint is silent until long after the stop.
             script("$dir/renew", "touch \"$dir/asked\"; sleep 3; printf '{\"radius\":{\"type\":\"oauth\",\"access\":\"new\",\"refresh\":\"r2\",\"expires\":99999999999999}}' > \"$dir/auth.json\"")?
-            let seen = stopped_at_auth(dir, "$dir/asked", "$dir/renew")?
+            let (seen, compacting) = stopped_at_auth(dir, "$dir/asked", "$dir/renew")?
+            assert compacting == 1
             // It did not wait for the refresh, which goes on and saves the rotated token.
             assert pi.parity.login.credential(dir, "radius", "refresh") == "r"
             assert seen.len() == 2 && seen[0].contains("compaction_start") && seen[1].contains("\"aborted\":true")

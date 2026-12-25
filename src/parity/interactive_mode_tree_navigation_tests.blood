@@ -65,6 +65,10 @@ test "rechecks availability after the response abort settles" {
     }
 }
 
+const REFUSED: str = "Wait for the current compaction or tree navigation to finish before navigating the session tree."
+
+fn four() -> str { pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "first"), pi.parity.session_kit.answer("a1", "u1", "reply"), pi.parity.session_kit.user("u2", "a1", "second"), pi.parity.session_kit.answer("a2", "u2", "more")]) }
+
 test "rejects a prompt while branch summarization is in progress" {
     provide { pi.World } {
         let u = running("Summarizing branch")
@@ -74,6 +78,15 @@ test "rejects a prompt while branch summarization is in progress" {
         u.job_over(true, steer, pi.agent.Queues { steering: [], follow_up: [] }, false)
         assert u.follow == ["prompt during summary"] && u.editor.text() == ""
         std.sync.Channel.release(move steer)
+        // Over RPC it is refused, and the state says why.
+        let past = pi.parity.session_kit.file([pi.parity.session_kit.user("u1", "", "first"), pi.parity.session_kit.answer("a1", "u1", "reply"), pi.parity.session_kit.user("u2", "a1", "second"), pi.parity.session_kit.answer("a2", "u2", "more")])
+        let code = "export default (pi) => { pi.on('session_before_tree', (e, ctx) => ctx.ui.notify('summing')); pi.registerCommand('back', { handler: (args, ctx) => ctx.navigateTree('a1', { summarize: true }) }) }"
+        let held = pi.parity.ai_mock.stall("anthropic-messages", pi.parity.ai_mock.Say { text: "slow" }, 1)
+        let h = pi.parity.rpc_kit.talk(pi.parity.rpc_kit.Talk { extension: code, session: past, turns: [held], steps: [("", pi.parity.rpc_kit.prompt("b", "/back")), ("summing", pi.parity.rpc_kit.command("s", "get_state")), ("\"id\":\"s\"", pi.parity.rpc_kit.prompt("p", "prompt during summary")), ("\"id\":\"p\"", pi.parity.rpc_kit.command("a", "abort")), ("\"id\":\"b\"", pi.parity.rpc_kit.command("e", "get_entries"))], until: "\"id\":\"e\"" })?
+        assert pi.parity.rpc_kit.at(h, "s", "isCompacting") == "true"
+        assert pi.tool.text_at(pi.parity.rpc_kit.reply(h, "p"), "error").contains("compaction is in progress")
+        assert !h.lines.any({ l => l.contains("\"agent_start\"") || l.contains("\"agent_settled\"") || l.contains("prompt during summary\"") })
+        assert pi.parity.rpc_kit.at(h, "e", "leafId") == "\"a2\""
     }
 }
 
@@ -83,11 +96,24 @@ test "rejects navigation before the active leaf can change" {
         u.event("{\"type\":\"compaction_start\",\"reason\":\"manual\"}")
         assert !u.go_to(goto(false))
         assert u.goto.is_none() && drawn(u).contains(BUSY)
+        // An extension that asks while the compaction runs is refused too, and the compaction lands where it began.
+        let code = "export default (pi) => { let c; pi.registerCommand('arm', { handler: (args, ctx) => { c = ctx } }); pi.on('session_before_compact', async (e) => { c.navigateTree('a1'); return { compaction: { summary: 'summary', firstKeptEntryId: e.preparation.firstKeptEntryId, tokensBefore: e.preparation.tokensBefore } } }) }"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: code, session: four(), prompts: ["/arm"], scripted: true, compact: true, settings: "{\"compaction\":{\"keepRecentTokens\":1}}" })?
+        assert r.events.any({ e => e.contains(REFUSED) })
+        let last = std.json.Value.parse(r.entries[r.entries.len() - 1]) ?? std.json.Value.Null
+        assert pi.tool.text_at(last, "type") == "compaction"
+        let parent = pi.tool.text_at(last, "parentId")
+        assert parent == "a2" && r.leaf == pi.tool.text_at(last, "id")
+        assert pi.parity.loop_kit.said(r).any({ s => s.contains("more") })
     }
 }
 
 test "rejects a second navigation while the first is waiting" {
     provide { pi.World } {
+        let code = "export default (pi) => { let c; let asked; pi.registerCommand('arm', { handler: (args, ctx) => { c = ctx } }); pi.on('session_before_tree', async () => { if (asked) return; asked = true; c.navigateTree('u1') }) }"
+        let r = pi.parity.loop_kit.play(pi.parity.loop_kit.Play { extension: code, session: four(), prompts: ["/arm"], scripted: true, go: "a1" })?
+        assert r.events.any({ e => e.contains(REFUSED) })
+        assert r.moved.error == "" && pi.parity.loop_kit.said(r) == ["user:first", "assistant:reply"]
         for status in ["Navigating", "Summarizing branch"] {
             let u = running(status)
             assert !u.go_to(goto(false))

@@ -93,3 +93,24 @@ ai-core, ai-openai and ai-anthropic-google after a third pass:
   `ctx.modelRegistry.complete` ignores the caller's `apiKey` and `headers` and does not route a virtual model.
 - The "still weaker" rows that stayed as they are differ in form, need a fault that a test cannot inject, or add
   no assertion a user would miss.
+
+## The weaker rows of session, extensions, packages and settings (26 December)
+
+config and tools had none.
+
+| Ledger | Rows | Now equal | Still weaker |
+|---|---|---|---|
+| session | 25 | 21 | 4 |
+| extensions | 6 | 2 | 4 |
+| packages | 8 | 4 | 4 |
+| settings | 5 | 5 | 0 |
+
+- Behaviors that were wrong, now fixed:
+  - RPC `get_state` said `isCompacting: false` while an extension command summarized a branch, and a prompt sent then
+    was taken;
+  - `ctx.navigateTree` asked for by a handler during a compaction or another navigation was made afterwards;
+  - an extension provider's `streamSimple` got no `timeoutMs`, `websocketConnectTimeoutMs` or retry limits.
+- Still weaker, the reasons are in the ledgers. Differences a user can meet: a terminal lost while a shutdown runs
+  has no 5 s forced exit; a failed write to the terminal is not classified as a lost terminal.
+- Seen: an extension tool that waits only for its abort signal fails at once ("waiting on a promise that can never
+  settle").
