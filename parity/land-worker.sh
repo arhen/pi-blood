@@ -51,7 +51,8 @@ land() { # lanes; sets $in to those merged
 		git diff --quiet HEAD...main -- . ':!parity/*.sh' ':!parity/bin' ':!parity/GUIDE.md' ':!parity/ledger.mjs' ':!bench' || return 2
 		$root/parity/commit.sh merge -q --no-ff -m "Merge main" main && node parity/ledger.mjs check >/dev/null && git -C "$root" merge -q --ff-only "$(git rev-parse HEAD)" || return 2
 	fi
-	cp pi "$root/pi"
+	# A new file each time: macOS kills every start of a signed program overwritten in place while it runs.
+	cp pi "$root/pi.new" && mv -f "$root/pi.new" "$root/pi"
 	for l in "${in[@]}"; do echo "landed in $(git log -1 --format=%h)" >$q/$l.result; done
 	echo "$(date +%T) landed ${in[*]} as $(git log -1 --format=%h)"
 }
