@@ -1841,7 +1841,7 @@ export default function (pi) {
 		const nine = await router();
 		const at = setup(NINE_FILES);
 		plays({ text: "from nine" });
-		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.0", "?", "/9router-models\\r", "@0.5", "?", "\\x1b[B", "\\r", "@0.5", "hi\\r", "@1.5", "?", "/9router-config\\r", "@0.5", "\\r", "@0.5", "\\r", "@0.3", "typed-nine-key\\r", "@1.5", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi, NINE_ROUTER_BASE_URL: nine.url } });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.0", "?", "/9router-models\\r", "@0.5", "?", "\\x1b[B", "\\r", "@0.5", "hi\\r", "@1.5", "?", "/9router-config\\r", "@0.5", "\\r", "@0.5", "\\r", "@0.3", "typed-nine-key\\r", "@1.5", "?", "\\x1b", "@0.3", "/new\\r", "@0.8", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi, NINE_ROUTER_BASE_URL: nine.url } });
 		let s = "";
 		child.stdout.on("data", (d) => (s += d));
 		child.stderr.on("data", (d) => (s += d));
@@ -1855,6 +1855,21 @@ export default function (pi) {
 		assert.match(s, /9router connection updated — 2 models/);
 		assert.doesNotMatch(s, /typed-nine-key/);
 		assert.match(s, /--- exited 0/);
+		// The configuration menu comes back after a change, and a new session says the models again.
+		assert.match(s, /9router connection updated — 2 models[\s\S]*9router configuration/);
+		assert.match(s, /Started a new session\n9router connected — 2 models available/);
+	},
+	async "terminal: /9router-status typed during a run shows at its next turn"() {
+		const nine = await router();
+		const at = setup(NINE_FILES);
+		plays({ calls: [["bash", { command: "sleep 2" }]] }, { calls: [["bash", { command: "sleep 1" }]] }, { hang: true });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.0", "go\r", "@0.7", "/9router-status\r", "@3", "?", "\x1b", "@0.5", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi, NINE_ROUTER_BASE_URL: nine.url } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		nine.close();
+		assert.match(s, /9router Status[\s\S]*Models:      2 available/);
 	},
 };
 
