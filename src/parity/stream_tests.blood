@@ -6,6 +6,19 @@ fn calculator() -> pi.tool.Def {
 
 fn say(m: pi.model.Model, s: pi.parity.ai_mock.Say) -> pi.parity.ai_mock.Turn { pi.parity.ai_mock.say(m.api, s) }
 
+fn gateway_openai(m: pi.model.Model) -> bool { m.provider == "cloudflare-ai-gateway" && m.id == "gpt-5.1" }
+
+/// Upstream reaches gpt-5.1 through the gateway with the caller's own OpenAI key in the headers.
+fn byok(m: pi.model.Model, mut q: pi.provider.Ask) {
+    if gateway_openai(m) { q.headers = [("Authorization", "Bearer openai-key")] }
+}
+
+/// Whether the request carried both keys.
+fn keyed(m: pi.model.Model, head: str) -> bool {
+    let sent = std.text.lower(head)
+    !gateway_openai(m) || sent.contains("authorization: bearer openai-key") && sent.contains("cf-aig-authorization: bearer test-key")
+}
+
 /// The event types in order, and the deltas of `kind` joined.
 fn told(events: Vec<str>, kind: str) -> (str, str) {
     let types: Vec<str> = []
@@ -24,13 +37,14 @@ test "should complete basic text generation" {
         for m in pi.parity.ai_mock.targets() {
             let q = pi.parity.ai_mock.question([pi.parity.ai_mock.user("Reply with exactly: 'Hello test successful'")])
             q.system = "You are a helpful assistant. Be concise."
+            byok(m, mut q)
             let (first, one) = pi.parity.ai_mock.ask(m, q, say(m, pi.parity.ai_mock.Say { text: "Hello test successful" }))?
             q.messages.push(pi.message.Message.Assistant { reply: first.clone() })
             q.messages.push(pi.parity.ai_mock.user("Now say 'Goodbye test successful'"))
             let (second, two) = pi.parity.ai_mock.ask(m, q, say(m, pi.parity.ai_mock.Say { text: "Goodbye test successful" }))?
             let counted = first.usage.input + first.usage.cache_read > 0 && first.usage.output > 0 && second.usage.input + second.usage.cache_read > 0 && second.usage.output > 0
             let good = counted && first.error.is_empty() && second.error.is_empty() && first.text() == "Hello test successful" && second.text() == "Goodbye test successful"
-                && one.body.contains("Be concise.") && two.body.contains("Hello test successful") && two.body.contains("Goodbye")
+                && one.body.contains("Be concise.") && two.body.contains("Hello test successful") && two.body.contains("Goodbye") && keyed(m, one.head) && keyed(m, two.head)
             if !good { wrong.push("${pi.parity.ai_mock.who(m)}: ${first.error} ${second.error}") }
         }
         assert std.text.join(wrong, "\n") == ""
@@ -43,11 +57,12 @@ test "should handle tool calling" {
         for m in pi.parity.ai_mock.targets() {
             let q = pi.parity.ai_mock.question([pi.parity.ai_mock.user("Calculate 15 + 27 using the math_operation tool.")])
             q.tools = [calculator()]
+            byok(m, mut q)
             let (r, seen, events) = pi.parity.ai_mock.listen(m, q, say(m, pi.parity.ai_mock.Say { calls: [("call_1", "math_operation", r#"{"a":15,"b":27,"operation":"add"}"#)] }))?
             let (types, args) = told(events, "toolcall_delta")
             let calls = r.calls()
             let good = types.starts_with("toolcall_start toolcall_delta") && types.ends_with("toolcall_end") && events[0].contains("math_operation")
-                && r.stop == pi.message.Stop.ToolUse && calls.len() == 1 && seen.body.contains("math_operation")
+                && r.stop == pi.message.Stop.ToolUse && calls.len() == 1 && seen.body.contains("math_operation") && keyed(m, seen.head)
             // One block is named from its start, and every event of it says the same place.
             if good {
                 let places: Vec<str> = []
@@ -70,9 +85,11 @@ test "should handle streaming" {
     provide { pi.World } {
         let wrong: Vec<str> = []
         for m in pi.parity.ai_mock.targets() {
-            let (r, _, events) = pi.parity.ai_mock.listen(m, pi.parity.ai_mock.question([pi.parity.ai_mock.user("Count from 1 to 3")]), say(m, pi.parity.ai_mock.Say { text: "1, 2, 3" }))?
+            let q = pi.parity.ai_mock.question([pi.parity.ai_mock.user("Count from 1 to 3")])
+            byok(m, mut q)
+            let (r, seen, events) = pi.parity.ai_mock.listen(m, q, say(m, pi.parity.ai_mock.Say { text: "1, 2, 3" }))?
             let (types, text) = told(events, "text_delta")
-            if !types.starts_with("text_start text_delta") || !types.ends_with("text_end") || text != "1, 2, 3" || r.text() != "1, 2, 3" { wrong.push("${pi.parity.ai_mock.who(m)}: $types ${r.error}") }
+            if !keyed(m, seen.head) || !types.starts_with("text_start text_delta") || !types.ends_with("text_end") || text != "1, 2, 3" || r.text() != "1, 2, 3" { wrong.push("${pi.parity.ai_mock.who(m)}: $types ${r.error}") }
         }
         assert std.text.join(wrong, "\n") == ""
     }
@@ -84,10 +101,11 @@ fn thinks() -> str needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError }
         if !m.has("r") { continue }
         let q = pi.parity.ai_mock.question([pi.parity.ai_mock.user("Think long and hard about 100 + 27. Think step by step. Then output the result.")])
         q.thinking = "high"
-        let (r, _, events) = pi.parity.ai_mock.listen(m, q, say(m, pi.parity.ai_mock.Say { thinking: "100 plus 27 is 127.", text: "127" }))?
+        byok(m, mut q)
+        let (r, seen, events) = pi.parity.ai_mock.listen(m, q, say(m, pi.parity.ai_mock.Say { thinking: "100 plus 27 is 127.", text: "127" }))?
         let (types, thought) = told(events, "thinking_delta")
         let kept = r.blocks.len() == 2 && r.blocks[0] is .Thinking { .. }
-        if r.stop != pi.message.Stop.Stop || !types.starts_with("thinking_start thinking_delta") || !types.contains("thinking_end") || thought.is_empty() || !kept { wrong.push("${pi.parity.ai_mock.who(m)}: $types ${r.error}") }
+        if !keyed(m, seen.head) || r.stop != pi.message.Stop.Stop || !types.starts_with("thinking_start thinking_delta") || !types.contains("thinking_end") || thought.is_empty() || !kept { wrong.push("${pi.parity.ai_mock.who(m)}: $types ${r.error}") }
     }
     std.text.join(wrong, "\n")
 }
@@ -121,6 +139,7 @@ fn multi_turn(think: bool) -> str needs { pi.World, std.tasks.Tasks } fails { st
         let q = pi.parity.ai_mock.question([pi.parity.ai_mock.user("Think about this briefly, then calculate 42 * 17 and 453 + 434 using the math_operation tool.")])
         q.tools = [calculator()]
         if think { q.thinking = "medium" }
+        byok(m, mut q)
         let thought = if think && m.has("r") { "Two sums." } else { "" }
         let script = [
             say(m, pi.parity.ai_mock.Say { thinking: thought, calls: [("call_1", "math_operation", r#"{"a":42,"b":17,"operation":"multiply"}"#), ("call_2", "math_operation", r#"{"a":453,"b":434,"operation":"add"}"#)] }),
@@ -132,6 +151,7 @@ fn multi_turn(think: bool) -> str needs { pi.World, std.tasks.Tasks } fails { st
         for turn in script {
             let (r, seen) = pi.parity.ai_mock.ask(m, q, turn)?
             sent = seen.body.clone()
+            if !keyed(m, seen.head) { said.push("unsigned ") }
             q.messages.push(pi.message.Message.Assistant { reply: r.clone() })
             said.push(r.text())
             for c in r.calls() {

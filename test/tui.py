@@ -8,7 +8,7 @@ if pid == 0:
     os.chdir(home + "/work")
     os.environ.update(HOME=home, TERM="xterm-256color", PWD=home + "/work")
     if base == "-":
-        os.execv(os.environ["PI"], ["pi"])
+        os.execv(os.environ["PI"], ["pi"] + os.environ.get("ARGS", "").split())
     os.environ.update(ANTHROPIC_API_KEY="k", ANTHROPIC_BASE_URL=base)
     run = lambda: os.execv(os.environ["PI"], ["pi", "--model", "anthropic/claude-opus-5-5"])
     if not os.environ.get("JOB"): run()
