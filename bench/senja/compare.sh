@@ -14,7 +14,7 @@ printf '#!/bin/bash\nexec "$UPSTREAM" --agent-dir "$HOME/agent" --offline ${SESS
 port=${PORT:-8871} bad=0
 for hide in true false; do for s in "$@"; do
 	port=$((port + 1)); node "$here/mock.mjs" "$s" "$port" >"$dir/up" & mock=$!
-	until [ -s "$dir/up" ]; do sleep 0.1; done
+	until [ -s "$dir/up" ]; do kill -0 $mock 2>/dev/null || { echo "the mock did not start on port $port"; exit 2; }; sleep 0.1; done
 	runs=()
 	for who in blood real $(seq -f real%g 2 "${REALS:-1}"); do
 		h=$dir/$s-$hide-$who; mkdir -p "$h/work" "$h/agent" "$h/.pi-blood"
