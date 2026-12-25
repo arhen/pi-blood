@@ -736,6 +736,56 @@ export default function (pi) {
 		gateway.close();
 		gateway.closeAllConnections();
 	},
+	async "rpc: the start does not wait for the refresh of a token that ran out"() {
+		const held = [];
+		const gateway = createServer((req, res) => { req.resume(); held.push(res); });
+		await new Promise((ok) => gateway.listen(0, "127.0.0.1", ok));
+		const url = `http://127.0.0.1:${gateway.address().port}`;
+		const at = setup({
+			".pi-blood/auth.json": { radius: { type: "oauth", access: "old", refresh: "old-refresh", expires: 0 } },
+			".pi-blood/radius-models.json": { source: url, checkedAt: Date.now(), baseUrl: `${url}/v1`, models: [{ id: "m", name: "m", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 100 }] },
+		});
+		const child = start(at, ["--mode", "rpc", "--model", "radius/m"], { PI_RADIUS_GATEWAY: url, PI_OFFLINE: "1" });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		child.stdin.write(JSON.stringify({ id: "1", type: "get_state" }) + "\n");
+		for (const end = Date.now() + 10000 * SLOW; !out.includes('"command":"get_state"') && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+		assert.ok(out.includes('"command":"get_state"'), out);
+		assert.equal(held.length, 0);
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		gateway.close();
+		gateway.closeAllConnections();
+	},
+	async "rpc: abort ends a wait for the token refresh of an extension's provider, and the new token is still saved"() {
+		let answer;
+		const asked = new Promise((got) => { answer = got; });
+		const server = createServer((req, res) => { req.resume(); answer(res); });
+		await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
+		const url = `http://127.0.0.1:${server.address().port}`;
+		const at = setup({
+			".pi-blood/auth.json": { acme: { type: "oauth", access: "old", refresh: "old-refresh", expires: 0, apiKey: "old" } },
+			".pi-blood/extensions/acme.js": `export default (pi) => { pi.registerProvider("acme", { baseUrl: "${url}/v1", api: "openai-completions", models: [{ id: "m", name: "m", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 200000, maxTokens: 100 }], oauth: { name: "Acme", login: async () => ({}), getApiKey: (c) => c.access, refreshToken: async (c) => { const got = JSON.parse((await pi.fetch("${url}/token")).body); return { ...c, access: got.access, refresh: got.refresh, expires: Date.now() + 3600000 }; } } }); };`,
+		});
+		const child = start(at, ["--mode", "rpc", "--model", "acme/m"], { PI_OFFLINE: "1" });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		const until = async (text) => { for (const end = Date.now() + 15000 * SLOW; !out.includes(text); ) { assert.ok(Date.now() < end, "timed out: " + out.slice(-2000)); await new Promise((r) => setTimeout(r, 20)); } };
+		child.stdin.write(JSON.stringify({ id: "1", type: "prompt", message: "hi" }) + "\n");
+		const token = await asked;
+		child.stdin.write(JSON.stringify({ id: "2", type: "abort" }) + "\n");
+		await until('"type":"agent_settled"');
+		assert.ok(out.includes('"stopReason":"aborted"'), out.slice(-2000));
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+		token.writeHead(200, { "content-type": "application/json" });
+		token.end(JSON.stringify({ access: "new", refresh: "new-refresh" }));
+		const saved = () => JSON.parse(readFileSync(join(at.dir, "auth.json"), "utf8")).acme.refresh;
+		for (const end = Date.now() + 10000 * SLOW; saved() !== "new-refresh" && Date.now() < end; ) await new Promise((r) => setTimeout(r, 20));
+		assert.equal(saved(), "new-refresh");
+		server.close();
+		server.closeAllConnections();
+	},
 	async "extensions: every upstream event fires with upstream's fields"() {
 		const names = ["project_trust", "resources_discover", "mcp_servers_change", "session_start", "session_info_changed", "session_before_switch", "session_before_fork", "session_before_compact", "session_compact", "session_compact_failed", "session_shutdown", "session_before_tree", "session_tree", "context", "context_with_system", "before_provider_request", "before_provider_headers", "after_provider_response", "provider_stream_event", "before_agent_start", "agent_start", "agent_end", "agent_before_settle", "agent_settled", "ui_prompt_start", "ui_prompt_end", "turn_start", "turn_end", "message_start", "message_update", "message_end", "tool_execution_start", "tool_execution_update", "tool_execution_end", "model_select", "thinking_level_select", "user_bash", "input", "tool_call", "tool_result"];
 		const at = setup({ ".pi-blood/extensions/ev.js": `export default (pi) => {

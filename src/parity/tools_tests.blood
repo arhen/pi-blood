@@ -452,9 +452,20 @@ test "should include full output path for truncated timeout and abort errors" {
         assert full.contains("1\n2\n3") && full.contains("2998\n2999\n3000")
         let stop = std.tasks.CancelSource.new()
         defer std.tasks.CancelSource.close(move stop)
-        stop.cancel()
-        let a = pi.tools.bash("seq 1 3000", "/", 0, 0, stop)
-        assert a.failed && a.text == "Command aborted"
+        let d = scratch()
+        let a = scope {
+            let running = fork { pi.tools.bash("seq 1 3000; : > started; sleep 10", d, 0, 0, stop) }
+            let until = std.sys.Clock.now() + 5000000000
+            while !(std.sys.Fs.exists("$d/started") ?? false) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(5)) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            stop.cancel()
+            std.tasks.Task.join_ok(move running)
+        }
+        assert a.failed && a.text.ends_with("Command aborted")
+        assert a.text.contains("[Showing lines 1001-3000 of 3000. Full output: ")
+        let aborted_full = disk(detail(a, "fullOutputPath").as_str() ?? "")
+        assert aborted_full.contains("1\n2\n3") && aborted_full.contains("2998\n2999\n3000")
+        gone(d)
     }
 }
 
@@ -681,8 +692,12 @@ test "should ignore RIPGREP_CONFIG_PATH" {
     provide { pi.World } {
         let d = scratch()
         put("$d/fixture.txt", "aXb\na.b\n")
-        let out = grep(d, "a.b", "$d/fixture.txt", ",\"literal\":false").text.clone()
-        assert out.contains("fixture.txt:1: aXb") && out.contains("fixture.txt:2: a.b")
+        put("$d/rg-config", "--fixed-strings\n")
+        provide { std.sys.Env.Test } {
+            std.sys.Env.Test.set("RIPGREP_CONFIG_PATH", "$d/rg-config")
+            let out = grep(d, "a.b", "$d/fixture.txt", ",\"literal\":false").text.clone()
+            assert out.contains("fixture.txt:1: aXb") && out.contains("fixture.txt:2: a.b")
+        }
         gone(d)
     }
 }
@@ -818,6 +833,11 @@ test "should report full output totals past the byte cap" {
         let all = std.text.join(names, "\n")
         let cut = pi.truncate.head(all, 18446744073709551615)
         assert detail(o, "truncation").encode().contains("\"totalLines\":300,\"totalBytes\":${all.len()},\"outputLines\":${cut.lines},")
+        let want = std.json.Value.parse(cut.json("")) ?? std.json.Value.Null
+        for key in ["truncated", "truncatedBy", "outputBytes", "lastLinePartial", "firstLineExceedsLimit", "maxLines", "maxBytes"] {
+            assert !pi.tool.raw_at(want, key).is_empty() && pi.tool.raw_at(detail(o, "truncation"), key) == pi.tool.raw_at(want, key)
+        }
+        assert pi.tool.text_at(detail(o, "truncation"), "content").split("\n").len() == cut.lines
         assert detail(o, "resultLimitReached").encode() == "null"
         assert o.text.ends_with("\n\n[50.0KB limit reached]")
         gone(d)
@@ -958,6 +978,7 @@ test "a folder, for edit" {
         let _ = try std.sys.Fs.make_dir_all("$d/$written")
         put("$d/my notes.md", "before: sibling")
         assert edit(d, written, [("before", "after")]).failed
+        assert pi.tools.edit_plan("$d/$written", [pi.edit.Edit { old: "before", new: "after" }], written) is .Err(_)
         assert disk("$d/my notes.md") == "before: sibling"
         gone(d)
     }
@@ -1327,6 +1348,8 @@ test "prefers strict sampling with PI_EXPERIMENTAL" {
     let strict: u64 = 0
     for d in pi.builtin.defs() {
         if d.name == "read" || d.name == "bash" || d.name == "edit" || d.name == "write" { assert d.sampling == "prefer"; strict += 1 } else { assert d.sampling == "" }
+        if d.name == "read" { assert d.schema.contains("\"required\":[\"path\"]") }
+        if d.name == "bash" { assert d.schema.contains("\"required\":[\"command\"]") }
     }
     assert strict == 4
 }
