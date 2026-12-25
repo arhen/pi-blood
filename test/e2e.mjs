@@ -696,6 +696,17 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		assert.match(spun, /Script timed out/);
 		assert.match(hung, /Script failed/);
 	},
+	async "parallel scripts: a change behind one script's command does not hold up another's, and one file's changes keep their order"() {
+		const at = setup({}, "");
+		const until = (file) => "for i in $(seq 200); do [ -e " + file + " ] && exit 0; sleep 0.05; done; exit 1";
+		// The first script's write of a.txt waits for its command, which waits for the second script's write of b.
+		const first = "const [r] = await Promise.all([tools.bash({ command: 'touch s; " + until("b") + "' }), tools.write({ path: 'a.txt', content: 'first' })]); return r.exit_code";
+		const second = "await tools.bash({ command: '" + until("s") + "' }); await tools.write({ path: 'b', content: '' }); await tools.write({ path: 'a.txt', content: 'second' })";
+		plays({ calls: [first, second].map((code) => ["codemode", { code }]) }, { text: "done" });
+		assert.equal((await run(at, ["-p", ...M, "go"])).code, 0);
+		assert.match(lastResult()[0], /\n0$/);
+		assert.equal(readFileSync(join(at.cwd, "a.txt"), "utf8"), "second");
+	},
 	async "parallel scripts: abort stops all of them"() {
 		const at = setup({}, "");
 		const sleeping = "await tools.bash({ command: 'echo $$ > a; sleep 30' })";

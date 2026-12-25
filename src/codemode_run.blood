@@ -73,7 +73,7 @@ fn work(queue: std.sync.Channel<Work>, up: std.sync.Channel<Up>, radio: std.sync
 }
 
 /// A call a script waits for, not started yet.
-struct Wanted { ask: u64, call: pi.tool.Call, place: Option<u64>, sequential: bool }
+struct Wanted { ask: u64, call: pi.tool.Call, place: Option<u64>, sequential: bool, files: Vec<str> }
 
 /// One script, seen from the host's task.
 struct Lane {
@@ -133,7 +133,13 @@ fn take(mut h: pi.host.Host, mut lane: Lane, new: Vec<Ask>, mut cat: pi.discover
         lane.record = std.mem.replace(mut h.record, record)
         h.caller = caller
         h.made = made
-        for i in 0..named.len() { lane.queue.push(Wanted { ask: ids[i], call: named[i].clone(), place: places[i], sequential: h.sequential(named[i].name) }) }
+        for i in 0..named.len() {
+            let files: Vec<str> = []
+            if h.locate(named[i].name) is .Some(d) {
+                if d.runner == pi.tool.Runner.Builtin { files = pi.builtin.files(pi.builtin.Job { at: 0, name: d.name.clone(), args: named[i].args.clone(), cwd: h.cwd.clone(), home: h.home.clone(), limit_ns: 0 }) }
+            }
+            lane.queue.push(Wanted { ask: ids[i], call: named[i].clone(), place: places[i], sequential: h.sequential(named[i].name), files })
+        }
     }
     if asks.find_index({ a => a.global && !pi.segment.runs(a.args).is_empty() }) is .Some(_) {
         let all: Vec<str> = [pi.discovery.texts(cat)]
@@ -182,11 +188,15 @@ fn modeled(mut h: pi.host.Host, mut lane: Lane, slot: u64, outcome: pi.classify.
     lane.answers.push(Answer { id, value: done.value.clone() })
 }
 
-/// The calls that may start now, of every script: all of them, but only one `sequential` call at a time.
-fn ready(mut lanes: Vec<Lane>, sequential_flies: bool) -> Vec<(u64, Wanted)> {
+/// The calls that may start now, of every script: all of them, but only one `sequential` call at a time. A script
+/// that would change a file another one is changing waits with all its calls, which keeps their order.
+fn ready(h: pi.host.Host, mut lanes: Vec<Lane>, sequential_flies: bool) -> Vec<(u64, Wanted)> {
     let out: Vec<(u64, Wanted)> = []
     let taken = sequential_flies
+    let changing: Vec<str> = []
     for n in 0..lanes.len() {
+        if lanes[n].queue.any({ w => h.changing(w.files) || w.files.any({ f => changing.contains(f) }) }) { continue }
+        for w in lanes[n].queue { for f in w.files { changing.push(f.clone()) } }
         let later: Vec<Wanted> = []
         for w in lanes[n].queue {
             if w.sequential && taken { later.push(w.clone()); continue }
@@ -265,7 +275,7 @@ fn run_lanes(mut h: pi.host.Host, mut lanes: Vec<Lane>, mut cat: pi.discovery.Ca
                     tasks.push_linear(fork { work(queue, up, radio, stop) })
                 }
             }
-            let now = ready(mut lanes, sequential_flies)
+            let now = ready(h, mut lanes, sequential_flies)
             if now.len() > 0 {
                 moved = true
                 let calls: Vec<pi.tool.Call> = []
@@ -280,8 +290,12 @@ fn run_lanes(mut h: pi.host.Host, mut lanes: Vec<Lane>, mut cat: pi.discovery.Ca
                     if w.sequential { sequential_flies = true }
                 }
                 let round = h.begin_batch(calls, true, limits)
-                if round.jobs.len() > 0 {
-                    let _ = queue.try_send(Work.Jobs { jobs: round.jobs.clone(), base: round.base, live: round.live })
+                // Each script's jobs run on their own, so that none waits for another's.
+                for n in 0..lanes.len() {
+                    let jobs: Vec<pi.builtin.Job> = []
+                    for job in round.jobs { if owners[job.at].0 == n { jobs.push(job.clone()) } }
+                    if jobs.len() == 0 { continue }
+                    let _ = queue.try_send(Work.Jobs { jobs, base: round.base, live: round.live })
                     tasks.push_linear(fork { work(queue, up, radio, stop) })
                 }
                 for (key, q) in round.requests {
