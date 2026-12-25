@@ -51,6 +51,13 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 - By name in the source only: keybinding ids, RPC command names, event types, models.json fields, flags of cli.md.
 - Not reached: package changelogs and dependencies (packages.md:80), branch summaries on the screen (compaction.md:169), `/export` and `/share` (sessions.md:72).
 
+## Gaps a row had hidden
+
+| Item | Upstream | State |
+|---|---|---|
+| `/bug`: description editor, transcript, model-written summary, delivery screen, upload fallback, record in the session | src/modes/interactive/bug-report.ts:48 | Built: "preserves line breaks in pasted descriptions", "the model writes the summary of a report that leaves the transcript out"; test/e2e.mjs "terminal: /bug asks ..." |
+| `-e` packages unpack under a directory only the user may reach | src/core/package-manager.ts:301 | Fixed: "should place temporary npm packages under the agent temp extension folder" |
+
 ## Ported rows, sampled
 
 60 random rows compared assertion by assertion: 9 asserted less than upstream. 8 now assert it (`provider_stream_event` also gained `provider`, `api` and `model`); `mcp/test/client.test.ts:486` is pending (`discoverError`).

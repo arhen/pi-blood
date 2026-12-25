@@ -377,31 +377,100 @@ pub fn size(bytes: u64) -> str {
     else { "${hundredths / 100}.${"${100 + hundredths % 100}"[1..3]} ${units[unit]}" }
 }
 
+/// Puts what the router's event stream says about the download of `model` into `out`, as `progress`, `finished`
+/// or `failed` with its numbers or message. For a fork, beside the polls; `open` is set once it listens.
+fn watch_download(s: Server, model: str, stop: std.tasks.CancelToken, open: std.sync.Atomic<bool>, out: std.sync.Channel<str>) needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.tls.Live, pi.user_agent.Tls } {
+        let _: Option<()> = try {
+            let r = http.ClientRequest.get("${s.url}/models/sse")
+            if !s.key.is_empty() { r = r.with_bearer(s.key)? }
+            let events = http.HttpStream.open_with_cancel(r.with_timeout(http.ClientTimeout { headers_ms: 2000, total_ms: 0, idle_ms: 0 }), policy(), stop)?
+            defer http.HttpStream.close(move events)
+            open.store(true, std.sync.Ordering.Release)
+            let parser = http.SseParser.new()
+            loop {
+                let .Some(ev) = events.next_sse_with_cancel(mut parser, stop)? else { break }
+                let v = std.json.Value.parse(ev.data) ?? continue
+                if pi.tool.text_at(v, "model") != model { continue }
+                let kind = pi.tool.text_at(v, "event")
+                let data = at(v, "data")
+                if kind == "download_finished" { let _ = out.try_send("finished") }
+                else if kind == "download_failed" {
+                    let why = pi.tool.text_at(at(data, "error"), "message")
+                    let _ = out.try_send("failed ${if why.is_empty() { "Download failed" } else { pi.ansi.clean(why) }}")
+                } else if kind == "download_progress" {
+                    let (done, total) = progress_of(data)
+                    let _ = out.try_send("progress $done $total")
+                }
+            }
+        }
+    }
+    // A router without the stream is only polled.
+    open.store(true, std.sync.Ordering.Release)
+}
+
+fn downloaded(done: u64, total: u64) -> str {
+    if total == 0 { "" } else { "Downloading model ${done * 100 / total}% (${size(done)} / ${size(total)})" }
+}
+
 /// Downloads and waits, telling `tell` how far it is.
 pub fn download_and_wait(s: Server, model: str, stop: std.tasks.CancelSource, tell: str -> ()) -> str needs { pi.World, std.tasks.Tasks } {
+    let events = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move events)
+    let open = std.sync.Atomic.new(false)
+    let over = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move over)
+    scope {
+        let watch = fork { watch_download(s, model, over.token(), open, events) }
+        while !open.load(std.sync.Ordering.Acquire) && !stop.is_cancelled() { std.sys.Clock.sleep(std.time.millis(5)) }
+        let why = downloading(s, model, events, stop, tell)
+        over.cancel()
+        std.tasks.Task.join_ok(move watch)
+        why
+    }
+}
+
+/// Starts the download and waits for the stream or the catalog to say how it ended.
+fn downloading(s: Server, model: str, events: std.sync.Channel<str>, stop: std.tasks.CancelSource, tell: str -> ()) -> str needs { pi.World, std.tasks.Tasks } {
     let why = post(s, "/models", model)
     if !why.is_empty() { return why }
     tell("Downloading model")
     let seen = false
+    let finished = false
     let polls: u64 = 0
     let shown = ""
+    let next: u64 = 0
     while true {
         if stop.is_cancelled() { return "Cancelled" }
-        let found = match list(s) { .Ok(x) => x.clone(), .Err(e) => return e.clone() }
-        polls += 1
-        if found.find_index({ m => m.id == model }) is .Some(i) {
-            let m = found[i].clone()
-            if m.failed { return "Download failed" }
-            if m.status == "downloading" {
+        let line = ""
+        while events.try_recv() is .Ok(said) {
+            if said == "finished" { finished = true; next = 0 }
+            else if said.starts_with("failed ") { return said[7..].clone() }
+            else {
                 seen = true
-                let line = if m.total > 0 { "Downloading model ${m.done * 100 / m.total}% (${size(m.done)} / ${size(m.total)})" } else { "" }
-                if !line.is_empty() && line != shown { tell(line); shown = line }
-            } else if seen || polls >= 2 {
+                let words = said.split(" ")
+                line = downloaded(std.num.parse_u64(words[1]) ?? 0, std.num.parse_u64(words[2]) ?? 0)
+                if !line.is_empty() && line != shown { tell(line); shown = line.clone() }
+            }
+        }
+        if std.sys.Clock.now() >= next {
+            next = std.sys.Clock.now() + 500000000
+            let found = match list(s) { .Ok(x) => x.clone(), .Err(e) => return e.clone() }
+            polls += 1
+            let at_ = found.find_index({ m => m.id == model })
+            if at_ is .Some(i) {
+                if found[i].failed { return "Download failed" }
+            }
+            if at_ is .Some(i) && found[i].status == "downloading" {
+                seen = true
+                let polled = downloaded(found[i].done, found[i].total)
+                if !polled.is_empty() && polled != shown { tell(polled); shown = polled.clone() }
+            } else if finished || at_.is_some() && (seen || polls >= 2) {
                 let _ = list(s, true)
                 return ""
             }
-        } else if seen { return "Download failed" }
-        if !pause(500, stop) { return "Cancelled" }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
     }
     ""
 }

@@ -14,13 +14,77 @@ test "keeps the kind so the next start can tell a lost terminal from a crash (#1
     }
 }
 
+const PASTE: str = "\x1b[200~Request failed\r\n  \u{21b3} pi exiting...\r\nstack trace\x1b[201~";
+
+/// `/bug` with `keys` typed ahead, one screen after another: the keys left over, the notes and the session.
+fn flow(d: str, keys: Vec<str>) -> (u64, str, str) needs { pi.World, std.tasks.Tasks } {
+    let a = pi.agent.Agent.new(pi.host.Host.new(d, d, d), pi.model.Registry.offline(d), pi.model.none(), "off", pi.session.Session.new("", d, "", ""))
+    defer a.close()
+    let u = pi.tui.blank()
+    for k in keys { u.queue.push(if k == PASTE { pi.keys.Input.Paste { s: "Request failed\r\n  \u{21b3} pi exiting...\r\nstack trace" } } else { pi.keys.Input.Data { s: k.clone() } }) }
+    let p = (try std.sys.Poll.open()).ok() ?? return (99, "", "")
+    let (after, _) = pi.bug.screen(mut a, move u, mut p, "")
+    let notes: Vec<str> = []
+    for item in after.log { if item is .Note { text, .. } { notes.push(text.clone()) } }
+    let saved: Vec<str> = []
+    for e in a.session.entries { saved.push(e.raw.clone()) }
+    (after.queue.len(), std.text.join(notes, "\n"), std.text.join(saved, "\n"))
+}
+
 test "preserves line breaks in pasted descriptions" {
-    let keys = std.bytes.Bytes.new()
-    keys.push_str("\x1b[200~Request failed\r\n  \u{21b3} pi exiting...\r\nstack trace\x1b[201~")
-    let field = pi.keys.Field {}
-    while pi.keys.next(mut keys, false) is .Some(k) { let _ = field.edit(k) }
-    let lines = pi.bug.preview(field.text.trim(), false).lines()
-    assert lines[0] == "Description: Request failed" && lines[1].contains("\u{21b3} pi exiting...") && lines[2] == "stack trace"
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        // The description, "No" transcript, "No" summary, then "Cancel".
+        let (left, notes, saved) = flow(d, [PASTE, "\r", "j", "\r", "j", "\r", "j", "j", "\r"])
+        assert left == 0 && notes == "Bug report cancelled" && saved == ""
+        // The same, then "Export as Zip".
+        let (rest, said, kept) = flow(d, [PASTE, "\r", "j", "\r", "j", "\r", "j", "\r"])
+        assert rest == 0 && said.starts_with("Bug report exported to: $d/pi-blood-bug-report-")
+        assert kept.contains("\"hint\":\"Request failed\\n  \u{21b3} pi exiting...\\nstack trace\"") && kept.contains("\"sessionIncluded\":false")
+        let shown = pi.bug.delivery("Request failed\n  \u{21b3} pi exiting...\nstack trace", false, "", "https://radius.pi.dev").lines()
+        assert shown[0] == "Description: Request failed" && shown[1].contains("\u{21b3} pi exiting...") && shown[2] == "stack trace"
+    }
+}
+
+test "the model writes the summary of a report that leaves the transcript out" {
+    provide { pi.World } {
+        let d = pi.parity.mcp_fake.dir()
+        let r = summarized(d, "it broke") ?? return
+        assert r.0 == "What went wrong: x"
+        assert r.1.contains("<user-report>\\nit broke\\n</user-report>") && r.1.contains("## Steps to reproduce") && r.1.contains("file a bug report about pi")
+        let a = pi.agent.Agent.new(pi.host.Host.new(d, d, d), pi.model.Registry.offline(d), pi.model.none(), "off", pi.session.Session.new("", d, "", ""))
+        defer a.close()
+        let files = pi.bug.files(a, "i", "", false, r.0)
+        assert files.any({ f => f.name == "summary.md" && f.data == "What went wrong: x\n" }) && !files.any({ f => f.name == "session.jsonl" })
+    }
+}
+
+/// The summary and the request that asked for it.
+fn summarized(d: str, hint: str) -> (str, str) needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let _ = try std.sys.Net.set_nonblocking(listener, true)
+    let m = pi.parity.ai_mock.model("mock", "mock-model", "anthropic-messages")
+    m.base = "http://127.0.0.1:${std.sys.Net.local_port(listener)?}"
+    let models = pi.model.Registry.offline(d)
+    models.override_key = "k"
+    let a = pi.agent.Agent.new(pi.host.Host.new(d, d, d), models, m, "off", pi.session.Session.new("", d, "", ""))
+    defer a.close()
+    let stop = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move stop)
+    let io = pi.agent.Io.new(pi.agent.Out.None, stop)
+    defer io.close()
+    let steer = std.sync.Channel.new<str>(0)
+    let done = std.sync.Atomic.new(false)
+    let got = scope {
+        let server = fork { pi.parity.loop_kit.served(listener, [pi.parity.loop_kit.text("What went wrong: x")], [], steer, done) }
+        let text = pi.bug.summarize(mut a, hint, io)
+        done.store(true, std.sync.Ordering.Release)
+        let (seen, _) = std.tasks.Task.join_ok(move server)
+        (match text { .Ok(t) => t.clone(), .Err(why) => why.clone() }, std.text.join(seen, "\n"))
+    }
+    std.sync.Channel.release(move steer)
+    got
 }
 
 test "removes URL credentials and secret query parameters" {
