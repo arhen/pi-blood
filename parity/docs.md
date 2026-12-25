@@ -65,7 +65,7 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 
 | Call | Upstream | pi-blood |
 |---|---|---|
-| `pi.exec` | `(command, args, options)` | also `(command, { timeout })`, through bash; `options.signal` aborted during the run does not stop it |
+| `pi.exec` | `(command, args, options)` | also `(command, { timeout })`, through bash |
 | `addAutocompleteProvider` | provider's `applyCompletion` | not called: `value` replaces `prefix` |
 | `custom` and editor components | `handleInput(data)` | `handleInput(data, keyName)`; no `invalidate`, no `CustomEditor` to extend |
 | `registerVirtualModel` | `route(request)` | `route(request, ctx)` |

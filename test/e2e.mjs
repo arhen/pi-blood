@@ -480,6 +480,27 @@ const tests = {
 		child.stdin.end();
 		await new Promise((ok) => child.on("close", ok));
 	},
+	async "speed: a response gives the status and /tps-stats, and another thinking level starts over"() {
+		const at = setup();
+		plays({ text: "hello" });
+		const child = start(at, ["--mode", "rpc", ...M]);
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		const until = async (what) => { for (let i = 0; i < 600 && !what.test(out); i++) await new Promise((ok) => setTimeout(ok, 10)); assert.match(out, what); };
+		const say = (x) => child.stdin.write(JSON.stringify(x) + "\n");
+		say({ type: "prompt", message: "/tps-stats" });
+		await until(/t\/s Stats: no data yet/);
+		say({ type: "prompt", message: "hi" });
+		await until(/"statusKey":"tps","statusText":"eff \d+ t\/s \| \d+,\ds ttft"/);
+		await until(/"agent_settled"/);
+		say({ type: "prompt", message: "/tps-stats" });
+		await until(/Samples: 1\\nAverage: /);
+		say({ type: "set_thinking_level", level: "low" });
+		await until(/"statusText":"t\/s reset anthropic\//);
+		await until(/"statusKey":"tps"\}/);
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+	},
 	async "goal: its tools stay with --no-builtin-tools"() {
 		const at = setup();
 		plays({ calls: [["update_goal", { status: "complete" }]] }, { text: "done" });
