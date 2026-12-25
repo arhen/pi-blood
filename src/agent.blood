@@ -114,6 +114,8 @@ pub linear struct Agent {
     themes: Vec<str> = [],
     session: pi.session.Session,
     messages: Vec<pi.message.Message>,
+    /// What the current pass added, for `agent_end`. A compaction rebuilds `messages`, so no index into it holds.
+    ran: Vec<pi.message.Message> = [],
     /// The directory of this project's sessions, and the one that holds all projects'.
     sessions: str,
     all_sessions: str,
@@ -331,6 +333,7 @@ pub fn Agent.set_thinking(mut a: Agent, level: str) needs { pi.World, std.tasks.
 fn Agent.push(mut a: Agent, move m: pi.message.Message) needs { pi.World, std.tasks.Tasks } {
     let id = a.session.add_message(m)
     a.ids.push(id)
+    a.ran.push(m.clone())
     a.messages.push(move m)
 }
 
@@ -476,6 +479,16 @@ fn Agent.ask(mut a: Agent, forced: str, io: Io) -> pi.message.Reply needs { pi.W
     let got = if !why.is_empty() { pi.message.Reply { api: using.api.clone(), provider: using.provider.clone(), model: using.id.clone(), stop: pi.message.Stop.Error, error: why.clone() } }
         else if a.extension_stream(using, q, out) is .Some(own) { own.clone() }
         else { let (streamed, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, out); streamed.clone() }
+    if got.loosen && !io.stop.is_cancelled() {
+        q.payload = ""
+        q.loose_strict = true
+        a.provider_hooks(mut q)
+        let (next, _) = pi.login.stream_kept(mut a.sockets, a.models, a.model, q, out)
+        let found = got.diagnostics.clone()
+        for d in next.diagnostics { found.push(d.clone()) }
+        got = pi.provider.after(got, next)
+        got.diagnostics = found
+    }
     if heard {
         let said = std.bytes.Bytes.new()
         pi.message.Message.Assistant { reply: got.clone() }.put(mut said)
@@ -527,7 +540,7 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
     }
     let got: Vec<pi.tool.Outcome> = []
     if cut {
-        for c in calls { got.push(pi.tool.bad("${c.name} was not run: the reply hit the output token limit, so its arguments may be incomplete.")) }
+        for c in calls { got.push(pi.tool.bad("Tool call \"${c.name}\" was not executed: the response hit the output token limit, so its arguments may be truncated. Re-issue the tool call with complete arguments.")) }
     } else {
         a.host.session = a.session.id.clone()
         // Handlers of the calls read the session as it is now.
@@ -598,7 +611,6 @@ fn Agent.tools(mut a: Agent, calls: Vec<pi.tool.Call>, cut: bool, io: Io, mut tu
 pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>, offered: bool = false) needs { pi.World, std.tasks.Tasks } {
     a.host.session = a.session.id.clone()
     std.tasks.CancelSource.close(move std.mem.replace(mut a.host.stop, move io.stop.share()))
-    let from = a.messages.len()
     // A message of `pi.sendMessage` that starts a run comes marked with a NUL.
     let custom = if prompt.starts_with("\x00") { prompt[1..].clone() } else { "" }
     // `offered`: the caller already expanded the prompt and showed it to the `input` handlers.
@@ -611,7 +623,7 @@ pub fn Agent.run(mut a: Agent, move prompt: str, move images: Vec<pi.tool.Image>
     if !change.is_empty() { let _ = a.session.add_custom("tool-loadout", change) }
     pi.subagent.lead(mut a)
     a.running = true
-    let aborted = a.answer(from, move text, move images, io, steer, custom)
+    let aborted = a.answer(move text, move images, io, steer, custom)
     loop {
         // What a handler queued at the end of the run is part of it: the run settles once.
         while !aborted && a.host.ext.say.len() > 0 { aborted = a.follow(io, steer) }
@@ -636,8 +648,7 @@ fn Agent.follow(mut a: Agent, io: Io, steer: std.sync.Channel<str>) -> bool need
     let said = if marked.is_empty() { a.res.expand(next) } else { custom_text(marked) }
     let none: Vec<pi.tool.Image> = []
     if marked.is_empty() && !a.input(mut said, mut none, "followUp") { a.flush(io); return false }
-    let at = a.messages.len()
-    a.answer(at, move said, move none, io, steer, marked)
+    a.answer(move said, move none, io, steer, marked)
 }
 
 /// Going back in the tree can leave the level in use on another branch; the branch then records it. A level that
@@ -648,7 +659,7 @@ fn Agent.record_thinking(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
 }
 
 /// Answers one user message, from `agent_start` to `agent_end`. Returns whether it was aborted.
-fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>, custom: str) -> bool needs { pi.World, std.tasks.Tasks } {
+fn Agent.answer(mut a: Agent, move text: str, move images: Vec<pi.tool.Image>, io: Io, steer: std.sync.Channel<str>, custom: str) -> bool needs { pi.World, std.tasks.Tasks } {
     a.record_thinking()
     a.goal_before_start(io)
     // A saved speed tier whose lookup failed is tried again.
@@ -677,7 +688,7 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
     let failure: Option<pi.message.Reply> = .None
     a.record_selection()
     loop {
-        let from = a.messages.len()
+        a.ran.clear()
         a.tell(io, "{\"type\":\"agent_start\"}")
         a.host.goal.agent_start()
         a.tell(io, "{\"type\":\"turn_start\"}")
@@ -746,8 +757,8 @@ fn Agent.answer(mut a: Agent, from: u64, move text: str, move images: Vec<pi.too
         }
         let retry = !aborted && last.stop == pi.message.Stop.Error && a.retry.enabled && attempt < a.retry.max_retries
             && pi.retry.retryable(last.error) && !pi.retry.overflowed(last, a.maker(last).context)
-        a.ended(from, retry, io)
-        a.goal_ended(from, io)
+        a.ended(retry, io)
+        a.goal_ended(io)
         if aborted {
             if attempt > 0 { retry_cancelled(attempt, io) }
             break
@@ -833,13 +844,12 @@ fn Agent.add(mut a: Agent, move m: pi.message.Message, io: Io) needs { pi.World,
     a.push(move kept)
 }
 
-fn Agent.ended(mut a: Agent, from: u64, will_retry: bool, io: Io) needs { pi.World, std.tasks.Tasks } {
+fn Agent.ended(mut a: Agent, will_retry: bool, io: Io) needs { pi.World, std.tasks.Tasks } {
     let out = std.bytes.Bytes.new()
     out.push_str("{\"type\":\"agent_end\",\"messages\":[")
-    let first = std.num.min<u64>(from, a.messages.len())
-    for i in first..a.messages.len() {
-        if i > first { out.push_byte(',') }
-        a.messages[i].put(mut out)
+    for i in 0..a.ran.len() {
+        if i > 0 { out.push_byte(',') }
+        a.ran[i].put(mut out)
     }
     out.push_str("],\"willRetry\":${if will_retry { "true" } else { "false" }}}")
     let end = out.to_str() ?? "{}"
