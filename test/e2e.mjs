@@ -1484,6 +1484,32 @@ export default (pi) => {
 			assert.match(s, /HANDED \["y","z","x"\]/, tuiMode + s);
 		}
 	},
+	async "terminal: a new size is drawn at once, not at the next look at the clock"() {
+		const at = setup({ ".pi-blood/settings.json": { quietStartup: true } });
+		const driver = `import fcntl, os, pty, select, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(sys.argv[2]); os.execvp(sys.argv[1], ["pi", "--no-session"])
+size = lambda c: fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, c, 0, 0))
+def quiet(s):
+    while select.select([fd], [], [], s)[0]: os.read(fd, 65536)
+size(90); quiet(1.5)
+took = []
+for i in range(9):
+    began = time.monotonic(); size(80 + i)
+    if not select.select([fd], [], [], 3)[0]: break
+    took.append(time.monotonic() - began); quiet(0.13 + i * 0.05)
+os.kill(pid, 9); os.close(fd); os.waitpid(pid, 0)
+print(len(took), sorted(took)[len(took) // 2])`;
+		const child = spawn("python3", ["-I", "-c", driver, pi, join(at.home, "work")], { env: { ...process.env, HOME: at.home, TERM: "xterm-256color" } });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d)); child.stderr.on("data", (d) => (out += d));
+		await new Promise((ok) => child.on("close", ok));
+		const [count, middle] = out.trim().split(" ").map(Number);
+		assert.equal(count, 9, out);
+		// The clock alone takes a quarter of a second in the middle.
+		assert.ok(middle < 0.1, out);
+	},
 	async "terminal: keys typed while pi starts reach the editor, and an idle screen writes nothing"() {
 		const at = setup({ ".pi-blood/settings.json": { quietStartup: true } });
 		const driver = `import fcntl, os, pty, select, signal, struct, sys, termios, time

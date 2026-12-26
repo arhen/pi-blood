@@ -26,6 +26,40 @@ static void broken_pipe(int sig) {
 /* A closed stdout ends with status 0; a child or socket that went away only fails the write. */
 int pi_quiet_broken_pipe(void) { return signal(SIGPIPE, broken_pipe) == SIG_ERR; }
 
+#include <errno.h>
+#include <fcntl.h>
+
+static int resized[2] = {-1, -1};
+
+static void on_resize(int sig) {
+    (void)sig;
+    int was = errno;
+    if (write(resized[1], "", 1) < 0) {}
+    errno = was;
+}
+
+/* A descriptor that turns readable when the terminal changes its size, -1 without one. */
+int pi_resize_fd(void) {
+    if (resized[0] >= 0) return resized[0];
+    if (pipe(resized)) return -1;
+    for (int i = 0; i < 2; i++) {
+        fcntl(resized[i], F_SETFL, O_NONBLOCK);
+        fcntl(resized[i], F_SETFD, FD_CLOEXEC);
+    }
+    struct sigaction act = {0};
+    act.sa_handler = on_resize;
+    act.sa_flags = SA_RESTART;
+    sigaction(SIGWINCH, &act, 0);
+    return resized[0];
+}
+
+/* Reads away the resizes told so far. */
+int pi_resize_seen(void) {
+    char some[64];
+    while (read(resized[0], some, sizeof some) > 0) {}
+    return 0;
+}
+
 #include <termios.h>
 
 /* What was typed before the program took the terminal over, at most `room` bytes. Taking it over drops unread input. */
