@@ -6,7 +6,7 @@
 [Blood](https://blood-lang.org/).
 
 > [!WARNING]
-> **pi-blood is alpha (`0.1.2-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
+> **pi-blood is alpha (`0.1.3-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
 > Blood `0.0.23`.
 
 > [!NOTE]
@@ -28,7 +28,7 @@ It puts one program, `pi-blood`, in `~/.local/bin`. Then run `pi-blood` and sign
 
 | | Version |
 |---|---|
-| pi-blood | 0.1.2-alpha |
+| pi-blood | 0.1.3-alpha |
 | pi it is ported from | 1.12.0 |
 | Blood | 0.0.23 |
 
