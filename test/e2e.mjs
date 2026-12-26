@@ -1440,6 +1440,50 @@ export default (pi) => {
 			assert.match(closed, /^kept/m, tuiMode + s);
 		}
 	},
+	async "extensions: an overlay knows the cells it covers and hands the keys to the component it names"() {
+		const places = [{ width: 24, anchor: "top-right", margin: 1 }, { width: "50%", anchor: "bottom-center", maxHeight: 2, offsetY: -3 }, { width: 24, row: "25%", col: 7 }, { width: 24, anchor: "left-center", offsetX: 5 }];
+		const ext = `export default (pi) => {
+  const box = (name, on) => (tui, theme, keys, done) => { let typed = ""; const c = { name,
+    render: (width) => [(name + "[" + typed + "]").padEnd(width, "."), "second".padEnd(width, "."), "third".padEnd(width, ".")],
+    handleInput: (data, key) => { if (key === "enter") done(typed); else { typed += data; on?.(data); } } }; return c; };
+  pi.registerCommand("where", { handler: async (args, ctx) => {
+    const all = [];
+    for (const overlayOptions of ${JSON.stringify(places)}) {
+      let h;
+      await ctx.ui.custom(box("BOX", () => all.push(h.getBounds())), { overlay: true, overlayOptions, onHandle: (x) => { h = x; } });
+      if (h.getBounds() !== undefined) all.push("still there");
+    }
+    return "BOUNDS" + JSON.stringify(all) + "END";
+  } });
+  pi.registerCommand("hand", { handler: async (args, ctx) => {
+    let low, high, first;
+    const a = ctx.ui.custom((...x) => (low = box("LOW")(...x)), { overlay: true, overlayOptions: { width: 24, anchor: "top-left" } });
+    const b = ctx.ui.custom((...x) => box("MID")(...x), { overlay: true, overlayOptions: { width: 24, anchor: "center" } });
+    const c = ctx.ui.custom((...x) => box("TOP", () => high.unfocus({ target: low }))(...x), { overlay: true, overlayOptions: { width: 24, anchor: "top-right" }, onHandle: (x) => { high = x; } });
+    const got = [await a, await b];
+    high.focus();
+    return "HANDED " + JSON.stringify([...got, await c]);
+  } });
+};`;
+		for (const tuiMode of ["fullscreen", "regular"]) {
+			const at = setup({ ".pi-blood/extensions/o.js": ext, ".pi-blood/settings.json": { tuiMode } });
+			const each = places.flatMap(() => ["k", "@0.4", "?", "\r", "@0.4"]);
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@0.5", "/where\r", "@0.6", ...each, "?", "/hand\r", "@0.6", "x", "@0.3", "y", "@0.3", "?", "\r", "@0.3", "z", "\r", "@0.3", "\r", "@0.6", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			child.stderr.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			const told = JSON.parse(/BOUNDS(.*?)END/s.exec(s)?.[1].replace(/\s*\n\s*/g, "") ?? assert.fail(tuiMode + s));
+			assert.equal(told.length, places.length, tuiMode + s);
+			// Each screen starts with the header, which is row 0.
+			const drawn = [...s.matchAll(/^pi-blood v[^]*?(?=^pi-blood v|$(?![^]))/gm)].map((m) => m[0].split("\n")).filter((l) => l.some((x) => x.includes("BOX[k]"))).map((l) => {
+				const row = l.findIndex((x) => x.includes("BOX[k]")), col = l[row].indexOf("BOX[k]");
+				return { row, col, width: /^BOX\[k\]\.*/.exec(l[row].slice(col))[0].length, height: ["BOX", "second", "third"].filter((w, i) => l[row + i].startsWith(w, col)).length };
+			});
+			assert.deepEqual(told, drawn, tuiMode + s);
+			assert.match(s, /HANDED \["y","z","x"\]/, tuiMode + s);
+		}
+	},
 	async "terminal: keys typed while pi starts reach the editor, and an idle screen writes nothing"() {
 		const at = setup({ ".pi-blood/settings.json": { quietStartup: true } });
 		const driver = `import fcntl, os, pty, select, signal, struct, sys, termios, time
