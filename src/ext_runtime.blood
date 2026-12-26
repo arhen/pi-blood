@@ -165,14 +165,28 @@ const RUNTIME: str = r#"(function (send, info) {
 	const callbacks = new Map();
 	const completers = [];
 	// The wrappers around what pi-blood found itself, the last one outermost.
+	const found_itself = (found) => ({
+		getSuggestions: async () => found.items.length ? found : null,
+		shouldTriggerFileCompletion: () => true,
+		// As the editor does it by itself.
+		applyCompletion: (lines, line, col, item, prefix) => {
+			const { value, label } = item, head = lines[line].slice(0, col - prefix.length);
+			let after = lines[line].slice(col), text = value, back = 0;
+			if (/^@?"/.test(prefix) && value.endsWith('"') && after.startsWith('"')) after = after.slice(1);
+			const directory = (label || value).endsWith("/");
+			if (prefix.startsWith("/") && !head.trim() && !prefix.slice(1).includes("/")) text = "/" + value + " ";
+			else if (directory && value.endsWith('"')) back = 1;
+			else if (prefix.startsWith("@") && !directory) text += " ";
+			const out = lines.slice();
+			out[line] = head + text + after;
+			return { lines: out, cursorLine: line, cursorCol: head.length + text.length - back };
+		},
+	});
 	const wrapped = (found) => completers.reduce((current, factory) => {
 		const made = factory(current);
 		const triggerCharacters = [...current.triggerCharacters ?? [], ...made.triggerCharacters ?? []];
 		return Object.assign(Object.create(made), { triggerCharacters });
-	}, {
-		getSuggestions: async () => found.items.length ? found : null,
-		shouldTriggerFileCompletion: () => true,
-	});
+	}, found_itself(found));
 	// What a renderer gave, lines or a component, as one text.
 	const linesOf = (made) => made === undefined || made === null ? undefined : [typeof made.render === "function" ? made.render(width()) : made].flat().join("\n");
 	// What only the terminal screen does; RPC clients and print runs have no such thing.
@@ -519,12 +533,14 @@ const RUNTIME: str = r#"(function (send, info) {
 			return { stopReason: "stop", ...await own[method](auth.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model, context, { ...options, apiKey: auth.apiKey, headers: auth.headers }) };
 		} catch (error) { return { api: model.api, provider: model.provider, model: model.id, stopReason: "error", errorMessage: error.message }; }
 	};
-	const ofType = (type, provider) => (type === "chat" ? state.models : state.media.filter((m) => m.type === type)).filter((m) => !provider || m.provider === provider);
+	// Those without a key come last; they are only sent to extensions that may ask for them.
+	const known = () => [...state.models, ...state.unready ?? []];
+	const ofType = (type, provider) => (type === "chat" ? known() : state.media.filter((m) => m.type === type)).filter((m) => !provider || m.provider === provider);
 	const modelRegistry = Object.freeze({
 		getModelsOfType: (type, provider) => ofType(type, provider),
 		findOfType: (type, provider, id) => ofType(type, provider).find((m) => m.id === id),
 		getModelOfType: (type, provider, id) => ofType(type, provider).find((m) => m.id === id),
-		getAvailableOfType: async (type, provider) => ofType(type, provider).filter((m) => m.available !== false),
+		getAvailableOfType: async (type, provider) => (type === "chat" ? state.models.filter((m) => !provider || m.provider === provider) : ofType(type, provider).filter((m) => m.available !== false)),
 		getProviderAuth: async (provider) => {
 			const model = [...state.models, ...state.media].find((m) => m.provider === provider);
 			const got = model && await modelAuth(model);
@@ -532,9 +548,9 @@ const RUNTIME: str = r#"(function (send, info) {
 		},
 		classify: run_media("classify", "classify", "classifiers"),
 		generateImages: run_media("generate_images", "generateImages", "images"),
-		find: (provider, id) => state.models.find((m) => m.provider === provider && m.id === id),
+		find: (provider, id) => known().find((m) => m.provider === provider && m.id === id),
 		getAvailable: () => state.models.slice(),
-		getAll: () => state.models.slice(),
+		getAll: () => known().slice(),
 		getProvider: (provider) => {
 			const own = providers.get(provider), models = () => state.models.filter((m) => m.provider === provider);
 			if (!own && !models().length && !info.providerNames[provider]) return undefined;
@@ -805,7 +821,8 @@ const RUNTIME: str = r#"(function (send, info) {
 			tell("active", JSON.stringify(state.tools.filter((t) => !t.active).map((t) => t.name)), JSON.stringify(wanted));
 		},
 		setModel: async (model) => {
-			const found = modelRegistry.find(model?.provider, model?.id);
+			// Only one that has a key.
+			const found = state.models.find((m) => m.provider === model?.provider && m.id === model?.id);
 			if (!found) return false;
 			state.model = found;
 			action("model", { provider: found.provider, id: found.id });
@@ -827,6 +844,7 @@ const RUNTIME: str = r#"(function (send, info) {
 			const implemented = (map, method) => Object.entries(map ?? {}).filter(([, impl]) => typeof impl?.[method] === "function").map(([api]) => api);
 			plain.hooks = { apis, images: implemented(images, "generateImages"), classifiers: implemented(classifiers, "classify"), stream: typeof streamSimple === "function", recommend: typeof getDefaultModelId === "function", keyLogin: typeof apiKeyLogin === "function", models: typeof merged.refreshModels === "function" || typeof oauth?.modifyModels === "function", oauth: oauth ? { name: String(oauth.name ?? name), isSubscription: oauth.isSubscription === true } : undefined };
 			// What it lists is found at once; the host fills in the rest once the handler returns.
+			if (merged.models) state.unready = state.unready?.filter((m) => m.provider !== name);
 			if (merged.models) state.models = [...state.models.filter((m) => m.provider !== name), ...merged.models.map((m) => ({ provider: name, api: merged.api, baseUrl: merged.baseUrl, ...m }))];
 			action("provider", { name, config: plain });
 		},
@@ -1195,7 +1213,16 @@ const RUNTIME: str = r#"(function (send, info) {
 			if (completes) return { items: await completes(asked[2]) ?? [], prefix: asked[2] };
 			if (force && provider.shouldTriggerFileCompletion?.(lines, line, at) === false) return { items: [], prefix: "" };
 			const got = await provider.getSuggestions(lines, line, at, { force, signal: signalOf() });
-			return got ? { items: got.items, prefix: got.prefix } : { items: [], prefix: "" };
+			if (!got) return { items: [], prefix: "" };
+			// The editor asks nobody when an item is taken, so what a provider makes of each goes along.
+			const same = (a, b) => JSON.stringify([a.lines, a.cursorLine, a.cursorCol]) === JSON.stringify([b.lines, b.cursorLine, b.cursorCol]);
+			const base = found_itself({ items, prefix });
+			return { prefix: got.prefix, items: got.items.map((item) => {
+				if (typeof provider.applyCompletion !== "function" || provider.applyCompletion === base.applyCompletion) return item;
+				const made = provider.applyCompletion(lines.slice(), line, at, item, got.prefix);
+				if (!made || same(made, base.applyCompletion(lines, line, at, item, got.prefix))) return item;
+				return { ...item, made: { lines: made.lines, line: made.cursorLine, before: (made.lines[made.cursorLine] ?? "").slice(0, made.cursorCol) } };
+			}) };
 		},
 		async markdown(messageType, { text, width, messageId, timestamp, streaming }) {
 			const context = { messageType, isStreaming: streaming === true, availableWidth: width, messageId, timestamp };
@@ -1274,7 +1301,11 @@ const RUNTIME: str = r#"(function (send, info) {
 			const waiting = callbacks.get(id);
 			// `setup` writes to the new session before `withSession` runs in it.
 			if (setup) {
-				const entries = [], add = (type, members) => { entries.push([type, JSON.stringify(members).slice(1, -1)]); };
+				const entries = [], add = (type, members) => {
+					const id = Array.from({ length: 8 }, () => "0123456789abcdef"[Math.floor(Math.random() * 16)]).join("");
+					entries.push([type, JSON.stringify(members).slice(1, -1), id]);
+					return id;
+				};
 				await waiting.setup({
 					appendMessage: (message) => add("message", { message }),
 					appendCustomEntry: (customType, data) => add("custom", { customType, data }),
