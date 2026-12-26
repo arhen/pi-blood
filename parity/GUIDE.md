@@ -71,7 +71,9 @@ Six of the user's own pi extensions become part of pi-blood itself, written in B
   `subagents`; none is declared to the model directly. The `direct` and `auto` routing, `/subagents mode` and its saved
   preference do not exist here; their cases are `na`, `user-dropped: codemode is the only subagent mode`.
 - Files live under `~/.pi-blood/` and `.pi-blood/` (`modes.json`, `subagents-config.json`), never under `~/.pi`.
-- `senja` is the default theme and look. `dark`, `light` and `/senja` to turn the look off stay.
+- They are part of pi-blood: nothing turns one off. Senja is the terminal look, not an option; only its colors are a
+  theme (`dark` and `light` stay). `--tools`, `--exclude-tools`, `defaultTools`, modes and extensions do not take the
+  goal tools away, and an extension's `/mode` or `update_goal` does not replace the built-in one.
 - They work without any package installed, in the screen, RPC, JSON and print modes as far as each makes sense there.
 
 ## Statuses
