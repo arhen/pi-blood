@@ -1,3 +1,5 @@
+<img src="docs/logo.svg" alt="" width="96">
+
 # pi-blood
 
 [pi](https://github.com/earendil-works/pi), a coding agent for the terminal, ported to
@@ -10,6 +12,17 @@
 > [!NOTE]
 > All of the code in this port was written by AI, so expect AI slop. The architecture and the decisions were shaped by
 > the maintainer and AI together.
+
+## Install
+
+For Macs with Apple Silicon and macOS 15 or newer. Nothing to build:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/arhen/pi-blood/main/install.sh | sh
+```
+
+It puts one program, `pi-blood`, in `~/.local/bin`. Then run `pi-blood` and sign in with `/login`. Files are kept in
+`~/.pi-blood/`.
 
 ## Versions
 
@@ -70,7 +83,7 @@ pi 1.11.0 against pi-blood on an Apple M4 with 16 GB, macOS 27. Medians of 11 ru
 
 Run it yourself: `python3 -I bench/compare.py 11`. It needs pi installed; `UPSTREAM` sets its path.
 
-## Build
+## Build from source
 
 Needs Blood and a C compiler. Built and tested on macOS only.
 
@@ -78,8 +91,6 @@ Needs Blood and a C compiler. Built and tested on macOS only.
 blood build pi.main -o ./pi-blood
 ./pi-blood
 ```
-
-`/login` signs in. Files are kept in `~/.pi-blood/`.
 
 ## Collaborate
 
