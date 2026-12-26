@@ -6,8 +6,8 @@
 [Blood](https://blood-lang.org/).
 
 > [!WARNING]
-> **pi-blood is alpha (`0.1.0-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
-> Blood `0.0.19`.
+> **pi-blood is alpha (`0.1.1-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
+> Blood `0.0.23`.
 
 > [!NOTE]
 > All of the code in this port was written by AI, so expect AI slop. The architecture and the decisions were shaped by
@@ -22,15 +22,15 @@ curl -fsSL https://raw.githubusercontent.com/arhen/pi-blood/main/install.sh | sh
 ```
 
 It puts one program, `pi-blood`, in `~/.local/bin`. Then run `pi-blood` and sign in with `/login`. Files are kept in
-`~/.pi-blood/`.
+`~/.pi-blood/`. `pi-blood update --self` installs a newer release.
 
 ## Versions
 
 | | Version |
 |---|---|
-| pi-blood | 0.1.0-alpha |
-| pi it is ported from | 1.11.0 |
-| Blood | 0.0.19 |
+| pi-blood | 0.1.1-alpha |
+| pi it is ported from | 1.12.0 |
+| Blood | 0.0.23 |
 
 The maintainer keeps pi-blood up to date with upstream pi.
 
@@ -71,15 +71,15 @@ Only Radius and Claude have been used with real accounts so far. The tests use f
 
 ## Benchmark
 
-pi 1.11.0 against pi-blood on an Apple M4 with 16 GB, macOS 27. Medians of 11 runs with a fake model.
+pi 1.12.0 against pi-blood on an Apple M4 with 16 GB, macOS 27. Medians of 11 runs with a fake model.
 
 | | pi | pi-blood | Time | Memory |
 |---|---|---|---|---|
-| Ready to type | 166 ms, 120 MB | 118 ms, 22 MB | 1.4x less | 5.5x less |
-| Print a reply | 176 ms, 116 MB | 14 ms, 21 MB | 12.7x less | 5.6x less |
-| Resume 2,000 messages | 199 ms, 124 MB | 43 ms, 40 MB | 4.6x less | 3.1x less |
-| CPU loop in codemode | 1,651 ms, 149 MB | 307 ms, 23 MB | 5.4x less | 6.5x less |
-| 20 `bash` calls | 282 ms, 135 MB | 83 ms, 22 MB | 3.4x less | 6.2x less |
+| Ready to type | 221 ms, 120 MB | 122 ms, 20 MB | 1.8x less | 5.9x less |
+| Print a reply | 190 ms, 115 MB | 15 ms, 20 MB | 12.3x less | 5.7x less |
+| Resume 2,000 messages | 202 ms, 127 MB | 44 ms, 40 MB | 4.6x less | 3.2x less |
+| CPU loop in codemode | 1,787 ms, 149 MB | 330 ms, 23 MB | 5.4x less | 6.6x less |
+| 20 `bash` calls | 321 ms, 140 MB | 96 ms, 22 MB | 3.4x less | 6.5x less |
 
 Run it yourself: `python3 -I bench/compare.py 11`. It needs pi installed; `UPSTREAM` sets its path.
 
@@ -94,7 +94,7 @@ blood build pi.main -o ./pi-blood
 
 ## Collaborate
 
-1. Open an issue for a bug or an idea. For a bug, say what you did, what happened and which version you use.
+1. Open an issue for a bug or an idea, or run `/bug` in pi-blood, which prepares an email to hi@arhen.dev. For a bug, say what you did, what happened and which version you use.
 2. For a change, fork the repository and make a branch.
 3. Add or update a test. If it ports an upstream case, update its row in `parity/`.
 4. Run `blood check`, `blood test` and `node test/e2e.mjs`.

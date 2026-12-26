@@ -7,7 +7,7 @@ import { homedir } from "node:os";
 import { join, relative, resolve } from "node:path";
 import { check as checkOwn } from "./own.mjs";
 
-const COMMIT = "2411087";
+const COMMIT = "145f6b3";
 const root = resolve(import.meta.dirname, "..");
 const upstream = process.env.PI_UPSTREAM ?? join(homedir(), "Code/personal/pi-upstream");
 // Why a case may not apply. A missing feature is not a reason: it stays pending.

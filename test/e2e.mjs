@@ -2412,7 +2412,7 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 			assert.equal(out.includes('"command":"get_state","success":true'), answered, out);
 		}
 	},
-	async "senja: the screen and its subagents require codemode titles, print mode does not"() {
+	async "senja: the screen and its subagents ask for codemode titles, print mode does not, and a script without one runs"() {
 		const at = setup();
 		const tui = async (...steps) => {
 			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });
@@ -2421,7 +2421,6 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 			await new Promise((ok) => child.on("close", ok));
 		};
 		const declared = () => seen[0].body.tools.find((t) => t.name === "codemode");
-		const refusal = /Put \/\/ @title: <short plan> before the script/;
 		plays({ text: "plain" });
 		let r = await run(at, ["-p", ...M, "go"]);
 		assert.equal(r.code, 0, r.err);
@@ -2429,15 +2428,16 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		assert.ok(!JSON.stringify(plain).includes("@title"));
 		plays(script_of("return 1"), { text: "done" });
 		r = await run(at, ["-p", ...M, "go"]);
-		assert.doesNotMatch(leaderResult(), refusal);
+		assert.match(leaderResult(), /Script completed/);
 		plays(script_of("return 1"), { text: "done" });
 		await tui("go\\r", "@2");
 		assert.match(JSON.stringify(declared()), /@title/);
-		assert.match(leaderResult(), refusal);
+		assert.match(leaderResult(), /Script completed/);
 		team([script_of('// @title: Ask a helper\nreturn await tools.subagent({ agent: "a", task: "TASK-A", autoAwait: true })'), { text: "done" }], (sent) => sent.messages.length > 2 ? { text: "answer" } : script_of("return 2"));
 		await tui("go\\r", "@6");
 		const child = seen.filter((q) => isChild(q.body));
-		assert.match(JSON.stringify(child.at(-1).body.messages), refusal);
+		assert.match(JSON.stringify(child[0].body.tools.find((t) => t.name === "codemode")), /@title/);
+		assert.match(JSON.stringify(child.at(-1).body.messages), /Script completed/);
 	},
 	async "subagent: two tasks run in their own processes and their answers come back"() {
 		const at = setup();
