@@ -1372,6 +1372,15 @@ export default (pi) => {
 			assert.match(closed, /^kept/m, tuiMode + s);
 		}
 	},
+	async "help: every flag that works is listed, with the flags of extensions, and no session is left"() {
+		const at = setup({ ".pi-blood/extensions/f.js": `export default (pi) => { pi.registerFlag("planx", { type: "boolean", description: "Start in planx" }); pi.registerFlag("level", { type: "string", description: "How much" }); }` });
+		const r = await run(at, ["--help"]);
+		assert.equal(r.code, 0, r.err);
+		for (const flag of ["--theme", "--use-theme", "--no-themes", "--tui-mode", "--offline", "--export"]) assert.match(r.out, new RegExp("^  " + flag + "\\b", "m"));
+		assert.match(r.out, /^  --planx +Start in planx$/m);
+		assert.match(r.out, /^  --level <value> +How much$/m);
+		assert.ok(!existsSync(join(at.dir, "sessions")) || !readdirSync(join(at.dir, "sessions"), { recursive: true }).some((f) => f.endsWith(".jsonl")));
+	},
 	async "extensions: a tool that only waits for its signal runs until the user stops it"() {
 		const at = setup({ ".pi-blood/extensions/w.js": `export default (pi) => pi.registerTool({ name: "wait", description: "Waits", parameters: { type: "object" },
   execute: (id, params, signal) => new Promise((ok) => signal.addEventListener("abort", () => { pi.notify("heard the stop"); ok({ content: [{ type: "text", text: "stopped" }] }); })) });` });
