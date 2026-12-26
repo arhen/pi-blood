@@ -1,52 +1,94 @@
 # pi-blood
 
-[pi](https://github.com/earendil-works/pi) 1.11.0, a coding agent for the terminal, rewritten in
-[Blood](https://blood-lang.org/). Work in progress.
+[pi](https://github.com/earendil-works/pi), a coding agent for the terminal, ported to
+[Blood](https://blood-lang.org/).
+
+> [!WARNING]
+> **pi-blood is alpha (`0.1.0-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
+> Blood `0.0.19`.
+
+> [!NOTE]
+> All of the code in this port was written by AI, so expect AI slop. The architecture and the decisions were shaped by
+> the maintainer and AI together.
+
+## Versions
+
+| | Version |
+|---|---|
+| pi-blood | 0.1.0-alpha |
+| pi it is ported from | 1.11.0 |
+| Blood | 0.0.19 |
+
+The maintainer keeps pi-blood up to date with upstream pi.
 
 ## Focus
 
-1. A few connections first: Radius, OpenAI, Anthropic and OpenCode. The other providers of pi work with an API key.
-   Account sign-in for xAI, Kimi, Meta, GitHub Copilot and Google AI Ultra is left out.
-2. Extensions from [pi-extensions](https://github.com/arhen/pi-extensions) that are now built in:
+- A few connections first: Radius, OpenAI, Anthropic and OpenCode.
+- Some earlier [pi extensions](https://github.com/arhen/pi-extensions) are now built in: subagents, goals, modes,
+  token speed, 9router and the Senja look.
 
-| Built in | Was |
+## What we do differently
+
+These are our choices for now, until we find a better way.
+
+| Part | pi | pi-blood | Why |
+|---|---|---|---|
+| Program | Node.js and npm packages | One native program, about 15 MB | Starts faster, uses less memory |
+| Codemode | QuickJS as WebAssembly | QuickJS compiled in | Scripts run faster |
+| Extensions | TypeScript in Node.js | Plain JavaScript in the same QuickJS | No Node.js or build step. pi's own extensions need changes, and npm packages do not work |
+| Tool calls | Codemode is optional | Codemode is on, and the model is asked to prefer it | Many calls in one turn. The model can still call `bash` directly |
+| Subagents | An extension | Built in, reached only from codemode | Their tool descriptions stay out of the prompt |
+| Goals | An extension | Built in, tools sent only while a goal exists | Shorter requests |
+
+## Porting result
+
+Upstream's test cases, ported to Blood:
+
+| | Cases |
 |---|---|
-| Subagents | `pi-core-subagent` |
-| Goals (`/goal`) | `pi-core-goal` |
-| Speed in the footer (`/tps-stats`) | `pi-core-tps-stats` |
-| Modes (`/mode`) | `pi-add-mode` |
-| 9router provider | `pi-add-9router` |
-| Senja, the terminal look | `pi-senja` |
+| Ported | 6,529 |
+| Does not apply (JavaScript or Windows only, features left out, ...) | 839 |
+| Not ported | 106 |
+| Total | 7,474 |
 
-MCP and codemode are built in too. Extensions of your own are plain JavaScript files in `~/.pi-blood/extensions/`;
-`/reload` picks them up. pi's TypeScript extensions do not run as they are.
+The lists are in `parity/*.tsv`, with a reason for each case that is not ported. The built-in extensions have their
+own lists in `parity/own/`.
+
+Only Radius and Claude have been used with real accounts so far. The tests use fake servers.
+
+## Benchmark
+
+pi 1.11.0 against pi-blood on an Apple M4 with 16 GB, macOS 27. Medians of 11 runs with a fake model.
+
+| | pi | pi-blood | Time | Memory |
+|---|---|---|---|---|
+| Ready to type | 166 ms, 120 MB | 118 ms, 22 MB | 1.4x less | 5.5x less |
+| Print a reply | 176 ms, 116 MB | 14 ms, 21 MB | 12.7x less | 5.6x less |
+| Resume 2,000 messages | 199 ms, 124 MB | 43 ms, 40 MB | 4.6x less | 3.1x less |
+| CPU loop in codemode | 1,651 ms, 149 MB | 307 ms, 23 MB | 5.4x less | 6.5x less |
+| 20 `bash` calls | 282 ms, 135 MB | 83 ms, 22 MB | 3.4x less | 6.2x less |
+
+Run it yourself: `python3 -I bench/compare.py 11`. It needs pi installed; `UPSTREAM` sets its path.
 
 ## Build
 
-Needs Blood 0.0.19 and a C compiler. Built and tested on macOS only.
+Needs Blood and a C compiler. Built and tested on macOS only.
 
 ```sh
 blood build pi.main -o ./pi
 ./pi
 ```
 
-In pi-blood, `/login` signs in. Its files are in `~/.pi-blood/`; it does not touch `~/.pi`.
+`/login` signs in. Files are kept in `~/.pi-blood/`.
 
-## Test
+## Collaborate
 
-```sh
-blood test
-node test/e2e.mjs
-```
-
-The tests use fake servers, no real accounts. `parity/` lists each upstream test case and whether it is ported.
-
-## Known limits
-
-- Radius and Claude have been used with real accounts. OpenAI and OpenCode have only been tested with fake servers.
-- Blood's TLS has not been audited. Use a key you can revoke.
-- pi's `durable`, `chord`, `evals` and telemetry are left out.
+1. Open an issue for a bug or an idea. For a bug, say what you did, what happened and which version you use.
+2. For a change, fork the repository and make a branch.
+3. Add or update a test. If it ports an upstream case, update its row in `parity/`.
+4. Run `blood check`, `blood test` and `node test/e2e.mjs`.
+5. Open a pull request.
 
 ## License
 
-MIT, see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+[MIT](LICENSE). Third-party notices are in [NOTICE](NOTICE).
