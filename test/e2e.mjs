@@ -14,7 +14,7 @@ const SLOW = Math.min(5, Math.max(1, loadavg()[0] / 6));
 // Anthropic takes text content as a string or as blocks.
 const said = (message) => typeof message.content === "string" ? message.content : message.content.at(-1).text;
 const root = resolve(import.meta.dirname, "..");
-const pi = join(root, "pi");
+const pi = join(root, "pi-blood");
 const mcpServer = join(root, "test/mcp-server.mjs");
 // An installed `claude` must never run here: it would use the user's account.
 process.env.PATH = process.env.PATH.split(":").filter((dir) => !existsSync(join(dir, "claude"))).join(":");
@@ -96,8 +96,8 @@ const model = createServer((req, res) => {
 await new Promise((ok) => model.listen(0, "127.0.0.1", ok));
 const base = `http://127.0.0.1:${model.address().port}`;
 
-// A fake 9router, answering from the same script as the model server.
-async function router() {
+// A second provider, answering from the same script as the model server.
+async function gateway() {
 	const asked = [];
 	const server = createServer((req, res) => {
 		let body = "";
@@ -113,8 +113,6 @@ async function router() {
 	await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
 	return { url: `http://127.0.0.1:${server.address().port}`, asked, close: () => { server.close(); server.closeAllConnections(); } };
 }
-// A fresh models.dev copy, so that discovery asks nothing else.
-const NINE_FILES = { ".pi-blood/9router-model-metadata.json": { ts: Date.now(), data: {} } };
 
 const homes = [];
 function setup(files = {}) {
@@ -1714,7 +1712,7 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		assert.equal(blocks[1].content.at(-1).source.media_type, "image/png");
 	},
 	async "modes: a mode changes the request that is sent, and leaving it does not"() {
-		const modes = { "Anak Magang": { instructions: "Ask before you act.", tools: "plan", model: "anthropic/claude-sonnet-5-6", color: "#ff0000" }, lost: { model: "9router/cc/claude-opus-5-6", instructions: "kept" } };
+		const modes = { "Anak Magang": { instructions: "Ask before you act.", tools: "plan", model: "anthropic/claude-sonnet-5-6", color: "#ff0000" }, lost: { model: "gateway/cc/claude-opus-5-6", instructions: "kept" } };
 		const at = setup({ ".pi-blood/modes.json": modes });
 		const tools = (k) => seen[k].body.tools.map((t) => t.name);
 		plays({ text: "one" });
@@ -1736,7 +1734,7 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		assert.match(changed.find((c) => c.type === "text").text, /mode/);
 		plays({ text: "four" });
 		r = await run(at, ["-p", ...M, "--start-mode", "lost", "go"]);
-		assert.match(r.err, /model 9router\/cc\/claude-opus-5-6 not found/);
+		assert.match(r.err, /model gateway\/cc\/claude-opus-5-6 not found/);
 		assert.equal(seen[0].body.model, "claude-opus-5-5");
 	},
 	async "modes: the advisor runs as a read-only subagent on its own model"() {
@@ -2640,77 +2638,26 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		assert.match(got, /Task task_1 \(a\): Model not found: nope\/x/);
 		assert.equal(seen.filter((q) => isChild(q.body)).length, 1);
 	},
-	async "9router: ids with a slash work in --model, /model, a mode and its subagents, and the key stays out of their arguments"() {
-		const nine = await router();
-		const at = setup({ ...NINE_FILES, ".pi-blood/modes.json": { r: { model: "9router/cc/claude-opus-5-6", subagentModel: "9router/cc/small" } } });
-		const env = { NINE_ROUTER_BASE_URL: nine.url, NINE_ROUTER_API_KEY: "nine-env-key" };
-		plays({ text: "hello" });
-		let r = await run(at, ["-p", "--model", "9router/cc/claude-opus-5-6", "hi"], { env });
-		assert.equal(r.code, 0, r.err);
-		assert.equal(r.out.trim(), "hello");
-		assert.deepEqual([nine.asked[0].body.model, nine.asked[0].auth, nine.asked[0].body.max_tokens > 0, "reasoning_effort" in nine.asked[0].body], ["cc/claude-opus-5-6", "Bearer nine-env-key", true, false]);
-		r = await run(at, ["-p", "--model", "9router/cc/claude-opus-5-6", "/model 9router/cc/small"], { env });
-		assert.match(r.out, /Model: 9router\/cc\/small/, r.err);
-		r = await run(at, ["--list-models"], { env });
-		assert.match(r.out + r.err, /9router\/cc\/claude-opus-5-6 /);
-		for (const [level, effort] of [["high", "high"], ["off", "none"]]) {
-			nine.asked.length = 0;
-			plays({ text: "ok" });
-			r = await run(at, ["-p", "--model", "9router/cc/small", "--thinking", level, "hi"], { env: { ...env, NINE_ROUTER_ENABLE_REASONING: "on" } });
-			assert.equal(nine.asked[0]?.body.reasoning_effort, effort, r.err);
-		}
-		r = await run(at, ["--mode", "rpc"], { env, input: '{"type":"prompt","message":"/9router-status"}\n' });
-		assert.match(r.out, /9router connected — 2 models available/, r.err);
-		assert.match(r.out, /API Key: +nine●+-key/);
-		for (const [key, extra] of [["nine-env-key", []], ["nine-argv-key", ["--model", "9router/cc/claude-opus-5-6", "--api-key", "nine-argv-key"]]]) {
-			nine.asked.length = 0;
-			const leader = [script_of('return await tools.subagent({ agent: "a", task: "TASK-A", autoAwait: true })'), { text: "done" }];
-			script = (sent, child) => (child ? { text: "answer A" } : leader.shift());
-			r = await run(at, ["-p", "--start-mode", "r", ...extra, "go"], { env });
-			assert.equal(r.code, 0, r.err);
-			const child = nine.asked.find((q) => q.child);
-			assert.deepEqual([child.body.model, child.auth], ["cc/small", "Bearer " + key]);
-			assert.equal(nine.asked[0].body.model, "cc/claude-opus-5-6");
-			assert.ok(child.commands.length > 0 && !child.commands.some((c) => c.includes(key)), child.commands.join("\n"));
-		}
-		nine.close();
-	},
 	async "subagent: --api-key goes to no child on another provider"() {
-		const nine = await router();
-		const at = setup(NINE_FILES);
-		const leader = [script_of('return await tools.subagent({ agent: "a", task: "TASK-A", model: "9router/cc/small", autoAwait: true })'), { text: "done" }];
+		const other = await gateway();
+		const at = setup({ ".pi-blood/models.json": { providers: { gateway: { baseUrl: `${other.url}/v1`, apiKey: "gateway-key", api: "openai-completions", models: [{ id: "cc/small" }] } } } });
+		const leader = [script_of('return await tools.subagent({ agent: "a", task: "TASK-A", model: "gateway/cc/small", autoAwait: true })'), { text: "done" }];
 		script = (sent) => (sent.model === "cc/small" ? { text: "answer A" } : leader.shift());
-		const r = await run(at, ["-p", "--model", "anthropic/claude-opus-5-5", "--api-key", "leader-only-key", "go"], { env: { NINE_ROUTER_BASE_URL: nine.url, NINE_ROUTER_API_KEY: "nine-env-key" } });
+		const r = await run(at, ["-p", "--model", "anthropic/claude-opus-5-5", "--api-key", "leader-only-key", "go"]);
 		assert.equal(r.code, 0, r.err);
-		assert.ok(nine.asked.some((q) => q.child));
-		assert.deepEqual([...new Set(nine.asked.map((q) => q.auth))], ["Bearer nine-env-key"]);
-		nine.close();
-	},
-	async "9router: a model that is missing because the router refused or is down says so"() {
-		const server = createServer((_, res) => res.writeHead(401).end("bad key"));
-		await new Promise((ok) => server.listen(0, "127.0.0.1", ok));
-		const env = { NINE_ROUTER_BASE_URL: `http://127.0.0.1:${server.address().port}`, NINE_ROUTER_API_KEY: "wrong" };
-		const ask = () => run(setup(NINE_FILES), ["-p", "--model", "9router/cc/small", "hi"], { env });
-		const refused = await ask();
-		server.close();
-		server.closeAllConnections();
-		const down = await ask();
-		assert.equal(refused.code, 1);
-		assert.match(refused.err, /Warning: 9router not configured — auth required \(9router returned 401: bad key\)[^]*not found/);
-		assert.match(down.err, /Warning: 9router disconnected — Unable to connect[^]*not found/);
+		assert.ok(other.asked.some((q) => q.child));
+		assert.deepEqual([...new Set(other.asked.map((q) => q.auth))], ["Bearer gateway-key"]);
+		other.close();
 	},
 	async "subagent: --api-key reaches a child in neither its arguments nor its commands' environment"() {
-		const nine = await router();
 		for (const [model, key, env] of [
 			["anthropic/claude-opus-5-5", "ordinary-argv-key", {}],
-			["9router/cc/small", "nine-argv-key", { NINE_ROUTER_BASE_URL: nine.url }],
 		]) {
-			const at = setup(NINE_FILES);
+			const at = setup();
 			const leader = [script_of('return await tools.subagent({ agent: "a", task: "TASK-A", tools: ["bash"], autoAwait: true })'), { text: "done" }];
 			const commands = [];
 			let asked = 0, printed = "";
 			seen = [];
-			nine.asked.length = 0;
 			script = (sent) => {
 				if (!JSON.stringify([sent.system, sent.messages]).includes("You are running as a subagent")) return leader.shift() ?? { text: "(leader done)" };
 				commands.push(...execFileSync("ps", ["-axww", "-o", "command"], { encoding: "utf8" }).split("\n").filter((l) => l.includes("--no-extensions") && l.includes(at.home)));
@@ -2720,65 +2667,12 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 			};
 			const r = await run(at, ["-p", "--model", model, "--api-key", key, "go"], { env });
 			assert.equal(r.code, 0, r.err);
-			const auth = model.startsWith("9router/") ? nine.asked.filter((q) => q.child).map((q) => q.auth.replace("Bearer ", "")) : seen.filter((q) => isChild(q.body)).map((q) => q.headers["x-api-key"]);
+			const auth = seen.filter((q) => isChild(q.body)).map((q) => q.headers["x-api-key"]);
 			assert.deepEqual(auth, [key, key]);
 			assert.ok(commands.length > 0 && !commands.some((c) => c.includes(key)), commands.join("\n"));
 			assert.match(printed, /PI_BLOOD_SUBAGENT=1.*ENV-END/);
 			assert.ok(!printed.includes(key) && !printed.includes("PI_BLOOD_RUN_KEY"), printed);
 		}
-		nine.close();
-	},
-	async "9router: unset it lists nothing; down it keeps the cached models and says so once"() {
-		const bare = setup();
-		let r = await run(bare, ["--list-models"]);
-		assert.doesNotMatch(r.out + r.err, /9router/i);
-		assert.ok(!existsSync(join(bare.dir, "9router-discovery-cache.json")));
-		const nine = await router();
-		const at = setup(NINE_FILES);
-		const env = { NINE_ROUTER_BASE_URL: nine.url };
-		r = await run(at, ["--list-models"], { env });
-		assert.match(r.out + r.err, /cc\/small/);
-		nine.close();
-		plays({ text: "still here" });
-		r = await run(at, ["-p", ...M, "hi"], { env });
-		assert.equal(r.code, 0, r.err);
-		assert.equal(r.err.match(/9router disconnected/g)?.length, 1, r.err);
-		r = await run(at, ["--list-models"], { env });
-		assert.match(r.out + r.err, /cc\/small/);
-	},
-	async "terminal: 9router says how many models it has, and /9router-models switches to one"() {
-		const nine = await router();
-		const at = setup(NINE_FILES);
-		plays({ text: "from nine" });
-		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.0", "?", "/9router-models\\r", "@0.5", "?", "\\x1b[B", "\\r", "@0.5", "hi\\r", "@1.5", "?", "/9router-config\\r", "@0.5", "\\r", "@0.5", "\\r", "@0.3", "typed-nine-key\\r", "@1.5", "?", "\\x1b", "@0.3", "/new\\r", "@0.8", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi, NINE_ROUTER_BASE_URL: nine.url } });
-		let s = "";
-		child.stdout.on("data", (d) => (s += d));
-		child.stderr.on("data", (d) => (s += d));
-		await new Promise((ok) => child.on("close", ok));
-		nine.close();
-		assert.match(s, /9router connected — 2 models available/);
-		assert.match(s, /cc\/small \(128k ctx \/ 4096 out/);
-		assert.equal(nine.asked.at(-1)?.body.model, "cc/small", s);
-		assert.deepEqual(JSON.parse(readFileSync(join(at.dir, "9router-config.json"), "utf8")), { baseUrl: nine.url, apiKey: "typed-nine-key", enableReasoning: false });
-		assert.equal(statSync(join(at.dir, "9router-config.json")).mode & 0o777, 0o600);
-		assert.match(s, /9router connection updated — 2 models/);
-		assert.doesNotMatch(s, /typed-nine-key/);
-		assert.match(s, /--- exited 0/);
-		// The configuration menu comes back after a change, and a new session says the models again.
-		assert.match(s, /9router connection updated — 2 models[\s\S]*9router configuration/);
-		assert.match(s, /Started a new session\n\n 9router connected — 2 models available/);
-	},
-	async "terminal: /9router-status typed during a run shows at its next turn"() {
-		const nine = await router();
-		const at = setup(NINE_FILES);
-		plays({ calls: [["bash", { command: "sleep 2" }]] }, { calls: [["bash", { command: "sleep 1" }]] }, { hang: true });
-		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1.0", "go\r", "@0.7", "/9router-status\r", "@3", "?", "\x1b", "@0.5", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi, NINE_ROUTER_BASE_URL: nine.url } });
-		let s = "";
-		child.stdout.on("data", (d) => (s += d));
-		child.stderr.on("data", (d) => (s += d));
-		await new Promise((ok) => child.on("close", ok));
-		nine.close();
-		assert.match(s, /9router Status[\s\S]*Models:      2 available/);
 	},
 };
 
