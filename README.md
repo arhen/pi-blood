@@ -6,7 +6,7 @@
 [Blood](https://blood-lang.org/).
 
 > [!WARNING]
-> **pi-blood is alpha (`0.1.4-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
+> **pi-blood is alpha (`0.1.5-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
 > Blood `0.0.23`.
 
 > [!NOTE]
@@ -28,7 +28,7 @@ It puts one program, `pi-blood`, in `~/.local/bin`. Then run `pi-blood` and sign
 
 | | Version |
 |---|---|
-| pi-blood | 0.1.4-alpha |
+| pi-blood | 0.1.5-alpha |
 | pi it is ported from | 1.12.0 |
 | Blood | 0.0.23 |
 
@@ -71,18 +71,58 @@ Only Radius and Claude have been used with real accounts so far. The tests use f
 
 ## Benchmark
 
-pi 1.12.0 against pi-blood on an Apple M4 with 16 GB, macOS 27. Medians of 11 runs with a fake model
-and a test terminal that answers color queries at once.
+pi-blood next to pi and the other ports we know of. Milliseconds unless noted, less is better. **Bold** is the best
+in a row; several in bold are too close to call.
 
-| | pi | pi-blood | Time | Memory |
-|---|---|---|---|---|
-| Ready to type | 182 ms, 122 MB | 17 ms, 21 MB | 10.7x less | 5.9x less |
-| Print a reply | 183 ms, 115 MB | 14 ms, 20 MB | 12.7x less | 5.8x less |
-| Resume 2,000 messages | 201 ms, 127 MB | 44 ms, 39 MB | 4.6x less | 3.2x less |
-| CPU loop in codemode | 1,662 ms, 150 MB | 309 ms, 22 MB | 5.4x less | 6.7x less |
-| 20 `bash` calls | 363 ms, 139 MB | 103 ms, 21 MB | 3.5x less | 6.5x less |
+| | [pi](https://github.com/earendil-works/pi) | [pi-rust](https://github.com/yannelli/pi-rust) | [rpi](https://github.com/bigfish1913/pi-rust) | [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust) | [bloodborne](https://github.com/sxnzs/bloodborne) | pi-blood |
+|---|---|---|---|---|---|---|
+| Version | 1.12.0 | 0.13.26 | 1.5.0 | 0.9.0 | 0.4.0 | 0.1.5-alpha |
+| Ready to type | 174 | 20 | 117 | 154 | **8** | 13 |
+| Ready, in a terminal that answers no queries | 163 | 20 | 2,118 | 453 | **8** | 112 |
+| Print a reply | 172 | 20 | 100 | 30 | 18 | **10** |
+| Print a reply, project with 50 skills | 185 | **23** | 103 | 31 | **23** | **15** |
+| Print a reply after 2,000 messages | 190 | 39 | 163 | 604 | **29** | **25** |
+| Open 2,000 messages | 268 | 167 | 140 | 201 | **21** | 58 |
+| 20 `bash` calls | 250 | 80 | 137 | 957 | 213 | **60** |
+| 10 reads and 10 edits | 227 | **31** | 111 | 161 | 236 | **28** |
+| A command that prints 6.9 MB | 295 | 142 | 213 | 2,582 | 142 | **129** |
+| Codemode, CPU loop | 1,622 | 354 | – | – | – | **303** |
+| Codemode, 300 tool calls | 316 | 93 | – | – | – | **55** |
+| Draw an answer of 120 kB | 152 | 300 | 538 | 1,545 | **38** | 65 |
+| Key to screen | 0.49 | 0.25 | **0.16** | 0.30 | **0.16** | 0.36 |
+| One HTTPS request | 307 | **152** | 222 | 185 | 175 | 208 |
+| CPU time, streaming for 5 s | 510 | 1,229 | 182 | **104** | **93** | **113** |
+| CPU time, idle for 10 s | 62 | 8 | 21 | 52 | **0** | 6 |
+| Wakeups, idle for 10 s | 23 | 486 | 450 | 696 | **0** | 50 |
+| Memory when ready, MB | 85 | 21 | **8.3** | 26 | 8.6 | 8.7 |
+| Memory with 2,000 messages, MB | 120 | 56 | **13** | 79 | 19 | 26 |
+| Memory of 10 open sessions, MB | 864 | 212 | **85** | 268 | 91 | 92 |
 
-Run it yourself: `python3 -I bench/compare.py 11`. It needs pi installed; `UPSTREAM` sets its path.
+Before you quote these:
+
+- **This is not how much faster your work gets.** The model is a fake one on the same computer, over plain HTTP except in
+  the HTTPS row. With a real model, most of the waiting is for the model.
+- **Short times vary.** On an otherwise idle Mac the small programs took up to twice as long, and pi did not: pi-blood
+  was ready in 21 ms and pi in 152, a reply took 19 and 179, a reply after 2,000 messages 38 and 180. So against pi,
+  pi-blood is ready 7 to 14 times sooner, prints a reply 9 to 17 times sooner, and 5 to 8 times sooner after 2,000
+  messages. In that run bloodborne was level with pi-blood on both replies, and pi-rust on the one after 2,000 messages.
+- **pi-blood is not the fastest at everything.** bloodborne starts, opens long sessions and draws faster, and does nothing
+  while idle. pi-rust, bloodborne and pi_agent_rust are faster over HTTPS. pi, pi-rust and rpi keep their connection for
+  the next request, which pi-blood does not do yet.
+- **The programs differ in what they can do.** `–` means no codemode. Each ran with its default settings; codemode was
+  switched on for pi and pi-rust, and `--yolo` for pi_agent_rust, which asks before it runs a tool.
+- pi is the npm package on Node.js 22; on Node.js 26 it was about as fast. Its standalone program needs 741 ms for the
+  CPU loop and 65 MB when ready. bloodborne has no release for macOS, so we built its release tag.
+- We make pi-blood and measured this ourselves, on one Mac: Apple M4, 16 GB, macOS 27.0.1, December 27, 2026. Medians of 11
+  runs, 4 to 6 for streaming, drawing, idling, 10 sessions and the terminal that answers nothing.
+
+Run it yourself. The first command downloads the releases above and checks their hashes; it needs `gh`, Node.js and
+Blood 0.0.19, which builds bloodborne.
+
+```sh
+bench/fetch.sh
+python3 -I bench/compare.py -n 11 --https https://example.com
+```
 
 ## Build from source
 
