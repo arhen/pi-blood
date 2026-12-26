@@ -1209,6 +1209,74 @@ export default function (pi) {
 			assert.deepEqual((want ? want.split(" ") : []).filter((k) => !seenEvents.get(name).has(k)), [], name);
 		}
 	},
+	async "extensions: executeTool hands over updates while a tool runs, and its signal stops only that call"() {
+		const dir = mkdtempSync(join(tmpdir(), "pi-meet-"));
+		homes.push(dir);
+		const web = createServer((req, res) => {
+			let body = "";
+			req.on("data", (d) => (body += d)).on("end", async () => {
+				if (req.method !== "POST") return res.writeHead(405).end();
+				const m = JSON.parse(body);
+				if (m.id === undefined) return res.writeHead(202).end();
+				res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(await serve(m, dir)));
+			});
+		});
+		await new Promise((ok) => web.listen(0, "127.0.0.1", ok));
+		const at = setup({
+			".pi-blood/mcp.json": { mcpServers: {
+				s1: { command: process.execPath, args: [join(root, "test/meet-server.mjs"), dir], exposure: "direct" },
+				w1: { url: `http://127.0.0.1:${web.address().port}/mcp`, exposure: "direct" },
+			} },
+			".pi-blood/extensions/stop.js": `const dir = ${JSON.stringify(dir)};
+export default (pi) => {
+  pi.registerTool({ name: "hang", description: "hang", parameters: { type: "object" }, execute: (id, args, signal, onUpdate) => new Promise((done, fail) => {
+    signal.addEventListener("abort", () => fail(new Error("hang heard it")));
+    onUpdate("hanging");
+  }) });
+  pi.registerTool({ name: "outer", description: "outer", parameters: { type: "object" }, execute: async (_id, _args, signal, _onUpdate, ctx) => {
+    const out = {};
+    // Stops when the call says something; nothing but the stop ends it.
+    const said = async (name, args) => {
+      const c = new AbortController();
+      const r = await ctx.executeTool(name, args, { signal: c.signal, onUpdate: (u) => { if (u.content[0]?.text) { out[name + " said"] = u.content[0].text.trim(); c.abort(); } } });
+      out[name] = [r.isError, r.result.content[0].text];
+    };
+    // Stops when the server has started on the call.
+    const begun = async (name) => {
+      const c = new AbortController(), me = name.replace(/\\W/g, "");
+      const r = ctx.executeTool(name, { me, others: ["never"] }, { signal: c.signal });
+      await pi.exec("while [ ! -f " + dir + "/" + me + " ]; do sleep 0.02; done");
+      c.abort();
+      const got = await r;
+      out[name] = [got.isError, got.result.content[0].text];
+    };
+    await said("bash", { command: "echo first; while [ ! -f " + dir + "/never ]; do sleep 0.05; done" });
+    await said("hang", {});
+    const kept = ctx.executeTool("bash", { command: "while [ ! -f " + dir + "/free ]; do sleep 0.05; done; echo kept" });
+    await begun("mcp__s1__meet");
+    await begun("mcp__w1__meet");
+    await pi.exec(": > " + dir + "/free");
+    out.kept = (await kept).result.content[0].text.trim();
+    out.after = (await ctx.executeTool("mcp__s1__meet", { me: "after", others: [] })).result.content[0].text;
+    out.run = signal.aborted;
+    return JSON.stringify(out);
+  } });
+};` });
+		plays({ calls: [["outer", {}]] }, { text: "done" });
+		try {
+			const r = await run(at, ["-p", ...M, "go"]);
+			assert.equal(r.code, 0, r.err);
+			const got = JSON.parse(lastResult()[0]);
+			assert.equal(got["bash said"], "first");
+			assert.equal(got["hang said"], "hanging");
+			for (const name of ["bash", "hang", "mcp__s1__meet", "mcp__w1__meet"]) {
+				assert.equal(got[name][0], true, name + ": " + got[name][1]);
+				assert.doesNotMatch(got[name][1], /alone|met /, name);
+			}
+			assert.match(got.hang[1], /hang heard it/);
+			assert.deepEqual([got.kept, got.after, got.run], ["kept", "met after", false]);
+		} finally { web.close(); web.closeAllConnections(); }
+	},
 	async "extensions: every documented pi and ctx member is defined"() {
 		// The names docs/extensions.md of upstream uses.
 		const documented = {

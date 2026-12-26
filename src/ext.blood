@@ -267,8 +267,7 @@ fn serve(mut h: pi.host.Host, op: str, raw: str) -> (bool, str) needs { pi.World
         let got = h.nested_of(caller, call)
         h.ext.depth = depth
         let o = got[0].clone()
-        let extra = "${if o.structured.is_empty() { "" } else { ",\"structuredContent\":${o.structured}" }}${if o.details.is_empty() { "" } else { ",\"details\":${o.details}" }}"
-        return (true, "{\"result\":{\"content\":[{\"type\":\"text\",\"text\":${pi.tool.quoted(o.text)}}]$extra},\"isError\":${if o.failed { "true" } else { "false" }}}")
+        return (true, whole_outcome(o))
     }
     let got = h.nested([call], 0)
     if !got[0].structured.is_empty() { return (true, got[0].structured.clone()) }
@@ -422,7 +421,7 @@ fn take_in(mut h: pi.host.Host, vm: pi.js.Vm, mut asked: Vec<(u64, str, str)>) -
 
 /// One turn of [[pump]]: `.Some` when there is nothing left to pump for. `running` counts the `pi.exec` programs under
 /// way, and `wanted` takes those to start.
-fn turn(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, mut asks: Vec<Ask>, stopped: bool, running: u64, mut wanted: Vec<(u64, Program)>) -> Option<Option<Done>> needs { pi.World, std.tasks.Tasks } {
+fn turn(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, mut asks: Vec<Ask>, stopped: bool, running: u64, mut wanted: Vec<(u64, Program)>, mut nested: Vec<Nested>, mut apart: Vec<Apart>) -> Option<Option<Done>> needs { pi.World, std.tasks.Tasks } {
     let asked: Vec<(u64, str, str)> = std.mem.replace(mut h.ext.stream.asked, [])
     let any = take_in(mut h, vm, mut asked) || asked.len() > 0
     h.answer_flights()
@@ -452,6 +451,11 @@ fn turn(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, 
         }
         if op == "run" || op == "exec" { wanted.push((n, program(h, op, raw))); continue }
         if op == "run_stop" { h.ext.ended.push(pi.tool.count_at(std.json.Value.parse(raw) ?? std.json.Value.Null, "id", 0)) }
+        if op == "tool" && h.begin_nested(n, raw) is .Some(c) {
+            if c.round.jobs.len() + c.round.requests.len() > 0 { apart.push(Apart { n, jobs: c.round.jobs.clone(), base: c.round.base, live: c.round.live, requests: c.round.requests.clone() }) }
+            nested.push(c)
+            continue
+        }
         if op == "session" && h.ext.parks && h.ext.parked.is_none() { h.ext.parked = .Some((n, raw.clone())); continue }
         let (ok, text) = if op == "local_exec" { local_exec(mut h, vm, n, raw) } else { serve(mut h, op, raw) }
         if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
@@ -491,6 +495,11 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, 
     defer std.sync.Channel.release(move queue)
     let ended = std.sync.Shared.new_mutex<Vec<u64>>([])
     defer std.sync.Shared.release_mutex(move ended)
+    let radio = h.radio.share()
+    defer std.sync.Sink.release(move radio)
+    let work = std.sync.Channel.new<Apart>(0)
+    defer std.sync.Channel.release(move work)
+    let nested: Vec<Nested> = []
     scope {
         let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let running: u64 = 0
@@ -506,18 +515,34 @@ fn pump(mut h: pi.host.Host, vm: pi.js.Vm, ids: Vec<u64>, mut procs: Vec<Proc>, 
                 if h.stop.is_cancelled() { let _ = try vm.recv("[\"state\",0,\"\",{\"stopped\":true}]") }
                 if settle(vm, x.0, true, x.1) is .Some(d) { broke = .Some(d.clone()) }
             }
+            for (id, text) in std.mem.replace(mut h.watching, []) {
+                for c in nested { if c.id == id { vm.deadline(SLICE_MS); let _ = try vm.recv("[\"chunk\",${c.n},\"update\",${pi.tool.quoted(text)}]") } }
+            }
+            let still: Vec<Nested> = []
+            for c in nested {
+                if h.end_nested(c) is .Some(text) { if settle(vm, c.n, true, text) is .Some(d) { broke = .Some(d.clone()) } } else { still.push(c.clone()) }
+            }
+            nested = move still
             if broke.is_some() { end = move broke; break }
+            let apart: Vec<Apart> = []
             let wanted: Vec<(u64, Program)> = []
-            let done = turn(mut h, vm, ids, mut procs, mut asks, stopped, running, mut wanted)
-            if h.ext.ended.len() > 0 { let now = std.mem.replace(mut h.ext.ended, []); std.sync.Shared.with_mutex(ended, { mut l => for n in now { l.push(n) } }) }
+            let done = turn(mut h, vm, ids, mut procs, mut asks, stopped, running + nested.len(), mut wanted, mut nested, mut apart)
+            if h.ext.ended.len() > 0 { let now = std.mem.replace(mut h.ext.ended, []); for c in nested { if now.contains(c.n) { h.stop_nested(c) } }; std.sync.Shared.with_mutex(ended, { mut l => for n in now { l.push(n) } }) }
             if done is .Some(d) { end = d.clone(); break }
+            for w in apart {
+                let _ = work.try_send(w.clone())
+                tasks.push_linear(fork { if work.try_recv() is .Ok(next) { next.run(stop, ended, radio) } })
+            }
             for w in wanted {
                 running += 1
                 let _ = queue.try_send(w.clone())
                 tasks.push_linear(fork { if queue.try_recv() is .Ok(next) { next.1.run(next.0, stop, ended, sink) } })
             }
         }
+        // The VM can hear no more: what it asked for is not left running.
+        for c in nested { let n = c.n; std.sync.Shared.with_mutex(ended, { mut l => l.push(n) }); h.stop_nested(c) }
         tasks.drain_with { move t => std.tasks.Task.join_ok(move t) }
+        for c in nested { h.await_flights(c.round.base, c.round.base + 1); let _ = h.end_nested(c) }
     }
     end
 }
