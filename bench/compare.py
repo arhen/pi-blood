@@ -1,7 +1,8 @@
 """Compares ./pi with the installed upstream pi on one mock server: python3 -I bench/compare.py [runs].
 
-Time and memory of: until the editor takes a key, a print reply, resuming 2000 messages, a codemode CPU loop and 20
-bash calls in a row. Each side has a temporary home; medians, sides alternating. PI and UPSTREAM override the binaries.
+Time, processor time and memory of: until the editor takes a key, a print reply, resuming 2000 messages, a codemode CPU loop and 20
+bash calls in a row, then the processor time of ten idle seconds. Each side has a temporary home; medians, sides
+alternating; `x` says how many times less than pi. PI and UPSTREAM override the binaries, BEFORE adds an older pi-blood.
 """
 import fcntl, json, os, pty, resource, select, shutil, signal, statistics, struct, subprocess, sys, tempfile, termios, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -45,16 +46,16 @@ os.makedirs(tmp + "/work")
 
 def side(name):
     home = tmp + "/" + name
-    conf = home + ("/.pi-blood" if name == "ours" else "/agent")
+    conf = home + ("/agent" if name == "real" else "/.pi-blood")
     os.makedirs(conf)
     json.dump({"providers": {"anthropic": {"baseUrl": "http://127.0.0.1:%d" % server.server_port}}}, open(conf + "/models.json", "w"))
     json.dump({"quietStartup": True}, open(conf + "/settings.json", "w"))
     env = {"PATH": os.environ["PATH"], "HOME": home, "ANTHROPIC_API_KEY": "x", "PI_OFFLINE": "1", "PI_BLOOD_DIR": conf, "TERM": "xterm-256color"}
-    head = [OURS] if name == "ours" else [REAL, "--agent-dir", conf, "--offline", "-ne", "-ns", "-np", "-nc", "-e", "builtin:codemode", "--tools", "+codemode"]
+    head = [OURS] if name == "ours" else [os.environ["BEFORE"]] if name == "before" else [REAL, "--agent-dir", conf, "--offline", "-ne", "-ns", "-np", "-nc", "-e", "builtin:codemode", "--tools", "+codemode"]
     return head + ["--model", "anthropic/claude-opus-5-5"], env
 
 
-SIDES = {"pi": side("real"), "pi-blood": side("ours")}
+SIDES = {"pi": side("real"), **({"before": side("before")} if "BEFORE" in os.environ else {}), "pi-blood": side("ours")}
 
 
 def run(name, *args):
@@ -64,11 +65,11 @@ def run(name, *args):
     out = p.stdout.read()
     _, status, use = os.wait4(p.pid, 0)
     if b"done" not in out: sys.exit("%s %s gave %r %r" % (name, args, out[-300:], p.stderr.read()[-300:]))
-    return time.monotonic() - began, use.ru_maxrss / 1048576
+    return time.monotonic() - began, use.ru_utime + use.ru_stime, use.ru_maxrss / 1048576
 
 
-def ready(name):
-    """Until a typed character shows in the editor."""
+def ready(name, idle=0):
+    """Until a typed character shows in the editor. With `idle`, the processor time of that many seconds after it."""
     argv, env = SIDES[name]
     began = time.monotonic()
     pid, fd = pty.fork()
@@ -84,14 +85,23 @@ def ready(name):
             except OSError: break
             # Before the program sets the terminal up, the terminal itself echoes what is typed.
             if b"^" in seen.partition(b"\x1b[")[2]: took = time.monotonic() - began
-    time.sleep(0.5)
+    def used():
+        t = subprocess.run(["ps", "-o", "time=", "-p", str(pid)], capture_output=True, text=True).stdout.strip() or "0:0"
+        return sum(float(x) * 60 ** i for i, x in enumerate(reversed(t.split(":"))))
+    end = time.monotonic() + (3 if idle else 0.5)
+    first = 0
+    for k in range(2 if idle else 1):
+        while time.monotonic() < end:
+            if select.select([fd], [], [], 0.05)[0]: os.read(fd, 65536)
+        if idle and k == 0: first, end = used(), end + idle
     rss = int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout or 0) / 1024
+    spent = used() - first
     os.kill(pid, signal.SIGKILL)
     # Unread output would keep the killed program from ending.
     os.close(fd)
     os.waitpid(pid, 0)
     if took is None: sys.exit(name + " never showed the typed text")
-    return took, rss
+    return (spent if idle else took), spent, rss
 
 
 def session():
@@ -119,15 +129,19 @@ JOBS = {
     "resume 2000 messages": resume,
     "codemode CPU loop": lambda n: run(n, "-p", "--no-session", "RUN-LOOP"),
     "20 bash calls": lambda n: run(n, "-p", "--no-session", "RUN-BASH"),
+    "10 s idle": lambda n: ready(n, 10),
 }
 try:
     print("load %.1f, %d runs, medians" % (os.getloadavg()[0], RUNS))
     for job, f in JOBS.items():
         got = {n: [] for n in SIDES}
-        for _ in range(RUNS):
+        for _ in range(3 if "idle" in job else RUNS):
             for n in SIDES: got[n].append(f(n))
-        cells = {n: (statistics.median(t for t, _ in v), statistics.median(m for _, m in v)) for n, v in got.items()}
-        print("%-22s" % job + "   ".join("%s %7.0f ms %6.1f MB" % (n, t * 1000, m) for n, (t, m) in cells.items()))
+        cells = {n: [statistics.median(c) for c in zip(*v)] for n, v in got.items()}
+        print(job)
+        for n, (t, cpu, mb) in cells.items():
+            less = "" if n == "pi" else "   " + "  ".join("%s %.1fx" % (what, a / b if b else float("inf")) for what, a, b in zip(("time", "cpu", "memory"), cells["pi"], (t, cpu, mb)))
+            print("  %-9s %7.0f ms  cpu %7.0f ms  %6.1f MB%s" % (n, t * 1000, cpu * 1000, mb, less), flush=True)
     print("load %.1f" % os.getloadavg()[0])
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
