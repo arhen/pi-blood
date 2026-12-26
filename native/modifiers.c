@@ -2,9 +2,19 @@
 #include <stdlib.h>
 
 #ifdef __APPLE__
-#include <CoreGraphics/CoreGraphics.h>
+#include <dlfcn.h>
+#include <stdint.h>
+
+/* Linking CoreGraphics costs every start 2 ms, and only Apple Terminal needs it, so it is loaded on first use.
+   0 is kCGEventSourceStateCombinedSessionState, 0x20000 is kCGEventFlagMaskShift. */
 int pi_shift_down(void) {
-    return (CGEventSourceFlagsState(kCGEventSourceStateCombinedSessionState) & kCGEventFlagMaskShift) != 0;
+    static uint64_t (*flags)(int32_t);
+    if (!flags) {
+        void *lib = dlopen("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", RTLD_LAZY);
+        if (lib) flags = (uint64_t (*)(int32_t))dlsym(lib, "CGEventSourceFlagsState");
+        if (!flags) return 0;
+    }
+    return (flags(0) & 0x20000) != 0;
 }
 #else
 int pi_shift_down(void) { return 0; }
