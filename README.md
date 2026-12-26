@@ -25,7 +25,7 @@ The maintainer keeps pi-blood up to date with upstream pi.
 
 - A few connections first: Radius, OpenAI, Anthropic and OpenCode.
 - Some earlier [pi extensions](https://github.com/arhen/pi-extensions) are now built in: subagents, goals, modes,
-  token speed, 9router and the Senja look.
+  token speed and the Senja look.
 
 ## What we do differently
 
@@ -75,8 +75,8 @@ Run it yourself: `python3 -I bench/compare.py 11`. It needs pi installed; `UPSTR
 Needs Blood and a C compiler. Built and tested on macOS only.
 
 ```sh
-blood build pi.main -o ./pi
-./pi
+blood build pi.main -o ./pi-blood
+./pi-blood
 ```
 
 `/login` signs in. Files are kept in `~/.pi-blood/`.

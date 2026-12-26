@@ -1,4 +1,4 @@
-"""Compares ./pi with the installed upstream pi on one mock server: python3 -I bench/compare.py [runs].
+"""Compares ./pi-blood with the installed upstream pi on one mock server: python3 -I bench/compare.py [runs].
 
 Time, processor time and memory of: until the editor takes a key, a print reply, resuming 2000 messages, a codemode CPU loop and 20
 bash calls in a row, then the processor time of ten idle seconds. Each side has a temporary home; medians, sides
@@ -8,7 +8,7 @@ import fcntl, json, os, pty, resource, select, shutil, signal, statistics, struc
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-OURS, REAL = os.environ.get("PI", ROOT + "/pi"), os.environ.get("UPSTREAM", os.path.expanduser("~/.pi/agent/bin/pi"))
+OURS, REAL = os.environ.get("PI", ROOT + "/pi-blood"), os.environ.get("UPSTREAM", os.path.expanduser("~/.pi/agent/bin/pi"))
 RUNS = int(sys.argv[1]) if len(sys.argv) > 1 else 7
 LOOP = "let x = 0; for (let i = 0; i < 2e7; i++) x = (x * 31 + i) % 1000003; return x"
 

@@ -1,7 +1,7 @@
 // A virtual model, jev/auto, that plans on a strong model and implements on a cheap one. The Jev classifier
 // rates the first message: GPT-5.6 Sol plans complex work, GPT-5.6 Terra the rest. After the first successful
 // edit or write, the same turn goes on with GPT-5.6 Luna, so the session changes models once.
-// Needs TYPESAFE_API_KEY and an OpenAI Codex sign-in: pi -e ./jev-router.js --model jev/auto
+// Needs TYPESAFE_API_KEY and an OpenAI Codex sign-in: pi-blood -e ./jev-router.js --model jev/auto
 
 const PROVIDER = "openai-codex";
 const SOL = "gpt-5.6-sol";
