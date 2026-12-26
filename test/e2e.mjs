@@ -1372,6 +1372,28 @@ export default (pi) => {
 			assert.match(closed, /^kept/m, tuiMode + s);
 		}
 	},
+	async "terminal: keys typed while pi starts reach the editor, and an idle screen writes nothing"() {
+		const at = setup({ ".pi-blood/settings.json": { quietStartup: true } });
+		const driver = `import fcntl, os, pty, select, signal, struct, sys, termios, time
+pid, fd = pty.fork()
+if pid == 0:
+    os.chdir(sys.argv[2]); os.execvp(sys.argv[1], ["pi", "--no-session"])
+fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 90, 0, 0))
+raw, late, end = b"", 0, time.time() + 4
+os.write(fd, b"early^")
+while time.time() < end:
+    if select.select([fd], [], [], 0.02)[0]:
+        got = os.read(fd, 65536); raw += got
+        if time.time() > end - 1.5: late += len(got)
+os.kill(pid, signal.SIGKILL); os.close(fd); os.waitpid(pid, 0)
+print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
+		const child = spawn("python3", ["-I", "-c", driver, pi, at.cwd], { env: { ...process.env, HOME: at.home, PI_BLOOD_DIR: at.dir, ANTHROPIC_API_KEY: "x", ANTHROPIC_BASE_URL: base, PI_OFFLINE: "1", TERM: "xterm-256color" } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.equal(s.trim(), "early True late 0");
+	},
 	async "help: every flag that works is listed, with the flags of extensions, and no session is left"() {
 		const at = setup({ ".pi-blood/extensions/f.js": `export default (pi) => { pi.registerFlag("planx", { type: "boolean", description: "Start in planx" }); pi.registerFlag("level", { type: "string", description: "How much" }); }` });
 		const r = await run(at, ["--help"]);

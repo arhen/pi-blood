@@ -1,0 +1,133 @@
+"""Compares ./pi with the installed upstream pi on one mock server: python3 -I bench/compare.py [runs].
+
+Time and memory of: until the editor takes a key, a print reply, resuming 2000 messages, a codemode CPU loop and 20
+bash calls in a row. Each side has a temporary home; medians, sides alternating. PI and UPSTREAM override the binaries.
+"""
+import fcntl, json, os, pty, resource, select, shutil, signal, statistics, struct, subprocess, sys, tempfile, termios, threading, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OURS, REAL = os.environ.get("PI", ROOT + "/pi"), os.environ.get("UPSTREAM", os.path.expanduser("~/.pi/agent/bin/pi"))
+RUNS = int(sys.argv[1]) if len(sys.argv) > 1 else 7
+LOOP = "let x = 0; for (let i = 0; i < 2e7; i++) x = (x * 31 + i) % 1000003; return x"
+
+
+class Mock(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    def log_message(self, *a): pass
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        asked = json.dumps(body["messages"])
+        done = sum(1 for m in body["messages"] if m["role"] == "user" and "tool_result" in json.dumps(m["content"]))
+        call = None
+        if "RUN-LOOP" in asked and done < 1: call = ("codemode", {"code": LOOP})
+        if "RUN-BASH" in asked and done < 20: call = ("bash", {"command": "echo %d" % done})
+        block = {"type": "tool_use", "id": "t%d" % done, "name": call[0], "input": {}} if call else {"type": "text", "text": ""}
+        delta = {"type": "input_json_delta", "partial_json": json.dumps(call[1])} if call else {"type": "text_delta", "text": "done"}
+        events = [
+            {"type": "message_start", "message": {"id": "m", "role": "assistant", "content": [], "usage": {"input_tokens": 1, "output_tokens": 1}}},
+            {"type": "content_block_start", "index": 0, "content_block": block}, {"type": "content_block_delta", "index": 0, "delta": delta},
+            {"type": "content_block_stop", "index": 0},
+            {"type": "message_delta", "delta": {"stop_reason": "tool_use" if call else "end_turn"}, "usage": {"output_tokens": 1}}, {"type": "message_stop"}]
+        out = "".join("event: %s\ndata: %s\n\n" % (e["type"], json.dumps(e)) for e in events).encode()
+        self.send_response(200)
+        self.send_header("content-type", "text/event-stream")
+        self.send_header("content-length", str(len(out)))
+        self.end_headers()
+        self.wfile.write(out)
+
+
+server = ThreadingHTTPServer(("127.0.0.1", 0), Mock)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+tmp = os.path.realpath(tempfile.mkdtemp())
+os.makedirs(tmp + "/work")
+
+
+def side(name):
+    home = tmp + "/" + name
+    conf = home + ("/.pi-blood" if name == "ours" else "/agent")
+    os.makedirs(conf)
+    json.dump({"providers": {"anthropic": {"baseUrl": "http://127.0.0.1:%d" % server.server_port}}}, open(conf + "/models.json", "w"))
+    json.dump({"quietStartup": True}, open(conf + "/settings.json", "w"))
+    env = {"PATH": os.environ["PATH"], "HOME": home, "ANTHROPIC_API_KEY": "x", "PI_OFFLINE": "1", "PI_BLOOD_DIR": conf, "TERM": "xterm-256color"}
+    head = [OURS] if name == "ours" else [REAL, "--agent-dir", conf, "--offline", "-ne", "-ns", "-np", "-nc", "-e", "builtin:codemode", "--tools", "+codemode"]
+    return head + ["--model", "anthropic/claude-opus-5-5"], env
+
+
+SIDES = {"pi": side("real"), "pi-blood": side("ours")}
+
+
+def run(name, *args):
+    argv, env = SIDES[name]
+    began = time.monotonic()
+    p = subprocess.Popen(argv + list(args), cwd=tmp + "/work", env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    out = p.stdout.read()
+    _, status, use = os.wait4(p.pid, 0)
+    if b"done" not in out: sys.exit("%s %s gave %r %r" % (name, args, out[-300:], p.stderr.read()[-300:]))
+    return time.monotonic() - began, use.ru_maxrss / 1048576
+
+
+def ready(name):
+    """Until a typed character shows in the editor."""
+    argv, env = SIDES[name]
+    began = time.monotonic()
+    pid, fd = pty.fork()
+    if pid == 0:
+        os.chdir(tmp + "/work")
+        os.execvpe(argv[0], argv + ["--no-session"], env)
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 30, 90, 0, 0))
+    os.write(fd, b"^")
+    seen, took = b"", None
+    while took is None and time.monotonic() - began < 15:
+        if select.select([fd], [], [], 0.01)[0]:
+            try: seen += os.read(fd, 65536)
+            except OSError: break
+            # Before the program sets the terminal up, the terminal itself echoes what is typed.
+            if b"^" in seen.partition(b"\x1b[")[2]: took = time.monotonic() - began
+    time.sleep(0.5)
+    rss = int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout or 0) / 1024
+    os.kill(pid, signal.SIGKILL)
+    # Unread output would keep the killed program from ending.
+    os.close(fd)
+    os.waitpid(pid, 0)
+    if took is None: sys.exit(name + " never showed the typed text")
+    return took, rss
+
+
+def session():
+    at, usage = "2026-01-01T00:00:00.000Z", {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 2, "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}}
+    lines, parent = [{"type": "session", "version": 3, "id": "bench", "timestamp": at, "cwd": tmp + "/work"}], None
+    for i in range(2000):
+        m = {"role": "user", "content": "question %d " % i + "word " * 40, "timestamp": i} if i % 2 == 0 else {
+            "role": "assistant", "content": [{"type": "text", "text": "answer %d " % i + "word " * 60}], "api": "anthropic-messages", "provider": "anthropic",
+            "model": "claude-opus-5-5", "stopReason": "stop", "usage": usage, "timestamp": i}
+        lines.append({"type": "message", "id": "e%d" % i, "parentId": parent, "timestamp": at, "message": m})
+        parent = "e%d" % i
+    return "\n".join(map(json.dumps, lines)) + "\n"
+
+
+def resume(name):
+    path = "%s/%s.jsonl" % (tmp, name)
+    open(path, "w").write(text)
+    return run(name, "-p", "--session", path, "hi")
+
+
+text = session()
+JOBS = {
+    "ready to type": ready,
+    "print reply": lambda n: run(n, "-p", "--no-session", "hi"),
+    "resume 2000 messages": resume,
+    "codemode CPU loop": lambda n: run(n, "-p", "--no-session", "RUN-LOOP"),
+    "20 bash calls": lambda n: run(n, "-p", "--no-session", "RUN-BASH"),
+}
+try:
+    print("load %.1f, %d runs, medians" % (os.getloadavg()[0], RUNS))
+    for job, f in JOBS.items():
+        got = {n: [] for n in SIDES}
+        for _ in range(RUNS):
+            for n in SIDES: got[n].append(f(n))
+        cells = {n: (statistics.median(t for t, _ in v), statistics.median(m for _, m in v)) for n, v in got.items()}
+        print("%-22s" % job + "   ".join("%s %7.0f ms %6.1f MB" % (n, t * 1000, m) for n, (t, m) in cells.items()))
+    print("load %.1f" % os.getloadavg()[0])
+finally:
+    shutil.rmtree(tmp, ignore_errors=True)

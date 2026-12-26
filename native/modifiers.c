@@ -26,6 +26,22 @@ static void broken_pipe(int sig) {
 /* A closed stdout ends with status 0; a child or socket that went away only fails the write. */
 int pi_quiet_broken_pipe(void) { return signal(SIGPIPE, broken_pipe) == SIG_ERR; }
 
+#include <termios.h>
+
+/* What was typed before the program took the terminal over, at most `room` bytes. Taking it over drops unread input. */
+int pi_typed_ahead(unsigned char *out, long room) {
+    struct termios was, now;
+    if (tcgetattr(0, &was)) return 0;
+    now = was;
+    now.c_lflag &= ~(tcflag_t)(ICANON | ECHO);
+    now.c_cc[VMIN] = 0;
+    now.c_cc[VTIME] = 0;
+    if (tcsetattr(0, TCSANOW, &now)) return 0;
+    long n = read(0, out, (size_t)room);
+    tcsetattr(0, TCSANOW, &was);
+    return n > 0 ? (int)n : 0;
+}
+
 #include <errno.h>
 #include <sys/wait.h>
 
