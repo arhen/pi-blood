@@ -1347,6 +1347,31 @@ export default (pi) => {
 		assert.match(sent, /INJECTED user/);
 		assert.match(JSON.stringify(seen[1].body.messages.at(-1)), /A:two.*not that/);
 	},
+	async "extensions: an overlay floats over the conversation where its options put it, takes the keys and goes"() {
+		const ext = `export default (pi) => pi.registerCommand("float", { handler: async (args, ctx) => {
+  const got = await ctx.ui.custom((tui, theme, keys, done) => { let typed = ""; return {
+    render: (width) => ["+" + "-".repeat(width - 2) + "+", ("|w" + width + " " + typed).padEnd(width - 1) + "|", "+" + "-".repeat(width - 2) + "+"],
+    handleInput: (data, key) => { if (key === "enter") done(typed); else typed += data; },
+  }; }, { overlay: true, overlayOptions: { width: 20, anchor: "top-right", margin: 1 } });
+  return "got " + got;
+} });`;
+		for (const tuiMode of ["fullscreen", "regular"]) {
+			const at = setup({ ".pi-blood/extensions/o.js": ext, ".pi-blood/settings.json": { tuiMode } });
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@0.5", "/float\\r", "@0.8", "xyz", "@0.5", "?", "\\r", "@0.6", "kept", "@0.4", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			child.stderr.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			const cut = s.indexOf("got xyz"), open = s.slice(0, cut), closed = s.slice(cut);
+			assert.ok(cut > 0, tuiMode + s);
+			// The screen has 90 columns: 20 of them, one off the right edge.
+			assert.match(open, /^.{69}\+-{18}\+/m, tuiMode + s);
+			assert.match(open, /^.{69}\|w20 xyz +\|/m, tuiMode + s);
+			assert.match(open, /──{40}/, "the editor stays under it: " + s);
+			assert.doesNotMatch(closed, /\+-{18}\+/, tuiMode + s);
+			assert.match(closed, /^kept/m, tuiMode + s);
+		}
+	},
 	async "extensions: a tool that only waits for its signal runs until the user stops it"() {
 		const at = setup({ ".pi-blood/extensions/w.js": `export default (pi) => pi.registerTool({ name: "wait", description: "Waits", parameters: { type: "object" },
   execute: (id, params, signal) => new Promise((ok) => signal.addEventListener("abort", () => { pi.notify("heard the stop"); ok({ content: [{ type: "text", text: "stopped" }] }); })) });` });
