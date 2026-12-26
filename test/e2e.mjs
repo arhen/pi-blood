@@ -515,14 +515,13 @@ const tests = {
 		const widgets = r.out.trim().split("\n").map((l) => JSON.parse(l)).filter((l) => l.method === "setWidget" && l.widgetKey === "pi-mode-standby");
 		assert.deepEqual(widgets.map((w) => w.widgetLines), [["review standby"], undefined], r.out);
 	},
-	async "goal: it pauses before the first turn when update_goal is off"() {
-		for (const flags of [["--tools", "read"], ["--exclude-tools", "update_goal"]]) {
-			const at = setup();
-			plays({ text: "must not run" });
-			const r = await run(at, ["--mode", "json", ...M, ...flags, "/goal ship it"]);
-			assert.equal(seen.length, 0, flags.join(" "));
-			assert.match(r.out + r.err, /update_goal is off/);
-			assert.match(r.out, /"status":"paused"/);
+	async "goal: no flag or mode takes its tools away"() {
+		for (const flags of [["--tools", "read"], ["--exclude-tools", "update_goal"], ["--no-tools"], ["--start-mode", "bare"]]) {
+			const at = setup({ ".pi-blood/modes.json": { bare: { tools: ["read"] } } });
+			plays({ calls: [["update_goal", { status: "complete" }]] }, { text: "done" });
+			const r = await run(at, ["-p", ...M, ...flags, "/goal ship it"]);
+			assert.equal(r.out.trim(), "done", flags.join(" ") + r.err);
+			assert.equal(seen.length, 2, flags.join(" "));
 		}
 	},
 	async "goal: replacing and aborting ask first over RPC"() {
@@ -1804,8 +1803,8 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		assert.equal(said(seen[0].body.messages[0]), "hi notes.txt");
 		assert.equal(said(seen[1].body.messages.at(-1)), "also this");
 		s = await tui(at, "/senja\\r", "@0.3");
-		assert.match(s, /~\/work\n.*claude-opus-5-5 • medium[\s\S]*/);
-		assert.match(s, /Default UI restored/);
+		assert.doesNotMatch(s, /Default UI restored/);
+		assert.match(s, /~\/work +anthropic ▪ claude-opus-5-5 ▪ medium/);
 		s = await tui(at, "/wa", "@0.1");
 		assert.match(s, /→ wave +Waves/);
 		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.3");
@@ -1919,7 +1918,7 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		const at = setup({ "work/large-edit.txt": lines.join("\n") + "\n", ".pi-blood/settings.json": { tuiMode: "regular" } });
 		const edits = [50, 150, 250, 350, 450, 550, 650, 750, 850, 950].map((n) => ({ oldText: `${lines[n - 1]}\n${lines[n]}\n${lines[n + 1]}`, newText: `${lines[n - 1]}\n${lines[n]} changed\n${lines[n + 1]}` }));
 		plays({ calls: [["edit", { path: "large-edit.txt", edits }]] }, { text: "edited" });
-		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1", "/senja\r", "@0.5", "go\r", "@3", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi, PI_TUI_DEBUG_REDRAW: "1" } });
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@1", "\x0f", "@0.3", "go\r", "@3", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi, PI_TUI_DEBUG_REDRAW: "1" } });
 		let s = "";
 		child.stdout.on("data", (d) => (s += d));
 		child.stderr.on("data", (d) => (s += d));
@@ -2437,9 +2436,6 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		await tui("go\\r", "@2");
 		assert.match(JSON.stringify(declared()), /@title/);
 		assert.match(leaderResult(), refusal);
-		plays({ text: "ok" });
-		await tui("/senja\\r", "@0.3", "go\\r", "@2");
-		assert.deepEqual(declared(), plain);
 		team([script_of('// @title: Ask a helper\nreturn await tools.subagent({ agent: "a", task: "TASK-A", autoAwait: true })'), { text: "done" }], (sent) => sent.messages.length > 2 ? { text: "answer" } : script_of("return 2"));
 		await tui("go\\r", "@6");
 		const child = seen.filter((q) => isChild(q.body));
