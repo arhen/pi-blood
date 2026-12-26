@@ -1845,14 +1845,14 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		};
 		plays({ calls: [["bash", { command: "sleep 8" }]] }, { text: "steered" }, { text: "followed" });
 		let s = await run("start\r", "@0.6", "afterwards\x1b\r", "now\r", "@0.4", "?", "@9");
-		assert.match(s, /next: now\n {2}later: afterwards/);
+		assert.match(s, /\n\n › next {3}now\n › later {2}afterwards\n\n/);
 		assert.equal(said(seen[1].body.messages.at(-1)), "now");
 		assert.equal(said(seen[2].body.messages.at(-1)), "afterwards");
 		assert.match(s, / now\n[\s\S]*steered[\s\S]* afterwards\n[\s\S]*followed/);
 		plays({ hang: true });
 		s = await run("start\r", "@0.6", "afterwards\x1b\r", "now\r", "@0.4", "\x1b[1;3A", "@0.4", "?");
 		assert.match(s, /\nnow\n\nafterwards\n/);
-		assert.doesNotMatch(s.split("---")[0], /later: |next: /);
+		assert.doesNotMatch(s.split("---")[0], /› (later|next) /);
 	},
 	async "terminal: showHardwareCursor shows the terminal's cursor and draws none, at start, while typing and during a run"() {
 		for (const [shown, tuiMode] of [[true, "fullscreen"], [true, "regular"], [false, "fullscreen"]]) {
