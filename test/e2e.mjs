@@ -1800,9 +1800,6 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		assert.match(s, /can explain its own features[\s\S]*Worked for \d+s/);
 		assert.equal(said(seen[0].body.messages[0]), "hi notes.txt");
 		assert.equal(said(seen[1].body.messages.at(-1)), "also this");
-		s = await tui(at, "/senja\\r", "@0.3");
-		assert.doesNotMatch(s, /Default UI restored/);
-		assert.match(s, /~\/work +anthropic ▪ claude-opus-5-5 ▪ medium/);
 		s = await tui(at, "/wa", "@0.1");
 		assert.match(s, /→ wave +Waves/);
 		s = await tui(at, "/wave\\r", "@0.3", "!echo out$((1+1))\\r", "@0.4", "/thinking\\r", "@0.2", "hig\\r", "@0.3");
@@ -2412,7 +2409,7 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 			assert.equal(out.includes('"command":"get_state","success":true'), answered, out);
 		}
 	},
-	async "senja: the screen and its subagents ask for codemode titles, print mode does not, and a script without one runs"() {
+	async "titles: the screen and its subagents ask for codemode titles, print mode does not, and a script without one runs"() {
 		const at = setup();
 		const tui = async (...steps) => {
 			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env: { ...process.env, PI: pi } });

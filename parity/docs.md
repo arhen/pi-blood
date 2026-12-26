@@ -13,7 +13,7 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 | `showHardwareCursor`, `PI_HARDWARE_CURSOR` | docs/settings.md:117 | Fixed: "showHardwareCursor shows the terminal's cursor in place of the drawn one, in both screen modes"; test/e2e.mjs "terminal: showHardwareCursor ..." |
 | `terminal.clearOnShrink`, `PI_CLEAR_ON_SHRINK` | docs/settings.md:120 | Fixed: "terminal.clearOnShrink clears the screen when the content shrinks" |
 | `editorPaddingX`, `autocompleteMaxVisible` | docs/settings.md:114 | Fixed: "editorPaddingX and autocompleteMaxVisible reach the editor" |
-| `markdown.codeBlockIndent`, `markdown.showLinkUrls` | docs/settings.md:128 | Fixed: "markdown.codeBlockIndent and markdown.showLinkUrls change a rendered reply". The Senja look draws code behind a bar and takes no indent |
+| `markdown.codeBlockIndent`, `markdown.showLinkUrls` | docs/settings.md:128 | Fixed: "markdown.codeBlockIndent and markdown.showLinkUrls change a rendered reply". The screen draws code behind a bar and takes no indent |
 | `/settings` rows for the settings above and `treeFilterMode` | src/modes/interactive/components/settings-selector.ts:819 | Added |
 | `warnings.anthropicExtraUsage` | docs/settings.md:176 | Differs: subscription tokens are refused, so the warning has no case |
 | `collapseChangelog` | docs/settings.md:174 | Differs: pi-blood shows no changelog |
