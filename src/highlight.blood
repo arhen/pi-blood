@@ -1,39 +1,492 @@
 namespace pi.highlight
 
-// Upstream's highlightCode and markdown theme: code and Markdown in the theme's colors. Blood's `syntax`
-// package lexes what it knows; the other common languages get a lexer from a table here.
+// Upstream's highlightCode and markdown theme: code and Markdown in the theme's colors. The code is read as
+// highlight.js 10 reads it, whose grammars are the data of src/grammars.blood.
 
-/// name|aliases|line comment|keywords|literals
-const TABLE: str = "go|golang|//|break case chan const continue default defer else fallthrough for func go goto if import interface map package range return select struct switch type var|true false nil iota
-java|jsp|//|abstract assert boolean break byte case catch char class const continue default do double else enum extends final finally float for goto if implements import instanceof int interface long native new package private protected public return short static strictfp super switch synchronized this throw throws transient try var void volatile while record|true false null
-php||//|abstract and array as break callable case catch class clone const continue declare default do echo else elseif empty enddeclare endfor endforeach endif endswitch endwhile enum extends final finally fn for foreach function global goto if implements include include_once instanceof insteadof interface isset list match namespace new or print private protected public readonly require require_once return static switch throw trait try unset use var while xor yield|true false null
-ruby|rb|#|BEGIN END alias and begin break case class def defined do else elsif end ensure for if in module next not or redo rescue retry return self super then undef unless until when while yield require attr_accessor|true false nil
-csharp|cs c#|//|abstract as base bool break byte case catch char checked class const continue decimal default delegate do double else enum event explicit extern finally fixed float for foreach goto if implicit in int interface internal is lock long namespace new object operator out override params private protected public readonly ref return sbyte sealed short sizeof stackalloc static string struct switch this throw try typeof uint ulong unchecked unsafe ushort using var virtual void volatile while async await record|true false null
-nix|nixos|#|assert else if in inherit let or rec then with import|true false null
-scala||//|abstract case catch class def do else extends final finally for forSome if implicit import lazy match new object override package private protected return sealed super this throw trait try type val var while with yield given using enum then|true false null
-kotlin|kt kts|//|as break class continue do else for fun if in interface is object package return super this throw try typealias typeof val var when while by catch constructor data enum finally import init private protected public internal override open sealed suspend companion|true false null
-swift||//|associatedtype class deinit enum extension fileprivate func import init inout internal let open operator private protocol public static struct subscript typealias var break case continue default defer do else fallthrough for guard if in repeat return switch where while as catch is rethrows super self throw throws try async await actor|true false nil
-dart||//|abstract as assert async await break case catch class const continue covariant default deferred do dynamic else enum export extends extension external factory final finally for get hide if implements import in interface is late library mixin new on operator part required rethrow return set show static super switch sync this throw try typedef var void while with yield|true false null
-groovy|gradle|//|abstract as assert boolean break byte case catch char class const continue def default do double else enum extends final finally float for goto if implements import in instanceof int interface long native new package private protected public return short static super switch synchronized this throw throws trait transient try void volatile while|true false null
-perl|pl pm|#|my our local sub if elsif else unless while until for foreach do return use package require last next redo die eval print say and or not|undef
-lua||--|and break do else elseif end for function goto if in local not or repeat return then until while|true false nil";
+/// Names pi-blood knows besides those of highlight.js.
+const MORE: str = "mts=typescript cts=typescript jsonc=json json5=json python3=python hxx=cpp";
 
-/// The other names that upstream's grammars and Blood's lexers answer to.
-const OTHERS: str = "python py python3 javascript js jsx mjs cjs typescript ts tsx mts cts bash sh shell zsh console json jsonc json5 c h cpp cc cxx c++ hpp hxx objectivec objc rust rs sql diff patch blood html xml xhtml svg";
+const SKIP: u64 = 1;
+const EXCLUDE_BEGIN: u64 = 2;
+const EXCLUDE_END: u64 = 4;
+const RETURN_BEGIN: u64 = 8;
+const RETURN_END: u64 = 16;
+const ENDS_PARENT: u64 = 32;
+const ENDS_WITH_PARENT: u64 = 64;
+const SAME_END: u64 = 128;
+/// What ignores a match: a dot before it, not being the first text, not opening a tag, not naming a symbol, and ending
+/// with another word than the one that began.
+const NOT_AFTER_DOT: u64 = 256;
+const KEEPS_WORD: u64 = 512;
+const ONLY_FIRST: u64 = 1024;
+const ONLY_TAG: u64 = 2048;
+const ONLY_SYMBOL: u64 = 4096;
+const SAME_WORD: u64 = 8192;
 
-fn row(lang: str) -> Option<Vec<str>> {
-    let name = std.text.lower(lang)
-    for line in TABLE.split("\n") {
-        let f = line.split("|")
-        if f[0] == name || f[1].split(" ").contains(name) { return .Some(f) }
+/// One mode of a grammar. Regexes and lists are numbers in [[Tongue]], `.None` for none.
+struct Mode {
+    flags: u64,
+    class: str,
+    begin: Option<u64>,
+    end: Option<u64>,
+    ends: Option<u64>,
+    illegal: Option<u64>,
+    /// `.None` with keywords stands for \\w+.
+    words: Option<u64>,
+    keywords: Option<u64>,
+    relevance: f64,
+    inside: str,
+    contains: Vec<u64>,
+    starts: Option<u64>,
+}
+
+struct Tongue { name: str, fold: bool, modes: Vec<Mode>, texts: Vec<str>, lists: Vec<str>, made: Vec<Option<regex.PcreMatcher>>, heads: Vec<Option<regex.PcreMatcher>> }
+
+/// The grammars read so far.
+pub struct Shelf { tongues: Vec<Tongue> = [] }
+
+/// A mode that is open. `same` is the text that ends it, `word` what its begin remembered.
+struct Frame { mode: u64, same: str = "", word: str = "" }
+
+/// Where a regex matches next, as looked for from `from`.
+@derive(Copy)
+struct Seen { known: bool = false, from: u64 = 0, hit: Option<(u64, u64)> = Option.None }
+
+enum Kind { Begin { mode: u64 }, End, Illegal }
+
+/// `text` in the color of the innermost class that has one.
+struct Piece { text: str, tone: str }
+
+struct Run { at: u64, frames: Vec<Frame>, tones: Vec<str>, out: Vec<Piece>, cut: bool, held: str, relevance: f64, further: Vec<(str, Vec<Frame>)>, failed: bool = false }
+
+fn number(s: str) -> Option<u64> {
+    let n: Option<u64> = try s.parse_u64()
+    n
+}
+
+fn decimal(s: str) -> f64 { match (try std.num.parse_f64(s)) { .Ok(x) => x, .Err(_) => 0.0 } }
+
+/// The line of the language `name` or one of its aliases, and where its block starts.
+fn find(name: str) -> Option<(Vec<str>, u64)> {
+    let want = std.text.lower(name)
+    for pair in MORE.split(" ") { let k = pair.find("=") ?? continue; if pair[0..k] == want { want = pair[k + 1..].clone(); break } }
+    let text: view str = pi.grammars.TEXT
+    let at = text.find("\n\n") ?? return .None
+    let hit: Option<(Vec<str>, u64)> = Option.None
+    let block = at + 2
+    let index: str = text[0..at].clone()
+    for line in index.split("\n") {
+        let f = line.split("\t")
+        if f[0] == want { return .Some((f.clone(), block)) }
+        if hit.is_none() && !f[1].is_empty() && f[1].split(" ").contains(want) { hit = .Some((f.clone(), block)) }
+        block += number(f[3]) ?? 0
+    }
+    hit
+}
+
+pub fn supports(lang: str) -> bool { !lang.is_empty() && find(lang).is_some() }
+
+fn Shelf.take(mut s: Shelf, name: str) -> Option<u64> {
+    let (f, at) = find(name) ?? return .None
+    if s.tongues.find_index({ t => t.name == f[0] }) is .Some(k) { return .Some(k) }
+    let lines = pi.grammars.TEXT[at..at + (number(f[3]) ?? 0)].split("\n")
+    let counts = lines[0].split(" ")
+    let modes = number(counts[0]) ?? 0
+    let texts = modes + (number(counts[1]) ?? 0)
+    let lists = texts + (number(counts[2]) ?? 0)
+    let t = Tongue { name: f[0].clone(), fold: f[2].contains("i"), modes: [], texts: [], lists: [], made: [], heads: [] }
+    for i in 0..modes {
+        let m = lines[i + 1].split("\t")
+        let contains: Vec<u64> = []
+        for c in m[10].split(" ") { if number(c) is .Some(n) { contains.push(n) } }
+        t.modes.push(Mode {
+            flags: number(m[0]) ?? 0, class: m[1].clone(), begin: number(m[2]), end: number(m[3]), ends: number(m[4]), illegal: number(m[5]),
+            words: number(m[6]), keywords: number(m[7]), relevance: decimal(m[8]), inside: m[9].clone(), contains, starts: number(m[11]),
+        })
+    }
+    for i in modes..texts { t.texts.push(lines[i + 1].clone()); t.made.push(.None); t.heads.push(.None) }
+    for i in texts..lists { t.lists.push(lines[i + 1].clone()) }
+    s.tongues.push(t)
+    .Some(s.tongues.len() - 1)
+}
+
+fn Tongue.options(t: Tongue) -> regex.PcreOptions { regex.PcreOptions { case_insensitive: t.fold, multi_line: true } }
+
+/// Regex `r`, compiled when it is first asked for.
+fn Tongue.ready(mut t: Tongue, r: u64) {
+    if t.made[r].is_none() { if (try regex.compile_pcre_with(t.texts[r], t.options())) is .Ok(m) { t.made[r] = .Some(m.clone()) } }
+}
+
+/// Whether regex `r` matches at the start of `text`.
+fn Tongue.starts(mut t: Tongue, r: u64, text: view str) -> bool {
+    if t.heads[r].is_none() { if (try regex.compile_pcre_with("\\A(?:${t.texts[r]})", t.options())) is .Ok(m) { t.heads[r] = .Some(m.clone()) } }
+    if t.heads[r] is .Some(m) { m.is_match(text) } else { false }
+}
+
+fn Tongue.next(mut t: Tongue, r: u64, hay: str, at: u64, mut seen: Vec<Seen>) -> Option<(u64, u64)> {
+    let known = seen[r]
+    if known.known && known.from <= at {
+        let .Some(h) = known.hit else { return .None }
+        if h.0 >= at { return known.hit }
+    }
+    t.ready(r)
+    let hit: Option<(u64, u64)> = if t.made[r] is .Some(m) { if m.find_at(hay, at) is .Some(s) { .Some((s.lo, s.hi)) } else { .None } } else { .None }
+    seen[r] = Seen { known: true, from: at, hit }
+    hit
+}
+
+/// The first group of regex `r` where it matches at `at`.
+fn Tongue.group(mut t: Tongue, r: u64, hay: str, at: u64) -> str {
+    t.ready(r)
+    let .Some(m) = t.made[r] else { return "" }
+    let found = m.captures_at(hay, at) ?? return ""
+    if found.len() < 2 { return "" }
+    let s = found[1] ?? return ""
+    hay[s.lo..s.hi].clone()
+}
+
+/// The color of a class; "" for one that keeps the color around it.
+fn tone(class: str) -> str {
+    let one = class.split(" ")[0].clone()
+    let named = tone_of(one)
+    if named.is_empty() && one.contains(".") { named = tone_of(one.split(".")[0]) }
+    if named.is_empty() && one.contains("-") { named = tone_of(one.split("-")[0]) }
+    named
+}
+
+fn tone_of(class: str) -> str {
+    match class {
+        "keyword" | "name" => "syntaxKeyword",
+        "built_in" | "class" | "type" => "syntaxType",
+        "literal" | "number" => "syntaxNumber",
+        "regexp" | "string" => "syntaxString",
+        "comment" | "doctag" => "syntaxComment",
+        "function" | "title" => "syntaxFunction",
+        "tag" | "punctuation" => "syntaxPunctuation",
+        "attr" | "variable" | "params" => "syntaxVariable",
+        "operator" => "syntaxOperator",
+        "meta" => "muted",
+        "subst" => "text",
+        "addition" => "toolDiffAdded",
+        "deletion" => "toolDiffRemoved",
+        "emphasis" | "strong" | "link" => class.clone(),
+        _ => "",
+    }
+}
+
+fn Run.say(mut r: Run, text: str) {
+    if text.is_empty() { return }
+    if r.cut || r.out.len() == 0 { r.out.push(Piece { text: text.clone(), tone: r.tones[r.tones.len() - 1].clone() }); r.cut = false }
+    else { r.out[r.out.len() - 1].text.push(text) }
+}
+
+fn Run.open(mut r: Run, class: str) {
+    let t = tone(class)
+    r.tones.push(if t.is_empty() { r.tones[r.tones.len() - 1].clone() } else { t })
+    r.cut = true
+}
+
+fn Run.close(mut r: Run) { r.tones.truncate(r.tones.len() - 1); r.cut = true }
+
+fn word_byte(c: u8) -> bool { std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' }
+
+/// The next word of `text` from `at` on.
+fn Tongue.word(mut t: Tongue, words: Option<u64>, text: str, at: u64) -> Option<(u64, u64)> {
+    if words is .Some(r) {
+        t.ready(r)
+        let .Some(m) = t.made[r] else { return .None }
+        let s = m.find_at(text, at) ?? return .None
+        return if s.hi > s.lo { .Some((s.lo, s.hi)) } else { .None }
+    }
+    let from = at
+    while from < text.len() && !word_byte(text.byte(from)) { from += 1 }
+    if from == text.len() { return .None }
+    let to = from
+    while to < text.len() && word_byte(text.byte(to)) { to += 1 }
+    .Some((from, to))
+}
+
+/// The class and the relevance of a keyword. A list has groups of ` word word `, each after `class:relevance`.
+fn kind_of(list: str, word: str) -> Option<(str, f64)> {
+    let at = list.find(" $word ") ?? return .None
+    let from = at
+    while from > 0 && list.byte(from - 1) != '\t' { from -= 1 }
+    let to = from
+    while list.byte(to) != ' ' { to += 1 }
+    let head: str = list[from..to].clone()
+    let k = head.find(":") ?? return .None
+    let class: str = head[0..k].clone()
+    .Some((class, decimal(head[k + 1..])))
+}
+
+fn Run.words(mut r: Run, mut t: Tongue, m: Mode, list: u64) {
+    let held = std.mem.replace(mut r.held, "")
+    let plain: u64 = 0
+    let at: u64 = 0
+    while t.word(m.words, held, at) is .Some(w) {
+        at = w.1
+        let word = held[w.0..w.1].clone()
+        let (class, relevance) = kind_of(t.lists[list], if t.fold { std.text.lower(word) } else { word.clone() }) ?? continue
+        r.relevance += relevance
+        if class.starts_with("_") { continue }
+        r.say(held[plain..w.0].clone())
+        r.open(class)
+        r.say(word)
+        r.close()
+        plain = w.1
+    }
+    r.say(held[plain..].clone())
+}
+
+fn Run.inner(mut r: Run, mut shelf: Shelf, m: Mode) {
+    let held = std.mem.replace(mut r.held, "")
+    if held.is_empty() { return }
+    let base = r.tones[r.tones.len() - 1].clone()
+    if m.inside.starts_with("*") {
+        let best: Option<Run> = Option.None
+        let named: str = m.inside[1..].clone()
+        for name in guesses(named) {
+            let k = shelf.take(name) ?? continue
+            let got = read(mut shelf, k, held, false, [], base)
+            let least = if best is .Some(b) { b.relevance } else { 0.0 }
+            if !got.failed && got.relevance > least { best = .Some(got) }
+        }
+        let .Some(b) = best else { r.say(held); return }
+        if m.relevance > 0.0 { r.relevance += b.relevance }
+        r.cut = true
+        for p in b.out { r.out.push(p.clone()) }
+        r.cut = true
+        return
+    }
+    let .Some(k) = shelf.take(m.inside) else { r.say(held); return }
+    let before: Vec<Frame> = []
+    let place = r.further.find_index({ f => f.0 == m.inside })
+    if place is .Some(p) { before = r.further[p].1.clone() }
+    let got = read(mut shelf, k, held, true, before, base)
+    if place is .Some(p) { r.further[p] = (m.inside.clone(), got.frames.clone()) } else { r.further.push((m.inside.clone(), got.frames.clone())) }
+    if m.relevance > 0.0 { r.relevance += got.relevance }
+    for p in got.out { r.out.push(p.clone()) }
+    r.cut = true
+}
+
+/// The languages to guess from: those named, or all that may be guessed.
+fn guesses(names: str) -> Vec<str> {
+    if !names.is_empty() { return names.split(" ") }
+    let out: Vec<str> = []
+    let at = pi.grammars.TEXT.find("\n\n") ?? return out
+    for line in pi.grammars.TEXT[0..at].split("\n") { let f = line.split("\t"); if !f[2].contains("d") { out.push(f[0].clone()) } }
+    out
+}
+
+fn Run.flush(mut r: Run, mut shelf: Shelf, k: u64) {
+    let m = shelf.tongues[k].modes[r.frames[r.frames.len() - 1].mode].clone()
+    if !m.inside.is_empty() { r.inner(mut shelf, m) }
+    else if m.keywords is .Some(list) { r.words(mut shelf.tongues[k], m, list) }
+    else { let held = std.mem.replace(mut r.held, ""); r.say(held) }
+}
+
+fn Run.enter(mut r: Run, m: Mode, move f: Frame) {
+    if !m.class.is_empty() { r.open(m.class) }
+    r.frames.push(f)
+}
+
+/// The end of the character at `at`.
+fn after(hay: str, at: u64) -> u64 {
+    let i = at + 1
+    while i < hay.len() && (hay.byte(i) & 0xC0) == 0x80 { i += 1 }
+    std.num.min<u64>(i, hay.len())
+}
+
+/// Whether a mode that may only begin in some places may not begin here.
+fn unfit(m: Mode, hay: str, lo: u64, hi: u64) -> bool {
+    if m.flags & NOT_AFTER_DOT != 0 && lo > 0 && hay.byte(lo - 1) == '.' { return true }
+    if m.flags & ONLY_FIRST != 0 && lo != 0 { return true }
+    if m.flags & ONLY_TAG != 0 && hi < hay.len() {
+        if hay.byte(hi) == '<' { return true }
+        if hay.byte(hi) == '>' && !hay[hi..].contains("</${hay[lo + 1..hi]}") { return true }
+    }
+    if m.flags & ONLY_SYMBOL != 0 {
+        let at = pi.grammars.TEXT.rfind("\n") ?? 0
+        return !pi.grammars.TEXT[at..].contains(" ${hay[lo..hi]} ")
+    }
+    false
+}
+
+/// The open mode that what matched at `lo` ends.
+fn Run.ending(r: Run, mut t: Tongue, hay: str, lo: u64) -> Option<u64> {
+    let i = r.frames.len()
+    while i > 0 {
+        i -= 1
+        let f = r.frames[i]
+        let m = t.modes[f.mode].clone()
+        let ends = if !f.same.is_empty() { hay[lo..].starts_with(f.same) } else if m.end is .Some(e) { t.starts(e, hay[lo..]) } else { false }
+        if ends && m.flags & SAME_WORD != 0 && m.ends is .Some(e) { ends = t.group(e, hay, lo) == f.word }
+        if ends {
+            while i > 0 && t.modes[r.frames[i].mode].flags & ENDS_PARENT != 0 { i -= 1 }
+            return .Some(i)
+        }
+        if m.flags & ENDS_WITH_PARENT == 0 { return .None }
     }
     .None
 }
 
-fn markup(lang: str) -> bool { "html xml xhtml svg".split(" ").contains(std.text.lower(lang)) }
+/// highlight.js's `_highlight`: reads `hay` as language `k`, on from the modes `before` left open.
+fn read(mut shelf: Shelf, k: u64, hay: str, ignore: bool, before: Vec<Frame>, base: str) -> Run {
+    let r = Run { at: 0, frames: if before.len() == 0 { [Frame { mode: 0 }] } else { before.clone() }, tones: [base.clone()], out: [], cut: true, held: "", relevance: 0.0, further: [] }
+    for i in 1..r.frames.len() { let class = shelf.tongues[k].modes[r.frames[i].mode].class.clone(); if !class.is_empty() { r.open(class) } }
+    let seen: Vec<Seen> = []
+    for _ in shelf.tongues[k].texts { seen.push(Seen {}) }
+    let n = hay.len()
+    // The first rule to try at this place again, after one that did not fit.
+    let rule: u64 = 0
+    let again = false
+    let steps: u64 = 0
+    let emptied: Option<u64> = Option.None
+    loop {
+        steps += 1
+        if !again { rule = 0 }
+        again = false
+        if r.at > n { break }
+        let top = shelf.tongues[k].modes[r.frames[r.frames.len() - 1].mode].clone()
+        let found = first(mut shelf.tongues[k], top, rule, hay, r.at, mut seen)
+        if rule != 0 {
+            let here = if found is .Some(f) { f.1 == r.at } else { false }
+            if !here { found = if r.at < n { first(mut shelf.tongues[k], top, 0, hay, after(hay, r.at), mut seen) } else { .None } }
+        }
+        let .Some((place, lo, hi, kind)) = found else { break }
+        rule += place + 1
+        if rule == top.contains.len() { rule = 0 }
+        r.held.push(hay[r.at..lo])
+        let text = hay[lo..hi].clone()
+        r.at = hi
+        if kind is .End && emptied == .Some(lo) && text.is_empty() {
+            r.at = after(hay, lo)
+            r.held.push(hay[lo..r.at])
+            if r.at == lo { break }
+            continue
+        }
+        emptied = .None
+        match kind {
+            .Begin { mode } => {
+                emptied = .Some(lo)
+                let m = shelf.tongues[k].modes[mode].clone()
+                if unfit(m, hay, lo, hi) {
+                    if rule == 0 { r.at = after(hay, lo); r.held.push(hay[lo..r.at]) } else { r.at = lo; again = true }
+                    if r.at == lo && !again { break }
+                    continue
+                }
+                let f = Frame { mode }
+                if m.flags & KEEPS_WORD != 0 && m.begin is .Some(b) { f.word = shelf.tongues[k].group(b, hay, lo) }
+                if m.flags & SAME_END != 0 { f.same = text.clone() }
+                if m.flags & SKIP != 0 { r.held.push(text) }
+                else {
+                    if m.flags & EXCLUDE_BEGIN != 0 { r.held.push(text) }
+                    r.flush(mut shelf, k)
+                    if m.flags & (RETURN_BEGIN | EXCLUDE_BEGIN) == 0 { r.held = text.clone() }
+                }
+                r.enter(m, f)
+                if m.flags & RETURN_BEGIN != 0 { r.at = lo }
+            }
+            .End => {
+                if r.ending(mut shelf.tongues[k], hay, lo) is .Some(e) {
+                    if e == 0 { r.failed = true; break }
+                    if top.flags & SKIP != 0 { r.held.push(text) }
+                    else {
+                        if top.flags & (RETURN_END | EXCLUDE_END) == 0 { r.held.push(text) }
+                        r.flush(mut shelf, k)
+                        if top.flags & EXCLUDE_END != 0 { r.held = text.clone() }
+                    }
+                    let last = Frame { mode: 0 }
+                    while r.frames.len() > e {
+                        last = r.frames.pop() ?? break
+                        let m = shelf.tongues[k].modes[last.mode].clone()
+                        if !m.class.is_empty() { r.close() }
+                        if m.flags & SKIP == 0 && m.inside.is_empty() { r.relevance += m.relevance }
+                    }
+                    if shelf.tongues[k].modes[last.mode].starts is .Some(s) {
+                        let same = if shelf.tongues[k].modes[last.mode].flags & SAME_END != 0 { last.same.clone() } else { "" }
+                        r.enter(shelf.tongues[k].modes[s].clone(), Frame { mode: s, same })
+                    }
+                    if top.flags & RETURN_END != 0 { r.at = lo }
+                } else {
+                    if steps > 100000 && steps > lo * 3 { r.failed = true; break }
+                    r.held.push(text)
+                }
+            }
+            .Illegal => {
+                if !ignore { r.failed = true; r.relevance = 0.0; return r }
+                if text.is_empty() { r.at = after(hay, lo); r.held.push(hay[lo..r.at]); if r.at == lo { break } } else { r.held.push(text) }
+            }
+        }
+    }
+    if r.failed { return Run { at: n, frames: r.frames.clone(), tones: [base.clone()], out: [Piece { text: hay.clone(), tone: base.clone() }], cut: true, held: "", relevance: 0.0, further: [], failed: true } }
+    if r.at < n { r.held.push(hay[r.at..]) }
+    r.flush(mut shelf, k)
+    r.relevance = r.relevance.floor()
+    r
+}
 
-pub fn supports(lang: str) -> bool {
-    !lang.is_empty() && (OTHERS.split(" ").contains(std.text.lower(lang)) || row(lang).is_some())
+/// The first match at or after `at` of what may happen in `m`, from rule `from` on: which one, where, and what it is.
+fn first(mut t: Tongue, m: Mode, from: u64, hay: str, at: u64, mut seen: Vec<Seen>) -> Option<(u64, u64, u64, Kind)> {
+    let best: Option<(u64, u64, u64, Kind)> = Option.None
+    let least = hay.len() + 1
+    let i = from
+    let total = m.contains.len() + 2
+    while i < total && least > at {
+        let begins = i < m.contains.len()
+        let r = if begins { t.modes[m.contains[i]].begin } else if i == m.contains.len() { m.ends } else { m.illegal }
+        if r is .Some(re) {
+            if t.next(re, hay, at, mut seen) is .Some(h) {
+                if h.0 < least {
+                    least = h.0
+                    // Without an end, the illegal rule takes its number.
+                    let place = i - from
+                    if i == m.contains.len() + 1 && m.ends.is_none() { place -= 1 }
+                    best = .Some((place, h.0, h.1, if begins { Kind.Begin { mode: m.contains[i] } } else if i == m.contains.len() { Kind.End } else { Kind.Illegal }))
+                }
+            }
+        }
+        i += 1
+    }
+    best
+}
+
+fn painted(theme: pi.theme.Theme, tone: str, text: str) -> str {
+    match tone {
+        "emphasis" => "\x1b[3m$text\x1b[23m",
+        "strong" => "\x1b[1m$text\x1b[22m",
+        "link" => "\x1b[4m$text\x1b[24m",
+        _ => theme.fg(tone, text),
+    }
+}
+
+/// `code` in pieces of one color each; `.None` for a language nobody knows.
+pub fn pieces(code: str, lang: str) -> Option<Vec<(str, str)>> {
+    let shelf = Shelf {}
+    let k = shelf.take(lang) ?? return .None
+    let out: Vec<(str, str)> = []
+    for p in read(mut shelf, k, code, true, [], "text").out { out.push((p.text.clone(), p.tone.clone())) }
+    .Some(out)
+}
+
+/// The lines of a code block in the theme's colors.
+pub fn lines(code: str, lang: str, theme: pi.theme.Theme) -> Vec<str> {
+    let out: Vec<str> = []
+    let found: Option<Vec<(str, str)>> = if lang.is_empty() { .None } else { pieces(code, lang) }
+    let .Some(list) = found else {
+        for l in code.split("\n") { out.push(theme.fg("mdCodeBlock", l)) }
+        return out
+    }
+    out.push("")
+    for (text, tone) in list {
+        let more = false
+        for l in text.split("\n") {
+            if more { out.push("") }
+            more = true
+            if !l.is_empty() { out[out.len() - 1].push(painted(theme, tone, l)) }
+        }
+    }
+    out
 }
 
 /// The language a file's extension names.
@@ -46,165 +499,6 @@ pub fn language_of(path: str) -> Option<str> {
         if pair[0..at] == ext { return .Some(pair[at + 1..].clone()) }
     }
     .None
-}
-
-fn word_byte(c: u8) -> bool { std.text.is_ascii_alpha(c) || std.text.is_ascii_digit(c) || c == '_' || c >= 0x80 }
-
-fn span(mut out: Vec<syntax.Span>, start: u64, end: u64, tone: syntax.Tone) { out.push(syntax.Span { start, end, tone }) }
-
-/// The end of the quoted text that opens at `at`, or of the line.
-fn closing(line: str, at: u64) -> u64 {
-    let quote = line.byte(at)
-    let i = at + 1
-    while i < line.len() {
-        if line.byte(i) == '\\' { i += 2; continue }
-        if line.byte(i) == quote { return i + 1 }
-        i += 1
-    }
-    line.len()
-}
-
-/// `open` says whether a block comment runs on from the line before.
-fn lex_table(f: Vec<str>, line: str, mut open: bool, mut out: Vec<syntax.Span>) {
-    let comment = f[2].clone()
-    let keywords = f[3].split(" ")
-    let literals = f[4].split(" ")
-    let blocks = comment == "//"
-    let n = line.len()
-    let i: u64 = 0
-    while i < n {
-        let c = line.byte(i)
-        if open || (blocks && line[i..].starts_with("/*")) {
-            let from = if open { i } else { i + 2 }
-            let end = if (try line[from..].find("*/")) is .Ok(k) { open = false; from + k + 2 } else { open = true; n }
-            span(mut out, i, end, syntax.Tone.Comment)
-            i = end
-        } else if line[i..].starts_with(comment) {
-            span(mut out, i, n, syntax.Tone.Comment)
-            i = n
-        } else if c == '"' || c == '\'' || c == '`' {
-            let end = closing(line, i)
-            span(mut out, i, end, syntax.Tone.StringLit)
-            i = end
-        } else if word_byte(c) {
-            let end = i + 1
-            while end < n && (word_byte(line.byte(end)) || (std.text.is_ascii_digit(c) && line.byte(end) == '.')) { end += 1 }
-            let word = line[i..end].clone()
-            if std.text.is_ascii_digit(c) { span(mut out, i, end, syntax.Tone.Number) }
-            else if keywords.contains(word) { span(mut out, i, end, syntax.Tone.Keyword) }
-            else if literals.contains(word) { span(mut out, i, end, syntax.Tone.Constant) }
-            i = end
-        } else {
-            i += 1
-        }
-    }
-}
-
-/// Tags: their names as keywords, attribute names as variables, values as strings.
-fn lex_markup(line: str, mut open: bool, mut inside: bool, mut out: Vec<syntax.Span>) {
-    let n = line.len()
-    let i: u64 = 0
-    while i < n {
-        let c = line.byte(i)
-        if open || line[i..].starts_with("<!--") {
-            let end = if (try line[i..].find("-->")) is .Ok(k) { open = false; i + k + 3 } else { open = true; n }
-            span(mut out, i, end, syntax.Tone.Comment)
-            i = end
-        } else if c == '<' {
-            let end = if line[i..].starts_with("</") { i + 2 } else { i + 1 }
-            span(mut out, i, end, syntax.Tone.Punctuation)
-            let name = end
-            while name < n && (word_byte(line.byte(name)) || line.byte(name) == '-' || line.byte(name) == ':' || line.byte(name) == '!') { name += 1 }
-            if name > end { span(mut out, end, name, syntax.Tone.Keyword) }
-            inside = true
-            i = name
-        } else if inside && c == '>' {
-            span(mut out, i, i + 1, syntax.Tone.Punctuation)
-            inside = false
-            i += 1
-        } else if inside && (c == '"' || c == '\'') {
-            let end = closing(line, i)
-            span(mut out, i, end, syntax.Tone.StringLit)
-            i = end
-        } else if inside && word_byte(c) {
-            let end = i + 1
-            while end < n && (word_byte(line.byte(end)) || line.byte(end) == '-' || line.byte(end) == ':') { end += 1 }
-            span(mut out, i, end, syntax.Tone.Variable)
-            i = end
-        } else {
-            i += 1
-        }
-    }
-}
-
-/// The token a tone is drawn in. highlight.js leaves names and operators in the text color.
-fn token(tone: syntax.Tone, markup: bool) -> str {
-    match tone {
-        .Keyword => "syntaxKeyword",
-        .StringLit => "syntaxString",
-        .Comment => "syntaxComment",
-        .Number | .Constant => "syntaxNumber",
-        .Type => "syntaxType",
-        .Function => "syntaxFunction",
-        .Addition => "toolDiffAdded",
-        .Deletion => "toolDiffRemoved",
-        .Info => "muted",
-        .Variable => if markup { "syntaxVariable" } else { "text" },
-        .Punctuation => if markup { "syntaxPunctuation" } else { "text" },
-        _ => "text",
-    }
-}
-
-/// The lines of a code block in the theme's colors.
-pub fn lines(code: str, lang: str, theme: pi.theme.Theme) -> Vec<str> {
-    let out: Vec<str> = []
-    if !supports(lang) {
-        for l in code.split("\n") { out.push(theme.fg("mdCodeBlock", l)) }
-        return out
-    }
-    let table = row(lang)
-    let tags = markup(lang)
-    let python = "python py python3".split(" ").contains(std.text.lower(lang))
-    let lexer = syntax.start(lang)
-    let open = false
-    let inside = false
-    for line in code.split("\n") {
-        let spans: Vec<syntax.Span> = []
-        if table is .Some(f) { lex_table(f, line, mut open, mut spans) }
-        else if tags { lex_markup(line, mut open, mut inside, mut spans) }
-        else { syntax.lex_line(mut lexer, line, mut spans) }
-        // A decorator is meta to highlight.js, which the theme draws muted.
-        let decorator = python && line.trim_start().starts_with("@")
-        let shown = ""
-        let run = ""
-        let current = "text"
-        let at: u64 = 0
-        for s in spans {
-            if s.start < at || s.end > line.len() { continue }
-            let next = if decorator { "muted" } else { token(s.tone, tags) }
-            let gap = line[at..s.start].clone()
-            if !gap.is_empty() && current != "text" {
-                shown.push(theme.fg(current, run))
-                run = ""
-                current = "text"
-            }
-            run.push(gap)
-            if next != current {
-                if !run.is_empty() { shown.push(theme.fg(current, run)) }
-                run = ""
-                current = next
-            }
-            run.push(line[s.start..s.end])
-            at = s.end
-        }
-        if at < line.len() {
-            if current != "text" { shown.push(theme.fg(current, run)); run = ""; current = "text" }
-            run.push(line[at..])
-        }
-        if !run.is_empty() { shown.push(theme.fg(current, run)) }
-        out.push(shown)
-    }
-    out
 }
 
 fn style(theme: pi.theme.Theme, name: str) -> pi.markdown.Style {
