@@ -271,10 +271,10 @@ fn finish(held: std.bytes.Bytes, out: std.sync.Channel<str>) {
 }
 
 /// Reads complete lines from stdin into `out` until end of file, then closes it.
-fn feed(out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew } {
+fn feed(out: std.sync.Channel<str>, typed: pi.shutdown.Watch) needs { pi.Crew } {
     let held = std.bytes.Bytes.new()
     // A file or a device such as /dev/null never becomes "readable" to the poller, and never blocks: read it to the end.
-    if polled_stdin() { return polled(mut held, out, over) }
+    if polled_stdin() { return polled(mut held, out, typed) }
     while (std.sys.Stdio.read_in(mut held) ?? 0) > 0 { if !lines(mut held, out) { return } }
     finish(held, out)
 }
@@ -287,15 +287,20 @@ fn polled_stdin() -> bool needs { pi.Crew } {
     kind == 0o010000 || kind == 0o140000
 }
 
-fn polled(mut held: std.bytes.Bytes, out: std.sync.Channel<str>, over: std.sync.Atomic<bool>) needs { pi.Crew } {
-    let p = pi.tui.poller() ?? return
+fn stdin_watch() -> pi.shutdown.Watch needs { pi.Crew } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    if polled_stdin() { std.sys.Poll.register(mut p, 0, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))? }
+    pi.shutdown.Watch.on(move p)?
+}
+
+fn polled(mut held: std.bytes.Bytes, out: std.sync.Channel<str>, typed: pi.shutdown.Watch) needs { pi.Crew } {
+    let .Some(p) = typed.take() else { return }
     defer { let _ = try std.sys.Poll.close(mut p) }
     loop {
         let found: Vec<std.sys.PollEvent> = []
-        if (std.sys.Poll.wait(mut p, mut found, .Some(100000000)) ?? 0) == 0 {
-            if over.load(std.sync.Ordering.Acquire) { break }
-            continue
-        }
+        let woken = std.sys.Poll.wait(mut p, mut found, .None) ?? { std.sys.Clock.sleep(std.time.millis(20)); 0 }
+        if typed.ended() { break }
+        if woken == 0 { continue }
         let n = std.sys.Stdio.read_in(mut held) ?? 0
         if !lines(mut held, out) { return }
         if n == 0 { break }
@@ -610,7 +615,9 @@ pub fn run(mut a: pi.agent.Agent, input: std.sync.Channel<str>, out: std.sync.Ch
         recorded(mut a, ran)
         if a.host.ext.quit || a.signalled() != 0 { break }
         let line = if held.len() > 0 { held.remove(0) ?? "" } else {
-            match input.recv_timeout(20000000) {
+            // A signal or a command ends the wait; what a subagent has to tell does not.
+            let wait = if pi.subagent.quiet(a.host) { std.num.min<u64>(a.due() ?? 500, 500) } else { 20 }
+            match input.recv_timeout(std.num.max<u64>(wait, 1) * 1000000) {
                 .Ok(got) => got.clone()
                 .Err(.Timeout) => {
                     pi.subagent.follow_session(mut a)
@@ -688,15 +695,18 @@ pub fn serve(mut a: pi.agent.Agent) -> u8 needs { pi.World, std.tasks.Tasks } fa
     defer std.sync.Channel.release(move input)
     let out = std.sync.Channel.new<str>(0)
     defer std.sync.Channel.release(move out)
-    let over = std.sync.Atomic.new(false)
-    let ready = std.sync.Atomic.new(false)
+    let watch = pi.shutdown.Watch.open()?
+    defer pi.shutdown.Watch.close(move watch)
+    let typed = stdin_watch()?
+    defer pi.shutdown.Watch.close(move typed)
     let heard = a.ending.share()
     let status = scope {
-        let watcher = fork { pi.shutdown.watch(heard, over, true, ready) }
-        let feeder = fork { feed(input, over) }
+        let watcher = fork { watch.run(heard, true, { => { let _ = input.try_send("") } }) }
+        let feeder = fork { feed(input, typed) }
         let writer = fork { print(out) }
         let status = run(mut a, input, out)
-        over.store(true, std.sync.Ordering.Release)
+        typed.end()
+        watch.end()
         std.tasks.Task.join_ok(move watcher)
         std.sync.Channel.close(out)
         std.tasks.Task.join_ok(move writer)

@@ -1664,7 +1664,7 @@ fn Ui.step(mut u: Ui, mut p: std.sys.Poller, ms: i64) -> Act needs { pi.Crew, st
         let n = std.sys.Poll.wait(mut p, mut found, .Some(wait * 1000000)) ?? 0
         let later = std.sys.Clock.now() / 1000000
         if n > 0 {
-            // Token 1 is [[pi.shutdown.ring]].
+            // Token 1: SIGTERM or SIGHUP arrived.
             if found.any({ e => e.token.raw == 1 }) { return Act.Quit }
             if found.any({ e => e.token.raw == 2 }) { let _ = pi.terminal.Environment.resize_seen(); if !found.any({ e => e.token.raw == 0 }) { return Act.None } }
             let read = try std.sys.Stdio.read_in(mut u.raw)
@@ -1788,7 +1788,7 @@ fn Ui.submit_busy(mut u: Ui, text: str, steer: std.sync.Channel<str>) -> bool ne
     false
 }
 
-fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str>, aborts: std.sync.Atomic<u64>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>, ending: std.sync.Shared<std.sync.Atomic<u64>>, move board: std.sync.Shared<std.sync.Mutex<pi.subagent.Board>>, served: bool) -> Ui needs { pi.Crew, std.tasks.Tasks } {
+fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str>, aborts: std.sync.Atomic<u64>, answers: std.sync.Sink<str>, steer: std.sync.Channel<str>, queues: std.sync.Shared<std.sync.Mutex<pi.agent.Queues>>, stop: std.tasks.CancelSource, busy: std.sync.Atomic<bool>, quit: std.sync.Atomic<bool>, ending: std.sync.Shared<std.sync.Atomic<u64>>, move board: std.sync.Shared<std.sync.Mutex<pi.subagent.Board>>, bells: Vec<std.sync.Sink<u8>>, served: bool) -> Ui needs { pi.Crew, std.tasks.Tasks } {
     let u = move ui
     let looked: u64 = 0
     let p = poller() ?? { while busy.load(std.sync.Ordering.Acquire) { std.sys.Clock.sleep(std.time.millis(20)) }; std.sync.Shared.release_mutex(move board); return u }
@@ -1797,7 +1797,9 @@ fn attend(move ui: Ui, events: std.sync.Channel<str>, side: std.sync.Channel<str
         if served && (!u.subs.actions.is_empty() || std.sys.Clock.now() - looked >= 200000000) {
             looked = std.sys.Clock.now()
             let moved = u.subs.moving()
+            let asked = !u.subs.actions.is_empty()
             u.subs.sync(board)
+            if asked { pi.subagent.ring(bells) }
             u.subagent_notes()
             u.peek_draw()
             if moved || u.subs.moving() { u.dirty = true }
@@ -2087,8 +2089,10 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
     let ending = a.ending.share()
     let served = pi.subagent.available(a.host)
     let board = if served { a.host.agents[0].share() } else { std.sync.Shared.new_mutex(pi.subagent.Board {}) }
+    let bells = Vec.new_linear<std.sync.Sink<u8>>()
+    if a.host.bells.len_linear() > 0 { bells.push_linear(a.host.bells[0].share()) }
     scope {
-        let screen = fork { attend(hand.recv() ?? blank(), events, side, aborts, answers, steer, queues, stop, busy, quit, ending, board.share(), served) }
+        let screen = fork { attend(hand.recv() ?? blank(), events, side, aborts, answers, steer, queues, stop, busy, quit, ending, board.share(), bells, served) }
         let beside = fork { pi.rpc.runner(side, aborts, events, ran, inherited) }
         answer = perform(mut a, job, io, steer)
         std.sync.Channel.close(side)
@@ -2097,6 +2101,7 @@ fn during(mut a: pi.agent.Agent, move ui: Ui, job: Job, status: str) -> (Ui, str
         busy.store(false, std.sync.Ordering.Release)
         back.push(std.tasks.Task.join_ok(move screen))
     }
+    bells.drain_with { move b => std.sync.Sink.release(move b) }
     std.sync.Shared.release_mutex(move board)
     std.sync.Shared.release_atomic(move ending)
     std.sync.Sink.release(move answers)
@@ -3282,21 +3287,19 @@ fn listed(a: pi.agent.Agent, note: str) -> bool {
 pub fn run(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, resume: bool, verbose: bool, theme: str) -> u8 needs { pi.World, std.tasks.Tasks } fails { std.sys.IoError } {
     let tty = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.ReadWrite)?
     defer std.sys.Fs.close_quiet(move tty)
+    let watch = pi.shutdown.Watch.open()?
+    defer pi.shutdown.Watch.close(move watch)
     pi.screen.guard()
     let typed = pi.terminal.typed_ahead()
     let mode = std.sys.Tty.raw_mode(tty)?
     let p = poller()?
-    let over = std.sync.Atomic.new(false)
-    let ready = std.sync.Atomic.new(false)
     let bell = std.sys.Poller.waker(mut p, std.sys.Token { raw: 1 })?
     let heard = a.ending.share()
     let got = scope {
-        let watcher = fork { pi.shutdown.watch(heard, over, false, ready) }
-        let ringer = fork { pi.shutdown.ring(heard, over, bell) }
+        let watcher = fork { watch.run(heard, false, { => bell.wake() }) }
         let got = try live(mut a, prompts, images, resume, verbose, theme, typed, tty, mode, move p)
-        over.store(true, std.sync.Ordering.Release)
+        watch.end()
         std.tasks.Task.join_ok(move watcher)
-        std.tasks.Task.join_ok(move ringer)
         got
     }
     std.sync.Shared.release_atomic(move heard)
@@ -3430,7 +3433,9 @@ fn live(mut a: pi.agent.Agent, prompts: Vec<str>, images: Vec<pi.tool.Image>, re
             if pi.subagent.available(a.host) {
                 u.subs.load(a.host.dir)
                 let moved = u.subs.moving()
+                let asked = !u.subs.actions.is_empty()
                 u.subs.sync(a.host.agents[0])
+                if asked { pi.subagent.ring(a.host.bells) }
                 u.subagent_notes()
                 u.peek_draw()
                 if moved || u.subs.moving() { u.dirty = true }
