@@ -2,9 +2,10 @@
 
 Time, processor time and memory of: until the editor takes a key, a print reply, resuming 2000 messages, a codemode CPU loop and 20
 bash calls in a row, then the processor time of ten idle seconds. Each side has a temporary home; medians, sides
-alternating; `x` says how many times less than pi. PI and UPSTREAM override the binaries, BEFORE adds an older pi-blood.
+alternating; `x` says how many times less than pi. The terminal answers color and keyboard
+queries at once. PI and UPSTREAM override the binaries, BEFORE adds an older pi-blood.
 """
-import fcntl, json, os, pty, resource, select, shutil, signal, statistics, struct, subprocess, sys, tempfile, termios, threading, time
+import fcntl, json, os, pty, re, resource, select, shutil, signal, statistics, struct, subprocess, sys, tempfile, termios, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -68,6 +69,23 @@ def run(name, *args):
     return time.monotonic() - began, use.ru_utime + use.ru_stime, use.ru_maxrss / 1048576
 
 
+QUERY = re.compile(rb"\x1b\](10|11|4;\d+);\?(?:\x07|\x1b\\)|\x1b\[\?u|\x1b\[c")
+
+
+def answer(m):
+    if m[0] == b"\x1b[?u": return b"\x1b[?0u"
+    if m[0] == b"\x1b[c": return b"\x1b[?62;22c"
+    return b"\x1b]" + m[1] + (b";rgb:1010/1010/1010\x07" if m[1] == b"11" else b";rgb:e0e0/e0e0/e0e0\x07")
+
+
+def take(fd):
+    """Reads what the program wrote and answers the queries in it."""
+    data = os.read(fd, 65536)
+    replies = b"".join(map(answer, QUERY.finditer(data)))
+    if replies: os.write(fd, replies)
+    return data
+
+
 def ready(name, idle=0):
     """Until a typed character shows in the editor. With `idle`, the processor time of that many seconds after it."""
     argv, env = SIDES[name]
@@ -81,7 +99,7 @@ def ready(name, idle=0):
     seen, took = b"", None
     while took is None and time.monotonic() - began < 15:
         if select.select([fd], [], [], 0.01)[0]:
-            try: seen += os.read(fd, 65536)
+            try: seen += take(fd)
             except OSError: break
             # Before the program sets the terminal up, the terminal itself echoes what is typed.
             if b"^" in seen.partition(b"\x1b[")[2]: took = time.monotonic() - began
@@ -92,7 +110,7 @@ def ready(name, idle=0):
     first = 0
     for k in range(2 if idle else 1):
         while time.monotonic() < end:
-            if select.select([fd], [], [], 0.05)[0]: os.read(fd, 65536)
+            if select.select([fd], [], [], 0.05)[0]: take(fd)
         if idle and k == 0: first, end = used(), end + idle
     rss = int(subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True).stdout or 0) / 1024
     spent = used() - first

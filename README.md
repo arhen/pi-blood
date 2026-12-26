@@ -71,15 +71,16 @@ Only Radius and Claude have been used with real accounts so far. The tests use f
 
 ## Benchmark
 
-pi 1.11.0 against pi-blood on an Apple M4 with 16 GB, macOS 27. Medians of 11 runs with a fake model.
+pi 1.11.0 against pi-blood on an Apple M4 with 16 GB, macOS 27. Medians of 11 runs with a fake model
+and a test terminal that answers color queries at once.
 
 | | pi | pi-blood | Time | Memory |
 |---|---|---|---|---|
-| Ready to type | 166 ms, 120 MB | 118 ms, 22 MB | 1.4x less | 5.5x less |
-| Print a reply | 176 ms, 116 MB | 14 ms, 21 MB | 12.7x less | 5.6x less |
-| Resume 2,000 messages | 199 ms, 124 MB | 43 ms, 40 MB | 4.6x less | 3.1x less |
-| CPU loop in codemode | 1,651 ms, 149 MB | 307 ms, 23 MB | 5.4x less | 6.5x less |
-| 20 `bash` calls | 282 ms, 135 MB | 83 ms, 22 MB | 3.4x less | 6.2x less |
+| Ready to type | 206 ms, 122 MB | 18 ms, 22 MB | 11.6x less | 5.5x less |
+| Print a reply | 218 ms, 116 MB | 16 ms, 21 MB | 14.0x less | 5.6x less |
+| Resume 2,000 messages | 233 ms, 124 MB | 48 ms, 40 MB | 4.8x less | 3.1x less |
+| CPU loop in codemode | 1,700 ms, 151 MB | 310 ms, 23 MB | 5.5x less | 6.6x less |
+| 20 `bash` calls | 301 ms, 135 MB | 88 ms, 22 MB | 3.4x less | 6.1x less |
 
 Run it yourself: `python3 -I bench/compare.py 11`. It needs pi installed; `UPSTREAM` sets its path.
 
