@@ -50,7 +50,6 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 |---|---|---|
 | `ctx.ui.notify` shows at once, with its level; RPC sends method `notify` with `notifyType` | interactive-mode.ts:3190, docs/rpc-extension-ui.md:97 | Fixed: test/e2e.mjs "a notice shows while the tool that follows it still runs" and "... while a reply streams". Upstream merges two information lines in a row; pi-blood keeps each |
 | every documented `pi.*` and `ctx.*` member is defined | docs/extensions.md | test/e2e.mjs "every documented pi and ctx member is defined" |
-| `ctx.executeTool` `signal` | types.ts:399 | Differs: only a signal aborted before the call stops it |
 | `execute(toolCallId, params, signal, onUpdate, ctx)`, also of `pi.create*Tool` | types.ts:705, tool-definition-wrapper.ts | Fixed: test/e2e.mjs "extensions: a tool gets upstream's five arguments, and a built-in one takes them too" |
 | `renderCall(args, theme, context)`, `renderResult(result, options, theme, context)`, message and entry `(x, options, theme)` | types.ts:714, 1636 | Fixed, with components as return values: "terminal: an extension's renderers, written as upstream writes them, ...". `context` has no `lastComponent`, `executionStarted`, `argsComplete`, `showImages`, `durationMs`, `outputPad`; `isPartial` is always false |
 | `theme.fg`, `theme.bg` | docs/extensions.md#theme-colors | Fixed: the shown theme's colors. No `theme.colors`, `theme.appearance`, `highlightCode` |
@@ -69,7 +68,6 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 | `custom` and editor components | `handleInput(data)` | `handleInput(data, keyName)`; no `invalidate`, no `CustomEditor` to extend |
 | `registerVirtualModel` | `route(request)` | `route(request, ctx)` |
 | `navigateTree`, `newSession`, `fork`, `switchSession` in an event handler or shortcut (upstream's `ctx` has them in commands only) | not there | happen after the handler returns, `cancelled` is false |
-| `ctx.executeTool` `onUpdate` | every tool | extension tools only |
 
 ## What was checked
 
