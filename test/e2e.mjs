@@ -1403,6 +1403,38 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		assert.match(r.out, /^  --level <value> +How much$/m);
 		assert.ok(!existsSync(join(at.dir, "sessions")) || !readdirSync(join(at.dir, "sessions"), { recursive: true }).some((f) => f.endsWith(".jsonl")));
 	},
+	async "extensions: applyCompletion decides the text, setup's appenders give ids, and getAll has models without a key"() {
+		const at = setup({ ".pi-blood/extensions/a.js": `export default (pi) => {
+  pi.on("session_start", (e, ctx) => ctx.ui.addAutocompleteProvider((current) => ({ triggerCharacters: ["#"],
+    async getSuggestions(lines, line, col, options) {
+      const found = /#(\\w*)$/.exec(lines[line].slice(0, col));
+      return found ? { prefix: "#" + found[1], items: [{ value: "#42", label: "#42" }] } : current.getSuggestions(lines, line, col, options);
+    },
+    applyCompletion(lines, line, col, item, prefix) {
+      if (!prefix.startsWith("#")) return current.applyCompletion(lines, line, col, item, prefix);
+      const head = lines[line].slice(0, col - prefix.length) + "<é " + item.value + ">";
+      return { lines: [head + lines[line].slice(col)], cursorLine: 0, cursorCol: head.length };
+    } })));
+  pi.registerCommand("fresh", { handler: async (args, ctx) => {
+    let first, seen;
+    await ctx.newSession({ setup: async (s) => { first = s.appendCustomEntry("mark", 1); s.appendSessionInfo("n"); }, withSession: async (n) => { seen = n.sessionManager.getEntries().find((e) => e.customType === "mark")?.id; } });
+    return "ids " + (/^[0-9a-f]{8}$/.test(first) && first === seen);
+  } });
+  pi.registerCommand("models", { handler: async (args, ctx) => {
+    const all = ctx.modelRegistry.getAll(), ready = ctx.modelRegistry.getAvailable(), groq = all.find((m) => m.provider === "groq");
+    return ["more", all.length > ready.length, !ready.includes(groq), !!ctx.modelRegistry.find("groq", groq.id), await pi.setModel(groq)].join(" ");
+  } });
+};` });
+		const r = await run(at, ["--mode", "rpc", ...M], { input: ["/fresh", "/models"].map((message) => JSON.stringify({ type: "prompt", message })).join("\n") + "\n" });
+		assert.match(r.out, /"text":"ids true"/, r.out);
+		assert.match(r.out, /"text":"more true true true false"/, r.out);
+		const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@0.8", "see #4", "@0.6", "\\r", "@0.3", "!", "@0.4", "?", "\\x03", "\\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+		let s = "";
+		child.stdout.on("data", (d) => (s += d));
+		child.stderr.on("data", (d) => (s += d));
+		await new Promise((ok) => child.on("close", ok));
+		assert.match(s, /^see <é #42>!/m, s);
+	},
 	async "extensions: a tool that only waits for its signal runs until the user stops it"() {
 		const at = setup({ ".pi-blood/extensions/w.js": `export default (pi) => pi.registerTool({ name: "wait", description: "Waits", parameters: { type: "object" },
   execute: (id, params, signal) => new Promise((ok) => signal.addEventListener("abort", () => { pi.notify("heard the stop"); ok({ content: [{ type: "text", text: "stopped" }] }); })) });` });

@@ -66,13 +66,10 @@ Tests are in `src/parity/documented_settings_tests.blood` unless named otherwise
 | Call | Upstream | pi-blood |
 |---|---|---|
 | `pi.exec` | `(command, args, options)` | also `(command, { timeout })`, through bash |
-| `addAutocompleteProvider` | provider's `applyCompletion` | not called: `value` replaces `prefix` |
 | `custom` and editor components | `handleInput(data)` | `handleInput(data, keyName)`; no `invalidate`, no `CustomEditor` to extend |
 | `registerVirtualModel` | `route(request)` | `route(request, ctx)` |
-| `newSession` `setup` | appenders return the entry id | return nothing |
 | `navigateTree`, `newSession`, `fork`, `switchSession` in an event handler or shortcut (upstream's `ctx` has them in commands only) | not there | happen after the handler returns, `cancelled` is false |
 | `ctx.executeTool` `onUpdate` | every tool | extension tools only |
-| `modelRegistry.getModelsOfType("chat")` | model-registry.ts:151 | Differs: only models with a key |
 
 ## What was checked
 
