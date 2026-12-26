@@ -6,7 +6,7 @@
 [Blood](https://blood-lang.org/).
 
 > [!WARNING]
-> **pi-blood is alpha (`0.1.1-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
+> **pi-blood is alpha (`0.1.2-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
 > Blood `0.0.23`.
 
 > [!NOTE]
@@ -28,7 +28,7 @@ It puts one program, `pi-blood`, in `~/.local/bin`. Then run `pi-blood` and sign
 
 | | Version |
 |---|---|
-| pi-blood | 0.1.1-alpha |
+| pi-blood | 0.1.2-alpha |
 | pi it is ported from | 1.12.0 |
 | Blood | 0.0.23 |
 
@@ -71,15 +71,16 @@ Only Radius and Claude have been used with real accounts so far. The tests use f
 
 ## Benchmark
 
-pi 1.12.0 against pi-blood on an Apple M4 with 16 GB, macOS 27. Medians of 11 runs with a fake model.
+pi 1.12.0 against pi-blood on an Apple M4 with 16 GB, macOS 27. Medians of 11 runs with a fake model
+and a test terminal that answers color queries at once.
 
 | | pi | pi-blood | Time | Memory |
 |---|---|---|---|---|
-| Ready to type | 221 ms, 120 MB | 122 ms, 20 MB | 1.8x less | 5.9x less |
-| Print a reply | 190 ms, 115 MB | 15 ms, 20 MB | 12.3x less | 5.7x less |
-| Resume 2,000 messages | 202 ms, 127 MB | 44 ms, 40 MB | 4.6x less | 3.2x less |
-| CPU loop in codemode | 1,787 ms, 149 MB | 330 ms, 23 MB | 5.4x less | 6.6x less |
-| 20 `bash` calls | 321 ms, 140 MB | 96 ms, 22 MB | 3.4x less | 6.5x less |
+| Ready to type | 182 ms, 122 MB | 17 ms, 21 MB | 10.7x less | 5.9x less |
+| Print a reply | 183 ms, 115 MB | 14 ms, 20 MB | 12.7x less | 5.8x less |
+| Resume 2,000 messages | 201 ms, 127 MB | 44 ms, 39 MB | 4.6x less | 3.2x less |
+| CPU loop in codemode | 1,662 ms, 150 MB | 309 ms, 22 MB | 5.4x less | 6.7x less |
+| 20 `bash` calls | 363 ms, 139 MB | 103 ms, 21 MB | 3.5x less | 6.5x less |
 
 Run it yourself: `python3 -I bench/compare.py 11`. It needs pi installed; `UPSTREAM` sets its path.
 
