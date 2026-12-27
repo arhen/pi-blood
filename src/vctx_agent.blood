@@ -1,0 +1,334 @@
+/// Agent-side integration for VCTX: lifecycle rehydration, request projection,
+/// Turn-1 HSA wrapping, provider cache metering, threshold compaction interception,
+/// `/vctx` slash command, and status line updates.
+namespace pi.agent
+
+fn vctx_status_event(text: str) -> str {
+    "{\"type\":\"extension_ui_request\",\"id\":\"vctx-status\",\"method\":\"setStatus\",\"statusKey\":\"${pi.vctx.STATUS_KEY}\"${if text.is_empty() { "" } else { ",\"statusText\":${pi.tool.quoted(text)}" }}}"
+}
+
+fn vctx_notify_event(text: str, level: str) -> str {
+    "{\"type\":\"extension_ui_request\",\"id\":\"vctx-notify\",\"method\":\"notify\",\"message\":${pi.tool.quoted(text)},\"notifyType\":\"$level\"}"
+}
+
+/// Applies VCTX settings from `set`, env vars, CLI `--vctx`, and any live `/vctx on|off` override.
+pub fn Agent.vctx_configure(mut a: Agent, set: pi.settings.Settings) needs { pi.World, std.tasks.Tasks } {
+    let sid = if a.session.id.is_empty() { "default" } else { a.session.id.clone() }
+    let cfg = pi.vctx.resolve_config(set, a.host.dir, a.host.cwd, a.host.home, sid, a.host.vctx.cli_enabled, a.host.vctx.override_enabled)
+    let root_changed = cfg.storage_root != a.host.vctx.config.storage_root
+    let became_enabled = cfg.enabled && !a.host.vctx.enabled
+    a.host.vctx.enabled = cfg.enabled
+    a.host.vctx.config = cfg
+    if a.host.vctx.enabled {
+        if !a.host.has("read_ref") { a.host.offer(pi.vctx.read_ref_def()) }
+    } else {
+        a.host.defs.retain({ d => !(d.name == "read_ref" && d.runner == pi.tool.Runner.Meta) })
+    }
+    if a.host.vctx.enabled && (became_enabled || root_changed || a.host.vctx.initialized_session != sid) {
+        a.vctx_rehydrate(false)
+    } else if a.host.vctx.enabled {
+        a.host.vctx.engine.config = a.host.vctx.config.clone()
+    }
+}
+
+fn Agent.vctx_ensure_ready(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
+    if !a.host.vctx.enabled { return }
+    let sid = if a.session.id.is_empty() { "default" } else { a.session.id.clone() }
+    if a.host.vctx.initialized_session != sid { a.vctx_rehydrate(false) }
+}
+
+/// Rebuilds VCTX engine and provider usage meter from the current session branch.
+fn Agent.vctx_rehydrate(mut a: Agent, prune_old: bool) needs { pi.World, std.tasks.Tasks } {
+    let set = pi.settings.Settings.open(a.host.dir, a.host.cwd, a.host.trusted)
+    let sid = if a.session.id.is_empty() { "default" } else { a.session.id.clone() }
+    let cfg = pi.vctx.resolve_config(set, a.host.dir, a.host.cwd, a.host.home, sid, a.host.vctx.cli_enabled, a.host.vctx.override_enabled)
+    a.host.vctx.enabled = cfg.enabled
+    a.host.vctx.config = cfg.clone()
+    if !cfg.enabled {
+        a.host.vctx.initialized_session = ""
+        return
+    }
+    if prune_old && cfg.retention_days > 0 {
+        let _ = pi.vctx_store.prune_expired_sessions(cfg.storage_root, cfg.retention_days * pi.vctx.MS_PER_DAY, sid, pi.now_ms())
+    }
+    let engine = pi.vctx.Engine.new(cfg)
+    let meter = pi.vctx_meter.ProviderUsageMeter {}
+    let checkpoints: Vec<std.json.Value> = []
+    for i in a.session.path_to(a.session.leaf) {
+        let kind = a.session.entries[i].kind.clone()
+        if kind == "custom" {
+            let v = a.session.value(i)
+            if pi.tool.text_at(v, "customType") == pi.vctx.CHECKPOINT_ENTRY_TYPE {
+                if v.get_view("data") is .Some(d) { checkpoints.push(d.to_owned()) }
+            }
+        } else if kind == "message" {
+            let v = a.session.value(i)
+            let raw_m = v.get_view("message").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+            if pi.message.Message.read(raw_m) is .Some(.Assistant { reply }) {
+                meter.restore_usage(reply.usage)
+            }
+        }
+    }
+    let _ = engine.restore_from_checkpoints(checkpoints)
+    a.host.vctx.engine = engine
+    a.host.vctx.meter = meter
+    a.host.vctx.pending_flush_for_meter = false
+    a.host.vctx.observed_chars_per_token = 4.0
+    a.host.vctx.last_projected_equiv_chars = 0
+    a.host.vctx.initialized_session = sid
+}
+
+pub fn Agent.vctx_restore(mut a: Agent, prune_old: bool, io: Io) needs { pi.World, std.tasks.Tasks } {
+    a.vctx_rehydrate(prune_old)
+    a.vctx_show_status(io)
+}
+
+pub fn Agent.vctx_restore_quiet(mut a: Agent, prune_old: bool) needs { pi.World, std.tasks.Tasks } {
+    a.vctx_rehydrate(prune_old)
+}
+
+fn Agent.vctx_system_text(a: Agent) -> str {
+    if !a.system.is_empty() { return a.system.clone() }
+    pi.context.render(a.prompt_parts())
+}
+
+fn Agent.vctx_effective_window(a: Agent) -> u64 {
+    let m = a.limits_model()
+    let raw_win = if m.context > 0 { m.context } else { pi.vctx_gate.DEFAULT_CONTEXT_WINDOW }
+    let reserve = pi.compact.tokens(a.compaction, m, "reserveTokens")
+    let usable = if raw_win > reserve { std.num.max<u64>(8192, raw_win - reserve) } else { 8192 }
+    pi.vctx.cap_context_window(usable, a.host.vctx.config.context_window_cap)
+}
+
+fn Agent.vctx_runtime_info(a: Agent, allow_flush: bool) -> pi.vctx.RuntimeInfo {
+    let m = a.model
+    let cfg = a.host.vctx.config
+    let window = a.vctx_effective_window()
+    let pricing = pi.vctx_gate.derive_cache_pricing(m, cfg.cache_price_ratio, cfg.has_explicit_cache_ratio)
+    let cpt = a.host.vctx.observed_chars_per_token
+    let sys_tokens = pi.vctx_gate.estimate_text_tokens(a.vctx_system_text(), cpt)
+    let min_batch = if cfg.has_explicit_min_batch { cfg.min_batch_tokens }
+        else { pi.vctx_gate.compute_adaptive_min_batch(window, cfg.min_batch_tokens) }
+    pi.vctx.RuntimeInfo {
+        context_window: window,
+        provider: m.provider.clone(),
+        base_url: m.base.clone(),
+        model_id: m.id.clone(),
+        system_prompt_tokens: .Some(sys_tokens),
+        cache_price_ratio: pricing.read_ratio,
+        cache_write_multiplier: pricing.write_multiplier,
+        min_batch_tokens: min_batch,
+        chars_per_token: cpt,
+        has_model_cost: pi.vctx_gate.model_has_cost(m),
+        allow_flush,
+    }
+}
+
+fn Agent.vctx_save_checkpoint(mut a: Agent, cp_json: str, io: Io) needs { pi.World, std.tasks.Tasks } {
+    if cp_json.is_empty() { return }
+    let id = a.session.add_custom(pi.vctx.CHECKPOINT_ENTRY_TYPE, cp_json)
+    if a.session.at(id) is .Some(i) {
+        let line = "{\"type\":\"entry_appended\",\"entry\":${a.session.entries[i].raw}}"
+        a.tell(io, line)
+    }
+}
+
+/// Updates the `vctx` status entry in TUI/RPC whenever it changes.
+pub fn Agent.vctx_show_status(mut a: Agent, io: Io) needs { pi.World, std.tasks.Tasks } {
+    if a.ui_mode != "tui" && a.ui_mode != "rpc" { return }
+    let next = if !a.host.vctx.enabled {
+        ""
+    } else {
+        let mode = pi.vctx_gate.detect_gate_mode(a.model.provider, a.model.base, pi.vctx_gate.model_has_cost(a.model), a.host.vctx.config.mode)
+        let cols = if a.host.columns > 0 { a.host.columns } else { 120 }
+        pi.vctx.status_line(a.host.vctx.engine.stats(), a.host.vctx.meter.stats(), mode, a.host.vctx_can_read_ref(), cols)
+    }
+    if next == a.host.vctx.last_status { return }
+    a.host.vctx.last_status = next.clone()
+    io.emit(vctx_status_event(next))
+}
+
+/// Turn-1 HSA empty-result wrapping and distinctive-line page-fault detection at the tool boundary.
+pub fn Agent.vctx_tool_result(mut a: Agent, tool_name: str, mut o: pi.tool.Outcome, is_nested: bool) needs { pi.World, std.tasks.Tasks } {
+    if !a.host.vctx.enabled { return }
+    a.vctx_ensure_ready()
+    if a.host.vctx.engine.record_tool_result(tool_name, o.text, o.images.len() > 0, o.failed, is_nested) is .Some(wrapped) {
+        o.text = wrapped
+    }
+}
+
+/// Projects outbound request messages through VCTX capsules (without mutating `a.messages` or stored history).
+pub fn Agent.vctx_project(mut a: Agent, mut sent: Vec<pi.message.Message>, io: Io) needs { pi.World, std.tasks.Tasks } {
+    if !a.host.vctx.enabled { return }
+    a.vctx_ensure_ready()
+    let readable = a.host.vctx_can_read_ref()
+    if !readable && a.host.vctx.engine.stats().flush_count == 0 {
+        a.host.vctx.last_projected_equiv_chars = 0
+        a.vctx_show_status(io)
+        return
+    }
+    let runtime = a.vctx_runtime_info(readable)
+    let projected = a.host.vctx.engine.project_messages(sent, runtime)
+
+    let sys_at_4 = pi.vctx_gate.estimate_text_tokens(a.vctx_system_text(), 4.0)
+    a.host.vctx.last_projected_equiv_chars = pi.vctx.estimate_prompt_tokens(projected.messages, sys_at_4, 4.0, false) * 4
+
+    if projected.did_flush && !projected.checkpoint_json.is_empty() {
+        a.host.vctx.pending_flush_for_meter = true
+        a.vctx_save_checkpoint(projected.checkpoint_json, io)
+        if a.ui_mode == "tui" || a.ui_mode == "rpc" {
+            io.emit(vctx_notify_event(pi.vctx.fold_notice(projected.folded_in_batch, projected.reclaimed_tokens), "info"))
+        }
+        a.vctx_show_status(io)
+    }
+
+    if projected.did_modify { sent = projected.messages }
+}
+
+/// Records provider cache telemetry and calibrates empirical `chars_per_token` after an assistant reply.
+pub fn Agent.vctx_on_reply(mut a: Agent, reply: pi.message.Reply, io: Io) needs { pi.World, std.tasks.Tasks } {
+    if !a.host.vctx.enabled { return }
+    let actual_input = pi.vctx_meter.provider_prompt_tokens(reply.usage)
+    if actual_input == 0 { return }
+    a.vctx_ensure_ready()
+    let stats = a.host.vctx.engine.stats()
+    let store = a.host.vctx.engine.store.clone()
+    let did_flush = a.host.vctx.pending_flush_for_meter
+    a.host.vctx.meter.record_usage(reply.usage, .Some(store), did_flush, stats.flush_count, stats.fault_count, stats.folded_count)
+    a.host.vctx.pending_flush_for_meter = false
+
+    let equiv = a.host.vctx.last_projected_equiv_chars
+    if equiv >= 4000 && actual_input >= 1000 {
+        let sample = std.num.clamp<f64>(equiv.to_f64() / actual_input.to_f64(), 2.0, 5.5)
+        a.host.vctx.observed_chars_per_token = a.host.vctx.observed_chars_per_token * 0.4 + sample * 0.6
+    }
+    a.vctx_show_status(io)
+}
+
+/// Intercepts redundant threshold auto-compactions when VCTX can keep the prompt below ceiling.
+/// Manual compaction and overflow recovery (`again == true`) always pass through.
+pub fn Agent.vctx_intercept_compact(mut a: Agent, reason: str, again: bool, io: Io) -> bool needs { pi.World, std.tasks.Tasks } {
+    if !a.host.vctx.enabled || !a.host.vctx.config.intercept_compact { return false }
+    if reason != "threshold" || again { return false }
+    if !a.host.vctx_can_read_ref() { return false }
+    a.vctx_ensure_ready()
+    let runtime = a.vctx_runtime_info(true)
+
+    if a.host.vctx.engine.stats().flush_count > 0 {
+        let preview_rt = runtime.clone()
+        let current = a.host.vctx.engine.preview(a.messages, pi.vctx.RuntimeInfo { allow_flush: false, ..preview_rt })
+        if current.did_modify && current.gate.total_tokens < runtime.context_window.to_f64() * 0.92 {
+            return true
+        }
+    }
+
+    let est = a.host.vctx.engine.can_emergency_fold(a.messages, runtime)
+    if !est.can_fold {
+        if a.ui_mode == "tui" || a.ui_mode == "rpc" {
+            let free = (est.reclaimable_tokens + 0.5).to_u64()
+            io.emit(vctx_notify_event("VCTX can free ~$free tokens; leaving compaction to the host.", "info"))
+        }
+        return false
+    }
+
+    let folded = a.host.vctx.engine.force_batch_fold(a.messages, runtime)
+    if !folded.did_flush || folded.checkpoint_json.is_empty() { return false }
+    a.host.vctx.pending_flush_for_meter = true
+    a.vctx_save_checkpoint(folded.checkpoint_json, io)
+    if a.ui_mode == "tui" || a.ui_mode == "rpc" {
+        io.emit(vctx_notify_event(pi.vctx.fold_notice(folded.folded_count, folded.reclaimed_tokens), "info"))
+    }
+    a.vctx_show_status(io)
+    true
+}
+
+fn Agent.vctx_last_cut(a: Agent) -> Option<(str, u64)> {
+    let path = a.session.path_to(a.session.leaf)
+    let k = path.len()
+    while k > 0 {
+        k -= 1
+        let idx = path[k]
+        if a.session.entries[idx].kind != "compaction" { continue }
+        let v = a.session.value(idx)
+        let from_hook = pi.tool.flag_at(v, "fromHook", false)
+        let src = if from_hook { "Extension" } else { "Pi" }
+        return .Some((src, pi.tool.count_at(v, "tokensBefore", 0)))
+    }
+    .None
+}
+
+/// Handles `/vctx [status|manifest|flush|on|off]`.
+pub fn Agent.vctx_command(mut a: Agent, args: str, io: Io) -> pi.tool.Outcome needs { pi.World, std.tasks.Tasks } {
+    let trimmed = args.trim()
+    let sub = if trimmed.is_empty() { "status" } else { std.text.lower(trimmed.split(" ")[0]) }
+
+    if sub == "on" {
+        a.host.vctx.override_enabled = .Some(true)
+        if !a.host.has("read_ref") { a.host.offer(pi.vctx.read_ref_def()) }
+        a.vctx_restore(false, io)
+        return pi.tool.ok("VCTX enabled for this session. Run `/vctx status` to inspect or `/vctx off` to disable.")
+    }
+    if sub == "off" {
+        a.host.vctx.override_enabled = .Some(false)
+        a.host.vctx.enabled = false
+        a.host.defs.retain({ d => !(d.name == "read_ref" && d.runner == pi.tool.Runner.Meta) })
+        a.vctx_show_status(io)
+        return pi.tool.ok("VCTX disabled for this session.")
+    }
+    if sub == "status" {
+        if !a.host.vctx.enabled {
+            return pi.tool.ok(pi.vctx.format_status_details(pi.vctx.StatusView { enabled: false }))
+        }
+        a.vctx_ensure_ready()
+        let readable = a.host.vctx_can_read_ref()
+        let runtime = a.vctx_runtime_info(false)
+        let preview = a.host.vctx.engine.preview(a.messages, runtime)
+        let cpt = a.host.vctx.observed_chars_per_token
+        let history_tokens = if preview.did_modify {
+            pi.vctx.estimate_prompt_tokens(a.messages, runtime.system_prompt_tokens ?? 0, cpt, true)
+        } else {
+            preview.gate.total_tokens.to_u64()
+        }
+        let pricing = pi.vctx_gate.derive_cache_pricing(a.model, a.host.vctx.config.cache_price_ratio, a.host.vctx.config.has_explicit_cache_ratio)
+        let mode = pi.vctx_gate.detect_gate_mode(a.model.provider, a.model.base, pi.vctx_gate.model_has_cost(a.model), a.host.vctx.config.mode)
+        let view = pi.vctx.StatusView {
+            enabled: true,
+            stats: a.host.vctx.engine.stats(),
+            meter: a.host.vctx.meter.stats(),
+            mode,
+            window: runtime.context_window,
+            min_batch: runtime.min_batch_tokens,
+            read_ratio: pricing.read_ratio,
+            write_ratio: pricing.write_multiplier,
+            price_source: pricing.source,
+            read_ref_active: readable,
+            gate: preview.gate,
+            history_tokens,
+            usage_tokens: pi.compact.usage(a),
+            intercept: a.host.vctx.config.intercept_compact,
+            last_cut: a.vctx_last_cut(),
+        }
+        return pi.tool.ok(pi.vctx.format_status_details(view))
+    }
+    if sub == "manifest" {
+        if !a.host.vctx.enabled { return pi.tool.ok("VCTX is disabled. Enable with `/vctx on`.") }
+        a.vctx_ensure_ready()
+        return pi.tool.ok(a.host.vctx.engine.manifest_text())
+    }
+    if sub == "flush" {
+        if !a.host.vctx.enabled { return pi.tool.ok("VCTX is disabled. Enable with `/vctx on`.") }
+        if !a.host.vctx_can_read_ref() {
+            return pi.tool.bad("VCTX · read_ref is not active; include it in pi-blood's tool list before folding.")
+        }
+        a.vctx_ensure_ready()
+        let folded = a.host.vctx.engine.force_batch_fold(a.messages, a.vctx_runtime_info(true))
+        if !folded.did_flush || folded.checkpoint_json.is_empty() {
+            return pi.tool.ok("VCTX · No cold outputs to fold")
+        }
+        a.host.vctx.pending_flush_for_meter = true
+        a.vctx_save_checkpoint(folded.checkpoint_json, io)
+        a.vctx_show_status(io)
+        return pi.tool.ok(pi.vctx.fold_notice(folded.folded_count, folded.reclaimed_tokens))
+    }
+    pi.tool.bad("Unknown /vctx subcommand \"$sub\". Use: status | manifest | flush | on | off")
+}
