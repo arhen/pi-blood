@@ -1,0 +1,264 @@
+/// Cache-aware flush gating, local fixed-KV provider detection, model pricing
+/// derivation, and message token estimation for VCTX.
+namespace pi.vctx_gate
+
+pub const DEFAULT_HOT_WINDOW_TURNS: u64 = 8;
+pub const DEFAULT_MIN_HOT_WINDOW_TURNS: u64 = 2;
+pub const DEFAULT_HOT_WINDOW_MAX_RATIO: f64 = 0.30;
+pub const DEFAULT_MIN_BATCH_TOKENS: u64 = 20000;
+pub const DEFAULT_CACHE_PRICE_RATIO: f64 = 0.10;
+pub const DEFAULT_HARD_CEILING_RATIO: f64 = 0.80;
+pub const DEFAULT_LOCAL_HIGH_WATER_RATIO: f64 = 0.65;
+pub const DEFAULT_MAX_READ_REF_BYTES: u64 = 32768;
+pub const DEFAULT_CONTEXT_WINDOW: u64 = 200000;
+
+const IMAGE_ESTIMATED_TOKENS: u64 = 1200;
+const MESSAGE_FRAMING_TOKENS: u64 = 4;
+
+const LOCAL_PROVIDER_NAMES: str = "llama.cpp llama-cpp llamacpp ollama vllm sglang lmstudio lm-studio basalt local local-openai mlx mlx-lm koboldcpp text-generation-webui";
+
+@derive(Copy, Eq)
+pub enum GateMode { Auto, Api, Local }
+
+@derive(Copy, Eq)
+pub enum ResolvedMode { Api, Local }
+
+@derive(Copy, Eq)
+pub enum GateReason {
+    BreakEven,
+    HardCeiling,
+    LocalHighWater,
+    BelowMinBatch,
+    NotProfitable,
+    BelowHighWater,
+    NoCandidates,
+}
+
+pub struct GateDecision {
+    should_flush: bool = false,
+    mode: ResolvedMode = ResolvedMode.Api,
+    reason: GateReason = GateReason.NoCandidates,
+    cold_tokens_b: f64 = 0.0,
+    suffix_tokens_s: f64 = 0.0,
+    total_tokens: f64 = 0.0,
+    context_window: u64 = 0,
+    expected_savings: f64 = 0.0,
+    recompute_penalty: f64 = 0.0,
+}
+
+pub struct CachePricing {
+    read_ratio: f64 = DEFAULT_CACHE_PRICE_RATIO,
+    write_multiplier: f64 = 1.0,
+    source: str = "default",
+}
+
+pub fn parse_mode(raw: str) -> GateMode {
+    let low = std.text.lower(raw.trim())
+    if low == "api" { GateMode.Api } else if low == "local" { GateMode.Local } else { GateMode.Auto }
+}
+
+pub fn mode_name(m: ResolvedMode) -> str {
+    match m { .Api => "api", .Local => "local" }
+}
+
+pub fn reason_label(r: GateReason) -> str {
+    match r {
+        .BreakEven => "break-even",
+        .HardCeiling => "safety ceiling",
+        .LocalHighWater => "local high-water",
+        .BelowMinBatch => "below min batch",
+        .NotProfitable => "not profitable",
+        .BelowHighWater => "below high water",
+        .NoCandidates => "no candidates",
+    }
+}
+
+pub fn ceil_div_f64(num: u64, denom: f64) -> u64 {
+    if num == 0 { return 0 }
+    let d = if denom > 0.0 { denom } else { 4.0 }
+    let q = num.to_f64() / d
+    let floored = q.to_u64()
+    if floored.to_f64() < q { floored + 1 } else { floored }
+}
+
+pub fn estimate_text_tokens(text: str, chars_per_token: f64) -> u64 {
+    if text.is_empty() { return 0 }
+    ceil_div_f64(pi.estimate.units(text), chars_per_token)
+}
+
+pub fn estimate_message_tokens(m: pi.message.Message, chars_per_token: f64) -> u64 {
+    let body: u64 = match m {
+        .User { text, images, .. } => estimate_text_tokens(text, chars_per_token) + images.len() * IMAGE_ESTIMATED_TOKENS,
+        .Result { text, images, .. } => estimate_text_tokens(text, chars_per_token) + images.len() * IMAGE_ESTIMATED_TOKENS,
+        .System { change, .. } => {
+            let n = estimate_text_tokens(change.render(), chars_per_token)
+            if change.added.len() > 0 { n + estimate_text_tokens(pi.tool.declare(change.added), chars_per_token) } else { n }
+        }
+        .Assistant { reply } => {
+            let n: u64 = 0
+            for b in reply.blocks {
+                n += match b {
+                    .Text { text } => estimate_text_tokens(text, chars_per_token),
+                    .Thinking { text, .. } => estimate_text_tokens(text, chars_per_token),
+                    .Call { name, args, .. } => ceil_div_f64(pi.estimate.units(name) + pi.estimate.units(args), chars_per_token),
+                }
+            }
+            n
+        }
+    }
+    MESSAGE_FRAMING_TOKENS + body
+}
+
+fn word_in(list: str, needle: str) -> bool {
+    for w in list.split(" ") { if w == needle { return true } }
+    false
+}
+
+/// Extracts the lowercased host from a URL string (stripping scheme, userinfo, port, path).
+fn url_host(raw: str) -> str {
+    let s = raw.trim()
+    let after = if (try s.find("://")) is .Ok(at) { s[at + 3..].clone() } else { return "" }
+    let end = after.find("/") ?? after.len()
+    let authority = after[0..end].clone()
+    let hostport = if (try authority.rfind("@")) is .Ok(at) { authority[at + 1..].clone() } else { authority }
+    if hostport.starts_with("[") {
+        let close = hostport.find("]") ?? hostport.len()
+        return std.text.lower(hostport[0..std.num.min<u64>(close + 1, hostport.len())].clone())
+    }
+    let colon = hostport.find(":") ?? hostport.len()
+    std.text.lower(hostport[0..colon].clone())
+}
+
+fn parse_ipv4(host: str) -> Option<(u64, u64, u64, u64)> {
+    let parts = host.split(".")
+    if parts.len() != 4 { return .None }
+    let a = std.num.parse_u64(parts[0]) ?? return .None
+    let b = std.num.parse_u64(parts[1]) ?? return .None
+    let c = std.num.parse_u64(parts[2]) ?? return .None
+    let d = std.num.parse_u64(parts[3]) ?? return .None
+    if a > 255 || b > 255 || c > 255 || d > 255 { return .None }
+    .Some((a, b, c, d))
+}
+
+fn is_local_host(host: str) -> bool {
+    if host == "localhost" || host == "0.0.0.0" || host == "::1" || host == "[::1]" || host.ends_with(".local") { return true }
+    if parse_ipv4(host) is .Some((a, _, _, _)) { return a == 127 }
+    false
+}
+
+fn is_private_host(host: str) -> bool {
+    if host.ends_with(".ts.net") { return true }
+    if parse_ipv4(host) is .Some((a, b, _, _)) {
+        if a == 10 { return true }
+        if a == 172 && b >= 16 && b <= 31 { return true }
+        if a == 192 && b == 168 { return true }
+        if a == 100 && b >= 64 && b <= 127 { return true }
+    }
+    false
+}
+
+pub fn is_local_provider(provider: str, base_url: str, has_model_cost: bool) -> bool {
+    let norm = std.text.lower(provider.trim())
+    if !norm.is_empty() {
+        if word_in(LOCAL_PROVIDER_NAMES, norm) { return true }
+        if norm.contains("llama") || norm.contains("ollama") || norm.contains("vllm") || norm.contains("basalt") { return true }
+    }
+    let trimmed = base_url.trim()
+    if !trimmed.is_empty() {
+        let host = url_host(trimmed)
+        if !host.is_empty() {
+            if is_local_host(host) { return true }
+            if !has_model_cost && is_private_host(host) { return true }
+        } else {
+            let low = std.text.lower(trimmed)
+            if low.contains("localhost") || low.contains("127.0.0.1") || low.contains("0.0.0.0") || low.contains("[::1]") { return true }
+        }
+    }
+    false
+}
+
+pub fn detect_gate_mode(provider: str, base_url: str, has_model_cost: bool, configured: GateMode) -> ResolvedMode {
+    match configured {
+        .Api => ResolvedMode.Api,
+        .Local => ResolvedMode.Local,
+        .Auto => if is_local_provider(provider, base_url, has_model_cost) { ResolvedMode.Local } else { ResolvedMode.Api },
+    }
+}
+
+pub fn compute_adaptive_min_batch(effective_window: u64, cap_tokens: u64) -> u64 {
+    if effective_window == 0 { return cap_tokens }
+    let scaled = (effective_window.to_f64() * 0.35).to_u64()
+    std.num.min<u64>(cap_tokens, std.num.max<u64>(4000, scaled))
+}
+
+pub fn model_has_cost(m: pi.model.Model) -> bool { m.input > 0 || m.cache_read > 0 }
+
+pub fn derive_cache_pricing(m: pi.model.Model, configured_ratio: f64, explicit_override: bool) -> CachePricing {
+    let w = if m.input > 0 && m.cache_write > m.input { m.cache_write.to_f64() / m.input.to_f64() } else { 1.0 }
+    if explicit_override {
+        return CachePricing { read_ratio: std.num.clamp<f64>(configured_ratio, 0.0, 1.0), write_multiplier: w, source: "config" }
+    }
+    if m.input > 0 && m.cache_read > 0 {
+        let ratio = std.num.clamp<f64>(m.cache_read.to_f64() / m.input.to_f64(), 0.0, 1.0)
+        return CachePricing { read_ratio: ratio, write_multiplier: w, source: "model" }
+    }
+    CachePricing { read_ratio: std.num.clamp<f64>(configured_ratio, 0.0, 1.0), write_multiplier: w, source: "default" }
+}
+
+/// VCTX v2 renewal gate:
+/// - Imminent overflow (>= 95% of window): flush any eligible cold tokens immediately.
+/// - API mode: flush when rent paid on cold tokens `c * B * turns_since_flush / 2 >= (w - c) * S`.
+/// - Ceiling / Local high-water: require `B >= min_batch_tokens` to prevent 1-turn thrashing.
+pub fn evaluate_renewal_gate(
+    has_plan: bool,
+    cold_b: f64,
+    rewritten_s: f64,
+    total_tokens: f64,
+    turns_since_flush: u64,
+    window: u64,
+    mode: ResolvedMode,
+    read_ratio: f64,
+    write_multiplier: f64,
+    hard_ceiling_ratio: f64,
+    local_high_water_ratio: f64,
+    min_batch_tokens: u64,
+) -> GateDecision {
+    let c = std.num.clamp<f64>(read_ratio, 0.0, 1.0)
+    let w = if write_multiplier >= 1.0 { write_multiplier } else { 1.0 }
+    let rent = if mode == ResolvedMode.Api { c * cold_b * turns_since_flush.to_f64() / 2.0 } else { 0.0 }
+    let penalty = if mode == ResolvedMode.Api { (w - c) * rewritten_s } else { 0.0 }
+
+    let base = GateDecision {
+        mode,
+        cold_tokens_b: cold_b,
+        suffix_tokens_s: rewritten_s,
+        total_tokens,
+        context_window: window,
+        expected_savings: rent,
+        recompute_penalty: penalty,
+    }
+
+    if !has_plan || cold_b <= 0.0 {
+        return GateDecision { should_flush: false, reason: GateReason.NoCandidates, ..base }
+    }
+
+    let full_reason = if mode == ResolvedMode.Api { GateReason.HardCeiling } else { GateReason.LocalHighWater }
+    let win_f = window.to_f64()
+
+    if window > 0 && total_tokens >= win_f * 0.95 {
+        return GateDecision { should_flush: true, reason: full_reason, ..base }
+    }
+    if mode == ResolvedMode.Api && rent >= penalty {
+        return GateDecision { should_flush: true, reason: GateReason.BreakEven, ..base }
+    }
+    let ratio = if mode == ResolvedMode.Api { hard_ceiling_ratio } else { local_high_water_ratio }
+    if window == 0 || total_tokens < win_f * ratio {
+        let wait_reason = if mode == ResolvedMode.Api { GateReason.NotProfitable } else { GateReason.BelowHighWater }
+        return GateDecision { should_flush: false, reason: wait_reason, ..base }
+    }
+    if cold_b >= min_batch_tokens.to_f64() {
+        GateDecision { should_flush: true, reason: full_reason, ..base }
+    } else {
+        GateDecision { should_flush: false, reason: GateReason.BelowMinBatch, ..base }
+    }
+}

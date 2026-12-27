@@ -1,0 +1,1320 @@
+/// VCTX v2 generational capsule engine, configuration, checkpoint persistence,
+/// `read_ref` tool definition, and status presentation for pi-blood.
+namespace pi.vctx
+
+pub const CHECKPOINT_ENTRY_TYPE: str = "vctx-checkpoint";
+pub const STATUS_KEY: str = "vctx";
+pub const DEFAULT_COMPACTION_RESERVE_TOKENS: u64 = 16384;
+pub const DEFAULT_RETENTION_DAYS: u64 = 7;
+pub const MS_PER_DAY: u64 = 86400000;
+
+const HOT_RATIO: f64 = 0.13;
+const INLINE_CHARS: u64 = 1000;
+const HIDDEN_CODE_CHARS: u64 = 240;
+const INLINE_ERROR_CHARS: u64 = 2000;
+const FAULT_LINE_CHARS: u64 = 30;
+const FAULT_CHARS: u64 = 400;
+const MAX_TRAIL_OPS: u64 = 6;
+const MAX_TRAIL_PATHS: u64 = 12;
+const PATH_CLIP_CHARS: u64 = 56;
+
+const READ_REF_SCHEMA: str = r#"{"type":"object","properties":{"id":{"type":"string","description":"Reference ID to retrieve (e.g. \"obs_001\"), a capsule ID (\"gen_001\"), or \"manifest\" for the session ledger."},"startLine":{"type":"integer","minimum":1,"description":"Optional 1-indexed inclusive starting line number."},"endLine":{"type":"integer","minimum":1,"description":"Optional 1-indexed inclusive ending line number."},"startByteOffset":{"type":"integer","minimum":0,"description":"Optional UTF-8 byte offset into startLine for resuming a long line truncated by the byte cap."}},"required":["id"]}"#;
+
+pub struct Config {
+    enabled: bool = false,
+    session_id: str = "default",
+    storage_root: str = "",
+    hot_window_turns: u64 = pi.vctx_gate.DEFAULT_HOT_WINDOW_TURNS,
+    min_hot_window_turns: u64 = pi.vctx_gate.DEFAULT_MIN_HOT_WINDOW_TURNS,
+    hot_window_max_ratio: f64 = pi.vctx_gate.DEFAULT_HOT_WINDOW_MAX_RATIO,
+    min_batch_tokens: u64 = pi.vctx_gate.DEFAULT_MIN_BATCH_TOKENS,
+    has_explicit_min_batch: bool = false,
+    context_window_cap: Option<u64> = .None,
+    cache_price_ratio: f64 = pi.vctx_gate.DEFAULT_CACHE_PRICE_RATIO,
+    has_explicit_cache_ratio: bool = false,
+    hard_ceiling_ratio: f64 = pi.vctx_gate.DEFAULT_HARD_CEILING_RATIO,
+    local_high_water_ratio: f64 = pi.vctx_gate.DEFAULT_LOCAL_HIGH_WATER_RATIO,
+    mode: pi.vctx_gate.GateMode = pi.vctx_gate.GateMode.Auto,
+    enable_hsa_empty_wrap: bool = true,
+    intercept_compact: bool = true,
+    max_read_ref_bytes: u64 = pi.vctx_gate.DEFAULT_MAX_READ_REF_BYTES,
+    retention_days: u64 = DEFAULT_RETENTION_DAYS,
+}
+
+fn parse_bool_str(raw: str) -> Option<bool> {
+    let low = std.text.lower(raw.trim())
+    if low.is_empty() { return .None }
+    if low == "0" || low == "false" || low == "no" || low == "off" { return .Some(false) }
+    if low == "1" || low == "true" || low == "yes" || low == "on" { return .Some(true) }
+    .None
+}
+
+fn env_str(name: str) -> str needs { std.sys.Env } { (std.sys.Env.var(name) ?? "").trim() }
+
+fn setting_bool(v: std.json.Value, key: str, fallback: bool) -> bool {
+    let .Some(x) = v.get_view(key) else { return fallback }
+    x.as_bool() ?? fallback
+}
+
+fn setting_u64(v: std.json.Value, key: str, fallback: u64, min: u64) -> Option<u64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let n = x.as_u64() ?? return .None
+    if n < min { .Some(fallback) } else { .Some(n) }
+}
+
+fn setting_f64(v: std.json.Value, key: str, min: f64, max: f64) -> Option<f64> {
+    let .Some(x) = v.get_view(key) else { return .None }
+    let n = x.as_f64() ?? return .None
+    if n >= min && n <= max { .Some(n) } else { .None }
+}
+
+fn env_u64(name: str, min: u64) -> Option<u64> needs { std.sys.Env } {
+    let raw = env_str(name)
+    if raw.is_empty() { return .None }
+    let n = std.num.parse_u64(raw) ?? return .None
+    if n < min { .None } else { .Some(n) }
+}
+
+fn env_f64(name: str, min: f64, max: f64) -> Option<f64> needs { std.sys.Env } {
+    let raw = env_str(name)
+    if raw.is_empty() { return .None }
+    let n = std.num.parse_f64(raw) ?? return .None
+    if n >= min && n <= max { .Some(n) } else { .None }
+}
+
+/// Resolves VCTX configuration from `settings.json` (`vctx.*`), `VCTX_*` env vars, and CLI `--vctx`.
+/// Opt-in by default unless enabled via settings, env, CLI, or `/vctx on`.
+pub fn resolve_config(
+    set: pi.settings.Settings,
+    agent_dir: str,
+    cwd: str,
+    home: str,
+    session_id: str,
+    cli_enabled: bool,
+    override_enabled: Option<bool>,
+) -> Config needs { std.sys.Env } {
+    let v = set.value(["vctx"])
+    let cfg = Config {
+        session_id: if session_id.is_empty() { "default" } else { session_id.clone() },
+        storage_root: std.path.join(agent_dir, "vctx"),
+    }
+
+    // Activation precedence: live /vctx on|off override > --vctx CLI flag > VCTX_ENABLED env > settings.vctx.enabled > false
+    let enabled = setting_bool(v, "enabled", false)
+    if parse_bool_str(env_str("VCTX_ENABLED")) is .Some(b) { enabled = b }
+    if cli_enabled { enabled = true }
+    if override_enabled is .Some(b) { enabled = b }
+    cfg.enabled = enabled
+
+    let set_root = pi.tool.text_at(v, "storageRoot").trim()
+    if !set_root.is_empty() { cfg.storage_root = pi.tools.resolve(set_root, cwd, home) }
+    let env_root = env_str("VCTX_STORAGE_ROOT")
+    if !env_root.is_empty() { cfg.storage_root = pi.tools.resolve(env_root, cwd, home) }
+
+    if setting_u64(v, "hotWindow", cfg.hot_window_turns, 0) is .Some(n) { cfg.hot_window_turns = n }
+    if env_u64("VCTX_HOT_WINDOW", 0) is .Some(n) { cfg.hot_window_turns = n }
+
+    if setting_u64(v, "minBatchTokens", cfg.min_batch_tokens, 1) is .Some(n) {
+        cfg.min_batch_tokens = n
+        cfg.has_explicit_min_batch = true
+    }
+    if env_u64("VCTX_MIN_BATCH_TOKENS", 1) is .Some(n) {
+        cfg.min_batch_tokens = n
+        cfg.has_explicit_min_batch = true
+    }
+
+    if setting_u64(v, "contextWindow", 8192, 8192) is .Some(n) { cfg.context_window_cap = .Some(n) }
+    if env_u64("VCTX_CONTEXT_WINDOW", 8192) is .Some(n) { cfg.context_window_cap = .Some(n) }
+
+    if setting_f64(v, "cachePriceRatio", 0.0, 1.0) is .Some(n) {
+        cfg.cache_price_ratio = n
+        cfg.has_explicit_cache_ratio = true
+    }
+    if env_f64("VCTX_CACHE_PRICE_RATIO", 0.0, 1.0) is .Some(n) {
+        cfg.cache_price_ratio = n
+        cfg.has_explicit_cache_ratio = true
+    }
+
+    if setting_f64(v, "hardCeiling", 0.1, 0.99) is .Some(n) { cfg.hard_ceiling_ratio = n }
+    if env_f64("VCTX_HARD_CEILING", 0.1, 0.99) is .Some(n) { cfg.hard_ceiling_ratio = n }
+
+    if setting_f64(v, "localHighWater", 0.1, 0.99) is .Some(n) { cfg.local_high_water_ratio = n }
+    if env_f64("VCTX_LOCAL_HIGH_WATER", 0.1, 0.99) is .Some(n) { cfg.local_high_water_ratio = n }
+
+    let set_mode = pi.tool.text_at(v, "mode")
+    if !set_mode.is_empty() { cfg.mode = pi.vctx_gate.parse_mode(set_mode) }
+    let env_mode = env_str("VCTX_MODE")
+    if !env_mode.is_empty() { cfg.mode = pi.vctx_gate.parse_mode(env_mode) }
+
+    cfg.enable_hsa_empty_wrap = setting_bool(v, "hsaEmptyWrap", true)
+    if parse_bool_str(env_str("VCTX_HSA_EMPTY_WRAP")) is .Some(b) { cfg.enable_hsa_empty_wrap = b }
+
+    cfg.intercept_compact = setting_bool(v, "interceptCompact", true)
+    if parse_bool_str(env_str("VCTX_INTERCEPT_COMPACT")) is .Some(b) { cfg.intercept_compact = b }
+
+    if setting_u64(v, "readRefMaxBytes", cfg.max_read_ref_bytes, 0) is .Some(n) { cfg.max_read_ref_bytes = n }
+    if env_u64("VCTX_READ_REF_MAX_BYTES", 0) is .Some(n) { cfg.max_read_ref_bytes = n }
+
+    if setting_u64(v, "retentionDays", DEFAULT_RETENTION_DAYS, 0) is .Some(n) { cfg.retention_days = n }
+    if env_u64("VCTX_RETENTION_DAYS", 0) is .Some(n) { cfg.retention_days = n }
+
+    cfg
+}
+
+pub fn cap_context_window(usable_window: u64, cap: Option<u64>) -> u64 {
+    match cap {
+        .Some(c) if c >= 8192 => std.num.min<u64>(usable_window, c),
+        _ => usable_window,
+    }
+}
+
+pub fn read_ref_def() -> pi.tool.Def {
+    let d = pi.tool.Def {
+        name: "read_ref",
+        about: "Retrieve archived tool output (\"obs_001\"), a capsule (\"gen_001\"), or the session ledger (\"manifest\").",
+        schema: READ_REF_SCHEMA,
+        reach: pi.tool.Reach.Direct,
+        runner: pi.tool.Runner.Meta,
+        snippet: "Retrieve paged-out tool outputs by ref ID (e.g. \"obs_001\") or inspect archived turns with \"manifest\"",
+        annotations: "{\"readOnlyHint\":true,\"idempotentHint\":true}",
+    }
+    d
+}
+
+// ---- Generational Capsule Engine ----
+
+pub struct RuntimeInfo {
+    context_window: u64 = pi.vctx_gate.DEFAULT_CONTEXT_WINDOW,
+    provider: str = "",
+    base_url: str = "",
+    model_id: str = "",
+    system_prompt_tokens: Option<u64> = .None,
+    cache_price_ratio: f64 = pi.vctx_gate.DEFAULT_CACHE_PRICE_RATIO,
+    cache_write_multiplier: f64 = 1.0,
+    min_batch_tokens: u64 = pi.vctx_gate.DEFAULT_MIN_BATCH_TOKENS,
+    chars_per_token: f64 = 4.0,
+    has_model_cost: bool = false,
+    allow_flush: bool = true,
+}
+
+pub struct Segment {
+    first: str,
+    last: str,
+    count: u64,
+    call_id: str,
+    gen_id: str,
+    text: str,
+    api: str = "",
+    provider: str = "",
+    model: str = "",
+    at_ms: u64 = 0,
+}
+
+pub struct Generation {
+    id: str,
+    segments: Vec<Segment> = [],
+    ref_ids: Vec<str> = [],
+    results: u64 = 0,
+    saved: u64 = 0,
+    flushed_at: str = "",
+}
+
+struct PendingRef {
+    ref_id: str,
+    text: str,
+    images: Vec<pi.tool.Image> = [],
+    output_moved: bool = false,
+}
+
+struct FoldPlan {
+    generation: Generation,
+    refs: Vec<PendingRef>,
+    saved: f64,
+    rewritten: f64,
+}
+
+struct Analysis {
+    plan: Option<FoldPlan> = .None,
+    total_tokens: f64 = 0.0,
+    turns_since_flush: u64 = 0,
+}
+
+pub struct ProjectResult {
+    messages: Vec<pi.message.Message> = [],
+    did_flush: bool = false,
+    did_modify: bool = false,
+    folded_in_batch: u64 = 0,
+    reclaimed_tokens: u64 = 0,
+    gate: pi.vctx_gate.GateDecision = pi.vctx_gate.GateDecision {},
+    checkpoint_json: str = "",
+}
+
+pub struct EmergencyEstimate {
+    can_fold: bool = false,
+    candidate_count: u64 = 0,
+    reclaimable_tokens: f64 = 0.0,
+    projected_tokens_before: f64 = 0.0,
+    projected_tokens_after: f64 = 0.0,
+}
+
+pub struct ForceFoldResult {
+    messages: Vec<pi.message.Message> = [],
+    did_flush: bool = false,
+    folded_count: u64 = 0,
+    reclaimed_tokens: u64 = 0,
+    checkpoint_json: str = "",
+}
+
+pub struct PageInResult {
+    found: bool = false,
+    is_manifest: bool = false,
+    ref_id: str = "",
+    text: str = "",
+    truncated: bool = false,
+    next_start_line: Option<u64> = .None,
+    next_byte_offset: Option<u64> = .None,
+}
+
+pub struct EngineStats {
+    session_id: str = "",
+    refs_count: u64 = 0,
+    folded_count: u64 = 0,
+    flush_count: u64 = 0,
+    fault_count: u64 = 0,
+    tokens_saved_total: u64 = 0,
+}
+
+pub struct Engine {
+    config: Config = Config {},
+    store: pi.vctx_store.Store = pi.vctx_store.Store.new("", "default"),
+    generations: Vec<Generation> = [],
+    folded_lines: Set<str>,
+    next_ref_seq: u64 = 1,
+    fault_count: u64 = 0,
+}
+
+pub fn Engine.new(config: Config) -> Engine needs { pi.Crew } {
+    let store = pi.vctx_store.Store.new(config.storage_root, config.session_id)
+    let next_seq = store.get_max_ref_seq() + 1
+    Engine { config: config.clone(), store, generations: [], folded_lines: Set.new<str>(), next_ref_seq: next_seq, fault_count: 0 }
+}
+
+/// Pure in-memory constructor for unit tests that do not scan disk on init.
+pub fn Engine.in_memory(config: Config) -> Engine {
+    let store = pi.vctx_store.Store.new(config.storage_root, config.session_id)
+    Engine { config: config.clone(), store, generations: [], folded_lines: Set.new<str>(), next_ref_seq: 1, fault_count: 0 }
+}
+
+fn short_hash(text: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(text))[0..12].clone()
+}
+
+fn message_text(m: pi.message.Message) -> str {
+    match m {
+        .User { text, .. } => text.clone(),
+        .Result { text, .. } => text.clone(),
+        .System { change, .. } => change.render(),
+        .Assistant { reply } => {
+            let parts: Vec<str> = []
+            for b in reply.blocks {
+                if b is .Text { text } { parts.push(text.clone()) }
+            }
+            std.text.join(parts, "\n")
+        }
+    }
+}
+
+/// Stable message identity that survives cloning, resuming, and branching.
+pub fn key_of(m: pi.message.Message) -> str {
+    match m {
+        .Result { call, at_ms, .. } => if at_ms > 0 { "result:$call@$at_ms" } else { "result:$call" },
+        .Assistant { reply } => {
+            for b in reply.blocks {
+                if b is .Call { id, .. } {
+                    return if reply.at_ms > 0 { "call:$id@${reply.at_ms}" } else { "call:$id" }
+                }
+            }
+            if reply.at_ms > 0 { "assistant@${reply.at_ms}" }
+            else { "assistant@${short_hash(message_text(m))}" }
+        }
+        .User { text, at_ms, .. } => {
+            if at_ms > 0 { "user@$at_ms" } else { "user@${short_hash(text)}" }
+        }
+        .System { change, at_ms } => {
+            if at_ms > 0 { "system@$at_ms" } else { "system@${short_hash(change.render())}" }
+        }
+    }
+}
+
+fn distinctive_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let t = line.trim()
+        if t.len() >= FAULT_LINE_CHARS { out.push(t) }
+    }
+    out
+}
+
+/// First index belonging to the hot recency window, bounded by BOTH `hot_turns` and `max_hot_tokens`
+/// while always protecting at least `min_hot_turns` trailing assistant turns.
+pub fn compute_hot_start_index(messages: Vec<pi.message.Message>, raw_tokens: Vec<u64>, hot_turns: u64, min_hot: u64, max_hot_tokens: u64) -> u64 {
+    if hot_turns == 0 { return messages.len() }
+    let min_turns = std.num.min<u64>(hot_turns, std.num.max<u64>(1, min_hot))
+    let turns_seen: u64 = 0
+    let hot_tokens: u64 = 0
+    let last_turn_start = messages.len()
+    let i = messages.len()
+    while i > 0 {
+        i -= 1
+        if i < raw_tokens.len() { hot_tokens += raw_tokens[i] }
+        if messages[i] is .Assistant { .. } {
+            if max_hot_tokens > 0 && turns_seen >= min_turns && hot_tokens > max_hot_tokens && last_turn_start < messages.len() {
+                return last_turn_start
+            }
+            turns_seen += 1
+            last_turn_start = i
+            if turns_seen >= hot_turns { return i }
+        }
+    }
+    0
+}
+
+/// Reconstructs the synthetic `[Assistant(call read_ref), Result(read_ref)]` pair for a capsule segment.
+/// Capsules quote tool output, so they travel as a tool result and never as a user or system message.
+fn Segment.replacement(seg: Segment) -> (pi.message.Message, pi.message.Message) {
+    let call_msg = pi.message.Message.Assistant {
+        reply: pi.message.Reply {
+            api: seg.api.clone(),
+            provider: seg.provider.clone(),
+            model: seg.model.clone(),
+            blocks: [pi.message.Block.Call { id: seg.call_id.clone(), name: "read_ref", args: "{\"id\":${pi.tool.quoted(seg.gen_id)}}" }],
+            stop: pi.message.Stop.ToolUse,
+            at_ms: seg.at_ms,
+        },
+    }
+    let res_msg = pi.message.Message.Result {
+        call: seg.call_id.clone(),
+        tool: "read_ref",
+        text: seg.text.clone(),
+        images: [],
+        failed: false,
+        at_ms: seg.at_ms,
+    }
+    (call_msg, res_msg)
+}
+
+fn extension_of(mime: str) -> str {
+    let low = std.text.lower(mime.trim())
+    if !low.starts_with("image/") || low.len() <= 6 { return "bin" }
+    let sub = low[6..].clone()
+    for i in 0..sub.len() {
+        let b = sub.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return "bin" }
+    }
+    sub
+}
+
+fn clip_path(value: str) -> str {
+    let full = if value.starts_with("http://") || value.starts_with("https://") {
+        let q = value.find("?") ?? value.len()
+        let h = value.find("#") ?? value.len()
+        value[0..std.num.min<u64>(q, h)].clone()
+    } else { value.clone() }
+    if full.len() <= PATH_CLIP_CHARS { return full }
+    let from = full.len() - (PATH_CLIP_CHARS - 1)
+    let start = full.floor_char_boundary(from)
+    let tail = full[start..].clone()
+    if (try tail.find("/")) is .Ok(slash) { "...${tail[slash..]}" } else { "...$tail" }
+}
+
+fn listed(items: Vec<str>, max_items: u64) -> str {
+    if items.len() <= max_items { return std.text.join(items, ", ") }
+    let head: Vec<str> = []
+    for i in 0..max_items { head.push(items[i].clone()) }
+    "${std.text.join(head, ", ")}, +${items.len() - max_items} more"
+}
+
+/// Extracts `// @title: ...` from a codemode script, if present.
+fn codemode_title(code: str) -> str {
+    for line in code.split("\n") {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if t.starts_with("// @title:") { return pi.vctx_store.collapse_and_clip(t[10..].trim(), 80) }
+        break
+    }
+    ""
+}
+
+/// Summarizes nested tool calls recorded on a `pi-blood` codemode `Message.Result.calls` JSON.
+fn describe_codemode_trail(calls_json: str) -> str {
+    if calls_json.is_empty() { return "" }
+    let v = std.json.Value.parse(calls_json) ?? return ""
+    let .Some(list) = v.get_view("calls") else { return "" }
+    let ops: Vec<str> = []
+    let seen_ops: Set<str> = Set.new<str>()
+    let op_order: Vec<str> = []
+    let paths_by_op: Map<str, Vec<str>> = Map.new<str, Vec<str>>()
+    for i in 0..list.len() {
+        let .Some(c) = list.at_view(i) else { break }
+        let name = pi.tool.text_at(c, "name")
+        if name.is_empty() { continue }
+        let args = c.get_view("arguments").map({ move x => x.to_owned() }) ?? std.json.Value.Null
+        if name == "bash" {
+            let cmd = pi.tool.text_at(args, "command")
+            if !cmd.is_empty() {
+                let entry = "$ ${pi.vctx_store.collapse_and_clip(cmd, 60)}"
+                if seen_ops.insert(entry.clone()) { ops.push(entry) }
+            }
+        } else {
+            let path = pi.tool.text_at(args, "path")
+            if !path.is_empty() {
+                let clipped = clip_path(path)
+                if paths_by_op.lookup(name) is .Some(existing) {
+                    if !existing.contains(clipped) {
+                        let next = existing.clone()
+                        next.push(clipped)
+                        paths_by_op.insert(name.clone(), next)
+                    }
+                } else {
+                    op_order.push(name.clone())
+                    paths_by_op.insert(name.clone(), [clipped])
+                }
+            } else {
+                let entry = name.clone()
+                if seen_ops.insert(entry.clone()) { ops.push(entry) }
+            }
+        }
+    }
+    let trail: Vec<str> = []
+    let shown_ops = std.num.min<u64>(ops.len(), MAX_TRAIL_OPS)
+    for i in 0..shown_ops { trail.push(ops[i].clone()) }
+    if ops.len() > MAX_TRAIL_OPS { trail.push("+${ops.len() - MAX_TRAIL_OPS} more") }
+    for op in op_order {
+        if paths_by_op.get_view(op) is .Some(ps) {
+            trail.push("$op ${listed(ps.clone(), MAX_TRAIL_PATHS)}")
+        }
+    }
+    std.text.join(trail, "; ")
+}
+
+fn is_state_tool(name: str) -> bool { name == "todo" }
+
+fn render_call(
+    call_name: str,
+    call_args: str,
+    result: Option<pi.message.Message>,
+    ref_id: str,
+    is_latest_state: bool,
+    mut lines: Vec<str>,
+) -> Option<PendingRef> {
+    let parsed_args = std.json.Value.parse(call_args) ?? std.json.Value.Null
+    let code = pi.tool.text_at(parsed_args, "code")
+    let own_title = pi.tool.text_at(parsed_args, "title")
+    let title = if !own_title.is_empty() {
+        pi.vctx_store.collapse_and_clip(own_title, 80)
+    } else if call_name == "codemode" && !code.is_empty() {
+        let t = codemode_title(code)
+        if !t.is_empty() { t } else { pi.vctx_store.extract_summary_target(call_name, parsed_args) }
+    } else {
+        pi.vctx_store.extract_summary_target(call_name, parsed_args)
+    }
+
+    let output = ""
+    let images: Vec<pi.tool.Image> = []
+    let is_error = false
+    let has_result = false
+    let trail = ""
+    if result is .Some(.Result { text, images: imgs, failed, calls, .. }) {
+        has_result = true
+        output = text.trim()
+        images = imgs.clone()
+        is_error = failed
+        if call_name == "codemode" { trail = describe_codemode_trail(calls) }
+    }
+
+    let raw_args = if !code.is_empty() { code.clone() } else { call_args.clone() }
+    let outdated = is_state_tool(call_name) && !is_latest_state
+    let limit: u64 = if is_error || is_latest_state { INLINE_ERROR_CHARS } else if outdated { 0 } else { INLINE_CHARS }
+    let fits = output.len() <= limit
+    let needs_ref = !fits || images.len() > 0 || raw_args.len() > HIDDEN_CODE_CHARS
+
+    let parts: Vec<str> = ["${if needs_ref { "#$ref_id " } else { "" }}$call_name: $title"]
+    if !trail.is_empty() { parts.push(trail) }
+    if !fits {
+        parts.push("${pi.vctx_store.count_lines(output)} lines, ${pi.vctx_store.format_byte_size(output.len())}")
+    }
+    if images.len() > 0 {
+        let ext = extension_of(images[0].mime)
+        parts.push("${images.len()} image${if images.len() == 1 { "" } else { "s" }}: $ref_id*.$ext")
+    }
+    let line = std.text.join(parts, " | ")
+    if !has_result {
+        line.push(" => no result recorded")
+    } else if is_error {
+        let cut = output.floor_char_boundary(std.num.min<u64>(output.len(), limit))
+        line.push(" => ERROR ${output[0..cut]}")
+    } else if fits {
+        line.push(" => ${if output.is_empty() { "(empty)" } else { output.clone() }}")
+    }
+    lines.push(line)
+
+    if needs_ref {
+        .Some(PendingRef {
+            ref_id: ref_id.clone(),
+            text: "$raw_args\n\n--- output ---\n$output",
+            images,
+            output_moved: !fits || images.len() > 0,
+        })
+    } else {
+        .None
+    }
+}
+
+fn Engine.locate(e: Engine, messages: Vec<pi.message.Message>) -> Vec<(u64, u64, Segment)> {
+    let found: Vec<(u64, u64, Segment)> = []
+    if e.generations.len() == 0 { return found }
+    let index: Map<str, u64> = Map.new<str, u64>()
+    for i in 0..messages.len() { index.insert(key_of(messages[i]), i) }
+    for g in e.generations {
+        for seg in g.segments {
+            let .Some(start) = index.lookup(seg.first) else { continue }
+            let .Some(end) = index.lookup(seg.last) else { continue }
+            if end >= start && end - start + 1 == seg.count {
+                found.push((start, end + 1, seg.clone()))
+            }
+        }
+    }
+    found
+}
+
+fn Engine.apply(e: Engine, messages: Vec<pi.message.Message>) -> (Vec<pi.message.Message>, bool) {
+    let located = e.locate(messages)
+    if located.len() == 0 { return (messages.clone(), false) }
+    let out: Vec<pi.message.Message> = []
+    let cursor: u64 = 0
+    for (start, end, seg) in located {
+        if start < cursor { continue }
+        for i in cursor..start { out.push(messages[i].clone()) }
+        let (call_msg, res_msg) = seg.replacement()
+        out.push(call_msg)
+        out.push(res_msg)
+        cursor = end
+    }
+    for i in cursor..messages.len() { out.push(messages[i].clone()) }
+    (out, true)
+}
+
+fn message_tokens(m: pi.message.Message, cpt: f64, system_override: bool) -> u64 {
+    if system_override && (m is .System { .. }) { return 0 }
+    if m is .Assistant { reply } {
+        if reply.usage.output > 0 { return reply.usage.output }
+    }
+    pi.vctx_gate.estimate_message_tokens(m, cpt)
+}
+
+pub fn estimate_prompt_tokens(messages: Vec<pi.message.Message>, system_tokens: u64, cpt: f64, use_reported_output: bool) -> u64 {
+    let total = system_tokens
+    for m in messages {
+        if m is .System { .. } { continue }
+        if use_reported_output {
+            if m is .Assistant { reply } {
+                if reply.usage.output > 0 { total += reply.usage.output; continue }
+            }
+        }
+        total += pi.vctx_gate.estimate_message_tokens(m, cpt)
+    }
+    total
+}
+
+fn Engine.plan(e: Engine, messages: Vec<pi.message.Message>, raw: Vec<u64>, from: u64, to: u64, cpt: f64) -> Option<FoldPlan> {
+    let gen_id = pi.vctx_store.format_gen_id(e.generations.len() + 1)
+    let latest_state: Map<str, u64> = Map.new<str, u64>()
+    for i in from..to {
+        if messages[i] is .Assistant { reply } {
+            for b in reply.blocks {
+                if b is .Call { name, .. } {
+                    if is_state_tool(name) { latest_state.insert(name.clone(), i) }
+                }
+            }
+        }
+    }
+
+    let refs: Vec<PendingRef> = []
+    let segments: Vec<Segment> = []
+    let saved: f64 = 0.0
+    let folded: u64 = 0
+    let seq = e.next_ref_seq
+
+    let start = from
+    while start < to {
+        let is_foldable = (messages[start] is .Assistant { .. }) || (messages[start] is .Result { .. })
+        if !is_foldable { start += 1; continue }
+        let end = start
+        while end < to && ((messages[end] is .Assistant { .. }) || (messages[end] is .Result { .. })) { end += 1 }
+
+        let seg_refs: Vec<PendingRef> = []
+        let moved: u64 = 0
+        let header = if segments.len() > 0 {
+            "[$gen_id, continued]"
+        } else {
+            "[$gen_id: earlier turns, archived. Full code and output of each #ref is in ${e.store.refs_dir}/<ref>.txt; read or search those files, or call read_ref.]"
+        }
+        let lines: Vec<str> = [header]
+        let source_reply: Option<pi.message.Reply> = .None
+
+        for i in start..end {
+            let .Assistant { reply } = messages[i] else { continue }
+            if source_reply.is_none() { source_reply = .Some(reply.clone()) }
+            let said = message_text(messages[i]).trim()
+            if !said.is_empty() { lines.push("said: $said") }
+            for b in reply.blocks {
+                let .Call { id, name, args } = b else { continue }
+                let is_latest = (latest_state.lookup(name) ?? (to + 1)) == i
+                // Match the first toolResult for this call appearing after assistant message `i`
+                // so providers that reuse short call IDs (e.g. "t0") across turns never collide.
+                let res: Option<pi.message.Message> = .None
+                for j in (i + 1)..to {
+                    if messages[j] is .Result { call, .. } {
+                        if call == id { res = .Some(messages[j].clone()); break }
+                    }
+                }
+                if render_call(name, args, res, pi.vctx_store.format_ref_id(seq), is_latest, mut lines) is .Some(pref) {
+                    if pref.output_moved { moved += 1 }
+                    seg_refs.push(pref)
+                    seq += 1
+                }
+            }
+        }
+
+        if source_reply is .Some(src) {
+            let seg = Segment {
+                first: key_of(messages[start]),
+                last: key_of(messages[end - 1]),
+                count: end - start,
+                call_id: "vctx_${gen_id}_${segments.len()}",
+                gen_id: gen_id.clone(),
+                text: std.text.join(lines, "\n"),
+                api: src.api.clone(),
+                provider: src.provider.clone(),
+                model: src.model.clone(),
+                at_ms: src.at_ms,
+            }
+            let (call_m, res_m) = seg.replacement()
+            let orig_tokens: u64 = 0
+            for i in start..end { orig_tokens += raw[i] }
+            let repl_tokens = pi.vctx_gate.estimate_message_tokens(call_m, cpt) + pi.vctx_gate.estimate_message_tokens(res_m, cpt)
+            if orig_tokens > repl_tokens {
+                let gain = (orig_tokens - repl_tokens).to_f64()
+                segments.push(seg)
+                for r in seg_refs { refs.push(r.clone()) }
+                saved += gain
+                folded += moved
+            } else {
+                seq -= seg_refs.len()
+            }
+        } else {
+            seq -= seg_refs.len()
+        }
+        start = end
+    }
+
+    if segments.len() == 0 { return .None }
+    let ref_ids: Vec<str> = []
+    for r in refs { ref_ids.push(r.ref_id.clone()) }
+    .Some(FoldPlan {
+        generation: Generation { id: gen_id, segments, ref_ids, results: folded, saved: (saved + 0.5).to_u64(), flushed_at: "" },
+        refs,
+        saved,
+        rewritten: 0.0,
+    })
+}
+
+fn Engine.analyze(e: Engine, messages: Vec<pi.message.Message>, runtime: RuntimeInfo) -> Analysis {
+    let cpt = if runtime.chars_per_token > 0.0 { runtime.chars_per_token } else { 4.0 }
+    let sys_override = runtime.system_prompt_tokens.is_some()
+    let raw: Vec<u64> = []
+    for m in messages { raw.push(message_tokens(m, cpt, sys_override)) }
+
+    let located = e.locate(messages)
+    let frozen: u64 = 0
+    let prefix: u64 = runtime.system_prompt_tokens ?? 0
+    for (start, end, seg) in located {
+        if start < frozen { continue }
+        for i in frozen..start { prefix += raw[i] }
+        let (call_m, res_m) = seg.replacement()
+        prefix += pi.vctx_gate.estimate_message_tokens(call_m, cpt) + pi.vctx_gate.estimate_message_tokens(res_m, cpt)
+        frozen = end
+    }
+    let live: u64 = 0
+    for i in frozen..messages.len() { live += raw[i] }
+
+    let flushed_at = if e.generations.len() > 0 { e.generations[e.generations.len() - 1].flushed_at.clone() } else { "" }
+    let turns_since_flush: u64 = 0
+    let k = messages.len()
+    while k > 0 {
+        k -= 1
+        if !flushed_at.is_empty() && key_of(messages[k]) == flushed_at { break }
+        if messages[k] is .Assistant { .. } { turns_since_flush += 1 }
+    }
+
+    let hot_ratio = std.num.min<f64>(e.config.hot_window_max_ratio, HOT_RATIO)
+    let hot_tokens = (runtime.context_window.to_f64() * hot_ratio).to_u64()
+    let cut = compute_hot_start_index(messages, raw, e.config.hot_window_turns, e.config.min_hot_window_turns, hot_tokens)
+
+    // Only a toolResult in the hot zone whose call is NOT also in the hot zone is a late result
+    // from before `cut`; keeping its call hot guarantees no call/result pair is ever split, while
+    // tolerating providers that reuse short call IDs (like "t0") across separate turns.
+    let hot_calls: Set<str> = Set.new<str>()
+    let pending: Set<str> = Set.new<str>()
+    for i in cut..messages.len() {
+        match messages[i] {
+            .Assistant { reply } => {
+                for b in reply.blocks { if b is .Call { id, .. } { let _ = hot_calls.insert(id.clone()) } }
+            }
+            .Result { call, .. } => {
+                if !hot_calls.contains(call) { let _ = pending.insert(call.clone()) }
+            }
+            _ => {}
+        }
+    }
+    if pending.len() > 0 {
+        let i = frozen
+        while i < cut {
+            if messages[i] is .Assistant { reply } {
+                let matched = false
+                for b in reply.blocks {
+                    if b is .Call { id, .. } { if pending.contains(id) { matched = true; break } }
+                }
+                if matched { cut = i; break }
+            }
+            i += 1
+        }
+    }
+
+    let plan = if cut > frozen { e.plan(messages, raw, frozen, cut, cpt) } else { Option<FoldPlan>.None }
+    if plan is .Some(found) {
+        let p = found.clone()
+        let first_key = p.generation.segments[0].first.clone()
+        let first_changed = frozen
+        for i in frozen..messages.len() {
+            if key_of(messages[i]) == first_key { first_changed = i; break }
+        }
+        let before: u64 = 0
+        for i in frozen..first_changed { before += raw[i] }
+        let live_after = if live > before { (live - before).to_f64() } else { 0.0 }
+        p.rewritten = if live_after > p.saved { live_after - p.saved } else { 0.0 }
+        return Analysis { plan: .Some(p), total_tokens: (prefix + live).to_f64(), turns_since_flush }
+    }
+    Analysis { plan: .None, total_tokens: (prefix + live).to_f64(), turns_since_flush }
+}
+
+fn Engine.gate(e: Engine, a: Analysis, runtime: RuntimeInfo) -> pi.vctx_gate.GateDecision {
+    let mode = pi.vctx_gate.detect_gate_mode(runtime.provider, runtime.base_url, runtime.has_model_cost, e.config.mode)
+    let min_batch = if runtime.min_batch_tokens > 0 { runtime.min_batch_tokens }
+        else { pi.vctx_gate.compute_adaptive_min_batch(runtime.context_window, e.config.min_batch_tokens) }
+    let (has_plan, b, s): (bool, f64, f64) = match a.plan {
+        .Some(p) => (true, p.saved, p.rewritten),
+        .None => (false, 0.0, 0.0),
+    }
+    pi.vctx_gate.evaluate_renewal_gate(
+        has_plan,
+        b,
+        s,
+        a.total_tokens,
+        a.turns_since_flush,
+        runtime.context_window,
+        mode,
+        runtime.cache_price_ratio,
+        runtime.cache_write_multiplier,
+        e.config.hard_ceiling_ratio,
+        e.config.local_high_water_ratio,
+        min_batch,
+    )
+}
+
+fn Engine.commit(mut e: Engine, plan: FoldPlan, messages: Vec<pi.message.Message>) -> Result<Generation, str> needs { pi.Crew } {
+    for r in plan.refs {
+        let _ = match e.store.write_ref(r.ref_id, r.text) {
+            .Ok(p) => p.clone(),
+            .Err(why) => return .Err(why.clone()),
+        }
+        for i in 0..r.images.len() {
+            let ext = extension_of(r.images[i].mime)
+            let suffix = if i == 0 { "" } else { "-${i + 1}" }
+            let name = "${r.ref_id}$suffix.$ext"
+            if (try std.enc.base64_decode_vec(r.images[i].data, std.enc.Base64.Standard)) is .Ok(raw_bytes) {
+                let _ = e.store.write_attachment(name, raw_bytes.view_of())
+            }
+        }
+        for line in distinctive_lines(r.text) { let _ = e.folded_lines.insert(line.clone()) }
+    }
+    e.next_ref_seq += plan.refs.len()
+    let flushed_at = if messages.len() > 0 { key_of(messages[messages.len() - 1]) } else { "" }
+    let gen = Generation {
+        id: plan.generation.id.clone(),
+        segments: plan.generation.segments.clone(),
+        ref_ids: plan.generation.ref_ids.clone(),
+        results: plan.generation.results,
+        saved: plan.generation.saved,
+        flushed_at,
+    }
+    e.generations.push(gen.clone())
+    .Ok(gen)
+}
+
+/// Evaluates HSA empty-result wrapping and distinctive-line page-fault detection on a completed tool result.
+pub fn Engine.record_tool_result(mut e: Engine, tool_name: str, text: str, has_images: bool, failed: bool, is_nested: bool) -> Option<str> {
+    if !is_nested && e.folded_lines.len() > 0 {
+        let seen: Set<str> = Set.new<str>()
+        let back: u64 = 0
+        for line in distinctive_lines(text) {
+            if seen.insert(line.clone()) && e.folded_lines.contains(line) { back += line.len() }
+        }
+        if back >= FAULT_CHARS { e.fault_count += 1 }
+    }
+    if !e.config.enable_hsa_empty_wrap { return .None }
+    pi.vctx_hsa.apply_empty_wrapper(tool_name, text, has_images, failed)
+}
+
+/// Projects messages through existing capsules and optionally commits a new capsule when the gate fires.
+pub fn Engine.project_messages(mut e: Engine, messages: Vec<pi.message.Message>, runtime: RuntimeInfo) -> ProjectResult needs { pi.Crew } {
+    let analysis = e.analyze(messages, runtime)
+    let decision = e.gate(analysis, runtime)
+    let committed: Option<Generation> = .None
+    if runtime.allow_flush && decision.should_flush {
+        if analysis.plan is .Some(p) {
+            if e.commit(p, messages) is .Ok(g) { committed = .Some(g) }
+        }
+    }
+    let (projected, modified) = e.apply(messages)
+    let (did_flush, folded, reclaimed, cp) = match committed {
+        .Some(g) => (true, g.results, g.saved, encode_checkpoint(e.config.session_id, g)),
+        .None => (false, 0u64, 0u64, ""),
+    }
+    ProjectResult {
+        messages: projected,
+        did_flush,
+        did_modify: modified,
+        folded_in_batch: folded,
+        reclaimed_tokens: reclaimed,
+        gate: decision,
+        checkpoint_json: cp,
+    }
+}
+
+/// Pure read-only preview (never writes refs or mutates engine state).
+pub fn Engine.preview(e: Engine, messages: Vec<pi.message.Message>, runtime: RuntimeInfo) -> ProjectResult {
+    let analysis = e.analyze(messages, runtime)
+    let decision = e.gate(analysis, runtime)
+    let (projected, modified) = e.apply(messages)
+    ProjectResult {
+        messages: projected,
+        did_flush: false,
+        did_modify: modified,
+        folded_in_batch: 0,
+        reclaimed_tokens: 0,
+        gate: decision,
+        checkpoint_json: "",
+    }
+}
+
+pub fn Engine.can_emergency_fold(e: Engine, messages: Vec<pi.message.Message>, runtime: RuntimeInfo) -> EmergencyEstimate {
+    let analysis = e.analyze(messages, runtime)
+    let (saved, results): (f64, u64) = match analysis.plan {
+        .Some(p) => (p.saved, p.generation.results),
+        .None => (0.0, 0),
+    }
+    let after = if analysis.total_tokens > saved { analysis.total_tokens - saved } else { 0.0 }
+    let min_batch = if runtime.min_batch_tokens > 0 { runtime.min_batch_tokens } else { e.config.min_batch_tokens }
+    let win = runtime.context_window.to_f64()
+    let can = saved > 0.0 && (saved >= min_batch.to_f64() || analysis.total_tokens >= win * 0.95) && after < win * 0.92
+    EmergencyEstimate {
+        can_fold: can,
+        candidate_count: results,
+        reclaimable_tokens: saved,
+        projected_tokens_before: analysis.total_tokens,
+        projected_tokens_after: after,
+    }
+}
+
+pub fn Engine.force_batch_fold(mut e: Engine, messages: Vec<pi.message.Message>, runtime: RuntimeInfo) -> ForceFoldResult needs { pi.Crew } {
+    let analysis = e.analyze(messages, runtime)
+    let committed: Option<Generation> = .None
+    if analysis.plan is .Some(p) {
+        if e.commit(p, messages) is .Ok(g) { committed = .Some(g) }
+    }
+    let (projected, _) = e.apply(messages)
+    match committed {
+        .Some(g) => ForceFoldResult {
+            messages: projected,
+            did_flush: true,
+            folded_count: g.results,
+            reclaimed_tokens: g.saved,
+            checkpoint_json: encode_checkpoint(e.config.session_id, g),
+        },
+        .None => ForceFoldResult { messages: projected },
+    }
+}
+
+fn capsule_text(g: Generation) -> str {
+    let parts: Vec<str> = []
+    for s in g.segments { parts.push(s.text.clone()) }
+    std.text.join(parts, "\n")
+}
+
+pub fn Engine.manifest_text(e: Engine) -> str {
+    if e.generations.len() == 0 { return "No turns archived yet." }
+    let parts: Vec<str> = []
+    for g in e.generations { parts.push(capsule_text(g)) }
+    std.text.join(parts, "\n\n")
+}
+
+pub fn Engine.page_in(e: Engine, raw_id: str, start_line: Option<u64>, end_line: Option<u64>, start_byte_offset: u64) -> PageInResult needs { pi.Crew } {
+    let id = raw_id.trim()
+    let max_bytes = e.config.max_read_ref_bytes
+    let is_manifest = id == "manifest"
+    let found_gen: Option<Generation> = .None
+    for g in e.generations { if g.id == id { found_gen = .Some(g.clone()); break } }
+
+    let read = if is_manifest {
+        pi.vctx_store.slice_text_lines(e.manifest_text(), start_line, end_line, max_bytes, start_byte_offset)
+    } else if found_gen is .Some(g) {
+        pi.vctx_store.slice_text_lines(capsule_text(g), start_line, end_line, max_bytes, start_byte_offset)
+    } else {
+        e.store.read_ref(id, start_line, end_line, max_bytes, start_byte_offset)
+    }
+
+    if !read.found {
+        let msg = if read.error.is_empty() { "Reference \"$id\" not found." } else { read.error.clone() }
+        return PageInResult { found: false, is_manifest, ref_id: id, text: msg }
+    }
+
+    let offset_part = match read.next_byte_offset {
+        .Some(off) => ", startByteOffset=$off",
+        .None => "",
+    }
+    let more = match read.next_start_line {
+        .Some(next) => "\n[... truncated | Call read_ref(\"$id\", startLine=$next$offset_part) for the rest]",
+        .None => "",
+    }
+    PageInResult {
+        found: true,
+        is_manifest,
+        ref_id: id.clone(),
+        text: "[Ref #$id | lines ${read.start_line}-${read.end_line} of ${read.total_lines}]\n${read.text}$more",
+        truncated: read.truncated,
+        next_start_line: read.next_start_line,
+        next_byte_offset: read.next_byte_offset,
+    }
+}
+
+pub fn Engine.stats(e: Engine) -> EngineStats {
+    let refs: u64 = 0
+    let folded: u64 = 0
+    let saved: u64 = 0
+    for g in e.generations {
+        refs += g.ref_ids.len()
+        folded += g.results
+        saved += g.saved
+    }
+    EngineStats {
+        session_id: e.config.session_id.clone(),
+        refs_count: refs,
+        folded_count: folded,
+        flush_count: e.generations.len(),
+        fault_count: e.fault_count,
+        tokens_saved_total: saved,
+    }
+}
+
+// ---- Checkpoint Serialization (v2 compatible with pi-vctx) ----
+
+pub fn encode_checkpoint(session_id: str, g: Generation) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":2,\"sessionId\":")
+    pi.message.put_str(mut out, session_id)
+    out.push_str(",\"generation\":{\"id\":")
+    pi.message.put_str(mut out, g.id)
+    out.push_str(",\"segments\":[")
+    for i in 0..g.segments.len() {
+        if i > 0 { out.push_byte(',') }
+        let seg = g.segments[i]
+        let (call_m, res_m) = seg.replacement()
+        out.push_str("{\"first\":")
+        pi.message.put_str(mut out, seg.first)
+        out.push_str(",\"last\":")
+        pi.message.put_str(mut out, seg.last)
+        out.push_str(",\"count\":${seg.count},\"replacement\":[")
+        call_m.put(mut out)
+        out.push_byte(',')
+        res_m.put(mut out)
+        out.push_str("]}")
+    }
+    out.push_str("],\"refIds\":[")
+    for i in 0..g.ref_ids.len() {
+        if i > 0 { out.push_byte(',') }
+        pi.message.put_str(mut out, g.ref_ids[i])
+    }
+    out.push_str("],\"results\":${g.results},\"saved\":${g.saved},\"flushedAt\":")
+    pi.message.put_str(mut out, g.flushed_at)
+    out.push_str("}}")
+    out.to_str() ?? "{}"
+}
+
+fn decode_segment(v: std.json.Value, default_gen_id: str) -> Option<Segment> {
+    let first = pi.tool.text_at(v, "first")
+    let last = pi.tool.text_at(v, "last")
+    let count = pi.tool.count_at(v, "count", 0)
+    if first.is_empty() || last.is_empty() || count == 0 { return .None }
+    let repl = v.get_view("replacement") ?? return .None
+    if repl.len() < 2 { return .None }
+    let call_raw = repl.at_view(0) ?? return .None
+    let res_raw = repl.at_view(1) ?? return .None
+    let .Some(.Assistant { reply }) = pi.message.Message.read(call_raw) else { return .None }
+    let .Some(.Result { call: res_call, text, at_ms, .. }) = pi.message.Message.read(res_raw) else { return .None }
+    let call_id = res_call.clone()
+    let gen_id = default_gen_id.clone()
+    for b in reply.blocks {
+        if b is .Call { id, args, .. } {
+            if !id.is_empty() { call_id = id.clone() }
+            let parsed = std.json.Value.parse(args) ?? std.json.Value.Null
+            let gid = pi.tool.text_at(parsed, "id")
+            if !gid.is_empty() { gen_id = gid }
+            break
+        }
+    }
+    .Some(Segment {
+        first,
+        last,
+        count,
+        call_id,
+        gen_id,
+        text,
+        api: reply.api.clone(),
+        provider: reply.provider.clone(),
+        model: reply.model.clone(),
+        at_ms: if reply.at_ms > 0 { reply.at_ms } else { at_ms },
+    })
+}
+
+pub fn decode_checkpoint(raw: std.json.Value, expected_session_id: str) -> Option<Generation> {
+    if pi.tool.count_at(raw, "version", 0) != 2 { return .None }
+    if pi.tool.text_at(raw, "sessionId") != expected_session_id { return .None }
+    let gen = raw.get_view("generation") ?? return .None
+    let id = pi.tool.text_at(gen, "id")
+    if id.is_empty() { return .None }
+    let seg_list = gen.get_view("segments") ?? return .None
+    let segments: Vec<Segment> = []
+    for i in 0..seg_list.len() {
+        let .Some(sv) = seg_list.at_view(i) else { break }
+        if decode_segment(sv.to_owned(), id) is .Some(s) { segments.push(s) }
+    }
+    if segments.len() == 0 { return .None }
+    .Some(Generation {
+        id,
+        segments,
+        ref_ids: pi.tool.strings_at(gen, "refIds"),
+        results: pi.tool.count_at(gen, "results", 0),
+        saved: pi.tool.count_at(gen, "saved", 0),
+        flushed_at: pi.tool.text_at(gen, "flushedAt"),
+    })
+}
+
+/// Restores generations from branch `vctx-checkpoint` custom entry payloads.
+pub fn Engine.restore_from_checkpoints(mut e: Engine, entries: Vec<std.json.Value>) -> bool needs { pi.Crew } {
+    let order: Vec<str> = []
+    let by_id: Map<str, Generation> = Map.new<str, Generation>()
+    for entry in entries {
+        let .Some(g) = decode_checkpoint(entry, e.config.session_id) else { continue }
+        if !by_id.contains(g.id) { order.push(g.id.clone()) }
+        by_id.insert(g.id.clone(), g)
+    }
+    e.generations.clear()
+    let max_seq: u64 = 0
+    for id in order {
+        if by_id.lookup(id) is .Some(g) {
+            for ref_id in g.ref_ids {
+                if pi.vctx_store.parse_ref_seq(ref_id) is .Some(seq) {
+                    if seq > max_seq { max_seq = seq }
+                }
+            }
+            e.generations.push(g)
+        }
+    }
+    e.next_ref_seq = std.num.max<u64>(e.store.get_max_ref_seq(), max_seq) + 1
+    e.folded_lines.clear()
+    for g in e.generations {
+        for ref_id in g.ref_ids {
+            let r = e.store.read_ref(ref_id, .None, .None, 0, 0)
+            if r.found {
+                for line in distinctive_lines(r.text) { let _ = e.folded_lines.insert(line.clone()) }
+            }
+        }
+    }
+    e.generations.len() > 0
+}
+
+// ---- Runtime State Held on Host ----
+
+pub struct Runtime {
+    enabled: bool = false,
+    cli_enabled: bool = false,
+    /// Session-scoped override set by `/vctx on` or `/vctx off`.
+    override_enabled: Option<bool> = .None,
+    config: Config = Config {},
+    engine: Engine = Engine.in_memory(Config {}),
+    meter: pi.vctx_meter.ProviderUsageMeter = pi.vctx_meter.ProviderUsageMeter {},
+    pending_flush_for_meter: bool = false,
+    observed_chars_per_token: f64 = 4.0,
+    last_projected_equiv_chars: u64 = 0,
+    last_status: str = "",
+    initialized_session: str = "",
+}
+
+pub fn Runtime.new() -> Runtime { Runtime {} }
+
+// ---- Status & Presentation Formatting ----
+
+fn grouped_u64(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    let low = "${1000 + n % 1000}"
+    "${grouped_u64(n / 1000)},${low[1..]}"
+}
+
+fn compact_tokens(n: u64) -> str {
+    if n < 1000 { return "$n" }
+    if n < 1000000 {
+        let tenths = (n + 50) / 100
+        if tenths % 10 == 0 { return "${tenths / 10}k" }
+        return "${tenths / 10}.${tenths % 10}k"
+    }
+    let tenths = (n + 50000) / 100000
+    if tenths % 10 == 0 { return "${tenths / 10}m" }
+    "${tenths / 10}.${tenths % 10}m"
+}
+
+fn fmt_percent_1(r: f64) -> str {
+    let tenths = (std.num.clamp<f64>(r, 0.0, 1.0) * 1000.0 + 0.5).to_u64()
+    "${tenths / 10}.${tenths % 10}%"
+}
+
+fn fmt_fixed_3(v: f64) -> str {
+    let scaled = (std.num.max<f64>(0.0, v) * 1000.0 + 0.5).to_u64()
+    let frac = "${1000 + scaled % 1000}"
+    "${scaled / 1000}.${frac[1..4]}"
+}
+
+fn fmt_fixed_2(v: f64) -> str {
+    let scaled = (std.num.max<f64>(0.0, v) * 100.0 + 0.5).to_u64()
+    let frac = "${100 + scaled % 100}"
+    "${scaled / 100}.${frac[1..3]}"
+}
+
+pub fn fold_notice(count: u64, saved: u64) -> str {
+    "VCTX · ~${compact_tokens(saved)} tokens saved · $count folded"
+}
+
+pub fn status_line(stats: EngineStats, meter: pi.vctx_meter.MeterStats, mode: pi.vctx_gate.ResolvedMode, read_ref_active: bool, columns: u64) -> str {
+    if !read_ref_active { return "VCTX · Paused: read_ref inactive" }
+    let budget = if columns > 0 { columns / 2 } else { 60 }
+    let warm = mode == pi.vctx_gate.ResolvedMode.Api && meter.warm_turns > 0
+    let line = "VCTX"
+    if stats.tokens_saved_total > 0 { line.push(" ~${compact_tokens(stats.tokens_saved_total)} saved") }
+    if stats.folded_count > 0 {
+        let d = "${stats.folded_count} folded"
+        if line == "VCTX" || line.len() + 3 + d.len() <= budget { line.push(" · $d") }
+    }
+    if warm {
+        let pct = (std.num.clamp<f64>(meter.warm_cumulative_hit_rate, 0.0, 1.0) * 100.0 + 0.5).to_u64()
+        let d = "$pct% reuse"
+        if line == "VCTX" || line.len() + 3 + d.len() <= budget { line.push(" · $d") }
+    }
+    if line == "VCTX" { "VCTX · Ready" } else { line }
+}
+
+fn fold_status_text(g: pi.vctx_gate.GateDecision) -> str {
+    if g.should_flush { return "Eligible on next request" }
+    match g.reason {
+        .NoCandidates => "No eligible older turns",
+        .BelowMinBatch => "Below minimum batch",
+        .BelowHighWater => "Below local high-water mark",
+        .NotProfitable => "Waiting for cache break-even",
+        _ => "Waiting",
+    }
+}
+
+pub struct StatusView {
+    enabled: bool = false,
+    stats: EngineStats = EngineStats {},
+    meter: pi.vctx_meter.MeterStats = pi.vctx_meter.MeterStats {},
+    mode: pi.vctx_gate.ResolvedMode = pi.vctx_gate.ResolvedMode.Api,
+    window: u64 = 0,
+    min_batch: u64 = 0,
+    read_ratio: f64 = 0.1,
+    write_ratio: f64 = 1.0,
+    price_source: str = "default",
+    read_ref_active: bool = true,
+    gate: pi.vctx_gate.GateDecision = pi.vctx_gate.GateDecision {},
+    history_tokens: u64 = 0,
+    usage_tokens: Option<u64> = .None,
+    intercept: bool = true,
+    last_cut: Option<(str, u64)> = .None,
+}
+
+fn pad10(label: str) -> str {
+    let out = label.clone()
+    while out.len() < 10 { out.push(" ") }
+    out
+}
+
+fn add_row(mut lines: Vec<str>, label: str, value: str, extra: str) {
+    if extra.is_empty() { lines.push("${pad10(label)}$value") }
+    else { lines.push("${pad10(label)}$value  ·  $extra") }
+}
+
+pub fn format_status_details(v: StatusView) -> str {
+    if !v.enabled {
+        return "VCTX  ·  Disabled\nEnable with `/vctx on`, `--vctx`, `VCTX_ENABLED=1`, or `\"vctx\": { \"enabled\": true }` in settings.json."
+    }
+    let lines: Vec<str> = ["VCTX  ·  ${if v.mode == pi.vctx_gate.ResolvedMode.Api { "API" } else { "Local" }}"]
+    if !v.read_ref_active {
+        add_row(mut lines, "Paused", "read_ref is not active", "")
+        add_row(mut lines, "Resume", "Include read_ref in pi-blood's tool list", "")
+    } else {
+        let batch = v.gate.cold_tokens_b.to_u64()
+        let extra = if batch > 0 { "~${compact_tokens(batch)} eligible" } else { "" }
+        add_row(mut lines, "Folding", fold_status_text(v.gate), extra)
+    }
+    add_row(mut lines, "History", "~${compact_tokens(v.history_tokens)} tokens", "~${compact_tokens(v.gate.total_tokens.to_u64())} after VCTX")
+    if v.usage_tokens is .Some(u) { add_row(mut lines, "Pi usage", "${grouped_u64(u)} tokens", "") }
+    add_row(mut lines, "Intercept", if v.intercept { "Pi thresholds only" } else { "Off" }, "")
+    if v.last_cut is .Some((src, before)) {
+        add_row(mut lines, "Last cut", src, "${grouped_u64(before)} tokens before")
+    }
+    if v.stats.flush_count > 0 {
+        let b = if v.stats.flush_count == 1 { "batch" } else { "batches" }
+        add_row(mut lines, "Saved", "~${grouped_u64(v.stats.tokens_saved_total)} tokens", "${v.stats.flush_count} $b")
+    }
+    if v.stats.flush_count > 0 || v.stats.refs_count > 0 || v.stats.fault_count > 0 {
+        let r = if v.stats.refs_count == 1 { "ref" } else { "refs" }
+        add_row(mut lines, "Outputs", "${v.stats.folded_count} folded", "${v.stats.refs_count} $r")
+        let f = if v.stats.fault_count == 1 { "fault" } else { "faults" }
+        add_row(mut lines, "Retrieval", "${v.stats.fault_count} page $f", "")
+    }
+    add_row(mut lines, "Window", "${grouped_u64(v.window)} tokens", "${compact_tokens(v.min_batch)} minimum batch")
+    if v.mode == pi.vctx_gate.ResolvedMode.Api {
+        if v.meter.turns > 0 {
+            let t = if v.meter.turns == 1 { "turn" } else { "turns" }
+            add_row(mut lines, "Cache", "${compact_tokens(v.meter.cumulative_cache_hit_tokens)} of ${compact_tokens(v.meter.cumulative_prompt_tokens)} tokens", "${v.meter.turns} $t")
+            let overall = "${fmt_percent_1(v.meter.cumulative_hit_rate)} overall"
+            if v.meter.warm_turns > 0 {
+                add_row(mut lines, "Reuse", "${fmt_percent_1(v.meter.warm_cumulative_hit_rate)} warm", overall)
+            } else {
+                add_row(mut lines, "Reuse", overall, "")
+            }
+        }
+        add_row(mut lines, "Pricing", "${fmt_fixed_3(v.read_ratio)}x read", "${fmt_fixed_2(v.write_ratio)}x write (${v.price_source})")
+    }
+    lines.push("/vctx manifest   /vctx flush   /vctx off")
+    std.text.join(lines, "\n")
+}
