@@ -1,0 +1,641 @@
+/// Unit and runtime integration tests for the native Blood VCTX port.
+namespace pi.vctx_tests
+
+// ---- Test Helpers ----
+
+fn make_user(n: u64, text: str) -> pi.message.Message {
+    pi.message.Message.User { text: text.clone(), images: [], at_ms: n }
+}
+
+fn make_turn(n: u64, name: str, args: str, output: str, failed: bool, images: Vec<pi.tool.Image>, calls_json: str) -> (pi.message.Message, pi.message.Message) {
+    let id = "call_$n"
+    let assistant = pi.message.Message.Assistant {
+        reply: pi.message.Reply {
+            api: "anthropic-messages",
+            provider: "anthropic",
+            model: "claude-test",
+            blocks: [
+                pi.message.Block.Thinking { text: "hidden reasoning $n", signature: "sig_$n" },
+                pi.message.Block.Call { id: id.clone(), name: name.clone(), args: args.clone() },
+            ],
+            stop: pi.message.Stop.ToolUse,
+            at_ms: 1000 + n,
+            response_id: "resp_$n",
+            thread: "thread_$n",
+        },
+    }
+    let result = pi.message.Message.Result {
+        call: id,
+        tool: name.clone(),
+        text: output.clone(),
+        images: images.clone(),
+        failed,
+        at_ms: 1000 + n,
+        calls: calls_json.clone(),
+    }
+    (assistant, result)
+}
+
+fn default_turn(n: u64) -> (pi.message.Message, pi.message.Message) {
+    let code = "work($n); // ${"x".repeat(1600)}"
+    let args = "{\"title\":\"Step $n\",\"code\":${pi.tool.quoted(code)}}"
+    let output = "distinctive output line number $n ".repeat(120)
+    make_turn(n, "codemode", args, output, false, [], "")
+}
+
+fn build_history(turns: u64) -> Vec<pi.message.Message> {
+    let out: Vec<pi.message.Message> = [make_user(1, "request 1")]
+    for i in 1..(turns + 1) {
+        let (a, r) = default_turn(i)
+        out.push(a)
+        out.push(r)
+    }
+    out
+}
+
+fn capsule_text_of(messages: Vec<pi.message.Message>) -> str {
+    let parts: Vec<str> = []
+    for m in messages {
+        if m is .Result { call, text, .. } {
+            if call.starts_with("vctx_") { parts.push(text.clone()) }
+        }
+    }
+    std.text.join(parts, "\n")
+}
+
+fn wire_of(messages: Vec<pi.message.Message>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in messages {
+        let b = std.bytes.Bytes.new()
+        m.put(mut b)
+        out.push(b.to_str() ?? "")
+    }
+    out
+}
+
+fn assert_paired(messages: Vec<pi.message.Message>) {
+    let open: Set<str> = Set.new<str>()
+    for m in messages {
+        match m {
+            .Assistant { reply } => {
+                for b in reply.blocks {
+                    if b is .Call { id, .. } { let _ = open.insert(id.clone()) }
+                }
+            }
+            .Result { call, .. } => {
+                assert open.remove(call)
+            }
+            _ => {}
+        }
+    }
+    assert open.len() == 0
+}
+
+fn test_runtime() -> pi.vctx.RuntimeInfo {
+    pi.vctx.RuntimeInfo {
+        context_window: 200000,
+        provider: "openai-codex",
+        base_url: "https://api.openai.com/v1",
+        model_id: "gpt-test",
+        system_prompt_tokens: .Some(5000),
+        cache_price_ratio: 0.05,
+        cache_write_multiplier: 1.0,
+        min_batch_tokens: 20000,
+        chars_per_token: 4.0,
+        has_model_cost: true,
+        allow_flush: true,
+    }
+}
+
+// ---- 1. HSA Empty-Result Wrapper Tests ----
+
+test "vctx hsa: wraps silent empty outputs from search/lookup tools only" {
+    assert pi.vctx_hsa.is_search_or_lookup_tool("grep")
+    assert pi.vctx_hsa.is_search_or_lookup_tool("read")
+    assert pi.vctx_hsa.is_search_or_lookup_tool("find")
+    assert pi.vctx_hsa.is_search_or_lookup_tool("ls")
+    assert pi.vctx_hsa.is_search_or_lookup_tool("mcp__repo__search_code")
+    assert !pi.vctx_hsa.is_search_or_lookup_tool("bash")
+    assert !pi.vctx_hsa.is_search_or_lookup_tool("edit")
+    assert !pi.vctx_hsa.is_search_or_lookup_tool("write")
+    assert !pi.vctx_hsa.is_search_or_lookup_tool("read_ref")
+    assert !pi.vctx_hsa.is_search_or_lookup_tool("delete_search_index")
+
+    for empty in ["", "   \n\t ", "[]", "[  ]", "{}", "{ \n }"] {
+        let got = pi.vctx_hsa.apply_empty_wrapper("grep", empty, false, false)
+        assert got is .Some(msg) && msg.starts_with("EMPTY_RESULT: Tool \"grep\"")
+    }
+
+    // Never wraps errors, images, non-empty outputs, or non-search tools.
+    assert pi.vctx_hsa.apply_empty_wrapper("grep", "", false, true).is_none()
+    assert pi.vctx_hsa.apply_empty_wrapper("read", "", true, false).is_none()
+    assert pi.vctx_hsa.apply_empty_wrapper("grep", "match:1", false, false).is_none()
+    assert pi.vctx_hsa.apply_empty_wrapper("bash", "", false, false).is_none()
+}
+
+// ---- 2. Gate, Provider Detection, and Pricing Tests ----
+
+test "vctx gate: local vs API detection respects host and model billing" {
+    assert pi.vctx_gate.is_local_provider("ollama", "", false)
+    assert pi.vctx_gate.is_local_provider("llama.cpp", "", false)
+    assert pi.vctx_gate.is_local_provider("custom", "http://127.0.0.1:8080/v1", false)
+    assert pi.vctx_gate.is_local_provider("custom", "http://localhost:11434/v1", true)
+    assert pi.vctx_gate.is_local_provider("custom", "http://192.168.1.50:8000/v1", false)
+    assert pi.vctx_gate.is_local_provider("custom", "http://box.my-tailnet.ts.net:8000/v1", false)
+    // Paid corporate gateway on private IP uses API mode.
+    assert !pi.vctx_gate.is_local_provider("custom", "http://192.168.1.50:8000/v1", true)
+    assert !pi.vctx_gate.is_local_provider("anthropic", "https://api.anthropic.com", true)
+
+    assert pi.vctx_gate.compute_adaptive_min_batch(200000, 20000) == 20000
+    assert pi.vctx_gate.compute_adaptive_min_batch(40000, 20000) == 14000
+    assert pi.vctx_gate.compute_adaptive_min_batch(8192, 20000) == 4000
+}
+
+test "vctx gate: derives cache read and write pricing from pi.model.Model" {
+    let m = pi.model.Model {
+        provider: "anthropic", id: "claude-x", name: "Claude X", api: "anthropic-messages",
+        base: "https://api.anthropic.com", input: 3000, output: 15000, cache_read: 300, cache_write: 3750,
+    }
+    let p = pi.vctx_gate.derive_cache_pricing(m, 0.1, false)
+    assert p.source == "model"
+    assert p.read_ratio > 0.099 && p.read_ratio < 0.101
+    assert p.write_multiplier > 1.249 && p.write_multiplier < 1.251
+
+    let over = pi.vctx_gate.derive_cache_pricing(m, 0.05, true)
+    assert over.source == "config" && over.read_ratio > 0.049 && over.read_ratio < 0.051
+}
+
+test "vctx gate: renewal equation, ceiling, min-batch, and 95% overflow bypass" {
+    // Break-even: c * B * n / 2 >= (w - c) * S -> 0.1 * 20000 * 10 / 2 = 10000 >= 0.9 * 8000 = 7200
+    let hit = pi.vctx_gate.evaluate_renewal_gate(true, 20000.0, 8000.0, 60000.0, 10, 200000, pi.vctx_gate.ResolvedMode.Api, 0.1, 1.0, 0.80, 0.65, 20000)
+    assert hit.should_flush && hit.reason == pi.vctx_gate.GateReason.BreakEven
+
+    // Not profitable yet and below 80% ceiling.
+    let wait = pi.vctx_gate.evaluate_renewal_gate(true, 5000.0, 20000.0, 60000.0, 2, 200000, pi.vctx_gate.ResolvedMode.Api, 0.1, 1.0, 0.80, 0.65, 20000)
+    assert !wait.should_flush && wait.reason == pi.vctx_gate.GateReason.NotProfitable
+
+    // Above 80% ceiling but below minBatchTokens -> prevents 1-turn cache thrashing.
+    let small = pi.vctx_gate.evaluate_renewal_gate(true, 3000.0, 20000.0, 170000.0, 2, 200000, pi.vctx_gate.ResolvedMode.Api, 0.1, 1.0, 0.80, 0.65, 20000)
+    assert !small.should_flush && small.reason == pi.vctx_gate.GateReason.BelowMinBatch
+
+    // At >= 95% imminent overflow -> bypasses minBatchTokens.
+    let emerg = pi.vctx_gate.evaluate_renewal_gate(true, 3000.0, 20000.0, 192000.0, 2, 200000, pi.vctx_gate.ResolvedMode.Api, 0.1, 1.0, 0.80, 0.65, 20000)
+    assert emerg.should_flush && emerg.reason == pi.vctx_gate.GateReason.HardCeiling
+
+    // Local mode triggers at 65% when B >= minBatch.
+    let loc_wait = pi.vctx_gate.evaluate_renewal_gate(true, 25000.0, 5000.0, 100000.0, 10, 200000, pi.vctx_gate.ResolvedMode.Local, 0.1, 1.0, 0.80, 0.65, 20000)
+    assert !loc_wait.should_flush && loc_wait.reason == pi.vctx_gate.GateReason.BelowHighWater
+    let loc_go = pi.vctx_gate.evaluate_renewal_gate(true, 25000.0, 5000.0, 135000.0, 2, 200000, pi.vctx_gate.ResolvedMode.Local, 0.1, 1.0, 0.80, 0.65, 20000)
+    assert loc_go.should_flush && loc_go.reason == pi.vctx_gate.GateReason.LocalHighWater
+}
+
+// ---- 3. Store, Pagination, and Retention Pruning Tests ----
+
+test "vctx store: write_ref, read_ref, UTF-8 byte pagination, and ref-preserving pruning" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = std.path.join(tmp.path(), "vctx")
+        let s = pi.vctx_store.Store.new(root, "sess/1:test")
+        assert s.sanitized_id == "sess_1_test"
+
+        // Rejects traversal / malformed IDs.
+        assert s.write_ref("../escape", "bad") is .Err(_)
+        assert !s.read_ref("../escape", .None, .None, 1024, 0).found
+
+        // Atomic write and duplicate refusal.
+        assert s.write_ref("obs_001", "line1\nline2\nline3") is .Ok(_)
+        assert s.write_ref("obs_001", "overwrite") is .Err(_)
+        assert s.get_max_ref_seq() == 1
+
+        let sliced = s.read_ref("obs_001", .Some(2), .Some(3), 1024, 0)
+        assert sliced.found && sliced.text == "line2\nline3" && sliced.start_line == 2 && sliced.end_line == 3
+
+        // Single long line with multi-byte UTF-8 paginates via startByteOffset without losing bytes.
+        let long_line = "αβγδεζηθ,".repeat(40)
+        assert s.write_ref("obs_002", long_line) is .Ok(_)
+        let reassembled = ""
+        let start_line: Option<u64> = .Some(1)
+        let byte_off: u64 = 0
+        for _ in 0..30 {
+            let page = s.read_ref("obs_002", start_line, .None, 80, byte_off)
+            assert page.found
+            reassembled.push(page.text)
+            if !page.truncated { break }
+            start_line = page.next_start_line
+            byte_off = page.next_byte_offset ?? 0
+        }
+        assert reassembled == long_line
+
+        // Retention pruning: deletes ref-less expired session dirs, preserves dirs with refs or active session.
+        let empty_sess = pi.vctx_store.Store.new(root, "empty-old")
+        assert empty_sess.append_metrics_line("{\"turn\":1}\n") is .Ok(_)
+        let future = pi.now_ms() + 10 * pi.vctx.MS_PER_DAY
+        let pruned = pi.vctx_store.prune_expired_sessions(root, 7 * pi.vctx.MS_PER_DAY, "active-id", future)
+        assert pruned == 1
+        assert !(std.sys.Fs.exists(empty_sess.session_dir) ?? false)
+        assert std.sys.Fs.exists(s.session_dir) ?? false
+    }
+}
+
+// ---- 4. Meter Tests ----
+
+test "vctx meter: logs provider rows and restores branch totals without duplicates" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let s = pi.vctx_store.Store.new(std.path.join(tmp.path(), "vctx"), "meter-s1")
+        let m = pi.vctx_meter.ProviderUsageMeter {}
+        m.record_usage(pi.message.Usage { input: 1000, cache_read: 0, cache_write: 500 }, .Some(s.clone()), false, 0, 0, 0)
+        m.record_usage(pi.message.Usage { input: 200, cache_read: 1800, cache_write: 0 }, .Some(s.clone()), true, 1, 0, 5)
+        let st = m.stats()
+        assert st.turns == 2 && st.warm_turns == 1
+        assert st.cumulative_prompt_tokens == 3500 && st.cumulative_cache_hit_tokens == 1800
+        assert st.warm_cumulative_hit_rate > 0.89 && st.warm_cumulative_hit_rate < 0.91
+
+        let raw = std.sys.Fs.read_text(s.metrics_path) ?? ""
+        let lines: Vec<str> = []
+        for l in raw.split("\n") { if !l.trim().is_empty() { lines.push(l.clone()) } }
+        assert lines.len() == 2
+        assert lines[0].contains("\"source\":\"provider\"") && lines[0].contains("\"isFirstTurn\":true")
+        assert lines[1].contains("\"didFlush\":true") && lines[1].contains("\"foldedCount\":5")
+
+        // Restore does not append to disk.
+        let m2 = pi.vctx_meter.ProviderUsageMeter {}
+        m2.restore_usage(pi.message.Usage { input: 1000, cache_read: 0, cache_write: 500 })
+        m2.restore_usage(pi.message.Usage { input: 200, cache_read: 1800, cache_write: 0 })
+        assert m2.stats().turns == 2 && m2.stats().warm_turns == 1
+        let raw_after = std.sys.Fs.read_text(s.metrics_path) ?? ""
+        assert raw_after == raw
+    }
+}
+
+// ---- 5. Generational Capsule Engine Tests ----
+
+test "vctx engine: prefix invariance between flushes, append-only capsules, and paired calls" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let e = pi.vctx.Engine.new(pi.vctx.Config { session_id: "invariance", storage_root: std.path.join(tmp.path(), "vctx") })
+        let all = build_history(90)
+        let rt = test_runtime()
+        let prev: Vec<str> = []
+        let flushes: u64 = 0
+        let seen_capsules: Map<str, str> = Map.new<str, str>()
+
+        let n: u64 = 1
+        while n <= all.len() {
+            let prefix_in: Vec<pi.message.Message> = []
+            for i in 0..n { prefix_in.push(all[i].clone()) }
+            let r = e.project_messages(prefix_in, rt)
+            let wire = wire_of(r.messages)
+            if r.did_flush {
+                flushes += 1
+            } else {
+                // Byte-for-byte prefix invariance when no flush occurs.
+                assert wire.len() >= prev.len()
+                for i in 0..prev.len() { assert wire[i] == prev[i] }
+            }
+            // Existing capsules never mutate.
+            for i in 0..r.messages.len() {
+                if r.messages[i] is .Result { call, .. } {
+                    if call.starts_with("vctx_") {
+                        if seen_capsules.lookup(call) is .Some(old) {
+                            assert old == wire[i]
+                        } else {
+                            seen_capsules.insert(call.clone(), wire[i].clone())
+                        }
+                    }
+                }
+            }
+            assert_paired(r.messages)
+            prev = wire
+            n += 2
+        }
+        assert flushes >= 2 && flushes <= 12
+        assert e.stats().flush_count == flushes
+    }
+}
+
+test "vctx engine: preserves user/system messages, drops provider state, archives images, and builds codemode trails" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let e = pi.vctx.Engine.new(pi.vctx.Config { session_id: "rich", storage_root: std.path.join(tmp.path(), "vctx") })
+        let png_b64 = std.enc.base64_str("fake png bytes", std.enc.Base64.Standard)
+        let big = "a long distinctive line of output that must survive\n".repeat(80)
+        let cm_code = "// @title: Inspect parser and run tests\nconst a = await tools.read({path: 'src/vctx.blood'});\n// ${"z".repeat(400)}"
+        let cm_calls = r#"{"calls":[{"name":"read","arguments":{"path":"src/vctx.blood"}},{"name":"edit","arguments":{"path":"src/host.blood"}},{"name":"bash","arguments":{"command":"blood test"}}]}"#
+
+        let msgs: Vec<pi.message.Message> = [make_user(1, "start")]
+        let (a1, r1) = make_turn(1, "bash", "{\"command\":\"echo ok\"}", "code01=6453", false, [], "")
+        let (a2, r2) = make_turn(2, "bash", "{\"command\":\"fail\"}", "TypeError: boom ${"trace ".repeat(80)}", true, [], "")
+        let (a3, r3) = make_turn(3, "codemode", "{\"code\":${pi.tool.quoted(cm_code)}}", big, false, [], cm_calls)
+        let (a4, r4) = make_turn(4, "read", "{\"path\":\"shot.png\"}", "shot", false, [pi.tool.Image { mime: "image/png", data: png_b64 }], "")
+        msgs.push(a1); msgs.push(r1)
+        msgs.push(a2); msgs.push(r2)
+        msgs.push(a3); msgs.push(r3)
+        msgs.push(a4); msgs.push(r4)
+        msgs.push(make_user(2, "keep this user turn"))
+        for i in 5..25 {
+            let (a, r) = default_turn(i)
+            msgs.push(a); msgs.push(r)
+        }
+
+        let res = e.force_batch_fold(msgs, test_runtime())
+        assert res.did_flush
+        assert_paired(res.messages)
+
+        // Both user messages stay intact.
+        let users: Vec<str> = []
+        for m in res.messages { if m is .User { text, .. } { users.push(text.clone()) } }
+        assert users.len() == 2 && users[0] == "start" && users[1] == "keep this user turn"
+
+        // Synthetic assistant capsule strips response_id and thread.
+        let found_capsule_call = false
+        for m in res.messages {
+            if m is .Assistant { reply } {
+                for b in reply.blocks {
+                    if b is .Call { id, name, .. } {
+                        if id.starts_with("vctx_") {
+                            found_capsule_call = true
+                            assert name == "read_ref" && reply.response_id.is_empty() && reply.thread.is_empty()
+                        }
+                    }
+                }
+            }
+        }
+        assert found_capsule_call
+
+        let text = capsule_text_of(res.messages)
+        assert text.contains("echo ok => code01=6453")
+        assert text.contains("=> ERROR TypeError: boom")
+        assert !text.contains("must survive")
+        assert text.contains("Inspect parser and run tests")
+        assert text.contains("read src/vctx.blood")
+        assert text.contains("edit src/host.blood")
+        assert text.contains("$ blood test")
+
+        // Archived ref and PNG attachment are readable on disk and via page_in.
+        let paged = e.page_in("obs_001", .None, .None, 0)
+        assert paged.found && paged.text.contains("must survive")
+        let img_bytes = std.sys.Fs.read(std.path.join(e.store.refs_dir, "obs_002.png")) ?? []
+        assert std.text.from_utf8_lossy(img_bytes.view_of()) == "fake png bytes"
+        assert e.page_in("gen_001", .None, .None, 0).found
+        assert e.page_in("manifest", .None, .None, 0).found
+    }
+}
+
+test "vctx engine: checkpoint restore, branch isolation, late result pairing, and fault counting" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root = std.path.join(tmp.path(), "vctx")
+        let rt = test_runtime()
+        let all = build_history(50)
+
+        let first = pi.vctx.Engine.new(pi.vctx.Config { session_id: "resume", storage_root: root.clone() })
+        let sub: Vec<pi.message.Message> = []
+        for i in 0..51 { sub.push(all[i].clone()) }
+        let f1 = first.force_batch_fold(sub, rt)
+        let f2 = first.force_batch_fold(all, rt)
+        assert f1.did_flush && f2.did_flush
+        let before = wire_of(first.preview(all, rt).messages)
+
+        // Restore into fresh engine -> byte-identical projection.
+        let second = pi.vctx.Engine.new(pi.vctx.Config { session_id: "resume", storage_root: root.clone() })
+        let cp1 = std.json.Value.parse(f1.checkpoint_json)?
+        let cp2 = std.json.Value.parse(f2.checkpoint_json)?
+        assert second.restore_from_checkpoints([cp1.clone(), cp2.clone()])
+        let after = wire_of(second.preview(all, rt).messages)
+        assert after.len() == before.len()
+        for i in 0..before.len() { assert after[i] == before[i] }
+
+        // Abandoned branch drops unmatched generations cleanly.
+        let branch: Vec<pi.message.Message> = []
+        for i in 0..11 { branch.push(all[i].clone()) }
+        branch.push(make_user(99, "other way"))
+        let third = pi.vctx.Engine.new(pi.vctx.Config { session_id: "resume", storage_root: root.clone() })
+        let _ = third.restore_from_checkpoints([cp1, cp2])
+        assert !third.preview(branch, rt).did_modify
+
+        // Never splits a call from a late result.
+        let late_e = pi.vctx.Engine.new(pi.vctx.Config { session_id: "late", storage_root: root.clone() })
+        let late_msgs = build_history(30)
+        let (late_c, late_r) = default_turn(900)
+        late_msgs.insert(5, late_c)?
+        late_msgs.push(late_r)
+        assert_paired(late_e.force_batch_fold(late_msgs, rt).messages)
+
+        // Fault detection counts returning archived text even through a different tool.
+        let fault_e = pi.vctx.Engine.new(pi.vctx.Config { session_id: "fault", storage_root: root.clone() })
+        let distinctive = ""
+        for i in 0..25 { distinctive.push("src/file_$i.blood exports handler number $i\n") }
+        let f_msgs: Vec<pi.message.Message> = [make_user(1, "go")]
+        let (fa, fr) = make_turn(1, "read", "{\"path\":\"src/file.blood\"}", distinctive, false, [], "")
+        f_msgs.push(fa); f_msgs.push(fr)
+        for i in 2..22 { let (a, r) = default_turn(i); f_msgs.push(a); f_msgs.push(r) }
+        assert fault_e.force_batch_fold(f_msgs, rt).did_flush
+        let _ = fault_e.record_tool_result("bash", "something unrelated long enough\n".repeat(20), false, false, false)
+        assert fault_e.stats().fault_count == 0
+        let _ = fault_e.record_tool_result("bash", distinctive, false, false, false)
+        assert fault_e.stats().fault_count == 1
+    }
+}
+
+// ---- 6. Full pi-blood Agent Integration Tests ----
+
+test "vctx runtime: disabled by default, /vctx on|flush|manifest|off, read_ref execution, and threshold compaction interception" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let registry = pi.model.Registry.load(dir)
+        let model = pi.model.Model {
+            provider: "anthropic", id: "claude-test", name: "claude-test", api: "anthropic-messages",
+            base: "https://api.anthropic.com", context: 60000, max_output: 8192, input: 3000, output: 15000, cache_read: 300, cache_write: 3750,
+        }
+        let stop = std.tasks.CancelSource.new()
+        let events = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move events)
+        let io = pi.agent.Io.queued(events, stop)
+        defer { io.close(); std.tasks.CancelSource.close(move stop) }
+
+        let a = pi.agent.Agent.new(move pi.host.Host.new(dir, dir, dir), registry, model, "off", pi.session.Session.new("", dir, "vctx-agent-1", ""))
+        defer a.close()
+        a.mcp = false
+        a.extensions = false
+        a.reload()
+
+        // 1. Disabled by default: read_ref is absent from Host.defs, declared tools, and /tools; HSA does not alter results.
+        assert !a.host.vctx.enabled
+        assert !a.host.has("read_ref")
+        assert !a.host.declared().any({ d => d.name == "read_ref" })
+        assert !pi.commands.tools_text(a.host).contains("read_ref")
+        let empty_out = pi.tool.ok("")
+        a.vctx_tool_result("grep", mut empty_out, false)
+        assert empty_out.text.is_empty()
+
+        // 2. `/vctx on` enables VCTX, exposes read_ref, activates HSA wrapping.
+        let on_res = pi.commands.scripted(mut a, "/vctx on", io)
+        assert on_res is .Some(o) && !o.failed && o.text.contains("enabled")
+        assert a.host.vctx.enabled
+        assert a.host.declared().any({ d => d.name == "read_ref" })
+        assert pi.commands.tools_text(a.host).contains("read_ref")
+
+        let hsa_out = pi.tool.ok("")
+        a.vctx_tool_result("grep", mut hsa_out, false)
+        assert hsa_out.text.starts_with("EMPTY_RESULT: Tool \"grep\"")
+
+        // 3. Populate history and run `/vctx flush`, verify checkpoint saved + read_ref retrieves ref!
+        for m in build_history(24) {
+            let id = a.session.add_message(m)
+            a.ids.push(id)
+            a.messages.push(m.clone())
+        }
+        let flush_res = pi.commands.scripted(mut a, "/vctx flush", io)
+        assert flush_res is .Some(o) && !o.failed && o.text.contains("tokens saved")
+        assert a.host.vctx.engine.stats().flush_count == 1
+
+        // Execute `read_ref` through Host.batch just like the model / codemode does.
+        let ran = a.host.batch([pi.tool.Call { id: "rr1", name: "read_ref", args: "{\"id\":\"obs_001\"}" }], false, 0)
+        assert ran.len() == 1 && !ran[0].failed && ran[0].text.contains("distinctive output line number 1")
+
+        let man_res = pi.commands.scripted(mut a, "/vctx manifest", io)
+        assert man_res is .Some(o) && !o.failed && o.text.contains("gen_001")
+
+        let status_res = pi.commands.scripted(mut a, "/vctx status", io)
+        assert status_res is .Some(o) && !o.failed && o.text.contains("VCTX  ·  API") && o.text.contains("Saved")
+
+        // 4. Threshold compaction interception cancels when VCTX already projects below ceiling; manual never intercepted.
+        assert a.vctx_intercept_compact("threshold", false, io)
+        assert !a.vctx_intercept_compact("manual", false, io)
+        assert !a.vctx_intercept_compact("threshold", true, io)
+
+        // 5. `/vctx off` disables VCTX and removes read_ref from Host.defs again.
+        let off_res = pi.commands.scripted(mut a, "/vctx off", io)
+        assert off_res is .Some(o) && !o.failed && o.text.contains("disabled")
+        assert !a.host.vctx.enabled
+        assert !a.host.has("read_ref")
+        assert !a.host.declared().any({ d => d.name == "read_ref" })
+    }
+}
+
+test "vctx e2e: live multi-turn run against mock server declares read_ref, wraps HSA empty grep, and logs metrics" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let dir = tmp.path().clone()
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, true)
+        let port = std.sys.Net.local_port(listener)?
+        let registry = pi.model.Registry.load(dir)
+        registry.override_key = "k"
+        registry.override_provider = "anthropic"
+        let model = pi.model.Model {
+            provider: "anthropic", id: "claude-test", name: "claude-test", api: "anthropic-messages",
+            base: "http://127.0.0.1:$port", flags: "ri", context: 200000, max_output: 8192,
+            input: 3000, output: 15000, cache_read: 300, cache_write: 3750,
+        }
+        // Enable VCTX via CLI flag.
+        let done = std.sync.Atomic.new(false)
+        let steer = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move steer)
+        let stop = std.tasks.CancelSource.new()
+        let events = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move events)
+        let io = pi.agent.Io.queued(events, stop)
+        defer { io.close(); std.tasks.CancelSource.close(move stop) }
+
+        let turns: Vec<pi.parity.ai_mock.Turn> = [
+            pi.parity.ext_kit.calls([("read", "{\"path\":\"empty.txt\"}")]),
+            pi.parity.ext_kit.reply("Saw empty result."),
+        ]
+        // Create an empty file so `read` returns "" -> HSA wraps it!
+        try { std.sys.Fs.write(std.path.join(dir, "empty.txt"), [])? } catch { _ => {} }
+
+        let requests = scope {
+            let server = fork { pi.parity.ext_kit.serve(listener, turns, done) }
+            let host = pi.host.Host.new(dir, dir, dir)
+            host.vctx.cli_enabled = true
+            let agent = pi.agent.Agent.new(move host, registry, model, "off", pi.session.Session.new("", dir, "e2e-vctx", ""))
+            agent.mcp = false
+            agent.extensions = false
+            agent.reload()
+            agent.run("inspect empty.txt", [], io, steer)
+            let metrics_path = agent.host.vctx.engine.store.metrics_path.clone()
+            let meter_turns = agent.host.vctx.meter.stats().turns
+            agent.close()
+            done.store(true, std.sync.Ordering.Release)
+            let seen = std.tasks.Task.join_ok(move server)
+            assert meter_turns == 2
+            let metrics_text = std.sys.Fs.read_text(metrics_path) ?? ""
+            assert metrics_text.contains("\"source\":\"provider\"")
+            seen
+        }
+        assert requests.len() == 2
+        // First request declared read_ref to the model.
+        assert requests[0].body.contains("\"read_ref\"")
+        // Second request carried the HSA EMPTY_RESULT envelope for empty.txt.
+        assert requests[1].body.contains("EMPTY_RESULT: Tool \\\"read\\\"")
+    }
+}
+
+test "vctx edge cases: empty-disk checkpoint seq, latest todo state tool, and read_ref exclusion guard" {
+    provide { pi.World } {
+        let tmp = std.r#test.TempDir.new()?
+        defer { let _ = try std.r#test.TempDir.close(move tmp) }
+        let root_a = std.path.join(tmp.path(), "a")
+        let root_b = std.path.join(tmp.path(), "b")
+        let rt = test_runtime()
+
+        // 1. Advancing next_ref_seq past restored checkpoint refIds even when disk store is empty.
+        let first = pi.vctx.Engine.new(pi.vctx.Config { session_id: "seq", storage_root: root_a })
+        let r1 = first.force_batch_fold(build_history(20), rt)
+        assert r1.did_flush
+        let cp1 = std.json.Value.parse(r1.checkpoint_json)?
+
+        let restored = pi.vctx.Engine.new(pi.vctx.Config { session_id: "seq", storage_root: root_b })
+        assert restored.restore_from_checkpoints([cp1])
+        let r2 = restored.force_batch_fold(build_history(35), rt)
+        assert r2.did_flush
+        assert !(std.sys.Fs.exists(std.path.join(restored.store.refs_dir, "obs_001.txt")) ?? false)
+
+        // 2. Latest `todo` result stays readable in capsule, outdated `todo` is omitted.
+        let todo_e = pi.vctx.Engine.new(pi.vctx.Config { session_id: "todo", storage_root: std.path.join(tmp.path(), "c") })
+        let plan_body = "1. ship the thing\n".repeat(40)
+        let msgs: Vec<pi.message.Message> = [make_user(1, "go")]
+        let (t1a, t1r) = make_turn(1, "todo", "{}", "old $plan_body", false, [], "")
+        let (t2a, t2r) = make_turn(2, "todo", "{}", "new $plan_body", false, [], "")
+        msgs.push(t1a); msgs.push(t1r); msgs.push(t2a); msgs.push(t2r)
+        for i in 3..23 { let (a, r) = default_turn(i); msgs.push(a); msgs.push(r) }
+        let cap = capsule_text_of(todo_e.force_batch_fold(msgs, rt).messages)
+        assert cap.contains("new 1. ship the thing") && !cap.contains("old 1. ship the thing")
+
+        // 3. When `read_ref` is excluded from tools, VCTX pauses folding and /vctx flush refuses cleanly.
+        let dir = std.path.join(tmp.path(), "agent")
+        std.sys.Fs.make_dir_all(dir)?
+        let registry = pi.model.Registry.load(dir)
+        let model = pi.model.Model { provider: "anthropic", id: "claude-test", name: "claude-test", api: "anthropic-messages", base: "https://api.anthropic.com", context: 60000, max_output: 8192 }
+        let stop = std.tasks.CancelSource.new()
+        let events = std.sync.Channel.new<str>(0)
+        defer std.sync.Channel.release(move events)
+        let io = pi.agent.Io.queued(events, stop)
+        defer { io.close(); std.tasks.CancelSource.close(move stop) }
+
+        let host = pi.host.Host.new(dir, dir, dir)
+        host.without = ["read_ref"]
+        host.vctx.cli_enabled = true
+        let a = pi.agent.Agent.new(move host, registry, model, "off", pi.session.Session.new("", dir, "paused-1", ""))
+        defer a.close()
+        a.mcp = false
+        a.extensions = false
+        a.reload()
+        assert a.host.vctx.enabled && !a.host.vctx_can_read_ref()
+        let st = pi.commands.scripted(mut a, "/vctx status", io)
+        assert st is .Some(o) && o.text.contains("Paused") && o.text.contains("read_ref is not active")
+        let fl = pi.commands.scripted(mut a, "/vctx flush", io)
+        assert fl is .Some(o) && o.failed && o.text.contains("read_ref is not active")
+    }
+}
