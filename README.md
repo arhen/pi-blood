@@ -71,41 +71,74 @@ Only Radius and Claude have been used with real accounts so far. The tests use f
 
 ## Benchmark
 
-pi-blood next to pi and the other ports we know of. Milliseconds unless noted, less is better. **Bold** is the best
-in a row; several in bold are too close to call.
+Less is better in every row.
+
+### pi-blood against pi
+
+🟢 pi-blood is better, 🔴 pi is better. A range means that two runs gave different results; the figures before it are from
+the main run. Rows with a single result can vary as much, above all the short ones.
+
+| | pi | pi-blood | Difference | Change |
+|---|---|---|---|---|
+| 🟢 Ready to type, ms | 174 | 13 | 7.2–13.6× faster | −86% to −93% |
+| 🟢 Ready, in a terminal that answers no queries, ms | 163 | 112 | 1.5× faster | −31% |
+| 🟢 Print a reply, ms | 172 | 10 | 9.4–16.9× faster | −89% to −94% |
+| 🟢 Print a reply, project with 50 skills, ms | 185 | 15 | 12.0× faster | −92% |
+| 🟢 Print a reply after 2,000 messages, ms | 190 | 25 | 4.7–7.5× faster | −79% to −87% |
+| 🟢 Open 2,000 messages, ms | 268 | 58 | 4.7× faster | −79% |
+| 🟢 20 `bash` calls, ms | 250 | 60 | 4.2× faster | −76% |
+| 🟢 10 reads and 10 edits, ms | 227 | 28 | 7.0–8.0× faster | −86% to −88% |
+| 🟢 A command that prints 6.9 MB, ms | 295 | 129 | 2.3× faster | −56% |
+| 🟢 Codemode, CPU loop, ms | 1,622 | 303 | 5.4× faster | −81% |
+| 🟢 Codemode, 300 tool calls, ms | 316 | 55 | 5.7× faster | −82% |
+| 🟢 Draw an answer of 120 kB, ms | 152 | 65 | 2.4× faster | −58% |
+| 🟢 Key to screen, ms | 0.49 | 0.36 | 1.4× faster | −27% to −28% |
+| 🟢 One HTTPS request, ms | 307 | 208 | 1.4–1.5× faster | −30% to −32% |
+| 🟢 CPU time, streaming for 5 s, ms | 510 | 113 | 4.5× less | −78% |
+| 🟢 CPU time, idle for 10 s, ms | 62 | 5.8 | 10.8× less | −91% |
+| 🟢 Memory when ready, MB | 85 | 8.7 | 9.9× less | −90% |
+| 🟢 Memory with 2,000 messages, MB | 120 | 26 | 4.6× less | −78% |
+| 🟢 Memory of 10 open sessions, MB | 864 | 92 | 9.4× less | −89% |
+| 🔴 Wakeups, idle for 10 s | 23 | 50 | 2.2× more | +115% |
+| 🔴 Size of a first request, kB | 5.6 | 7.7 | 1.4× more | +39% |
+| 🔴 Connections for 20 `bash` calls | 1 | 21 | 21× more | +2,000% |
+
+### All ports we know of
+
+🏆 marks the best in a row; several in one row are too close to call. Milliseconds unless noted.
 
 | | [pi](https://github.com/earendil-works/pi) | [pi-rust](https://github.com/yannelli/pi-rust) | [rpi](https://github.com/bigfish1913/pi-rust) | [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust) | [bloodborne](https://github.com/sxnzs/bloodborne) | pi-blood |
 |---|---|---|---|---|---|---|
 | Version | 1.12.0 | 0.13.26 | 1.5.0 | 0.9.0 | 0.4.0 | 0.1.5-alpha |
-| Ready to type | 174 | 20 | 117 | 154 | **8** | 13 |
-| Ready, in a terminal that answers no queries | 163 | 20 | 2,118 | 453 | **8** | 112 |
-| Print a reply | 172 | 20 | 100 | 30 | 18 | **10** |
-| Print a reply, project with 50 skills | 185 | **23** | 103 | 31 | **23** | **15** |
-| Print a reply after 2,000 messages | 190 | 39 | 163 | 604 | **29** | **25** |
-| Open 2,000 messages | 268 | 167 | 140 | 201 | **21** | 58 |
-| 20 `bash` calls | 250 | 80 | 137 | 957 | 213 | **60** |
-| 10 reads and 10 edits | 227 | **31** | 111 | 161 | 236 | **28** |
-| A command that prints 6.9 MB | 295 | 142 | 213 | 2,582 | 142 | **129** |
-| Codemode, CPU loop | 1,622 | 354 | – | – | – | **303** |
-| Codemode, 300 tool calls | 316 | 93 | – | – | – | **55** |
-| Draw an answer of 120 kB | 152 | 300 | 538 | 1,545 | **38** | 65 |
-| Key to screen | 0.49 | 0.25 | **0.16** | 0.30 | **0.16** | 0.36 |
-| One HTTPS request | 307 | **152** | 222 | 185 | 175 | 208 |
-| CPU time, streaming for 5 s | 510 | 1,229 | 182 | **104** | **93** | **113** |
-| CPU time, idle for 10 s | 62 | 8 | 21 | 52 | **0** | 6 |
-| Wakeups, idle for 10 s | 23 | 486 | 450 | 696 | **0** | 50 |
-| Memory when ready, MB | 85 | 21 | **8.3** | 26 | 8.6 | 8.7 |
-| Memory with 2,000 messages, MB | 120 | 56 | **13** | 79 | 19 | 26 |
-| Memory of 10 open sessions, MB | 864 | 212 | **85** | 268 | 91 | 92 |
+| Ready to type | 174 | 20 | 117 | 154 | 🏆 **8** | 13 |
+| Ready, in a terminal that answers no queries | 163 | 20 | 2,118 | 453 | 🏆 **8** | 112 |
+| Print a reply | 172 | 20 | 100 | 30 | 18 | 🏆 **10** |
+| Print a reply, project with 50 skills | 185 | 🏆 **23** | 103 | 31 | 🏆 **23** | 🏆 **15** |
+| Print a reply after 2,000 messages | 190 | 39 | 163 | 604 | 🏆 **29** | 🏆 **25** |
+| Open 2,000 messages | 268 | 167 | 140 | 201 | 🏆 **21** | 58 |
+| 20 `bash` calls | 250 | 80 | 137 | 957 | 213 | 🏆 **60** |
+| 10 reads and 10 edits | 227 | 🏆 **31** | 111 | 161 | 236 | 🏆 **28** |
+| A command that prints 6.9 MB | 295 | 142 | 213 | 2,582 | 142 | 🏆 **129** |
+| Codemode, CPU loop | 1,622 | 354 | – | – | – | 🏆 **303** |
+| Codemode, 300 tool calls | 316 | 93 | – | – | – | 🏆 **55** |
+| Draw an answer of 120 kB | 152 | 300 | 538 | 1,545 | 🏆 **38** | 65 |
+| Key to screen | 0.49 | 0.25 | 🏆 **0.16** | 0.30 | 🏆 **0.16** | 0.36 |
+| One HTTPS request | 307 | 🏆 **152** | 222 | 185 | 175 | 208 |
+| CPU time, streaming for 5 s | 510 | 1,229 | 182 | 🏆 **104** | 🏆 **93** | 🏆 **113** |
+| CPU time, idle for 10 s | 62 | 8 | 21 | 52 | 🏆 **0** | 6 |
+| Wakeups, idle for 10 s | 23 | 486 | 450 | 696 | 🏆 **0** | 50 |
+| Memory when ready, MB | 85 | 21 | 🏆 **8.3** | 26 | 8.6 | 8.7 |
+| Memory with 2,000 messages, MB | 120 | 56 | 🏆 **13** | 79 | 19 | 26 |
+| Memory of 10 open sessions, MB | 864 | 212 | 🏆 **85** | 268 | 91 | 92 |
 
 Before you quote these:
 
 - **This is not how much faster your work gets.** The model is a fake one on the same computer, over plain HTTP except in
   the HTTPS row. With a real model, most of the waiting is for the model.
 - **Short times vary.** On an otherwise idle Mac the small programs took up to twice as long, and pi did not: pi-blood
-  was ready in 21 ms and pi in 152, a reply took 19 and 179, a reply after 2,000 messages 38 and 180. So against pi,
-  pi-blood is ready 7 to 14 times sooner, prints a reply 9 to 17 times sooner, and 5 to 8 times sooner after 2,000
-  messages. In that run bloodborne was level with pi-blood on both replies, and pi-rust on the one after 2,000 messages.
+  was ready in 21 ms and pi in 152, a reply took 19 and 179, a reply after 2,000 messages 38 and 180.
+  That is why the first table gives ranges: quote the range, not its high end. In that run bloodborne was level with
+  pi-blood on both replies, and pi-rust on the one after 2,000 messages.
 - **pi-blood is not the fastest at everything.** bloodborne starts, opens long sessions and draws faster, and does nothing
   while idle. pi-rust, bloodborne and pi_agent_rust are faster over HTTPS. pi, pi-rust and rpi keep their connection for
   the next request, which pi-blood does not do yet.
