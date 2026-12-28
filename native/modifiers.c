@@ -20,11 +20,17 @@ int pi_shift_down(void) {
 int pi_shift_down(void) { return 0; }
 #endif
 
+#include <signal.h>
+#include <unistd.h>
+
+int pi_kill(int pid, int sig) { return kill(pid, sig); }
+int pi_getpid(void) { return getpid(); }
+int pi_setenv(const char *name, const char *value, int overwrite) { return setenv(name, value, overwrite); }
+int pi_unsetenv(const char *name) { return unsetenv(name); }
+
 int pi_forget_resume_token(void) { return unsetenv("OSC7577_TOKEN"); }
 
 #include <poll.h>
-#include <signal.h>
-#include <unistd.h>
 
 /* A handler, not SIG_IGN: exec resets it, so the programs we start keep the default. */
 static void broken_pipe(int sig) {
