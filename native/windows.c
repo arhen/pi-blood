@@ -32,7 +32,8 @@ int pi_kill(int pid, int sig) {
     if (sig == 9 || sig == 15) return pid < 0 ? end_tree((DWORD)-pid, 0) : end_one((DWORD)pid);
     if (sig) return 0;
     HANDLE it = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)(pid < 0 ? -pid : pid));
-    if (!it) return -1;
+    /* Another user's process runs too. */
+    if (!it) return GetLastError() == ERROR_ACCESS_DENIED ? 0 : -1;
     int runs = WaitForSingleObject(it, 0) == WAIT_TIMEOUT;
     CloseHandle(it);
     return runs ? 0 : -1;
@@ -72,13 +73,17 @@ static int find_git(wchar_t *dir) {
     return has_bash(dir);
 }
 
-/* 0: the folder for temporary files, 1: the folder of Git for Windows. UTF-8; returns the length, 0 for nowhere. */
+/* 0: the folder for temporary files, 1: the folder of Git for Windows, 2: the name of this computer. UTF-8; returns the
+   length, 0 for none. */
 int pi_place(int which, unsigned char *out, size_t cap) {
     wchar_t dir[MAX_PATH + 1];
     if (which == 0) {
         DWORD n = GetTempPathW(MAX_PATH + 1, dir);
         if (!n || n > MAX_PATH) return 0;
         while (n > 3 && dir[n - 1] == L'\\') dir[--n] = 0;
+    } else if (which == 2) {
+        DWORD n = MAX_PATH;
+        if (!GetComputerNameW(dir, &n)) return 0;
     } else if (!find_git(dir)) return 0;
     int n = WideCharToMultiByte(CP_UTF8, 0, dir, -1, (char *)out, (int)cap, 0, 0);
     return n > 0 ? n - 1 : 0;

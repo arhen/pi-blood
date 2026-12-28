@@ -1026,6 +1026,16 @@ export default function (pi) {
 		assert.equal(said(seen[2].body.messages.at(-1)), "Say hi to Ann");
 		assert.match(said(seen[3].body.messages.at(-1)), /SKILL BODY\n<\/skill>\n\nnow$/);
 	},
+	async "bash: what a command leaves running goes on after it, and after pi"() {
+		const at = setup();
+		plays({ calls: [["bash", { command: "(sleep 2; echo late > late.txt) >/dev/null 2>&1 & echo started" }]] }, { text: "done" });
+		const r = await run(at, ["-p", "--tools", "bash", ...M, "go"]);
+		assert.equal(r.out, "done\n", r.err);
+		assert.match(lastResult()[0], /^started/);
+		const file = join(at.cwd, "late.txt");
+		for (const end = Date.now() + 15000 * SLOW; !existsSync(file) && Date.now() < end; ) await new Promise((ok) => setTimeout(ok, 50));
+		assert.ok(existsSync(file), "it was ended");
+	},
 	async "store() survives in the session"() {
 		const at = setup();
 		plays({ calls: [["codemode", { code: "store('k', [1, 2])" }]] }, { text: "a" }, { calls: [["codemode", { code: "return load('k').length" }]] }, { text: "b" });
