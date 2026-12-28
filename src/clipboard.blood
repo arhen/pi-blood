@@ -1,7 +1,7 @@
 namespace pi.clipboard
 
 // The system clipboard through system programs: pbcopy, pbpaste and osascript on macOS; wl-clipboard,
-// xclip, xsel, Termux:API or PowerShell (WSL) on Linux; else the terminal's OSC 52.
+// xclip, xsel, Termux:API or PowerShell (WSL) on Linux; PowerShell on Windows; else the terminal's OSC 52.
 
 const MAX_OSC52: u64 = 100000
 
@@ -14,7 +14,7 @@ pub fn Machine.current() -> Machine needs { pi.World } {
         let value = std.sys.Env.var(name) ?? ""
         if !value.is_empty() { env.insert(name.clone(), value) }
     }
-    Machine { os: if std.sys.Fs.exists("/usr/bin/pbcopy") ?? false { "darwin" } else { "linux" }, env, path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin" }
+    Machine { os: if pi.platform.windows() { "win32" } else if std.sys.Fs.exists("/usr/bin/pbcopy") ?? false { "darwin" } else { "linux" }, env, path: std.sys.Env.var("PATH") ?? "/usr/bin:/bin" }
 }
 
 fn Machine.has(m: Machine, name: str) -> bool { m.env.contains(name) }
@@ -61,12 +61,7 @@ pub fn command(program: str, args: Vec<str>, input: Option<str>, timeout_ms: u64
 
 /// Runs `name` from the machine's search path.
 fn Machine.run(m: Machine, name: str, args: Vec<str>, input: Option<str>, timeout_ms: u64) -> Option<Vec<u8>> needs { pi.Crew } {
-    for dir in m.path.split(":") {
-        if dir.is_empty() { continue }
-        let full = "$dir/$name"
-        if std.sys.Fs.exists(full) ?? false { return command(full, args, input, timeout_ms, 50 * 1024 * 1024) }
-    }
-    .None
+    command(pi.platform.program(m.path, name) ?? return .None, args, input, timeout_ms, 50 * 1024 * 1024)
 }
 
 pub struct Copied {
@@ -83,18 +78,23 @@ fn osc52(text: str) -> Option<str> {
     .Some("\x1b]52;c;$encoded\x07")
 }
 
+/// What Windows calls `file`, for a PowerShell string in single quotes, or "".
+fn Machine.quoted(m: Machine, file: str) -> str needs { pi.Crew } {
+    let name = if m.os == "win32" { file.clone() } else { std.text.from_utf8_lossy(m.run("wslpath", ["-w", file.clone()], .None, 1000) ?? return "").trim() }
+    std.text.replace(name, "'", "''")
+}
+
+fn Machine.powershell(m: Machine, script: str) -> Option<Vec<u8>> needs { pi.Crew } {
+    // It starts slowly the first time on Windows itself.
+    m.run("powershell.exe", ["-NoProfile", "-STA", "-Command", script.clone()], .None, if m.os == "win32" { 15000 } else { 5000 })
+}
+
 /// Windows programs read the text from a file: their stdin decoding mangles non-ASCII text.
 fn copy_windows(m: Machine, text: str) -> bool needs { pi.Crew } {
     let file = pi.spill(std.bytes.of_str(text), ".txt")
     if file.is_empty() { return false }
-    let done = false
-    if m.run("wslpath", ["-w", file.clone()], .None, 1000) is .Some(raw) {
-        let windows = std.text.replace(std.text.from_utf8_lossy(raw).trim(), "'", "''")
-        if !windows.is_empty() {
-            let script = "Set-Clipboard -Value ([System.IO.File]::ReadAllText('$windows', [System.Text.Encoding]::UTF8))"
-            done = m.run("powershell.exe", ["-NoProfile", "-Command", script], .None, 5000).is_some()
-        }
-    }
+    let windows = m.quoted(file)
+    let done = !windows.is_empty() && m.powershell("Set-Clipboard -Value ([System.IO.File]::ReadAllText('$windows', [System.Text.Encoding]::UTF8))").is_some()
     let _ = try std.sys.Fs.remove_tree(file)
     done
 }
@@ -110,7 +110,7 @@ pub fn copy(m: Machine, text: str) -> Copied needs { pi.Crew } {
             tools.push(("xsel", ["--clipboard", "--input"]))
         }
     }
-    let copied = false
+    let copied = m.os == "win32" && copy_windows(m, text)
     for (name, args) in tools {
         if m.run(name, args.clone(), .Some(text.clone()), 5000).is_some() { copied = true; break }
     }
@@ -142,6 +142,7 @@ fn some_text(raw: Vec<u8>) -> Option<str> {
 }
 
 pub fn read_text(m: Machine) -> Option<str> needs { pi.Crew } {
+    if m.os == "win32" { return some_text(m.powershell("[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Out.Write([string](Get-Clipboard -Raw))") ?? return .None) }
     let tools: Vec<(str, Vec<str>)> = []
     if m.has("TERMUX_VERSION") { tools.push(("termux-clipboard-get", [])) }
     if m.os == "darwin" { tools.push(("pbpaste", [])) }
@@ -200,14 +201,13 @@ fn offered(m: Machine, program: str, list: Vec<str>, fetch: Vec<str>, at: u64) -
 
 fn windows_picture(m: Machine) -> Option<Picture> needs { pi.Crew } {
     let file = "${pi.platform.temp()}/pi-wsl-clip-${pi.random_hex(8)}.png"
-    let raw = m.run("wslpath", ["-w", file.clone()], .None, 1000) ?? return .None
-    let windows = std.text.replace(std.text.from_utf8_lossy(raw).trim(), "'", "''")
+    let windows = m.quoted(file)
     if windows.is_empty() { return .None }
     // The script fills a file that is already ours alone: /tmp is everybody's.
     if (try pi.write_private(file, "")) is .Err(_) { return .None }
     defer { let _ = try std.sys.Fs.remove_tree(file) }
     let script = "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $$path = '$windows'; $$img = [System.Windows.Forms.Clipboard]::GetImage(); if ($$img) { $$img.Save($$path, [System.Drawing.Imaging.ImageFormat]::Png); Write-Output 'ok' } else { Write-Output 'empty' }"
-    let out = m.run("powershell.exe", ["-NoProfile", "-Command", script], .None, 5000) ?? return .None
+    let out = m.powershell(script) ?? return .None
     let got: Vec<u8> = []
     if std.text.from_utf8_lossy(out).trim() == "ok" { got = std.sys.Fs.read(file) ?? [] }
     if got.len() == 0 { .None } else { .Some(Picture { bytes: got, mime: "image/png" }) }
@@ -231,7 +231,8 @@ fn mac_picture(m: Machine) -> Result<Option<Picture>, str> needs { pi.Crew } {
 pub fn read_image(m: Machine) -> Result<Option<Picture>, str> needs { pi.Crew } {
     if m.has("TERMUX_VERSION") { return .Ok(.None) }
     let found: Option<Option<Picture>> = .None
-    if m.os == "darwin" {
+    if m.os == "win32" { found = .Some(windows_picture(m)) }
+    else if m.os == "darwin" {
         match mac_picture(m) {
             .Ok(p) => found = .Some(p.clone()),
             .Err(why) => return .Err(why.clone()),

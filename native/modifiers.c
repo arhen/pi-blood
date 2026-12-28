@@ -186,3 +186,8 @@ int pi_test_broken_pipe(int as_stdout) {
     if (child < 0 || waitpid(child, &status, 0) != child) return -1;
     return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 }
+
+/* Standard input is read as it is here; only Windows needs a go-between. */
+int pi_input_start(int port, const unsigned char *word, size_t n) { (void)port; (void)word; (void)n; return -1; }
+int pi_input_fd(int fd) { (void)fd; return 0; }
+int pi_input_hold(int on) { (void)on; return 0; }

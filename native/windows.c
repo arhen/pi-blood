@@ -1,6 +1,8 @@
 /* What modifiers.c does, on Windows. */
+#include <winsock2.h>
 #include <windows.h>
 #include <stdlib.h>
+#include <string.h>
 #include <tlhelp32.h>
 
 int pi_getpid(void) { return (int)GetCurrentProcessId(); }
@@ -88,11 +90,149 @@ int pi_shift_down(void) { return 0; }
 /* A write to a closed pipe only fails here. */
 int pi_quiet_broken_pipe(void) { return 0; }
 int pi_test_broken_pipe(int as_stdout) { return as_stdout ? 0 : 7; }
-/* The console tells of its size among its input. */
-int pi_resize_fd(void) { return -1; }
-int pi_resize_seen(void) { return 0; }
+/* The console keeps what is typed before it is read. */
 int pi_typed_ahead(unsigned char *out, long room) { (void)out; (void)room; return 0; }
-/* No signals: closing the window ends the process, and a session is saved as it goes. */
-int pi_ending_open(void) { return -1; }
-int pi_ending_next(void) { return 0; }
-int pi_ending_close(void) { return 0; }
+
+/* Colors and cursor movement, which a console shows only when asked to. */
+__attribute__((constructor)) static void escapes(void) {
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode;
+    if (GetConsoleMode(out, &mode)) SetConsoleMode(out, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+}
+
+/* Blood's poller watches sockets only here, so a thread reads standard input and passes it on through one. */
+static struct {
+    SOCKET to;
+    int from;
+    HANDLE in, changed;
+    CRITICAL_SECTION lock;
+    volatile LONG held, resized;
+} input = {.to = INVALID_SOCKET, .from = -1};
+
+static int pass(const char *data, int n) {
+    while (n > 0) {
+        int sent = send(input.to, data, n, 0);
+        if (sent <= 0) return 0;
+        data += sent;
+        n -= sent;
+    }
+    return 1;
+}
+
+static void window_input(void) {
+    DWORD mode;
+    if (GetConsoleMode(input.in, &mode)) SetConsoleMode(input.in, mode | ENABLE_WINDOW_INPUT);
+}
+
+/* What the waiting records type, in UTF-8. A 0xff, which UTF-8 never has, wakes the reader for a new size. */
+static int records(void) {
+    INPUT_RECORD got[256];
+    wchar_t wide[1024];
+    char text[4096];
+    static wchar_t high;
+    DWORD n = 0;
+    int k = 0, sized = 0, fine = 1;
+    EnterCriticalSection(&input.lock);
+    if (!input.held && GetNumberOfConsoleInputEvents(input.in, &n) && n && !ReadConsoleInputW(input.in, got, 256, &n)) fine = 0;
+    if (input.held) n = 0;
+    LeaveCriticalSection(&input.lock);
+    if (n > 256) n = 256;
+    for (DWORD i = 0; fine && i < n; i++) {
+        if (got[i].EventType == WINDOW_BUFFER_SIZE_EVENT) sized = 1;
+        if (got[i].EventType != KEY_EVENT) continue;
+        KEY_EVENT_RECORD *key = &got[i].Event.KeyEvent;
+        /* A character typed as Alt and its number comes as Alt goes up. */
+        if (!key->bKeyDown && key->wVirtualKeyCode != VK_MENU) continue;
+        wchar_t c = key->uChar.UnicodeChar;
+        if (!c && !(key->bKeyDown && key->wVirtualKeyCode == VK_SPACE)) continue;
+        for (int times = key->bKeyDown && key->wRepeatCount ? key->wRepeatCount : 1; times > 0; times--) {
+            if (IS_HIGH_SURROGATE(c)) { high = c; break; }
+            if (IS_LOW_SURROGATE(c)) { if (!high) break; wide[k++] = high; high = 0; }
+            wide[k++] = c;
+            if (k > 1000) {
+                int m = WideCharToMultiByte(CP_UTF8, 0, wide, k, text, sizeof text, 0, 0);
+                k = 0;
+                if (!pass(text, m)) return 0;
+            }
+        }
+    }
+    if (k && !pass(text, WideCharToMultiByte(CP_UTF8, 0, wide, k, text, sizeof text, 0, 0))) return 0;
+    if (sized) {
+        InterlockedExchange(&input.resized, 1);
+        if (!pass("\xff", 1)) return 0;
+    }
+    return fine;
+}
+
+static DWORD WINAPI pass_on(void *unused) {
+    (void)unused;
+    DWORD mode, n;
+    char data[16384];
+    if (GetConsoleMode(input.in, &mode)) {
+        HANDLE both[2] = {input.changed, input.in};
+        for (;;) {
+            DWORD woke = WaitForMultipleObjects(input.held ? 1 : 2, both, FALSE, INFINITE);
+            if (woke == WAIT_FAILED) break;
+            if (woke == WAIT_OBJECT_0 + 1 && !records()) break;
+        }
+    } else while (ReadFile(input.in, data, sizeof data, &n, 0) && n) if (!pass(data, (int)n)) break;
+    shutdown(input.to, SD_SEND);
+    return 0;
+}
+
+/* Begins to pass standard input on to the listener at `port`, after `word`, by which the listener knows us. */
+int pi_input_start(int port, const unsigned char *word, size_t n) {
+    WSADATA about;
+    if (WSAStartup(MAKEWORD(2, 2), &about)) return -1;
+    input.in = GetStdHandle(STD_INPUT_HANDLE);
+    input.changed = CreateEventW(0, FALSE, FALSE, 0);
+    InitializeCriticalSection(&input.lock);
+    input.to = WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, 0, 0, WSA_FLAG_NO_HANDLE_INHERIT | WSA_FLAG_OVERLAPPED);
+    if (input.to == INVALID_SOCKET || !input.changed) return -1;
+    struct sockaddr_in at = {.sin_family = AF_INET, .sin_port = htons((u_short)port)};
+    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    BOOL now = TRUE;
+    setsockopt(input.to, IPPROTO_TCP, TCP_NODELAY, (const char *)&now, sizeof now);
+    if (connect(input.to, (struct sockaddr *)&at, sizeof at) || !pass((const char *)word, (int)n)) return -1;
+    window_input();
+    HANDLE thread = CreateThread(0, 0, pass_on, 0, 0, 0);
+    if (!thread) return -1;
+    CloseHandle(thread);
+    return 0;
+}
+
+/* Blood's descriptor of the other end, -1 before there is one. A new one is kept when `fd` is 0 or more. */
+int pi_input_fd(int fd) {
+    if (fd >= 0) input.from = fd;
+    return input.from;
+}
+
+/* With 1, leaves the console to another program until called with 0. */
+int pi_input_hold(int on) {
+    if (input.from < 0) return 0;
+    EnterCriticalSection(&input.lock);
+    InterlockedExchange(&input.held, on);
+    LeaveCriticalSection(&input.lock);
+    if (!on) window_input();
+    SetEvent(input.changed);
+    return 0;
+}
+
+int pi_resize_fd(void) { return -1; }
+int pi_resize_seen(void) { return (int)InterlockedExchange(&input.resized, 0); }
+
+/* Closing the window, signing out and shutting down come as a hangup, once each. The system ends the process when the
+   handler returns, or after about five seconds. */
+static volatile LONG closing;
+
+static BOOL WINAPI ends(DWORD what) {
+    if (what != CTRL_CLOSE_EVENT && what != CTRL_LOGOFF_EVENT && what != CTRL_SHUTDOWN_EVENT) return FALSE;
+    InterlockedExchange(&closing, 1);
+    Sleep(10000);
+    return TRUE;
+}
+
+/* -2: no descriptor, ask pi_ending_next now and then. */
+int pi_ending_open(void) { return SetConsoleCtrlHandler(ends, TRUE) ? -2 : -1; }
+int pi_ending_next(void) { return (int)InterlockedExchange(&closing, 0); }
+int pi_ending_close(void) { return SetConsoleCtrlHandler(ends, FALSE) ? 0 : -1; }
