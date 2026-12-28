@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 typedef struct Msg {
     struct Msg *next;
@@ -24,9 +27,13 @@ typedef struct {
 } Vm;
 
 static uint64_t now_ms(void) {
+#ifdef _WIN32
+    return GetTickCount64();
+#else
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
+#endif
 }
 
 static int on_interrupt(JSContext *ctx, void *opaque) {
