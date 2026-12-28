@@ -8,7 +8,7 @@
 
 int pi_kill(int pid, int sig);
 
-enum { BATCH = 300, ROUNDS = 100 };
+enum { BATCH = 300, ROUNDS = 20, TRIES = 10 };
 
 static wchar_t self[600];
 
@@ -41,6 +41,20 @@ static DWORD child_of(DWORD pid, DWORD other) {
 
 static int runs(DWORD pid) { return pi_kill((int)pid, 0) == 0; }
 
+/* A suspended process with this id, or none: another program may have taken it. */
+static PROCESS_INFORMATION come_back(DWORD id) {
+    PROCESS_INFORMATION held[BATCH], again = {0};
+    for (int round = 0; round < ROUNDS && !again.dwProcessId; round++) {
+        int n = 0;
+        for (; n < BATCH; n++) {
+            held[n] = run(L"stay", CREATE_SUSPENDED);
+            if (held[n].dwProcessId == id) { again = held[n]; break; }
+        }
+        while (n > 0) drop(held[--n]);
+    }
+    return again;
+}
+
 int wmain(int argc, wchar_t **argv) {
     GetModuleFileNameW(0, self, 600);
     if (argc > 1) {
@@ -48,27 +62,21 @@ int wmain(int argc, wchar_t **argv) {
         if (wcscmp(argv[1], L"leave")) Sleep(600000);
         return 0;
     }
-    PROCESS_INFORMATION gone = run(L"leave", 0);
-    DWORD id = gone.dwProcessId;
-    WaitForSingleObject(gone.hProcess, INFINITE);
-    DWORD stranger = child_of(id, 0);
-    CloseHandle(gone.hThread);
-    CloseHandle(gone.hProcess);
-
-    PROCESS_INFORMATION held[BATCH], again = {0};
-    for (int round = 0; round < ROUNDS && !again.dwProcessId; round++) {
-        int n = 0;
-        for (; n < BATCH && !again.dwProcessId; n++) {
-            held[n] = run(L"stay", CREATE_SUSPENDED);
-            if (held[n].dwProcessId == id) { again = held[n]; break; }
-        }
-        while (n > 0) drop(held[--n]);
-    }
-    if (!stranger || !again.dwProcessId) {
+    DWORD id = 0, stranger = 0;
+    PROCESS_INFORMATION again = {0};
+    for (int i = 0; i < TRIES && !again.dwProcessId; i++) {
+        PROCESS_INFORMATION gone = run(L"leave", 0);
+        id = gone.dwProcessId;
+        WaitForSingleObject(gone.hProcess, INFINITE);
+        stranger = child_of(id, 0);
+        CloseHandle(gone.hThread);
+        CloseHandle(gone.hProcess);
+        if (stranger) again = come_back(id);
+        if (again.dwProcessId) break;
         printf("the id %lu did not come back\n", id);
         if (stranger) pi_kill((int)stranger, 9);
-        return 2;
     }
+    if (!again.dwProcessId) return 2;
     ResumeThread(again.hThread);
     DWORD own = 0;
     for (int i = 0; i < 500 && !own; i++) { Sleep(20); own = child_of(id, stranger); }
