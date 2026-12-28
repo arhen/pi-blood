@@ -72,12 +72,15 @@ function formatUsage(usage, model) {
 }
 
 const resolvePath = (base, path) => {
+  const windows = /^[A-Za-z]:[\\/]/;
+  const full = path.startsWith("/") || windows.test(path) ? path : `${base}/${path}`;
+  const drive = windows.test(full) ? full.slice(0, 2) : "";
   const out = [];
-  for (const part of (path.startsWith("/") ? path : `${base}/${path}`).split("/")) {
+  for (const part of (drive ? full.slice(2).replaceAll("\\", "/") : full).split("/")) {
     if (part === "..") out.pop();
     else if (part && part !== ".") out.push(part);
   }
-  return `/${out.join("/")}`;
+  return `${drive}/${out.join("/")}`;
 };
 
 function formatToolCall(name, args, theme, home) {
@@ -213,7 +216,7 @@ export default function (pi) {
     let projectAgentsDir = null;
     for (let dir = cwd; ; dir = resolvePath(dir, "..")) {
       if (await exists("-d", resolvePath(dir, ".pi-blood/agents"))) { projectAgentsDir = resolvePath(dir, ".pi-blood/agents"); break; }
-      if (dir === "/") break;
+      if (resolvePath(dir, "..") === dir) break;
     }
     const byName = new Map();
     if (scope !== "project") for (const a of await loadAgents(userDir, "user")) byName.set(a.name, a);
@@ -250,6 +253,8 @@ export default function (pi) {
     try {
       if (agent.systemPrompt.trim()) {
         tmp = (await pi.exec("mktemp", ["-d", "-t", "pi-subagent.XXXXXX"])).stdout.trim();
+        // The shell tools of Windows have a /tmp of their own.
+        if (/^[A-Za-z]:/.test(pi.dir)) tmp = (await pi.exec("cygpath", ["-m", tmp])).stdout.trim() || tmp;
         const path = `${tmp}/prompt-${agent.name.replace(/[^\w.-]+/g, "_")}.md`;
         await pi.tools.write({ path, content: agent.systemPrompt });
         args.push("--append-system-prompt", path);
