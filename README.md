@@ -6,7 +6,7 @@
 [Blood](https://blood-lang.org/).
 
 > [!WARNING]
-> **pi-blood is alpha (`0.1.5-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
+> **pi-blood is alpha (`0.1.6-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
 > Blood `0.0.23`.
 
 > [!NOTE]
@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/arhen/pi-blood/main/install.sh | sh
 It puts one program, `pi-blood`, in `~/.local/bin`.
 
 For Windows 10 or newer on x86-64 with AVX2, in PowerShell. Commands run in the bash of [Git for
-Windows](https://git-scm.com/download/win), so install that first. The Windows version is new and less tested:
+Windows](https://git-scm.com/download/win), so install that first. The Windows version is a preview, new and less tested:
 
 ```powershell
 irm https://raw.githubusercontent.com/arhen/pi-blood/main/install.ps1 | iex
@@ -38,7 +38,7 @@ It puts `pi-blood.exe` in `%LOCALAPPDATA%\Programs\pi-blood` and says how to add
 
 | | Version |
 |---|---|
-| pi-blood | 0.1.5-alpha |
+| pi-blood | 0.1.6-alpha |
 | pi it is ported from | 1.12.0 |
 | Blood | 0.0.23 |
 
