@@ -15,11 +15,12 @@ get() { # name, repository, tag, file, sha256
 	case $4 in *.json) ;; *) tar -xf "$dir/dl/$1/$4" -C "$dir/$1" ;; esac
 }
 
-get pi-blood arhen/pi-blood v0.1.5-alpha pi-blood-macos-arm64.tar.gz 02cd2645f8adc5b6006dcb7bee81e9e8dcbefac366c216142b8ba941781f9a1d
+get pi-blood arhen/pi-blood v0.1.6-alpha pi-blood-macos-arm64.tar.gz 9ac0d4ae42376e85e22fb8910459430ed3b8d30c0dc5ae3422bbf92fea2ef7e6
 get pi-standalone earendil-works/pi v1.12.0 pi-darwin-arm64.tar.gz fbf4a8baf545d3f020c75f69bc4a4222ccad5c30a526c17d54716d7c7069f208
 get pi-rust yannelli/pi-rust v0.13.26 pi-v0.13.26-aarch64-apple-darwin.tar.gz 17515666715ed3506e2ae9aa5ed6077a8907abd18f905505cd74a794b59c1a59
 get rpi bigfish1913/pi-rust v1.5.0 rpi-v1.5.0-aarch64-apple-darwin.tar.gz 407e3b32f24bee65fa2f69c1cc2e1beb76e5b041153d5de356d9c927d118d5a4
 get pi_agent_rust Dicklesworthstone/pi_agent_rust v0.9.0 pi-darwin-arm64.tar.xz 658d391aec82e1ed5b8d8aef457a3243c2bda1e2df0567f00fc2e77a870ebfc4
+get pig Pi-in-Go/PiG v0.9.6 pig-0.9.6-darwin-arm64.tar.gz d8f038b9c4d5ad109326918b095775741824a8a2e1269ed9d8adcc9111dd9c56
 
 # The release tag, built as its README says.
 blood=${BLOOD_0_0_19:-$HOME/.blood/toolchains/v0.0.19/blood}

@@ -1,4 +1,4 @@
-"""Compares pi-blood with upstream pi and the Rust ports of pi on one mock model server. macOS, Python 3.13.
+"""Compares pi-blood with upstream pi and other ports of pi on one mock model server. macOS, Python 3.13.
 
     bench/fetch.sh                                      the pinned releases, in /tmp/pi-bench
     python3 -I bench/compare.py [-n 15] [-j jobs] [-s sides] [-o raw.json] [--https https://example.com]
@@ -41,6 +41,7 @@ SIDES = {
     # No macOS release: bench/fetch.sh builds its release tag. It sends requests through curl unless told otherwise.
     "bloodborne": dict(bin=DIR + "/bloodborne/blood/out/bloodborne", conf=".pi/agent", model=MODEL, code=None),
     "bloodborne native": dict(bin=DIR + "/bloodborne/blood/out/bloodborne", conf=".pi/agent", model=MODEL, code=None, env={"BLOODBORNE_TRANSPORT": "native"}),
+    "PiG": dict(bin=DIR + "/pig/pig-0.9.6-darwin-arm64/pig", conf=".pig/agent", model=MODEL, code=CODEMODE),
     "pi-blood": dict(bin=os.environ.get("PI", DIR + "/pi-blood/pi-blood"), conf=".pi-blood", model=MODEL, code=[]),
 }
 if "BEFORE" in os.environ: SIDES["before"] = dict(SIDES["pi-blood"], bin=os.environ["BEFORE"])
@@ -148,7 +149,7 @@ def home(name, kind="plain", url=URL):
             d = "%s/%s/skill-%02d" % (h, s.get("skills", ".agents/skills"), i)
             os.makedirs(d)
             open(d + "/SKILL.md", "w").write("---\nname: skill-%02d\ndescription: Does the thing number %d. Use when the user asks for it.\n---\n" % (i, i) + "Text of the skill.\n" * 100)
-    return {"PATH": s.get("path", "") + os.environ["PATH"], "HOME": h, "TMPDIR": h + "/tmp", "PI_OFFLINE": "1", "RPI_OFFLINE": "1", "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "en_US.UTF-8", "SHELL": "/bin/bash", **s.get("env", {})}
+    return {"PATH": s.get("path", "") + os.environ["PATH"], "HOME": h, "TMPDIR": h + "/tmp", "PI_OFFLINE": "1", "RPI_OFFLINE": "1", "PIG_OFFLINE": "1", "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "en_US.UTF-8", "SHELL": "/bin/bash", **s.get("env", {})}
 
 
 libc = ctypes.CDLL(None, use_errno=True)
