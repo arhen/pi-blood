@@ -2548,7 +2548,9 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		team([script_of('const r = await tools.subagent({ agent: "a", task: "SLEEP", write: true }); const run = /run_[0-9a-z]+_[0-9a-f]+/.exec(r)[0]; await tools.bash({ command: "while [ ! -f started ]; do sleep 0.05; done" }); return await tools.subagent_cancel({ runId: run })'), { text: "done" }], () => ({ calls: [["bash", { command: PID + " > " + join(at.cwd, "started") + "; sleep 60" }]] }));
 		const r = await run(at, ["-p", ...M, "go"]);
 		assert.equal(r.code, 0, r.err);
-		assert.match(leaderResult(), /Canceled 1 task in run/);
+		// The notice that the task is over may start a turn of its own after this result.
+		const results = seen.flatMap((q, i) => isChild(q.body) ? [] : lastResult(i)).join("\n");
+		assert.match(results, /Canceled 1 task in run/);
 		await until(() => !alive(Number(readFileSync(join(at.cwd, "started"), "utf8"))), () => "the child's command still runs");
 
 		const again = setup();
