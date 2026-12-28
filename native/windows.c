@@ -15,21 +15,46 @@ static int end_one(DWORD pid) {
     return done;
 }
 
-/* Windows has no process groups: a group is a process and all it started, children first. */
-static int end_tree(DWORD pid, int depth) {
-    HANDLE all = depth < 32 ? CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) : INVALID_HANDLE_VALUE;
+static ULONGLONG number(FILETIME t) { return (ULONGLONG)t.dwHighDateTime << 32 | t.dwLowDateTime; }
+
+static ULONGLONG born(HANDLE it) {
+    FILETIME made, ended, kernel, user;
+    return GetProcessTimes(it, &made, &ended, &kernel, &user) ? number(made) : 0;
+}
+
+/* Ends what the process started, then the process. Windows keeps the id of a parent after its end and gives that id to a
+   new process, so a child is one only if it is younger than its parent. */
+static int end_tree(HANDLE it, DWORD pid, int depth) {
+    ULONGLONG since = born(it);
+    HANDLE all = since && depth < 32 ? CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) : INVALID_HANDLE_VALUE;
     if (all != INVALID_HANDLE_VALUE) {
+        FILETIME now;
+        GetSystemTimePreciseAsFileTime(&now);
         PROCESSENTRY32W e = {.dwSize = sizeof e};
-        for (BOOL more = Process32FirstW(all, &e); more; more = Process32NextW(all, &e))
-            if (e.th32ParentProcessID == pid && e.th32ProcessID != pid) end_tree(e.th32ProcessID, depth + 1);
+        for (BOOL more = Process32FirstW(all, &e); more; more = Process32NextW(all, &e)) {
+            if (e.th32ParentProcessID != pid || e.th32ProcessID == pid) continue;
+            HANDLE child = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, e.th32ProcessID);
+            if (!child) continue;
+            ULONGLONG at = born(child);
+            if (at >= since && at <= number(now)) end_tree(child, e.th32ProcessID, depth + 1);
+            CloseHandle(child);
+        }
         CloseHandle(all);
     }
-    return end_one(pid);
+    return TerminateProcess(it, 1) ? 0 : -1;
+}
+
+static int end_group(DWORD pid) {
+    HANDLE it = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!it) return -1;
+    int done = end_tree(it, pid, 0);
+    CloseHandle(it);
+    return done;
 }
 
 /* Signal 0 asks whether the process runs, 9 and 15 end it, others do nothing. A pid below 0 is a group. */
 int pi_kill(int pid, int sig) {
-    if (sig == 9 || sig == 15) return pid < 0 ? end_tree((DWORD)-pid, 0) : end_one((DWORD)pid);
+    if (sig == 9 || sig == 15) return pid < 0 ? end_group((DWORD)-pid) : end_one((DWORD)pid);
     if (sig) return 0;
     HANDLE it = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)(pid < 0 ? -pid : pid));
     /* Another user's process runs too. */
