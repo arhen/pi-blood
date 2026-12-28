@@ -122,17 +122,20 @@ async function gateway() {
 
 const homes = [];
 function setup(files = {}) {
-	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
+	// With "/", as the commands in these tests go through a shell.
+	const home = mkdtempSync(join(tmpdir(), "pi-e2e-")).replaceAll("\\", "/");
 	homes.push(home);
-	const cwd = join(home, "work");
+	const cwd = home + "/work";
 	mkdirSync(cwd);
 	for (const [path, text] of Object.entries(files)) {
 		const full = join(home, path);
 		mkdirSync(join(full, ".."), { recursive: true });
 		writeFileSync(full, typeof text === "string" ? text : JSON.stringify(text));
 	}
-	return { home, cwd, dir: join(home, ".pi-blood") };
+	return { home, cwd, dir: home + "/.pi-blood" };
 }
+// Windows has no such modes: a file takes the access rights of its folder there.
+const modeIs = (path, mode) => { if (!windows) assert.equal(statSync(path).mode & 0o777, mode); };
 // No pi may outlive the tests, however they end.
 const running = new Set();
 process.on("exit", () => { for (const child of running) child.kill("SIGKILL"); });
@@ -144,11 +147,15 @@ function start(at, args, env = {}) {
 	child.stdin.on("error", () => {});
 	return child;
 }
-async function run(at, args, { input = "", env, limit = 30000 } = {}) {
+async function run(at, args, { input = "", env, limit = 30000, open } = {}) {
 	const child = start(at, args, env);
 	let out = "", err = "";
 	child.stdout.on("data", (d) => (out += d));
-	child.stderr.on("data", (d) => (err += d));
+	child.stderr.on("data", (d) => {
+		err += d;
+		const page = open && /^(http\S+)\r?\n/m.exec(err);
+		if (page) { open = false; fetch(page[1]).then((r) => r.text(), () => {}); }
+	});
 	child.stdin.end(input);
 	const timer = setTimeout(() => child.kill("SIGKILL"), limit);
 	const code = await new Promise((ok) => child.on("close", ok));
@@ -668,14 +675,13 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		const at = setup({ ".pi-blood/sessions/old/x.txt": "" });
 		chmodSync(join(at.dir, "sessions"), 0o755);
 		plays({ text: "one" }, { text: "two" });
-		const mode = (path) => statSync(path).mode & 0o777;
 		for (const args of [["-p", ...M, "hi"], ["-p", "-c", ...M, "more"]]) {
 			const r = await run(at, args);
 			assert.equal(r.code, 0, r.err);
-			assert.equal(mode(join(at.dir, "sessions")), 0o700);
+			modeIs(join(at.dir, "sessions"), 0o700);
 			const files = readdirSync(join(at.dir, "sessions"), { recursive: true }).filter((f) => f.endsWith(".jsonl"));
 			assert.equal(files.length, 1);
-			assert.equal(mode(join(at.dir, "sessions", files[0])), 0o600);
+			modeIs(join(at.dir, "sessions", files[0]), 0o600);
 		}
 	},
 	async "https to a private address the user configured is tried"() {
@@ -933,9 +939,10 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 			const env = { BROWSER: join(at.home, "browser.sh") };
 			await run(at, ["mcp", "add", "team", "--url", `http://127.0.0.1:${auth.address().port}/mcp`]);
 			assert.match((await run(at, ["mcp", "list"])).out, /needs sign-in/);
-			const r = await run(at, ["mcp", "login", "team"], { env });
+			// No shell script opens there; the address is on the screen too.
+			const r = await run(at, ["mcp", "login", "team"], windows ? { env: { BROWSER: "none" }, open: true } : { env });
 			assert.equal(r.out, 'Signed in to MCP server "team" (1 tools).\n', r.err);
-			assert.equal(statSync(join(at.dir, "mcp-auth.json")).mode & 0o777, 0o600);
+			modeIs(join(at.dir, "mcp-auth.json"), 0o600);
 			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tool /);
 			good = "expired-now";
 			assert.match((await run(at, ["mcp", "list"])).out, /connected, 1 tool /);
@@ -947,7 +954,7 @@ return { sums: all.slice(0, 3).map((r) => r.structuredContent.sum), env: all[3].
 	async "mcp: exposure, bad servers and the command line"() {
 		const at = setup();
 		assert.equal((await run(at, ["mcp", "add", "calc", "--env", "TOKEN=x", "--", process.execPath, mcpServer])).code, 0);
-		assert.equal(statSync(join(at.dir, "mcp.json")).mode & 0o777, 0o600);
+		modeIs(join(at.dir, "mcp.json"), 0o600);
 		const l = await run(at, ["mcp", "list"]);
 		assert.match(l.out, /calc: connected, 4 tools/, l.err);
 		assert.equal((await run(at, ["mcp", "add", "broken", "--", "/no/such/program"])).code, 0);
@@ -1022,9 +1029,10 @@ export default function (pi) {
 		assert.match(lastResult(3)[0], /Output:\n2$/);
 	},
 	async "a long conversation is compacted"() {
-		const at = setup({ ".pi-blood/models.json": { providers: { mine: { baseUrl: base, api: "anthropic-messages", apiKey: "k", models: [{ id: "small", contextWindow: 60000, maxTokens: 4000 }] } } } });
+		// A command line has at most 32767 characters on Windows.
+		const at = setup({ ...(windows ? { ".pi-blood/settings.json": { compaction: { keepRecentTokens: 2000 } } } : {}), ".pi-blood/models.json": { providers: { mine: { baseUrl: base, api: "anthropic-messages", apiKey: "k", models: [{ id: "small", contextWindow: 60000, maxTokens: 4000 }] } } } });
 		plays({ text: "one" }, { text: "two", input: 50000 }, { text: "## Goal\nSUMMARY" }, { text: "three" }, { text: "four" });
-		const big = "x".repeat(100000);
+		const big = "x".repeat(windows ? 14000 : 100000);
 		const r = await run(at, ["-p", "--model", "mine/small", big, big, "next"]);
 		assert.equal(r.out, "three\n", r.err);
 		assert.match(seen[2].body.system[0].text, /summarization assistant/);
@@ -2682,9 +2690,10 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 let failed = 0;
 for (const [name, test] of Object.entries(tests)) {
 	if (!name.includes(process.argv[2] ?? "")) continue;
-	// Python has pseudo-terminals on Unix only.
-	if (windows && /tui\.py|"-c", driver/.test(String(test))) { console.log("skip " + name); continue; }
-	try { await test(); console.log("ok   " + name); } catch (error) { failed++; console.log("FAIL " + name + "\n" + String(error.stack).split("\n").slice(0, 14).join("\n")); }
+	// Pseudo-terminals of Python, programs that are shell scripts, and `ps` are on Unix only.
+	if (windows && /tui\.py|"-c", driver|bin\/claude|bin\/gh|"ps"|"\/bin\/sh"/.test(String(test))) { console.log("skip " + name); continue; }
+	const late = new Promise((_, no) => setTimeout(() => no(new Error("no end in time")), 240000 * SLOW).unref());
+	try { await Promise.race([test(), late]); console.log("ok   " + name); } catch (error) { failed++; console.log("FAIL " + name + "\n" + String(error.stack).split("\n").slice(0, 14).join("\n")); }
 }
 model.close();
 model.closeAllConnections();
