@@ -3,10 +3,14 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync, realpathSync } from "node:fs";
-import { loadavg, tmpdir } from "node:os";
-import { basename, delimiter, join, resolve } from "node:path";
+import { devNull, loadavg, tmpdir } from "node:os";
+import path from "node:path";
 import assert from "node:assert/strict";
 import { serve } from "./meet-server.mjs";
+
+const { basename, delimiter } = path;
+// With "/" on Windows too: many of these paths go through a shell.
+const join = (...parts) => path.join(...parts).replaceAll("\\", "/"), resolve = (...parts) => path.resolve(...parts).replaceAll("\\", "/");
 
 // Time limits tell an end from a hang; a busy machine gets more, but stays below the 30 s that the commands sleep.
 const SLOW = Math.min(5, Math.max(1, loadavg()[0] / 6));
@@ -122,17 +126,16 @@ async function gateway() {
 
 const homes = [];
 function setup(files = {}) {
-	// With "/", as the commands in these tests go through a shell.
-	const home = mkdtempSync(join(tmpdir(), "pi-e2e-")).replaceAll("\\", "/");
+	const home = mkdtempSync(join(tmpdir(), "pi-e2e-"));
 	homes.push(home);
-	const cwd = home + "/work";
+	const cwd = join(home, "work");
 	mkdirSync(cwd);
 	for (const [path, text] of Object.entries(files)) {
 		const full = join(home, path);
 		mkdirSync(join(full, ".."), { recursive: true });
 		writeFileSync(full, typeof text === "string" ? text : JSON.stringify(text));
 	}
-	return { home, cwd, dir: home + "/.pi-blood" };
+	return { home, cwd, dir: join(home, ".pi-blood") };
 }
 // Windows has no such modes: a file takes the access rights of its folder there.
 const modeIs = (path, mode) => { if (!windows) assert.equal(statSync(path).mode & 0o777, mode); };
@@ -342,6 +345,8 @@ const NINE = ["subagent", "subagent_models", "subagent_status", "subagent_result
 const EVERY = `const out = []; for (const name of ${JSON.stringify(NINE)}) { try { await tools[name]({ runId: "x", taskId: "y", message: "m" }); out.push(name + ": ran") } catch (e) { out.push(name + ": refused " + e.message) } } return out.join("; ")`;
 const leaderResult = () => lastResult(seen.map((q, i) => [q, i]).filter(([q]) => !isChild(q.body)).at(-1)[1]).join("\n");
 
+// Git's shell on Windows counts its processes itself.
+const PID = windows ? "cat /proc/$$/winpid" : "echo $$";
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 async function until(done, why) {
 	for (let i = 0; !done(); i++) {
@@ -813,7 +818,7 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 	},
 	async "parallel scripts: abort stops all of them"() {
 		const at = setup({});
-		const sleeping = "await tools.bash({ command: 'echo $$ > a; sleep 30' })";
+		const sleeping = "await tools.bash({ command: '" + PID + " > a; sleep 30' })";
 		plays({ calls: [sleeping, "await tools.bash({ command: 'touch b' }); for (;;) {}"].map((code) => ["codemode", { code }]) }, { text: "done" });
 		const child = start(at, ["--mode", "rpc", ...M]);
 		let out = "";
@@ -2410,9 +2415,9 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 	},
 	async "rpc: a file or /dev/null as input is read to its end"() {
 		const at = setup({ "commands.jsonl": '{"id":1,"type":"get_state"}\n' });
-		for (const [path, answered] of [["/dev/null", false], [join(at.home, "commands.jsonl"), true]]) {
+		for (const [path, answered] of [[devNull, false], [join(at.home, "commands.jsonl"), true]]) {
 			const input = openSync(path, "r");
-			const child = spawn(pi, ["--mode", "rpc", "--no-session", ...M], { cwd: at.cwd, env: { HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, PI_CATALOG_URL: base }, stdio: [input, "pipe", "pipe"] });
+			const child = spawn(pi, ["--mode", "rpc", "--no-session", ...M], { cwd: at.cwd, env: { ...system, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, PI_CATALOG_URL: base }, stdio: [input, "pipe", "pipe"] });
 			running.add(child);
 			let out = "";
 			child.stdout.on("data", (d) => (out += d));
@@ -2530,14 +2535,14 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 	},
 	async "subagent: cancel stops the child, and no child outlives a killed leader"() {
 		const at = setup();
-		team([script_of('const r = await tools.subagent({ agent: "a", task: "SLEEP", write: true }); const run = /run_[0-9a-z]+_[0-9a-f]+/.exec(r)[0]; await tools.bash({ command: "while [ ! -f started ]; do sleep 0.05; done" }); return await tools.subagent_cancel({ runId: run })'), { text: "done" }], () => ({ calls: [["bash", { command: "echo $$ > " + join(at.cwd, "started") + "; sleep 60" }]] }));
+		team([script_of('const r = await tools.subagent({ agent: "a", task: "SLEEP", write: true }); const run = /run_[0-9a-z]+_[0-9a-f]+/.exec(r)[0]; await tools.bash({ command: "while [ ! -f started ]; do sleep 0.05; done" }); return await tools.subagent_cancel({ runId: run })'), { text: "done" }], () => ({ calls: [["bash", { command: PID + " > " + join(at.cwd, "started") + "; sleep 60" }]] }));
 		const r = await run(at, ["-p", ...M, "go"]);
 		assert.equal(r.code, 0, r.err);
 		assert.match(leaderResult(), /Canceled 1 task in run/);
 		await until(() => !alive(Number(readFileSync(join(at.cwd, "started"), "utf8"))), () => "the child's command still runs");
 
 		const again = setup();
-		team([script_of('return await tools.subagent({ agent: "a", task: "SLEEP", write: true, autoAwait: true })')], () => ({ calls: [["bash", { command: "echo $$ > " + join(again.cwd, "started") + "; sleep 60" }]] }));
+		team([script_of('return await tools.subagent({ agent: "a", task: "SLEEP", write: true, autoAwait: true })')], () => ({ calls: [["bash", { command: PID + " > " + join(again.cwd, "started") + "; sleep 60" }]] }));
 		const child = start(again, ["-p", ...M, "go"]);
 		child.stdin.end();
 		await until(() => existsSync(join(again.cwd, "started")) && readFileSync(join(again.cwd, "started"), "utf8").endsWith("\n"), () => "no child");

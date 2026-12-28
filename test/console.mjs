@@ -1,4 +1,4 @@
-// Drives pi-blood in a Windows console. Usage: node test/console.mjs <pi-blood.exe> <folder with node_modules/node-pty>
+// Drives pi-blood in a Windows console. Usage: node test/console.mjs <pi-blood.exe> <folder with node_modules/@lydell/node-pty>
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
@@ -7,7 +7,7 @@ import { join, resolve } from "node:path";
 import assert from "node:assert/strict";
 
 const [program, at] = process.argv.slice(2);
-const pty = createRequire(resolve(at, "x.js"))("node-pty");
+const pty = createRequire(resolve(at, "x.js"))("@lydell/node-pty");
 const asked = [];
 const model = createServer((req, res) => {
 	let body = "";
