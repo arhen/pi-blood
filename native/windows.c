@@ -43,6 +43,8 @@ int pi_setenv(const char *name, const char *value, int overwrite) {
 int pi_unsetenv(const char *name) { return _putenv_s(name, "") ? -1 : 0; }
 int pi_forget_resume_token(void) { return pi_unsetenv("OSC7577_TOKEN"); }
 
+int pi_forget_threads(void) { return 0; }
+
 int pi_shift_down(void) { return 0; }
 /* A write to a closed pipe only fails here. */
 int pi_quiet_broken_pipe(void) { return 0; }

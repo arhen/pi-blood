@@ -1,3 +1,7 @@
+#ifdef __linux__
+#define _GNU_SOURCE
+#include <sched.h>
+#endif
 /* Whether Shift is held, for Apple Terminal, which does not report it with Return. */
 #include <stdlib.h>
 
@@ -27,6 +31,35 @@ int pi_kill(int pid, int sig) { return kill(pid, sig); }
 int pi_getpid(void) { return getpid(); }
 int pi_setenv(const char *name, const char *value, int overwrite) { return setenv(name, value, overwrite); }
 int pi_unsetenv(const char *name) { return unsetenv(name); }
+
+#include <stdio.h>
+
+/* Whether fewer than four threads would run at once: few processors, or a container that may use little of them. */
+static int small_machine(void) {
+#ifdef __linux__
+    cpu_set_t usable;
+    if (!sched_getaffinity(0, sizeof usable, &usable) && CPU_COUNT(&usable) < 4) return 1;
+#endif
+    if (sysconf(_SC_NPROCESSORS_ONLN) < 4) return 1;
+    long quota = 0, period = 0;
+    FILE *f = fopen("/sys/fs/cgroup/cpu.max", "r");
+    if (!f) return 0;
+    int got = fscanf(f, "%ld %ld", &quota, &period);
+    fclose(f);
+    return got == 2 && quota < period * 4;
+}
+
+static int widened;
+
+/* Subagents, MCP servers and calls that run side by side each hold a thread of Blood's pool, which has one for each
+   processor. A small machine gets four. Blood reads the variable before main, so this runs before Blood does. */
+__attribute__((constructor)) static void four_threads(void) {
+    if (getenv("BLOOD_THREADS") || !small_machine()) return;
+    widened = !setenv("BLOOD_THREADS", "4", 1);
+}
+
+/* So that the programs we start do not inherit it. */
+int pi_forget_threads(void) { return widened ? unsetenv("BLOOD_THREADS") : 0; }
 
 int pi_forget_resume_token(void) { return unsetenv("OSC7577_TOKEN"); }
 

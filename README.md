@@ -15,7 +15,8 @@
 
 ## Install
 
-For Macs with Apple Silicon and macOS 15 or newer. Nothing to build:
+For Macs with Apple Silicon and macOS 15 or newer, and for Linux on x86-64 or arm64 with glibc 2.35 or newer (Ubuntu
+22.04, Debian 12). On x86-64 the processor needs AVX2. Nothing to build:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/arhen/pi-blood/main/install.sh | sh
