@@ -19,6 +19,9 @@ const mcpServer = join(root, "test/mcp-server.mjs");
 // An installed `claude` must never run here: it would use the user's account.
 process.env.PATH = process.env.PATH.split(":").filter((dir) => !existsSync(join(dir, "claude"))).join(":");
 
+// The colors do not depend on the terminal the tests are started from.
+process.env.COLORTERM = "truecolor";
+
 // `done`'s value, or a text that names what did not come.
 const within = (done, what) => new Promise((ok) => {
 	const late = setTimeout(() => ok("no " + what + " in time"), 30000 * SLOW);

@@ -1,19 +1,67 @@
 /* Where the words of a text written without spaces start and end. Byte offsets, two per word. */
 #include <stddef.h>
 #include <stdint.h>
-
-#ifdef __APPLE__
 #include <stdlib.h>
 
-/* The system's ICU, whose headers the SDK does not ship. Its word dictionaries are the ones upstream uses. */
+/* The system's ICU, whose headers are not always there. Its word dictionaries are the ones upstream uses. */
 typedef struct UBreakIterator UBreakIterator;
+
+#ifdef __APPLE__
 UBreakIterator *ubrk_open(int type, const char *locale, const uint16_t *text, int32_t len, int *status);
 int32_t ubrk_first(UBreakIterator *);
 int32_t ubrk_next(UBreakIterator *);
 int32_t ubrk_getRuleStatus(UBreakIterator *);
 void ubrk_close(UBreakIterator *);
+static int found_icu(void) { return 1; }
+#else
+#include <stdatomic.h>
+#include <stdio.h>
 
+static UBreakIterator *(*ubrk_open)(int, const char *, const uint16_t *, int32_t, int *);
+static int32_t (*ubrk_first)(UBreakIterator *);
+static int32_t (*ubrk_next)(UBreakIterator *);
+static int32_t (*ubrk_getRuleStatus)(UBreakIterator *);
+static void (*ubrk_close)(UBreakIterator *);
+
+#ifdef _WIN32
+#include <windows.h>
+static void *named(void *lib, const char *name) { return (void *)GetProcAddress((HMODULE)lib, name); }
+/* Part of Windows 10 1903 and newer. */
+static void *open_icu(char *suffix, size_t room) { (void)room; suffix[0] = 0; return LoadLibraryExW(L"icu.dll", 0, LOAD_LIBRARY_SEARCH_SYSTEM32); }
+#else
+#include <dlfcn.h>
+static void *named(void *lib, const char *name) { return dlsym(lib, name); }
+/* Linux names the library and each of its functions after the version. */
+static void *open_icu(char *suffix, size_t room) {
+    for (int version = 90; version >= 55; version--) {
+        char file[32];
+        snprintf(file, sizeof file, "libicuuc.so.%d", version);
+        void *lib = dlopen(file, RTLD_NOW | RTLD_LOCAL);
+        if (lib) { snprintf(suffix, room, "_%d", version); return lib; }
+    }
+    return 0;
+}
+#endif
+
+/* Looks once. Threads that look at the same time find the same. */
+static int found_icu(void) {
+    static atomic_int state; /* 1: there, 2: not there */
+    int now = atomic_load_explicit(&state, memory_order_acquire);
+    if (now) return now == 1;
+    char suffix[8], name[40];
+    void *lib = open_icu(suffix, sizeof suffix);
+    int all = lib != 0;
+#define FIND(f) if (all) { snprintf(name, sizeof name, #f "%s", suffix); *(void **)&f = named(lib, name); all = f != 0; }
+    FIND(ubrk_open) FIND(ubrk_first) FIND(ubrk_next) FIND(ubrk_getRuleStatus) FIND(ubrk_close)
+#undef FIND
+    atomic_store_explicit(&state, all ? 1 : 2, memory_order_release);
+    return all;
+}
+#endif
+
+/* 0 without an ICU: a run of such characters is then one word. */
 int pi_word_bounds(const uint8_t *text, size_t len, uint32_t *out, size_t cap) {
+    if (!found_icu()) return 0;
     /* UTF-16, and the byte offset of each of its units. The text is valid UTF-8. */
     uint16_t *units = malloc((len + 1) * sizeof *units);
     uint32_t *at = malloc((len + 1) * sizeof *at);
@@ -51,9 +99,3 @@ int pi_word_bounds(const uint8_t *text, size_t len, uint32_t *out, size_t cap) {
     free(at);
     return (int)n;
 }
-#else
-int pi_word_bounds(const uint8_t *text, size_t len, uint32_t *out, size_t cap) {
-    (void)text; (void)len; (void)out; (void)cap;
-    return 0;
-}
-#endif

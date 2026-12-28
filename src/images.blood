@@ -1,8 +1,11 @@
 namespace pi.images
 
-// Images are decoded and encoded by macOS `sips`, or else ImageMagick (`magick`, `convert`). Without
-// one of them an image that is within the limits still goes through unchanged; one that needs
-// resizing or converting is left out, with a note that says so.
+// Images are decoded, scaled and encoded here. macOS `sips`, or else ImageMagick (`magick`, `convert`), only helps with
+// what this program cannot read: other formats, such as HEIC, and very large pictures. An image that neither can read
+// is left out, with a note that says so, unless it may go through unchanged.
+
+/// The most pixels decoded here: 256 MB in memory.
+const CAPS: image.Caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
 
 /// The limits an image must meet to be sent inline. `max_bytes` counts base64 bytes: 4.5 MB leaves
 /// headroom under Anthropic's 5 MB.
@@ -161,51 +164,85 @@ fn run(program: str, args: Vec<str>) -> bool needs { pi.Crew } {
     out.status is .Code { code: 0 }
 }
 
-/// Decodes `source`, turns it upright, scales it to `size` ((0, 0) keeps it) and encodes it as PNG, or
-/// as JPEG when `quality` is above 0.
-fn convert(source: str, upright: u64, size: (u64, u64), quality: u64, out: str) -> bool needs { pi.Crew } {
-    let format = if quality > 0 { "jpeg" } else { "png" }
-    let options: Vec<str> = []
-    if quality > 0 { options = ["-s", "formatOptions", "$quality"] }
-    // sips applies the EXIF orientation only when it writes a BMP, which also drops the metadata.
-    let plain = "$out.bmp"
-    let from = source.clone()
-    let ready = upright == 1 || run("/usr/bin/sips", ["-s", "format", "bmp", source.clone(), "--out", plain.clone()])
-    if upright != 1 { from = plain.clone() }
-    let args: Vec<str> = []
-    if size.0 > 0 { for a in ["-z", "${size.1}", "${size.0}"] { args.push(a.clone()) } }
-    for a in ["-s", "format", format.clone()] { args.push(a.clone()) }
-    for a in options { args.push(a.clone()) }
-    for a in [from, "--out", out.clone()] { args.push(a.clone()) }
-    let done = ready && run("/usr/bin/sips", args) && (std.sys.Fs.exists(out) ?? false)
-    let _ = try std.sys.Fs.remove_tree(plain)
-    if done { return true }
+/// Has a system program write `source` as PNG, scaled to `size` ((0, 0) keeps it) and not turned.
+fn convert(source: str, size: (u64, u64), out: str) -> bool needs { pi.Crew } {
+    if std.os.macos() {
+        let args: Vec<str> = []
+        if size.0 > 0 { for a in ["-z", "${size.1}", "${size.0}"] { args.push(a.clone()) } }
+        for a in ["-s", "format", "png", source.clone(), "--out", out.clone()] { args.push(a.clone()) }
+        if run("/usr/bin/sips", args) && (std.sys.Fs.exists(out) ?? false) { return true }
+    }
     for program in ["magick", "convert"] {
-        let args: Vec<str> = [program.clone(), "$source[0]", "-auto-orient", "-strip"]
+        let args: Vec<str> = [program.clone(), "$source[0]", "-strip"]
         if size.0 > 0 { args.push("-resize"); args.push("${size.0}x${size.1}!") }
-        if quality > 0 { args.push("-quality"); args.push("$quality") }
-        args.push("$format:$out")
+        args.push("png:$out")
         // Through env, which searches PATH.
         if run("/usr/bin/env", args) && (std.sys.Fs.exists(out) ?? false) { return true }
     }
     false
 }
 
-fn encode(source: str, upright: u64, size: (u64, u64), quality: u64) -> Option<Vec<u8>> needs { pi.Crew } {
-    let out = "/tmp/pi-img-${pi.random_hex(8)}.out"
-    let bytes: Vec<u8> = []
-    if convert(source, upright, size, quality, out) { bytes = std.sys.Fs.read(out) ?? [] }
-    let _ = try std.sys.Fs.remove_tree(out)
-    if bytes.len() == 0 { .None } else { .Some(bytes) }
+fn decoded(d: [u8]) -> Option<image.Image> {
+    let got = try image.decode(d, CAPS)
+    match move got { .Ok(i) => .Some(move i), .Err(_) => .None }
 }
 
-/// An upright PNG of any image a system program can decode.
-pub fn to_png(d: [u8]) -> Option<Vec<u8>> needs { pi.Crew } {
+/// The pixels of `d` as stored, not turned. One that a system program has to read comes scaled to `size`.
+fn open(d: [u8], size: (u64, u64)) -> Option<image.Image> needs { pi.Crew } {
+    let own = decoded(d)
+    if own.is_some() { return move own }
     let source = pi.spill(d, "")
     if source.is_empty() { return .None }
-    let got = encode(source, orientation(d), (0, 0), 0)
-    let _ = try std.sys.Fs.remove_tree(source)
-    got
+    let out = "$source.png"
+    let bytes: Vec<u8> = []
+    if convert(source, size, out) { bytes = std.sys.Fs.read(out) ?? [] }
+    for path in [source, out] { let _ = try std.sys.Fs.remove_tree(path) }
+    decoded(bytes)
+}
+
+/// Turns an image upright, by its EXIF orientation.
+fn turned(move i: image.Image, upright: u64) -> image.Image {
+    if upright < 2 { return move i }
+    let w = i.w.to_u64()
+    let h = i.h.to_u64()
+    let (tw, th) = if upright >= 5 { (h, w) } else { (w, h) }
+    let out: Vec<u8> = []
+    for y in 0..th {
+        for x in 0..tw {
+            let (sx, sy) = match upright {
+                2 => (w - 1 - x, y),
+                3 => (w - 1 - x, h - 1 - y),
+                4 => (x, h - 1 - y),
+                5 => (y, x),
+                6 => (y, h - 1 - x),
+                7 => (w - 1 - y, h - 1 - x),
+                _ => (w - 1 - y, x),
+            }
+            let at = (sy * w + sx) * 4
+            for k in 0..4u64 { out.push(i.pixels[at + k]) }
+        }
+    }
+    image.Image { w: tw.to_u32(), h: th.to_u32(), pixels: move out }
+}
+
+/// `i` upright and `w` by `h`.
+fn scaled(i: image.Image, upright: u64, w: u64, h: u64) -> Option<image.Image> {
+    let (sw, sh) = if upright >= 5 { (h, w) } else { (w, h) }
+    let got = try image.resize(i, sw.to_u32(), sh.to_u32())
+    match move got { .Ok(small) => .Some(turned(move small, upright)), .Err(_) => .None }
+}
+
+fn png(i: image.Image) -> Option<Vec<u8>> { try { image.png_encode(i)? } }
+
+/// JPEG has no transparency: what shows through is white.
+pub fn jpeg(i: image.Image, quality: u64) -> Option<Vec<u8>> {
+    try { image.jpeg_encode(image.flatten_rgba(i, 0xffffff)?, quality.to_u32())? }
+}
+
+/// An upright PNG of any image that can be read.
+pub fn to_png(d: [u8]) -> Option<Vec<u8>> needs { pi.Crew } {
+    let .Some(i) = open(d, (0, 0)) else { return .None }
+    png(turned(move i, orientation(d)))
 }
 
 /// Any image as PNG, which terminals that draw images need. A PNG is returned as it is.
@@ -232,26 +269,24 @@ pub fn resize(d: [u8], mime: str, limits: Limits) -> Option<Resized> needs { pi.
     let th = h
     if tw > limits.max_width { th = std.num.max<u64>(1, (th * limits.max_width * 2 + tw) / (tw * 2)); tw = limits.max_width }
     if th > limits.max_height { tw = std.num.max<u64>(1, (tw * limits.max_height * 2 + th) / (th * 2)); th = limits.max_height }
-    let source = pi.spill(d, "")
-    if source.is_empty() { return .None }
-    let found = shrink(source, upright, tw, th, limits)
-    let _ = try std.sys.Fs.remove_tree(source)
-    let (data, kind, width, height) = found ?? return .None
+    let .Some(i) = open(d, if upright >= 5 { (th, tw) } else { (tw, th) }) else { return .None }
+    let (data, kind, width, height) = shrink(i, upright, tw, th, limits) ?? return .None
     .Some(Resized { data: data.clone(), mime: kind.clone(), original_width: w, original_height: h, width, height, resized: true })
 }
 
-fn shrink(source: str, upright: u64, width: u64, height: u64, limits: Limits) -> Option<(str, str, u64, u64)> needs { pi.Crew } {
+fn shrink(source: image.Image, upright: u64, width: u64, height: u64, limits: Limits) -> Option<(str, str, u64, u64)> {
     let w = width
     let h = height
     let lower: Vec<u64> = []
     for q in [85u64, 70, 55, 40] { if q != limits.quality { lower.push(q) } }
     loop {
-        let png = base64(encode(source, upright, (w, h), 0) ?? return .None)
-        let jpeg = base64(encode(source, upright, (w, h), limits.quality) ?? return .None)
-        let small = if jpeg.len() < png.len() { (jpeg.clone(), "image/jpeg") } else { (png.clone(), "image/png") }
+        let .Some(i) = scaled(source, upright, w, h) else { return .None }
+        let lossless = base64(png(i) ?? return .None)
+        let lossy = base64(jpeg(i, limits.quality) ?? return .None)
+        let small = if lossy.len() < lossless.len() { (lossy.clone(), "image/jpeg") } else { (lossless.clone(), "image/png") }
         if small.0.len() < limits.max_bytes { return .Some((small.0.clone(), small.1.clone(), w, h)) }
         for q in lower {
-            let next = base64(encode(source, upright, (w, h), q) ?? return .None)
+            let next = base64(jpeg(i, q) ?? return .None)
             if next.len() < limits.max_bytes { return .Some((next, "image/jpeg", w, h)) }
         }
         if w == 1 && h == 1 { return .None }
