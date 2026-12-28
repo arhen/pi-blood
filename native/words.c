@@ -59,6 +59,36 @@ static int found_icu(void) {
 }
 #endif
 
+#ifdef _WIN32
+/* Seconds east of UTC in the zone `name` at `at`, seconds since 1970. Returns 0 for a zone it does not know. Windows keeps
+   no TZif files, but its ICU has the same zones. */
+int pi_zone_offset(const uint8_t *name, size_t len, int64_t at, int32_t *out, size_t cap) {
+    void *lib = open_icu((char[8]){0}, 8);
+    if (!lib || len > 63 || !cap) return 0;
+    void *(*open)(const uint16_t *, int32_t, const char *, int, int *) = named(lib, "ucal_open");
+    void (*set)(void *, double, int *) = named(lib, "ucal_setMillis");
+    int32_t (*get)(const void *, int, int *) = named(lib, "ucal_get");
+    int32_t (*zone)(const void *, uint16_t *, int32_t, int *) = named(lib, "ucal_getTimeZoneID");
+    void (*shut)(void *) = named(lib, "ucal_close");
+    if (!open || !set || !get || !zone || !shut) return 0;
+    uint16_t id[64], got[64];
+    for (size_t i = 0; i < len; i++) id[i] = name[i];
+    int status = 0;
+    void *calendar = open(id, (int32_t)len, "", 0, &status);
+    if (!calendar) return 0;
+    static const char unknown[] = "Etc/Unknown";
+    int32_t n = zone(calendar, got, 64, &status);
+    int known = n != sizeof unknown - 1;
+    for (int32_t i = 0; !known && i < n; i++) known = got[i] != unknown[i];
+    set(calendar, (double)at * 1000, &status);
+    *out = (get(calendar, 15 /* UCAL_ZONE_OFFSET */, &status) + get(calendar, 16 /* UCAL_DST_OFFSET */, &status)) / 1000;
+    shut(calendar);
+    return known && status <= 0;
+}
+#else
+int pi_zone_offset(const uint8_t *name, size_t len, int64_t at, int32_t *out, size_t cap) { (void)name; (void)len; (void)at; (void)out; (void)cap; return 0; }
+#endif
+
 /* 0 without an ICU: a run of such characters is then one word. */
 int pi_word_bounds(const uint8_t *text, size_t len, uint32_t *out, size_t cap) {
     if (!found_icu()) return 0;
