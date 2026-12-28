@@ -115,7 +115,7 @@ async function gateway() {
 			if (req.method === "GET") return res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ object: "list", data: [{ id: "cc/claude-opus-5-6" }, { id: "cc/small" }] }));
 			const sent = JSON.parse(body);
 			const child = JSON.stringify(sent.messages).includes("You are running as a subagent");
-			const commands = child ? execFileSync("ps", ["-axww", "-o", "command"], { encoding: "utf8" }).split("\n").filter((l) => l.includes("--no-extensions") && l.includes("cc/small")) : [];
+			const commands = child && !windows ? execFileSync("ps", ["-axww", "-o", "command"], { encoding: "utf8" }).split("\n").filter((l) => l.includes("--no-extensions") && l.includes("cc/small")) : [];
 			asked.push({ child, body: sent, auth: req.headers.authorization, commands });
 			res.writeHead(200, { "content-type": "text/event-stream" }).end(shapes.completions((typeof script === "function" ? script(sent, child) : script.shift()) ?? { text: "(script ran out)" }));
 		});

@@ -22,7 +22,16 @@ For Macs with Apple Silicon and macOS 15 or newer, and for Linux on x86-64 or ar
 curl -fsSL https://raw.githubusercontent.com/arhen/pi-blood/main/install.sh | sh
 ```
 
-It puts one program, `pi-blood`, in `~/.local/bin`. Then run `pi-blood` and sign in with `/login`. Files are kept in
+It puts one program, `pi-blood`, in `~/.local/bin`.
+
+For Windows 10 or newer on x86-64 with AVX2, in PowerShell. Commands run in the bash of [Git for
+Windows](https://git-scm.com/download/win), so install that first. The Windows version is new and less tested:
+
+```powershell
+irm https://raw.githubusercontent.com/arhen/pi-blood/main/install.ps1 | iex
+```
+
+It puts `pi-blood.exe` in `%LOCALAPPDATA%\Programs\pi-blood` and says how to add that to your PATH. Then run `pi-blood` and sign in with `/login`. Files are kept in
 `~/.pi-blood/`. `pi-blood update --self` installs a newer release.
 
 ## Versions
@@ -160,7 +169,7 @@ python3 -I bench/compare.py -n 11 --https https://example.com
 
 ## Build from source
 
-Needs Blood and a C compiler. Built and tested on macOS only.
+Needs Blood and a C compiler. GitHub Actions builds and tests it on macOS, Linux and Windows.
 
 ```sh
 blood build pi.main -o ./pi-blood
