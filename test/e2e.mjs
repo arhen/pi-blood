@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { chmodSync, closeSync, openSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, existsSync, statSync, rmSync, realpathSync } from "node:fs";
 import { loadavg, tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, delimiter, join, resolve } from "node:path";
 import assert from "node:assert/strict";
 import { serve } from "./meet-server.mjs";
 
@@ -14,10 +14,13 @@ const SLOW = Math.min(5, Math.max(1, loadavg()[0] / 6));
 // Anthropic takes text content as a string or as blocks.
 const said = (message) => typeof message.content === "string" ? message.content : message.content.at(-1).text;
 const root = resolve(import.meta.dirname, "..");
-const pi = join(root, "pi-blood");
+const windows = process.platform === "win32";
+const pi = join(root, windows ? "pi-blood.exe" : "pi-blood");
+// Without these a Windows program finds neither the network nor its folders.
+const system = Object.fromEntries(windows ? ["SystemRoot", "TEMP", "TMP", "ProgramFiles", "LOCALAPPDATA", "PATHEXT", "ComSpec"].map((k) => [k, process.env[k]]) : []);
 const mcpServer = join(root, "test/mcp-server.mjs");
 // An installed `claude` must never run here: it would use the user's account.
-process.env.PATH = process.env.PATH.split(":").filter((dir) => !existsSync(join(dir, "claude"))).join(":");
+process.env.PATH = process.env.PATH.split(delimiter).filter((dir) => !existsSync(join(dir, "claude"))).join(delimiter);
 
 // The colors do not depend on the terminal the tests are started from.
 process.env.COLORTERM = "truecolor";
@@ -134,7 +137,7 @@ function setup(files = {}) {
 const running = new Set();
 process.on("exit", () => { for (const child of running) child.kill("SIGKILL"); });
 function start(at, args, env = {}) {
-	const child = spawn(pi, args, { cwd: at.cwd, env: { PATH: process.env.PATH, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, BROWSER: "/usr/bin/true", PI_CATALOG_URL: base, ...env }, stdio: ["pipe", "pipe", "pipe"] });
+	const child = spawn(pi, args, { cwd: at.cwd, env: { ...system, PATH: process.env.PATH, HOME: at.home, ANTHROPIC_API_KEY: "k", ANTHROPIC_BASE_URL: base, BROWSER: "/usr/bin/true", PI_CATALOG_URL: base, ...env }, stdio: ["pipe", "pipe", "pipe"] });
 	running.add(child);
 	child.on("close", () => running.delete(child));
 	// A program that is done before it reads its input closes the pipe first.
@@ -2679,6 +2682,8 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 let failed = 0;
 for (const [name, test] of Object.entries(tests)) {
 	if (!name.includes(process.argv[2] ?? "")) continue;
+	// Python has pseudo-terminals on Unix only.
+	if (windows && /tui\.py|"-c", driver/.test(String(test))) { console.log("skip " + name); continue; }
 	try { await test(); console.log("ok   " + name); } catch (error) { failed++; console.log("FAIL " + name + "\n" + String(error.stack).split("\n").slice(0, 14).join("\n")); }
 }
 model.close();

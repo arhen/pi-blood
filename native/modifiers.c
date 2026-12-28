@@ -27,6 +27,9 @@ int pi_shift_down(void) { return 0; }
 #include <signal.h>
 #include <unistd.h>
 
+/* Only Windows has places to look for. */
+int pi_place(int which, unsigned char *out, size_t cap) { (void)which; (void)out; (void)cap; return 0; }
+
 int pi_kill(int pid, int sig) { return kill(pid, sig); }
 int pi_getpid(void) { return getpid(); }
 int pi_setenv(const char *name, const char *value, int overwrite) { return setenv(name, value, overwrite); }

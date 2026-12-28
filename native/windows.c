@@ -43,6 +43,45 @@ int pi_setenv(const char *name, const char *value, int overwrite) {
 int pi_unsetenv(const char *name) { return _putenv_s(name, "") ? -1 : 0; }
 int pi_forget_resume_token(void) { return pi_unsetenv("OSC7577_TOKEN"); }
 
+static int has_bash(wchar_t *dir) {
+    size_t n = wcslen(dir);
+    if (n + 16 > MAX_PATH) return 0;
+    wcscpy(dir + n, L"\\bin\\bash.exe");
+    DWORD is = GetFileAttributesW(dir);
+    dir[n] = 0;
+    return is != INVALID_FILE_ATTRIBUTES && !(is & FILE_ATTRIBUTE_DIRECTORY);
+}
+
+/* Git for Windows: where its installer puts it, or beside the `cmd` folder it adds to the PATH. The bash.exe of Windows
+   itself starts WSL, so it is not looked for by that name. */
+static int find_git(wchar_t *dir) {
+    static const wchar_t *const usual[] = {L"%ProgramFiles%\\Git", L"%ProgramFiles(x86)%\\Git", L"%LOCALAPPDATA%\\Programs\\Git"};
+    for (int i = 0; i < 3; i++) {
+        DWORD n = ExpandEnvironmentStringsW(usual[i], dir, MAX_PATH);
+        if (n && n <= MAX_PATH && has_bash(dir)) return 1;
+    }
+    wchar_t *name;
+    if (!SearchPathW(0, L"git.exe", 0, MAX_PATH, dir, &name)) return 0;
+    for (int up = 0; up < 2; up++) {
+        wchar_t *cut = wcsrchr(dir, L'\\');
+        if (!cut) return 0;
+        *cut = 0;
+    }
+    return has_bash(dir);
+}
+
+/* 0: the folder for temporary files, 1: the folder of Git for Windows. UTF-8; returns the length, 0 for nowhere. */
+int pi_place(int which, unsigned char *out, size_t cap) {
+    wchar_t dir[MAX_PATH + 1];
+    if (which == 0) {
+        DWORD n = GetTempPathW(MAX_PATH + 1, dir);
+        if (!n || n > MAX_PATH) return 0;
+        while (n > 3 && dir[n - 1] == L'\\') dir[--n] = 0;
+    } else if (!find_git(dir)) return 0;
+    int n = WideCharToMultiByte(CP_UTF8, 0, dir, -1, (char *)out, (int)cap, 0, 0);
+    return n > 0 ? n - 1 : 0;
+}
+
 int pi_forget_threads(void) { return 0; }
 
 int pi_shift_down(void) { return 0; }
