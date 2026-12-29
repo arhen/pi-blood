@@ -28,6 +28,8 @@ process.env.PATH = process.env.PATH.split(delimiter).filter((dir) => !existsSync
 
 // The colors do not depend on the terminal the tests are started from.
 process.env.COLORTERM = "truecolor";
+// Only the test of it asks for a newer release.
+process.env.PI_SKIP_VERSION_CHECK = "1";
 
 // `done`'s value, or a text that names what did not come.
 const within = (done, what) => new Promise((ok) => {
@@ -2063,6 +2065,33 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		assert.match(after, /qqq/);
 		assert.doesNotMatch(after, /zzz|secret musing/);
 		assert.match(s, /--- exited 0/);
+	},
+	async "terminal: a newer release is announced while the screen is in use, and a silent server delays nothing"() {
+		const at = setup();
+		let answers = true;
+		const web = createServer((req, res) => { if (answers) setTimeout(() => res.end('{"tag_name":"v99.0.0"}'), 2500); });
+		await new Promise((ok) => web.listen(0, "127.0.0.1", ok));
+		const env = { ...process.env, PI: pi, PI_SKIP_VERSION_CHECK: "", PI_BLOOD_VERSION_URL: "http://127.0.0.1:" + web.address().port + "/" };
+		const show = async (env, ...steps) => {
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, ...steps], { env });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			return s;
+		};
+		try {
+			const said = await show(env, "@0.5", "?", "cursor", "@5", "?", "\x03", "@0.3", "\x03", "@0.3");
+			const [early, late] = said.split(/\[cursor[^\]]*\]/);
+			assert.doesNotMatch(early, /Update available/);
+			assert.match(early, /pi-blood v/);
+			assert.match(late, /Update available: pi-blood 99\.0\.0 \(you have [^)]+\)\. Run `pi-blood update`\./);
+			assert.match(late, /What is new: https:\/\/github\.com\/arhen\/pi-blood\/releases/);
+			assert.doesNotMatch(await show({ ...env, PI_SKIP_VERSION_CHECK: "1" }, "@4", "?", "\x03", "@0.3", "\x03", "@0.3"), /Update available/);
+			answers = false;
+			const began = Date.now();
+			assert.match(await show(env, "@0.5", "?", "\x03", "@0.1", "\x03", "@0.1"), /--- exited 0/);
+			assert.ok(Date.now() - began < 3500, "took " + (Date.now() - began));
+		} finally { web.closeAllConnections(); web.close(); }
 	},
 	async "terminal: an extension draws header, footer and editor, and hears the keys"() {
 		const at = setup({ ".pi-blood/extensions/screen.js": `export default (pi) => {

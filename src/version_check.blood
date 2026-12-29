@@ -1,34 +1,44 @@
 namespace pi.release
 
 // Fetching with retries, and the newest released version. As upstream's utils/management-http.ts and
-// utils/version-check.ts (MIT). Only `update` asks by itself; the check at start needs `PI_BLOOD_VERSION_URL`.
+// utils/version-check.ts (MIT). `PI_BLOOD_VERSION_URL` is asked in place of [[LATEST]].
 
 const RETRIABLE: str = "408 425 429 500 502 503 504";
 
 pub struct Reply { status: u64 = 0, body: str = "" }
 
-fn get(url: str, agent: str, budget_ms: u64) -> Result<Reply, str> needs { pi.World, std.tasks.Tasks } {
-    let req = try {
-        http.ClientRequest.get(url).with_header("user-agent", agent)?.with_header("accept", "application/json")?
-    } catch { _ => return .Err("invalid request") }
-    let timed = req.with_timeout(http.ClientTimeout { headers_ms: budget_ms, total_ms: budget_ms, idle_ms: budget_ms })
-    let s = try { http.HttpStream.open(timed, pi.mcp.policy(url))? } catch { e => return .Err(e.describe()) }
-    defer http.HttpStream.close(move s)
-    let status = s.status().to_u64()
-    let body = try { s.read_all_text()? } catch { e => return .Err(e.describe()) }
-    .Ok(Reply { status, body })
+fn get(url: str, agent: str, budget_ms: u64, stop: std.tasks.CancelToken) -> Result<Reply, str> needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.tls.Live, pi.user_agent.Tls } {
+        let req = try {
+            http.ClientRequest.get(url).with_header("user-agent", agent)?.with_header("accept", "application/json")?
+        } catch { _ => return .Err("invalid request") }
+        let timed = req.with_timeout(http.ClientTimeout { headers_ms: budget_ms, total_ms: budget_ms, idle_ms: budget_ms })
+        let s = try { http.HttpStream.open_with_cancel(timed, pi.mcp.policy(url), stop)? } catch { e => return .Err(e.describe()) }
+        defer http.HttpStream.close(move s)
+        let status = s.status().to_u64()
+        let whole = std.bytes.Bytes.new()
+        loop {
+            let next = try { s.next_chunk_with_cancel(stop)? } catch { e => return .Err(e.describe()) }
+            let .Some(chunk) = next else { break }
+            whole.push_bytes(chunk)
+        }
+        .Ok(Reply { status, body: std.text.from_utf8_lossy(whole.view_of()) })
+    }
 }
 
 /// Up to `retries` more attempts after a failed connection or a passing server error, all within `budget_ms`;
-/// an attempt that takes `attempt_ms` counts as failed. Nothing is sent once `stop` is cancelled.
-pub fn fetch(url: str, agent: str, retries: u64, budget_ms: u64, attempt_ms: u64 = 4000, stop: Option<std.tasks.CancelToken> = .None) -> Result<Reply, str> needs { pi.World, std.tasks.Tasks } {
+/// an attempt that takes `attempt_ms` counts as failed. `stop` ends it at any point.
+pub fn fetch(url: str, agent: str, retries: u64, budget_ms: u64, attempt_ms: u64 = 4000, stop: Option<std.tasks.CancelToken> = .None) -> Result<Reply, str> needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
+    let never = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move never)
+    let token = stop ?? never.token()
     let end = pi.now_ms() + budget_ms
     let attempt: u64 = 0
     loop {
-        if stop is .Some(t) && t.is_cancelled() { return .Err("Request cancelled") }
+        if token.is_cancelled() { return .Err("Request cancelled") }
         let now = pi.now_ms()
         if now >= end { return .Err("Request timed out after ${budget_ms}ms") }
-        match get(url, agent, std.num.min<u64>(end - now, attempt_ms)) {
+        match get(url, agent, std.num.min<u64>(end - now, attempt_ms), token) {
             .Ok(r) => if attempt >= retries || !RETRIABLE.split(" ").contains("${r.status}") { return .Ok(r) },
             .Err(e) => if attempt >= retries { return .Err(e) },
         }
@@ -42,15 +52,19 @@ pub const INSTALLER: str = "https://raw.githubusercontent.com/arhen/pi-blood/mai
 pub const WINDOWS_INSTALLER: str = "https://raw.githubusercontent.com/arhen/pi-blood/main/install.ps1";
 pub const LATEST: str = "https://api.github.com/repos/arhen/pi-blood/releases/latest";
 
+pub const CHANGES: str = "https://github.com/arhen/pi-blood/releases";
+
+/// Where the newest release is asked for; "" offline.
 pub fn address() -> str needs { std.sys.Env } {
     if std.sys.Env.var("PI_OFFLINE") is .Some(v) { if !v.is_empty() { return "" } }
-    std.sys.Env.var("PI_BLOOD_VERSION_URL") ?? ""
+    let own = std.sys.Env.var("PI_BLOOD_VERSION_URL") ?? ""
+    if own.is_empty() { LATEST } else { own }
 }
 
 /// The newest release `url` names. `.Ok(.None)` when the answer names none.
-pub fn latest(url: str, current: str, retries: u64) -> Result<Option<Release>, str> needs { pi.World, std.tasks.Tasks } {
+pub fn latest(url: str, current: str, retries: u64, stop: Option<std.tasks.CancelToken> = .None) -> Result<Option<Release>, str> needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
     if url.is_empty() { return .Ok(.None) }
-    let r = match fetch(url, pi.user_agent.detailed(current), retries, 10000) { .Ok(x) => x, .Err(e) => return .Err(e) }
+    let r = match fetch(url, pi.user_agent.detailed(current), retries, 10000, 4000, stop) { .Ok(x) => x, .Err(e) => return .Err(e) }
     if r.status < 200 || r.status >= 300 { return .Ok(.None) }
     let v = std.json.Value.parse(r.body) ?? return .Err("The version check answer is not JSON")
     let version = pi.tool.text_at(v, "version").trim().clone()
@@ -68,10 +82,16 @@ pub fn compare(a: str, b: str) -> Option<i64> {
 }
 
 /// What the start of a session asks: one request, only a newer release, and never an error.
-pub fn check(url: str, current: str, skip: bool) -> Option<Release> needs { pi.World, std.tasks.Tasks } {
+pub fn check(url: str, current: str, skip: bool, stop: Option<std.tasks.CancelToken> = .None) -> Option<Release> needs { pi.Crew, std.sys.Net, http.HostLookup, std.sys.TlsRoots, std.tasks.Tasks } {
     if skip { return .None }
-    let found = latest(url, current, 0)
+    let found = latest(url, current, 0, stop)
     let release = match found { .Ok(r) => r, .Err(_) => return .None }
     let .Some(x) = release else { return .None }
     if pi.semver.newer(x.version, current) { .Some(x.clone()) } else { .None }
+}
+
+/// What the screen says about a newer release.
+pub fn notice(r: Release, current: str) -> str {
+    let note = if r.note.is_empty() { "" } else { "\n${r.note}" }
+    "Update available: pi-blood ${r.version} (you have $current). Run `pi-blood update`.$note\nWhat is new: $CHANGES"
 }
