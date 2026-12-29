@@ -6,7 +6,7 @@
 [Blood](https://blood-lang.org/).
 
 > [!WARNING]
-> **pi-blood is alpha (`0.1.6-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
+> **pi-blood is alpha (`0.1.7-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
 > Blood `0.0.23`.
 
 > [!NOTE]
@@ -38,7 +38,7 @@ It puts `pi-blood.exe` in `%LOCALAPPDATA%\Programs\pi-blood` and says how to add
 
 | | Version |
 |---|---|
-| pi-blood | 0.1.6-alpha |
+| pi-blood | 0.1.7-alpha |
 | pi it is ported from | 1.12.0 |
 | Blood | 0.0.23 |
 
