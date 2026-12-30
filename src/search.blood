@@ -101,8 +101,9 @@ fn escaped(s: str) -> str {
     out
 }
 
-/// Ripgrep reads a file that starts with a UTF-16 mark as UTF-16.
+/// Ripgrep reads a file that starts with a UTF-16 mark as UTF-16, and leaves out a UTF-8 mark.
 fn decoded(move raw: Vec<u8>) -> Vec<u8> {
+    if raw.len() > 2 && raw[0] == 0xef && raw[1] == 0xbb && raw[2] == 0xbf { return raw[3..].to_vec() }
     if raw.len() < 2 || !((raw[0] == 0xff && raw[1] == 0xfe) || (raw[0] == 0xfe && raw[1] == 0xff)) { return raw }
     let little = raw[0] == 0xff
     let text = ""
@@ -142,11 +143,20 @@ fn show(mut t: Tally, rel: str, number: u64, line: [u8], hit: bool) {
     t.lines += 1
 }
 
-fn scan(m: regex.Matcher, d: [u8], rel: str, context: u64, mut t: Tally) {
+/// Tells with one search that no line of a file matches. Lines are matched one at a time, so here "^" and "$" have to
+/// match at every line; for what has no such form ("\A", "\z", a flag switched off) there is no quick answer.
+fn whole(m: regex.Matcher, pattern: str) -> Option<regex.Matcher> {
+    for x in ["\\A", "\\z", "\\Z", "(?-", "-m"] { if pattern.contains(x) { return .None } }
+    if !pattern.contains("^") && !pattern.contains("$$") { return .Some(m.clone()) }
+    try { .Some(regex.Matcher.compile("(?m)$pattern", regex.CompileOptions {})?) } catch { regex.Refused { .. } => .None }
+}
+
+fn scan(m: regex.Matcher, quick: Option<regex.Matcher>, d: [u8], rel: str, context: u64, mut t: Tally) {
     // A NUL near the start marks a binary file, as in ripgrep and git.
     let probe = std.num.min<u64>(d.len(), 8192)
     if std.bytes.find_byte(d, 0, probe, 0) < probe { return }
-    if m.find_bytes_at(d, 0).is_none() { return }
+    if d.len() == 0 { return }
+    if quick is .Some(q) { if q.find_bytes_at(d, 0).is_none() { return } }
     let starts: Vec<u64> = [0]
     let at: u64 = 0
     while at < d.len() {
@@ -193,7 +203,9 @@ pub fn grep(v: std.json.Value, root: str, stop: std.tasks.CancelSource) -> pi.to
     if v.get_view("pattern") is .None { return pi.tool.bad("grep needs a pattern.") }
     let pattern = if pi.tool.flag_at(v, "literal", false) { escaped(given) } else { given.clone() }
     if pi.tool.flag_at(v, "ignoreCase", false) { pattern = "(?i)$pattern" }
+    let st = pi.tools.followed(root) ?? return pi.tool.bad("Path not found: $root")
     let m = regex.Matcher.compile(pattern, regex.CompileOptions {}) ?? return pi.tool.bad("Invalid pattern: $given")
+    let quick = whole(m, pattern)
     let only = pi.tool.text_at(v, "glob")
     let negated = only.starts_with("!")
     if negated { only = only[1..].clone() }
@@ -205,10 +217,9 @@ pub fn grep(v: std.json.Value, root: str, stop: std.tasks.CancelSource) -> pi.to
         if asked > 0.0 { context = std.num.min<f64>(asked, 9007199254740991.0).to_u64() }
     }
     let t = Tally { limit: pi.tool.limit_at(v, "limit", 100), out: std.bytes.Bytes.new() }
-    let st = pi.tools.followed(root) ?? return pi.tool.bad("Path not found: $root")
     if !(st.kind is .Dir) {
         let raw = std.sys.Fs.read(root) ?? return pi.tool.bad("$root could not be read")
-        scan(m, decoded(move raw), pi.context.leaf(root), context, mut t)
+        scan(m, quick, decoded(move raw), pi.context.leaf(root), context, mut t)
     } else {
         // ponytail: one file at a time; split the walk across tasks if searches of huge trees get slow.
         let w = walker(pi.paths.canonical(root), walk.GitIgnorePolicy.RepoOnly)
@@ -218,7 +229,7 @@ pub fn grep(v: std.json.Value, root: str, stop: std.tasks.CancelSource) -> pi.to
             if !(e.kind is .File) || !wanted(g.clone(), negated, e.rel) { continue }
             if (std.sys.Fs.stat(e.path) ?? continue).len > MAX_FILE { continue }
             let raw = std.sys.Fs.read(e.path) ?? continue
-            scan(m, decoded(move raw), e.rel, context, mut t)
+            scan(m, quick, decoded(move raw), e.rel, context, mut t)
         }
     }
     if t.n == 0 { return pi.tool.ok("No matches found") }
