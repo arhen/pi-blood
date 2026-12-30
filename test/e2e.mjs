@@ -350,6 +350,8 @@ const leaderResult = () => lastResult(seen.map((q, i) => [q, i]).filter(([q]) =>
 // Git's shell on Windows counts its processes itself.
 const PID = windows ? "cat /proc/$$/winpid" : "echo $$";
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+// A shell makes the file before it writes to it.
+const written = (path) => existsSync(path) && readFileSync(path, "utf8").trim() !== "";
 async function until(done, why) {
 	for (let i = 0; !done(); i++) {
 		if (i > 1200) assert.fail(why());
@@ -826,7 +828,7 @@ const rpc = (id, method, params) => new Promise((ok) => { next = ok; mcp.stdin.w
 		let out = "";
 		child.stdout.on("data", (d) => (out += d));
 		child.stdin.write('{"type":"prompt","message":"go"}\n');
-		await until(() => existsSync(join(at.cwd, "a")) && existsSync(join(at.cwd, "b")), () => out);
+		await until(() => written(join(at.cwd, "a")) && existsSync(join(at.cwd, "b")), () => out);
 		child.stdin.write('{"type":"abort"}\n');
 		await until(() => out.includes('"type":"agent_settled"'), () => out.slice(-2000));
 		child.stdin.end();
@@ -2572,7 +2574,7 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 	},
 	async "subagent: cancel stops the child, and no child outlives a killed leader"() {
 		const at = setup();
-		team([script_of('const r = await tools.subagent({ agent: "a", task: "SLEEP", write: true }); const run = /run_[0-9a-z]+_[0-9a-f]+/.exec(r)[0]; await tools.bash({ command: "while [ ! -f started ]; do sleep 0.05; done" }); return await tools.subagent_cancel({ runId: run })'), { text: "done" }], () => ({ calls: [["bash", { command: PID + " > " + join(at.cwd, "started") + "; sleep 60" }]] }));
+		team([script_of('const r = await tools.subagent({ agent: "a", task: "SLEEP", write: true }); const run = /run_[0-9a-z]+_[0-9a-f]+/.exec(r)[0]; await tools.bash({ command: "while [ ! -s started ]; do sleep 0.05; done" }); return await tools.subagent_cancel({ runId: run })'), { text: "done" }], () => ({ calls: [["bash", { command: PID + " > " + join(at.cwd, "started") + "; sleep 60" }]] }));
 		const r = await run(at, ["-p", ...M, "go"]);
 		assert.equal(r.code, 0, r.err);
 		// The notice that the task is over may start a turn of its own after this result.
