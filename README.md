@@ -6,7 +6,7 @@
 [Blood](https://blood-lang.org/).
 
 > [!WARNING]
-> **pi-blood is alpha (`0.1.11-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
+> **pi-blood is alpha (`0.1.12-alpha`) and will change a lot, with no backward compatibility before `1.0`.** It targets
 > Blood `0.0.23`.
 
 > [!NOTE]
@@ -39,7 +39,7 @@ is one; `PI_SKIP_VERSION_CHECK=1` turns that check off.
 
 | | Version |
 |---|---|
-| pi-blood | 0.1.11-alpha |
+| pi-blood | 0.1.12-alpha |
 | pi it is ported from | 1.12.0 |
 | Blood | 0.0.23 |
 
