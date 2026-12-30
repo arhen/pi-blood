@@ -2043,6 +2043,54 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		assert.match(s, /got Bo/);
 		assert.match(s, /--- exited 0/);
 	},
+	async "terminal: the model asks questions, the answers go back to it"() {
+		const questions = [
+			{ question: "Which store?", header: "Store", options: [{ label: "SQLite (Recommended)", description: "One file, no server", preview: "app.db\napp.db-wal" }, { label: "Postgres", description: "A server of its own" }] },
+			{ question: "Which parts?", header: "Parts", multiSelect: true, options: [{ label: "Search", description: "Find things" }, { label: "Export", description: "Take things out" }] },
+		];
+		// The title row folds and opens the box, another row does not. The box stands at the bottom of the 30 rows.
+		const click = (row) => ["\x1b[<0;9;" + row + "M", "\x1b[<0;9;" + row + "m", "@0.3"];
+		const CLICKS = [...click(16), "?", ...click(11), "?", ...click(29), "?"];
+		for (const tuiMode of ["fullscreen", "regular"]) {
+			const at = setup({ ".pi-blood/settings.json": { tuiMode } });
+			plays({ calls: [["ask_user_question", { questions }]] }, { text: "thanks" });
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, at.home, "@0.5", "go\r", "@1", "?", "\x1bs", "@0.3", "?", "\r", "@0.3", "?", ...(tuiMode === "fullscreen" ? CLICKS : []), "\r", "@0.3", "\r", "\x1b[B", "\x1b[B", "\r", "own idea", "@0.3", "?", "\r", "@0.3", "?", "\x13", "@1", "?", "\x03", "\x03", "@0.3"], { env: { ...process.env, PI: pi } });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			child.stderr.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			if (process.env.SHOW) console.log(s);
+			assert.match(s, /▾ Questions \(1\/2\)/);
+			assert.match(s, /→ SQLite \(Recommended\) .*One file, no server/);
+			assert.match(s, /app\.db-wal/);
+			const folds = s.match(/[▾▸](?= Questions \(1\/2\))/g).join("");
+			assert.equal(folds, tuiMode === "fullscreen" ? "▾▸▾▾▸▾" : "▾▸▾");
+			assert.match(s, /> own idea/);
+			assert.match(s, /✓ Search, own idea/);
+			assert.match(s, /Asked/);
+			assert.match(s, /thanks/);
+			assert.match(s, /--- exited 0/);
+			assert.match(JSON.stringify(seen[1].body.messages.at(-1)), /User has answered your questions: .*Which store\?.*=.*SQLite \(Recommended\).*selected preview: app\.db.*Which parts\?.*=.*Search, own idea/);
+			assert.ok(seen[0].body.tools.some((t) => t.name === "ask_user_question"));
+		}
+		// A script asks too, and Esc declines. A terminal that goes away while a question is open does not keep pi.
+		const code = "// @title: ask\nreturn await tools.ask_user_question(" + JSON.stringify({ questions: questions.slice(0, 1) }) + ")";
+		for (const [steps, end] of [[["\x1b", "@1", "\x03", "\x03", "@0.3"], /--- exited 0/], [["lose"], /--- left/]]) {
+			plays({ calls: [["codemode", { code }]] }, { text: "fine" });
+			const child = spawn("python3", ["-I", join(root, "test/tui.py"), base, setup().home, "@0.5", "go\r", "@1", "?", ...steps], { env: { ...process.env, PI: pi } });
+			let s = "";
+			child.stdout.on("data", (d) => (s += d));
+			child.stderr.on("data", (d) => (s += d));
+			await new Promise((ok) => child.on("close", ok));
+			assert.match(s, /▾ Questions \(1\/1\)/);
+			assert.match(s, end);
+			if (steps.length > 1) assert.match(JSON.stringify(seen[1].body.messages.at(-1)), /User declined to answer questions/);
+		}
+		// Nobody can answer without a terminal, so the model does not get the tool.
+		plays({ text: "ok" });
+		await run(setup(), ["-p", "go"]);
+		assert.ok(!seen[0].body.tools.some((t) => t.name === "ask_user_question"));
+	},
 	async "a relative --agent-dir is read from the working directory"() {
 		const at = setup({ "work/agent/models.json": { providers: { local: { baseUrl: "http://127.0.0.1:9/v1", api: "openai-completions", apiKey: "test", models: [{ id: "agent-dir-model" }] } } } });
 		const r = await run(at, ["--list-models", "agent-dir", "--agent-dir", "agent"]);

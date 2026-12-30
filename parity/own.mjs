@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 const COMMIT = "ed50bb6c";
 const repo = process.env.PI_EXTENSIONS ?? join(homedir(), "Code/personal/pi-extensions");
 const dir = join(resolve(import.meta.dirname, ".."), "parity/own");
-const FEATURES = { subagent: "packages/core/pi-core-subagent", goal: "packages/core/pi-core-goal", mode: "packages/add/pi-add-mode", screen: "packages/add/pi-senja" };
+const FEATURES = { subagent: "packages/core/pi-core-subagent", goal: "packages/core/pi-core-goal", ask: "packages/core/pi-core-ask", mode: "packages/add/pi-add-mode", screen: "packages/add/pi-senja" };
 const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", maxBuffer: 1 << 26 });
 const read = (f) => existsSync(join(dir, f + ".tsv")) ? readFileSync(join(dir, f + ".tsv"), "utf8").split("\n").filter((l) => l && !l.startsWith("#")).map((l) => { const [id, title, status = "pending", test = "", note = ""] = l.split("\t"); return { id, title, status, test, note }; }) : [];
 

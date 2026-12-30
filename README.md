@@ -49,7 +49,7 @@ The maintainer keeps pi-blood up to date with upstream pi.
 
 - A few connections first: Radius, OpenAI, Anthropic and OpenCode.
 - Some earlier [pi extensions](https://github.com/arhen/pi-extensions) are now built in: subagents, goals, modes,
-  token speed and the look of the screen.
+  questions to the user, token speed and the look of the screen.
 
 ## What we do differently
 
