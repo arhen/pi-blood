@@ -7,22 +7,69 @@ fn model_fields(m: pi.model.Model) -> str {
     "{\"provider\":${pi.tool.quoted(m.provider)},\"id\":${pi.tool.quoted(m.id)},\"name\":${pi.tool.quoted(m.name)},\"api\":${pi.tool.quoted(m.api)},\"reasoning\":${flag(m.has("r"))},\"contextWindow\":${m.context},\"maxTokens\":${m.max_output}}"
 }
 
+/// Neighbouring built-in models of one provider, as extensions see them. They never change while pi runs.
+pub struct Shelf { provider: str, local: bool, ids: Vec<str> = [], fields: Vec<str> = [], joined: str = "" }
+
+fn shelves() -> Vec<Shelf> {
+    let out: Vec<Shelf> = []
+    for m in pi.model.built_in() {
+        let local = m.base.starts_with("http://")
+        if out.len() == 0 || out[out.len() - 1].provider != m.provider || out[out.len() - 1].local != local { out.push(Shelf { provider: m.provider.clone(), local }) }
+        let k = out.len() - 1
+        out[k].ids.push(m.id.clone())
+        out[k].fields.push(model_fields(m))
+    }
+    for k in 0..out.len() { out[k].joined = std.text.join(out[k].fields, ",") }
+    out
+}
+
 fn live(a: Agent) -> bool { a.host.ext.vm is .Some(_) }
+
+/// One lookup per provider: a key can be a command to run.
+fn Agent.usable_here(a: Agent, m: pi.model.Model, mut have: Map<str, bool>) -> bool needs { pi.World, std.tasks.Tasks } {
+    if (try have.get(m.provider)) is .Ok(k) { return k }
+    let k = !a.models.key(m, false).is_empty() || m.base.starts_with("http://")
+    let _ = have.insert(m.provider.clone(), k)
+    k
+}
 
 /// Rebuilds what `ctx` shows.
 pub fn Agent.sync(mut a: Agent) needs { pi.World, std.tasks.Tasks } {
     if !live(a) { return }
+    if a.shelves.len() == 0 { a.shelves = shelves() }
     let have: Map<str, bool> = Map.new<str, bool>()
     let models: Vec<str> = []
     let unready: Vec<str> = []
-    for m in a.models.all() {
-        // One lookup per provider: a key can be a command to run.
-        let known = if (try have.get(m.provider)) is .Ok(k) { k } else {
-            let k = !a.models.key(m, false).is_empty() || m.base.starts_with("http://")
-            let _ = have.insert(m.provider.clone(), k)
-            k
+    // The order and the replacements of [[pi.model.Registry.all]], without reading the whole catalog each time.
+    let taken: Set<str> = Set.new<str>()
+    let mixed: Set<str> = Set.new<str>()
+    let virtual: Set<str> = Set.new<str>()
+    for v in a.models.virtuals { let _ = virtual.insert("${v.provider}/${v.id}"); let _ = mixed.insert(v.provider.clone()) }
+    for m in a.models.custom {
+        let _ = taken.insert("${m.provider}/${m.id}")
+        let _ = mixed.insert(m.provider.clone())
+        if virtual.contains("${m.provider}/${m.id}") { continue }
+        if a.usable_here(m, mut have) { models.push(model_fields(m)) } else if a.host.ext.reads_models { unready.push(model_fields(m)) }
+    }
+    for s in a.shelves {
+        if a.models.replaced.contains(s.provider) || (a.models.listed_radius && s.provider == "radius") { continue }
+        let probe = pi.model.Model { provider: s.provider.clone(), id: "", name: "", api: "", base: if s.local { "http://" } else { "" } }
+        let known = a.usable_here(probe, mut have)
+        if !known && !a.host.ext.reads_models { continue }
+        let rows: Vec<str> = []
+        if !mixed.contains(s.provider) { rows.push(s.joined.clone()) } else {
+            for i in 0..s.ids.len() {
+                let name = "${s.provider}/${s.ids[i]}"
+                if !taken.contains(name) && !virtual.contains(name) { rows.push(s.fields[i].clone()) }
+            }
         }
-        if known || m.api == pi.virtual_models.API { models.push(model_fields(m)) } else if a.host.ext.reads_models { unready.push(model_fields(m)) }
+        for r in rows { if known { models.push(r.clone()) } else { unready.push(r.clone()) } }
+    }
+    for i in 0..a.models.virtuals.len() {
+        let v = a.models.virtuals[i].clone()
+        // Of two with one name the later stays.
+        if a.models.virtuals[i + 1..].any({ w => w.provider == v.provider && w.id == v.id }) { continue }
+        if v.api == pi.virtual_models.API || a.usable_here(v, mut have) { models.push(model_fields(v)) } else if a.host.ext.reads_models { unready.push(model_fields(v)) }
     }
     let scoped: Vec<str> = []
     if a.scope.len() > 0 {
