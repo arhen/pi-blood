@@ -2729,6 +2729,63 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 			assert.ok(!printed.includes(key) && !printed.includes("PI_BLOOD_RUN_KEY"), printed);
 		}
 	},
+	async "vctx: disabled by default, --vctx declares read_ref, wraps HSA empty read, folds on /vctx flush, and retrieves via read_ref"() {
+		// 1. Default run (VCTX off): read_ref is NOT declared and empty read stays empty.
+		const offAt = setup({ "work/empty.txt": "" });
+		plays({ calls: [["read", { path: "empty.txt" }]] }, { text: "plain" });
+		const offRes = await run(offAt, ["-p", ...M, "check empty.txt"]);
+		assert.equal(offRes.code, 0, offRes.err);
+		assert.ok(!JSON.stringify(seen[0].body.tools ?? []).includes("read_ref"), "read_ref hidden when VCTX is off");
+		assert.ok(!JSON.stringify(seen[1].body.messages).includes("EMPTY_RESULT"), "HSA off when VCTX is off");
+
+		// 2. --vctx run in RPC mode: declares read_ref, wraps empty read, /vctx flush archives old turns, read_ref retrieves obs_001.
+		const big = Array.from({ length: 60 }, (_, i) => `archived-marker-line-${i} ${"x".repeat(40)}`).join("\n");
+		const onAt = setup({ "work/empty.txt": "", "work/big.txt": big });
+		const calls = [
+			{ calls: [["read", { path: "empty.txt" }]] },
+			{ calls: [["read", { path: "big.txt" }]] },
+			{ calls: [["bash", { command: "echo step3" }]] },
+			{ calls: [["bash", { command: "echo step4" }]] },
+			{ text: "all four done" },
+			{ calls: [["read_ref", { id: "obs_001", startLine: 1, endLine: 5 }]] },
+			{ text: "retrieved archived line" },
+		];
+		plays(...calls);
+		const child = start(onAt, ["--mode", "rpc", "--vctx", ...M], { VCTX_HOT_WINDOW: "2" });
+		let out = "";
+		child.stdout.on("data", (d) => (out += d));
+		const send = (obj) => child.stdin.write(JSON.stringify(obj) + "\n");
+
+		send({ id: "p1", type: "prompt", message: "run steps" });
+		await until(() => out.includes('"text":"all four done"') && out.includes('"type":"agent_settled"'), () => out.slice(-3000));
+		assert.ok(JSON.stringify(seen[0].body.tools ?? []).includes("read_ref"), "read_ref declared with --vctx");
+		assert.ok(JSON.stringify(seen[1].body.messages).includes('EMPTY_RESULT: Tool \\"read\\"') || JSON.stringify(seen[1].body.messages).includes('EMPTY_RESULT: Tool "read"'), "HSA wrapped empty read");
+
+		// Flush older turns into gen_001 / obs_001.
+		send({ id: "f1", type: "prompt", message: "/vctx flush" });
+		await until(() => out.includes("tokens saved"), () => out.slice(-2000));
+
+		// Next prompt sees the capsule (not raw big.txt) and retrieves obs_001 with read_ref.
+		send({ id: "p2", type: "prompt", message: "fetch archived marker" });
+		await until(() => out.includes('"text":"retrieved archived line"') && out.split('"type":"agent_settled"').length >= 3, () => out.slice(-3000));
+		child.stdin.end();
+		await new Promise((ok) => child.on("close", ok));
+
+		const lastReq = JSON.stringify(seen.at(-1).body.messages);
+		assert.ok(lastReq.includes("gen_001"), "capsule projected into request");
+		assert.ok(lastReq.includes("archived-marker-line-0"), "read_ref restored archived output");
+		// Verify the prompt BEFORE read_ref did NOT send raw big.txt body.
+		const beforeReadRef = JSON.stringify(seen.at(-2).body.messages);
+		assert.ok(beforeReadRef.includes("gen_001"), "capsule projected on p2");
+		assert.ok(!beforeReadRef.includes("archived-marker-line-50"), "raw big.txt was folded out of prompt");
+		// Provider cache telemetry persisted to metrics.jsonl under ~/.pi-blood/vctx/<sessionId>/.
+		const vctxDir = join(onAt.home, ".pi-blood", "vctx");
+		assert.ok(existsSync(vctxDir), "vctx storage root created");
+		const sessions = readdirSync(vctxDir);
+		assert.ok(sessions.length >= 1, "session dir created");
+		const metrics = readFileSync(join(vctxDir, sessions[0], "metrics.jsonl"), "utf8");
+		assert.ok(metrics.includes('"source":"provider"'), "provider metrics logged");
+	},
 };
 
 let failed = 0;

@@ -1,0 +1,502 @@
+/// Hardened L3 disk archive for VCTX refs (`obs_XXX.txt`), binary attachments,
+/// UTF-8 safe line/byte pagination, and retention pruning of ref-less sessions.
+namespace pi.vctx_store
+
+const FILE_ORIENTED_TOOLS: str = "read read_file view get_file edit write";
+const SHELL_ORIENTED_TOOLS: str = "bash powershell exec shell";
+
+pub struct Store {
+    storage_root: str,
+    session_id: str,
+    sanitized_id: str,
+    session_dir: str,
+    refs_dir: str,
+    metrics_path: str,
+}
+
+pub struct ReadResult {
+    found: bool = false,
+    text: str = "",
+    total_lines: u64 = 0,
+    start_line: u64 = 1,
+    end_line: u64 = 0,
+    truncated: bool = false,
+    next_start_line: Option<u64> = .None,
+    next_byte_offset: Option<u64> = .None,
+    error: str = "",
+}
+
+pub fn sanitize_session_id(session_id: str) -> str {
+    let trimmed = session_id.trim()
+    let out = std.bytes.Bytes.new()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-'
+        out.push_byte(if ok { b } else { '_' })
+        if out.len() >= 128 { break }
+    }
+    let cleaned = out.to_str() ?? ""
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." { "default" } else { cleaned }
+}
+
+pub fn format_ref_id(seq: u64) -> str {
+    if seq < 10 { "obs_00$seq" } else if seq < 100 { "obs_0$seq" } else { "obs_$seq" }
+}
+
+pub fn format_gen_id(seq: u64) -> str {
+    if seq < 10 { "gen_00$seq" } else if seq < 100 { "gen_0$seq" } else { "gen_$seq" }
+}
+
+pub fn valid_ref_id(id: str) -> bool {
+    if !id.starts_with("obs_") || id.len() <= 4 { return false }
+    for i in 4..id.len() {
+        let b = id.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+pub fn parse_ref_seq(id: str) -> Option<u64> {
+    if !valid_ref_id(id) { return .None }
+    try { std.num.parse_u64(id[4..])? }
+}
+
+pub fn valid_attachment_name(name: str) -> bool {
+    let dot = name.rfind(".") ?? return false
+    if dot <= 4 || dot + 1 >= name.len() { return false }
+    for i in (dot + 1)..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) { return false }
+    }
+    let stem = name[0..dot].clone()
+    if (try stem.find("-")) is .Ok(dash) {
+        if !valid_ref_id(stem[0..dash].clone()) || dash + 1 >= stem.len() { return false }
+        for i in (dash + 1)..stem.len() {
+            let b = stem.byte(i)
+            if b < '0' || b > '9' { return false }
+        }
+        true
+    } else {
+        valid_ref_id(stem)
+    }
+}
+
+pub fn count_lines(text: str) -> u64 {
+    if text.is_empty() { return 0 }
+    let lines: u64 = 1
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { lines += 1 }
+    }
+    lines
+}
+
+pub fn format_byte_size(bytes: u64) -> str {
+    if bytes < 1024 { return "${bytes}B" }
+    if bytes < 1024 * 1024 {
+        let tenths = (bytes * 10 + 512) / 1024
+        return "${tenths / 10}.${tenths % 10}KB"
+    }
+    let tenths = (bytes * 10 + 524288) / (1024 * 1024)
+    "${tenths / 10}.${tenths % 10}MB"
+}
+
+fn word_in(list: str, needle: str) -> bool {
+    for w in list.split(" ") { if w == needle { return true } }
+    false
+}
+
+fn pick_string(args: std.json.Value, keys: Vec<str>) -> str {
+    for k in keys {
+        let s = pi.tool.text_at(args, k).trim()
+        if !s.is_empty() { return s }
+    }
+    ""
+}
+
+pub fn collapse_and_clip(raw: str, max_len: u64) -> str {
+    let parts: Vec<str> = []
+    for line in std.text.replace(raw, "\r", "\n").split("\n") {
+        for piece in line.trim().split(" ") {
+            let p = piece.trim()
+            if !p.is_empty() { parts.push(p) }
+        }
+    }
+    let joined = std.text.join(parts, " ")
+    if joined.len() <= max_len { return joined }
+    if max_len <= 3 { return joined[0..joined.floor_char_boundary(max_len)].clone() }
+    let cut = joined.floor_char_boundary(max_len - 3)
+    "${joined[0..cut]}..."
+}
+
+fn normalize_artifact_path(raw: str) -> str {
+    let s = std.text.replace(raw.trim(), "\\", "/")
+    if s.is_empty() { return pi.vctx_hsa.UNKNOWN_SENTINEL.clone() }
+    let norm = std.path.normalize(s)
+    if norm.starts_with("./") { norm[2..].clone() } else { norm }
+}
+
+/// Concise human-readable label for a tool call inside an archived capsule.
+pub fn extract_summary_target(tool_name: str, args: std.json.Value) -> str {
+    let norm = std.text.lower(tool_name.trim())
+    if word_in(FILE_ORIENTED_TOOLS, norm) {
+        let p = pick_string(args, ["path", "file_path", "filePath", "file"])
+        if !p.is_empty() { return collapse_and_clip(normalize_artifact_path(p), 80) }
+    }
+    if word_in(SHELL_ORIENTED_TOOLS, norm) {
+        let cmd = pick_string(args, ["command", "cmd"])
+        if !cmd.is_empty() { return collapse_and_clip(cmd, 60) }
+        return collapse_and_clip(if tool_name.is_empty() { pi.vctx_hsa.UNKNOWN_SENTINEL.clone() } else { tool_name }, 60)
+    }
+    let pattern = pick_string(args, ["pattern", "query", "glob"])
+    let target = pick_string(args, ["path", "file_path", "filePath", "dir", "directory"])
+    if !pattern.is_empty() && !target.is_empty() {
+        return collapse_and_clip("\"$pattern\" ${normalize_artifact_path(target)}", 60)
+    }
+    if !pattern.is_empty() { return collapse_and_clip("\"$pattern\"", 60) }
+    if !target.is_empty() { return collapse_and_clip(normalize_artifact_path(target), 60) }
+    collapse_and_clip(if tool_name.is_empty() { pi.vctx_hsa.UNKNOWN_SENTINEL.clone() } else { tool_name }, 60)
+}
+
+pub fn Store.new(storage_root: str, session_id: str) -> Store {
+    let sanitized = sanitize_session_id(session_id)
+    let session_dir = std.path.join(storage_root, sanitized)
+    let refs_dir = std.path.join(session_dir, "refs")
+    let metrics_path = std.path.join(session_dir, "metrics.jsonl")
+    Store {
+        storage_root: storage_root.clone(),
+        session_id: session_id.clone(),
+        sanitized_id: sanitized,
+        session_dir,
+        refs_dir,
+        metrics_path,
+    }
+}
+
+fn is_path_inside(root_real: str, candidate_real: str) -> bool {
+    if candidate_real == root_real { return true }
+    let prefix = if root_real.ends_with("/") { root_real.clone() } else { "$root_real/" }
+    candidate_real.starts_with(prefix)
+}
+
+fn is_non_symlink_dir(path: str) -> Result<bool, str> needs { pi.Crew } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => {
+            if st.kind is .Symlink || !(st.kind is .Dir) {
+                return .Err("Unsafe storage directory \"$path\": expected non-symlink directory.")
+            }
+            .Ok(true)
+        }
+        .Err(e) => if e.kind is std.sys.IoKind.NotFound { .Ok(false) } else { .Err("Cannot inspect storage directory \"$path\"") },
+    }
+}
+
+/// Ensures `base_dir` and each relative child exist as non-symlink `0700` directories inside `base_dir`.
+pub fn ensure_safe_dir_chain(base_dir: str, segments: Vec<str>) -> Result<str, str> needs { pi.Crew } {
+    match is_non_symlink_dir(base_dir) {
+        .Ok(true) => pi.close_folder(base_dir),
+        .Ok(false) => {
+            try { std.sys.Fs.make_dir_all(base_dir)? } catch { _ => return .Err("Failed to create storage root \"$base_dir\"") }
+            match is_non_symlink_dir(base_dir) {
+                .Ok(true) => pi.close_folder(base_dir),
+                .Ok(false) => return .Err("Storage root \"$base_dir\" missing after creation"),
+                .Err(why) => return .Err(why.clone()),
+            }
+        }
+        .Err(why) => return .Err(why.clone()),
+    }
+    let root_real = std.sys.Fs.resolve(base_dir) ?? return .Err("Failed to resolve storage root \"$base_dir\"")
+    let current = base_dir.clone()
+    for seg in segments {
+        current = std.path.join(current, seg)
+        match is_non_symlink_dir(current) {
+            .Ok(true) => pi.close_folder(current),
+            .Ok(false) => {
+                try { std.sys.Fs.make_dir_all(current)? } catch { _ => return .Err("Failed to create storage directory \"$current\"") }
+                match is_non_symlink_dir(current) {
+                    .Ok(true) => pi.close_folder(current),
+                    .Ok(false) => return .Err("Storage directory \"$current\" missing after creation"),
+                    .Err(why) => return .Err(why.clone()),
+                }
+            }
+            .Err(why) => return .Err(why.clone()),
+        }
+    }
+    let cur_real = std.sys.Fs.resolve(current) ?? return .Err("Failed to resolve storage directory \"$current\"")
+    if !is_path_inside(root_real, cur_real) {
+        return .Err("Unsafe storage path \"$current\" resolves outside \"$base_dir\".")
+    }
+    .Ok(current)
+}
+
+/// Verifies an existing directory chain without creating missing directories.
+pub fn verify_existing_dir_chain(base_dir: str, segments: Vec<str>) -> Result<bool, str> needs { pi.Crew } {
+    match is_non_symlink_dir(base_dir) {
+        .Ok(true) => {}
+        .Ok(false) => return .Ok(false),
+        .Err(why) => return .Err(why.clone()),
+    }
+    let root_real = std.sys.Fs.resolve(base_dir) ?? return .Err("Failed to resolve storage root \"$base_dir\"")
+    let current = base_dir.clone()
+    for seg in segments {
+        current = std.path.join(current, seg)
+        match is_non_symlink_dir(current) {
+            .Ok(true) => {}
+            .Ok(false) => return .Ok(false),
+            .Err(why) => return .Err(why.clone()),
+        }
+    }
+    let cur_real = std.sys.Fs.resolve(current) ?? return .Err("Failed to resolve storage directory \"$current\"")
+    if !is_path_inside(root_real, cur_real) {
+        return .Err("Unsafe storage path \"$current\" resolves outside \"$base_dir\".")
+    }
+    .Ok(true)
+}
+
+pub fn Store.get_max_ref_seq(s: Store) -> u64 needs { pi.Crew } {
+    match verify_existing_dir_chain(s.storage_root, [s.sanitized_id.clone(), "refs"]) {
+        .Ok(true) => {}
+        _ => return 0,
+    }
+    let entries = std.sys.Fs.list(s.refs_dir) ?? return 0
+    let max_seq: u64 = 0
+    for e in entries {
+        if !e.name.ends_with(".txt") { continue }
+        let stem = e.name[0..e.name.len() - 4].clone()
+        if parse_ref_seq(stem) is .Some(seq) {
+            if seq > max_seq { max_seq = seq }
+        }
+    }
+    max_seq
+}
+
+/// Writes `obs_XXX.txt` atomically with `0600` permissions, refusing symlinks or overwriting an existing ref.
+pub fn Store.write_ref(s: Store, ref_id: str, content: str) -> Result<str, str> needs { pi.Crew } {
+    if !valid_ref_id(ref_id) { return .Err("Invalid refId \"$ref_id\". Expected format \"obs_001\".") }
+    let _ = match ensure_safe_dir_chain(s.storage_root, [s.sanitized_id.clone(), "refs"]) {
+        .Ok(d) => d.clone(),
+        .Err(why) => return .Err(why.clone()),
+    }
+    let target = std.path.join(s.refs_dir, "$ref_id.txt")
+    if (try std.sys.Fs.lstat(target)) is .Ok(st) {
+        if st.kind is .Symlink || !(st.kind is .File) {
+            return .Err("Refusing to overwrite symlink or non-regular file \"$target\".")
+        }
+        return .Err("Reference \"$ref_id\" already exists on disk.")
+    }
+    let done = try { pi.write_private(target, std.bytes.of_str(content).view_of())? }
+    match done {
+        .Ok(_) => .Ok(target),
+        .Err(e) => .Err("Failed to write reference \"$ref_id\": ${pi.tools.why(e)}"),
+    }
+}
+
+/// Writes a binary attachment (e.g. screenshot) next to its ref with `0600` permissions.
+pub fn Store.write_attachment(s: Store, name: str, data: [u8]) -> Result<(), str> needs { pi.Crew } {
+    if !valid_attachment_name(name) { return .Err("Invalid attachment name \"$name\".") }
+    let _ = match ensure_safe_dir_chain(s.storage_root, [s.sanitized_id.clone(), "refs"]) {
+        .Ok(d) => d.clone(),
+        .Err(why) => return .Err(why.clone()),
+    }
+    let target = std.path.join(s.refs_dir, name)
+    if (try std.sys.Fs.lstat(target)) is .Ok(_) { return .Err("Attachment \"$name\" already exists.") }
+    match try { pi.write_private(target, data)? } {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("Failed to write attachment \"$name\": ${pi.tools.why(e)}"),
+    }
+}
+
+/// Appends one UTF-8 line to `metrics.jsonl` without following symlinks, enforcing `0700`/`0600`.
+pub fn Store.append_metrics_line(s: Store, line: str) -> Result<(), str> needs { pi.Crew } {
+    let _ = match ensure_safe_dir_chain(s.storage_root, [s.sanitized_id.clone()]) {
+        .Ok(d) => d.clone(),
+        .Err(why) => return .Err(why.clone()),
+    }
+    if (try std.sys.Fs.lstat(s.metrics_path)) is .Ok(st) {
+        if st.kind is .Symlink || !(st.kind is .File) {
+            return .Err("Refusing to append to symlink or non-regular file \"${s.metrics_path}\".")
+        }
+    }
+    let done = try {
+        let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(s.metrics_path), std.sys.OpenHow.Append, 0o600)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = try std.os.fchmod(fd.borrow().raw_fd(), 384u32)
+        std.sys.Fs.write_all(fd, std.bytes.of_str(line).view_of())?
+    }
+    match done {
+        .Ok(_) => .Ok(()),
+        .Err(e) => .Err("Failed to append metrics: ${pi.tools.why(e)}"),
+    }
+}
+
+/// Reads a stored ref with optional line range and UTF-8 safe byte cap + `start_byte_offset` resume.
+pub fn Store.read_ref(s: Store, ref_id: str, start_line: Option<u64>, end_line: Option<u64>, max_bytes: u64, start_byte_offset: u64) -> ReadResult needs { pi.Crew } {
+    if !valid_ref_id(ref_id) {
+        return ReadResult { found: false, error: "Invalid refId \"$ref_id\". Use \"obs_XXX\", \"gen_XXX\", or \"manifest\"." }
+    }
+    match verify_existing_dir_chain(s.storage_root, [s.sanitized_id.clone(), "refs"]) {
+        .Ok(true) => {}
+        .Ok(false) => return ReadResult { found: false, error: "Reference \"$ref_id\" not found on disk." },
+        .Err(why) => return ReadResult { found: false, error: why.clone() },
+    }
+    let target = std.path.join(s.refs_dir, "$ref_id.txt")
+    match try std.sys.Fs.lstat(target) {
+        .Ok(st) => {
+            if st.kind is .Symlink || !(st.kind is .File) {
+                return ReadResult { found: false, error: "Refusing to read symlink or non-regular reference \"$ref_id\"." }
+            }
+        }
+        .Err(e) => {
+            if e.kind is std.sys.IoKind.NotFound {
+                return ReadResult { found: false, error: "Reference \"$ref_id\" not found on disk." }
+            }
+            return ReadResult { found: false, error: "Cannot access reference \"$ref_id\"." }
+        }
+    }
+    let raw = std.sys.Fs.read_text(target) ?? return ReadResult { found: false, error: "Reference \"$ref_id\" could not be read." }
+    slice_text_lines(raw, start_line, end_line, max_bytes, start_byte_offset)
+}
+
+/// Slices `raw` by 1-indexed `[start_line, end_line]` with optional UTF-8 byte cap (`max_bytes == 0` disables cap)
+/// and `start_byte_offset` into `start_line` for resuming single long lines.
+pub fn slice_text_lines(raw: str, start_line: Option<u64>, end_line: Option<u64>, max_bytes: u64, start_byte_offset: u64) -> ReadResult {
+    if raw.is_empty() {
+        return ReadResult { found: true, text: "", total_lines: 0, start_line: 1, end_line: 0, truncated: false }
+    }
+    let all = raw.split("\n")
+    let total = all.len()
+    let clamped_start = match start_line {
+        .Some(s) => if s < 1 { 1 } else if s > total { total } else { s },
+        .None => 1,
+    }
+    let clamped_end = match end_line {
+        .Some(e) => if e < clamped_start { clamped_start } else if e > total { total } else { e },
+        .None => total,
+    }
+
+    if max_bytes == 0 {
+        let out: Vec<str> = []
+        for i in (clamped_start - 1)..clamped_end { out.push(all[i].clone()) }
+        return ReadResult { found: true, text: std.text.join(out, "\n"), total_lines: total, start_line: clamped_start, end_line: clamped_end, truncated: false }
+    }
+
+    let out_lines: Vec<str> = []
+    let used_bytes: u64 = 0
+    let actual_end: u64 = clamped_start - 1
+    let truncated = false
+    let next_offset: Option<u64> = .None
+
+    let line_no = clamped_start
+    while line_no <= clamped_end {
+        let line = all[line_no - 1].clone()
+        let line_byte_offset: u64 = 0
+        if line_no == clamped_start && start_byte_offset > 0 {
+            let cut = if start_byte_offset >= line.len() { line.len() } else { line.floor_char_boundary(start_byte_offset) }
+            line_byte_offset = cut
+            line = line[cut..line.len()].clone()
+        }
+        let sep_bytes: u64 = if out_lines.len() > 0 { 1 } else { 0 }
+        let line_bytes = line.len()
+
+        if out_lines.len() == 0 && line_bytes > max_bytes {
+            let cut = line.floor_char_boundary(max_bytes)
+            // If even one multi-byte char exceeds max_bytes, include at least one whole char so resume always advances.
+            let take = if cut == 0 && line.len() > 0 { std.text.decode_char(line, 0).len } else { cut }
+            out_lines.push(line[0..take].clone())
+            actual_end = line_no
+            truncated = true
+            next_offset = .Some(line_byte_offset + take)
+            break
+        }
+
+        if used_bytes + sep_bytes + line_bytes > max_bytes {
+            truncated = true
+            break
+        }
+
+        out_lines.push(line)
+        used_bytes += sep_bytes + line_bytes
+        actual_end = line_no
+        line_no += 1
+    }
+
+    let next_start: Option<u64> = if next_offset.is_some() {
+        .Some(clamped_start)
+    } else if truncated && actual_end < total {
+        .Some(actual_end + 1)
+    } else {
+        .None
+    }
+
+    ReadResult {
+        found: true,
+        text: std.text.join(out_lines, "\n"),
+        total_lines: total,
+        start_line: clamped_start,
+        end_line: std.num.max<u64>(clamped_start, actual_end),
+        truncated,
+        next_start_line: next_start,
+        next_byte_offset: next_offset,
+    }
+}
+
+fn stat_mtime_ms(st: std.sys.Stat) -> u64 {
+    if st.modified.ns > 0 { (st.modified.ns / 1000000).to_u64() } else { 0 }
+}
+
+/// Removes expired session directories under `storage_root` older than `max_age_ms` ONLY when
+/// they contain no archived `obs_*.txt` refs (preserving resumability for archived sessions).
+pub fn prune_expired_sessions(storage_root: str, max_age_ms: u64, active_session_id: str, now_ms: u64) -> u64 needs { pi.Crew } {
+    if max_age_ms == 0 { return 0 }
+    match is_non_symlink_dir(storage_root) {
+        .Ok(true) => {}
+        _ => return 0,
+    }
+    let root_real = std.sys.Fs.resolve(storage_root) ?? return 0
+    let active_dir = if active_session_id.is_empty() { "" } else { sanitize_session_id(active_session_id) }
+    let entries = std.sys.Fs.list(storage_root) ?? return 0
+    let removed: u64 = 0
+
+    for entry in entries {
+        if !active_dir.is_empty() && entry.name == active_dir { continue }
+        let entry_path = std.path.join(storage_root, entry.name)
+        let st = std.sys.Fs.lstat(entry_path) ?? continue
+        if st.kind is .Symlink || !(st.kind is .Dir) { continue }
+        let entry_real = std.sys.Fs.resolve(entry_path) ?? continue
+        if !is_path_inside(root_real, entry_real) || entry_real == root_real { continue }
+
+        let newest = stat_mtime_ms(st)
+        for sub in ["refs", "metrics.jsonl"] {
+            if (try std.sys.Fs.lstat(std.path.join(entry_path, sub))) is .Ok(sub_st) {
+                if !(sub_st.kind is .Symlink) {
+                    let t = stat_mtime_ms(sub_st)
+                    if t > newest { newest = t }
+                }
+            }
+        }
+        if now_ms <= newest || now_ms - newest <= max_age_ms { continue }
+
+        let children = std.sys.Fs.list(entry_path) ?? continue
+        let recognized = true
+        for c in children {
+            if c.name != "refs" && c.name != "metrics.jsonl" { recognized = false; break }
+        }
+        if !recognized { continue }
+
+        let has_refs = false
+        let refs_path = std.path.join(entry_path, "refs")
+        if (try std.sys.Fs.lstat(refs_path)) is .Ok(rs) {
+            if !(rs.kind is .Symlink) && (rs.kind is .Dir) {
+                let ref_files = std.sys.Fs.list(refs_path) ?? []
+                for rf in ref_files {
+                    if rf.name.ends_with(".txt") && valid_ref_id(rf.name[0..rf.name.len() - 4].clone()) {
+                        has_refs = true
+                        break
+                    }
+                }
+            }
+        }
+        if has_refs { continue }
+        if (try std.sys.Fs.remove_tree(entry_path)) is .Ok(_) { removed += 1 }
+    }
+    removed
+}
