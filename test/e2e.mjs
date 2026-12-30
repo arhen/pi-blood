@@ -2711,6 +2711,8 @@ print("early", b"early^" in raw.partition(b"\\x1b[")[2], "late", late)`;
 		running.delete(child);
 		assert.match(out, /◀ Leader/, out);
 		assert.match(out, /6 lines above live/, out);
+		// The footer's second row is the last of the screen.
+		assert.match(out, /lines above live[^]*?▪ claude-[^\n]*\n[^\n]*↓[^\n]*\/[0-9.]+[kM]/, out);
 	},
 	async "subagent: a failed task is resumed in its session, and the runs come back with the session"() {
 		const at = setup();
