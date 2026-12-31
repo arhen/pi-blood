@@ -35,12 +35,12 @@ SIDES = {
     "pi": dict(bin=DIR + "/pi/node_modules/.bin/pi", conf=".pi/agent", model=MODEL, code=CODEMODE),
     "pi on Node 26": dict(bin=DIR + "/pi/node_modules/.bin/pi", conf=".pi/agent", model=MODEL, code=CODEMODE, path=DIR + "/node26/bin:"),
     "pi standalone": dict(bin=DIR + "/pi-standalone/pi/pi", conf=".pi/agent", model=MODEL, code=CODEMODE),
-    "pi-rust": dict(bin=DIR + "/pi-rust/pi-v0.13.26-aarch64-apple-darwin/pi", conf=".pi/agent", model=MODEL, code=["--tools", "+codemode"]),
+    "pi-rust": dict(bin=DIR + "/pi-rust/pi-v1.4.7-aarch64-apple-darwin/pi", conf=".pi/agent", model=MODEL, code=["--tools", "+codemode"]),
     "rpi": dict(bin=DIR + "/rpi/rpi", conf=".rpi/agent", model=SPLIT, code=None, skills=".rpi/agent/skills"),
     "pi_agent_rust": dict(bin=DIR + "/pi_agent_rust/pi", conf=".pi/agent", model=SPLIT + ["--yolo"], code=None, url="/v1/messages"),
-    # No macOS release: bench/fetch.sh builds its release tag. It sends requests through curl unless told otherwise.
-    "bloodborne": dict(bin=DIR + "/bloodborne/blood/out/bloodborne", conf=".pi/agent", model=MODEL, code=None),
-    "bloodborne native": dict(bin=DIR + "/bloodborne/blood/out/bloodborne", conf=".pi/agent", model=MODEL, code=None, env={"BLOODBORNE_TRANSPORT": "native"}),
+    # It sends requests through curl unless told otherwise.
+    "bloodborne": dict(bin=DIR + "/bloodborne/bloodborne-v0.5.2-macos-arm64/bloodborne", conf=".pi/agent", model=MODEL, code=None),
+    "bloodborne native": dict(bin=DIR + "/bloodborne/bloodborne-v0.5.2-macos-arm64/bloodborne", conf=".pi/agent", model=MODEL, code=None, env={"BLOODBORNE_TRANSPORT": "native"}),
     "PiG": dict(bin=DIR + "/pig/pig-0.9.6-darwin-arm64/pig", conf=".pig/agent", model=MODEL, code=CODEMODE),
     "pi-blood": dict(bin=os.environ.get("PI", DIR + "/pi-blood/pi-blood"), conf=".pi-blood", model=MODEL, code=[]),
 }
@@ -51,6 +51,12 @@ LOOP = "let x = 0; for (let i = 0; i < 2e7; i++) x = (x * 31 + i) % 1000003; ret
 CALLS = 'let n = 0; for (let i = 0; i < 300; i++) n += (await tools.read({ path: "f0.txt" })).length; return "sum " + n'
 KEYS = [chr(c) for c in range(0x100, 0x17F)]  # Letters that no program draws by itself.
 END = chr(0x17F)
+# Listens to what a run does, as extensions that log or guard do, and marks each result so that the job can tell it ran.
+EXTENSION = """export default (pi) => {
+  for (const e of ["message_start", "message_end", "turn_start", "turn_end", "tool_call", "tool_execution_start", "tool_execution_end"]) pi.on(e, () => {});
+  pi.on("tool_result", (event) => ({ content: [...event.content, { type: "text", text: "SEEN" }] }));
+}
+"""
 FILE = "".join("line %d of the file\n" % i for i in range(200))
 
 
@@ -132,7 +138,11 @@ def results(raw):
 
 tmp = os.path.realpath(tempfile.mkdtemp(prefix="pi-bench-", dir="/tmp"))
 WORK, PROJECT = tmp + "/work", tmp + "/project"
-for d in (WORK, PROJECT): os.makedirs(d)
+for d in (WORK, PROJECT, tmp + "/bin"): os.makedirs(d)
+# Only the system's tools and these: bloodborne asks another agent that it finds on the PATH for its models at each start.
+for tool in ("node", "fd", "rg"):
+    if shutil.which(tool): os.symlink(os.path.realpath(shutil.which(tool)), tmp + "/bin/" + tool)
+PATH = tmp + "/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 
 
 def home(name, kind="plain", url=URL):
@@ -149,7 +159,7 @@ def home(name, kind="plain", url=URL):
             d = "%s/%s/skill-%02d" % (h, s.get("skills", ".agents/skills"), i)
             os.makedirs(d)
             open(d + "/SKILL.md", "w").write("---\nname: skill-%02d\ndescription: Does the thing number %d. Use when the user asks for it.\n---\n" % (i, i) + "Text of the skill.\n" * 100)
-    return {"PATH": s.get("path", "") + os.environ["PATH"], "HOME": h, "TMPDIR": h + "/tmp", "PI_OFFLINE": "1", "RPI_OFFLINE": "1", "PIG_OFFLINE": "1", "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "en_US.UTF-8", "SHELL": "/bin/bash", **s.get("env", {})}
+    return {"PATH": s.get("path", "") + PATH, "HOME": h, "TMPDIR": h + "/tmp", "PI_OFFLINE": "1", "RPI_OFFLINE": "1", "PIG_OFFLINE": "1", "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "en_US.UTF-8", "SHELL": "/bin/bash", **s.get("env", {})}
 
 
 libc = ctypes.CDLL(None, use_errno=True)
@@ -345,6 +355,15 @@ def bash(n):
     return {**got, "connections": Seen.conns}
 
 
+def extension(n):
+    open(tmp + "/listen.js", "w").write(EXTENSION)
+    expect([("bash", {"command": "echo out-%d" % i}) for i in range(20)])
+    got = run(n, "-e", tmp + "/listen.js", "--no-session", "-p", "hi")
+    out = results(Seen.requests[-1])
+    need(len(out) == 20 and all("out-%d" % i in o and "SEEN" in o for i, o in enumerate(out)), "the extension did not run:", out)
+    return got
+
+
 def files(n):
     for i in range(10): open("%s/f%d.txt" % (WORK, i), "w").write(FILE)
     def edit(i):
@@ -473,6 +492,7 @@ JOBS = {
     "resume": ("Print a reply after 2,000 messages", resume, 1),
     "open": ("Open 2,000 messages in the terminal", lambda n: ready(n, *session(n), shows="answer 1999"), 1),
     "bash": ("20 bash calls", bash, 1),
+    "ext": ("20 bash calls with an extension that listens", extension, 1),
     "files": ("10 reads and 10 edits", files, 1),
     "output": ("A command that prints 6.9 MB", output, 1),
     "loop": ("Codemode: CPU loop", script(LOOP, "936082"), 1),

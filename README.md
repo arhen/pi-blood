@@ -86,31 +86,32 @@ Less is better in every row.
 
 ### pi-blood against pi
 
-🟢 pi-blood is better, 🔴 pi is better. The figures are from the newest run. A range covers our full runs, the earlier
-ones with 0.1.5-alpha. Rows with a single result can vary as much, above all the short ones.
+🟢 pi-blood is better, 🔴 pi is better. The figures are from the newest run. A range covers our two full runs of
+0.1.12-alpha, which were close to each other; see below how much the short times can vary.
 
 | | pi | pi-blood | Difference | Change |
 |---|---|---|---|---|
-| 🟢 Ready to type, ms | 170 | 13 | 7.2–13.6× faster | −86% to −93% |
-| 🟢 Ready, in a terminal that answers no queries, ms | 154 | 112 | 1.4–1.5× faster | −27% to −31% |
-| 🟢 Print a reply, ms | 172 | 13 | 9.4–16.9× faster | −89% to −94% |
-| 🟢 Print a reply, project with 50 skills, ms | 180 | 18 | 10.0–12.0× faster | −90% to −92% |
-| 🟢 Print a reply after 2,000 messages, ms | 187 | 27 | 4.7–7.5× faster | −79% to −87% |
-| 🟢 Open 2,000 messages, ms | 253 | 57 | 4.4–4.7× faster | −78% to −79% |
-| 🟢 20 `bash` calls, ms | 260 | 64 | 4.1–4.2× faster | −75% to −76% |
-| 🟢 10 reads and 10 edits, ms | 237 | 28 | 7.0–8.5× faster | −86% to −88% |
-| 🟢 A command that prints 6.9 MB, ms | 293 | 132 | 2.2–2.3× faster | −55% to −56% |
-| 🟢 Codemode, CPU loop, ms | 1,613 | 305 | 5.3–5.4× faster | −81% |
-| 🟢 Codemode, 300 tool calls, ms | 325 | 55 | 5.7–6.0× faster | −82% to −83% |
-| 🟢 Draw an answer of 120 kB, ms | 159 | 64 | 2.4–2.5× faster | −58% to −60% |
-| 🟢 Key to screen, ms | 0.61 | 0.45 | 1.3–1.4× faster | −25% to −28% |
-| 🟢 One HTTPS request, ms | 333 | 211 | 1.4–1.6× faster | −30% to −37% |
-| 🟢 CPU time, streaming for 5 s, ms | 565 | 100 | 4.5–5.7× less | −78% to −82% |
-| 🟢 CPU time, idle for 10 s, ms | 60 | 5.0 | 10.8–11.9× less | −91% to −92% |
-| 🟢 Memory when ready, MB | 85 | 8.6 | 9.9× less | −90% |
-| 🟢 Memory with 2,000 messages, MB | 122 | 26 | 4.6–4.7× less | −78% to −79% |
-| 🟢 Memory of 10 open sessions, MB | 763 | 84 | 9.1–9.4× less | −89% |
-| 🔴 Wakeups, idle for 10 s | 23 | 43 | 1.9–2.2× more | +87% to +115% |
+| 🟢 Ready to type, ms | 173 | 12 | 14.7–15.0× faster | −93% |
+| 🟢 Ready, in a terminal that answers no queries, ms | 179 | 111 | 1.5–1.6× faster | −35% to −38% |
+| 🟢 Print a reply, ms | 182 | 9.5 | 19.1× faster | −95% |
+| 🟢 Print a reply, project with 50 skills, ms | 199 | 16 | 12.5–12.6× faster | −92% |
+| 🟢 Print a reply after 2,000 messages, ms | 205 | 26 | 8.0–8.1× faster | −88% |
+| 🟢 Open 2,000 messages, ms | 272 | 59 | 4.6× faster | −78% |
+| 🟢 20 `bash` calls, ms | 265 | 58 | 4.1–4.6× faster | −76% to −78% |
+| 🟢 20 `bash` calls with an extension that listens, ms | 286 | 107 | 2.6–2.7× faster | −62% |
+| 🟢 10 reads and 10 edits, ms | 249 | 28 | 8.7–8.9× faster | −88% to −89% |
+| 🟢 A command that prints 6.9 MB, ms | 317 | 135 | 2.3–2.4× faster | −56% to −57% |
+| 🟢 Codemode, CPU loop, ms | 1,698 | 326 | 5.2× faster | −81% |
+| 🟢 Codemode, 300 tool calls, ms | 348 | 53 | 6.5–6.7× faster | −85% |
+| 🟢 Draw an answer of 120 kB, ms | 167 | 49 | 2.8–3.4× faster | −64% to −71% |
+| 🟢 Key to screen, ms | 0.48 | 0.34 | 1.4–1.5× faster | −29% to −32% |
+| 🟢 One HTTPS request, ms | 323 | 202 | 1.6× faster | −37% to −38% |
+| 🟢 CPU time, streaming for 5 s, ms | 516 | 83 | 6.2–6.3× less | −84% |
+| 🟢 CPU time, idle for 10 s, ms | 54 | 3.8 | 14.2–16.3× less | −93% to −94% |
+| 🟢 Memory when ready, MB | 85 | 8.6 | 9.8–9.9× less | −90% |
+| 🟢 Memory with 2,000 messages, MB | 120 | 26 | 4.6× less | −78% |
+| 🟢 Memory of 10 open sessions, MB | 867 | 93 | 9.2–9.4× less | −89% |
+| 🔴 Wakeups, idle for 10 s | 23 | 43 | 1.9× more | +87% |
 | 🔴 Size of a first request, kB | 5.6 | 7.7 | 1.4× more | +39% |
 | 🔴 Connections for 20 `bash` calls | 1 | 21 | 21× more | +2,000% |
 
@@ -120,27 +121,28 @@ ones with 0.1.5-alpha. Rows with a single result can vary as much, above all the
 
 | | [pi](https://github.com/earendil-works/pi) | [pi-rust](https://github.com/yannelli/pi-rust) | [rpi](https://github.com/bigfish1913/pi-rust) | [pi_agent_rust](https://github.com/Dicklesworthstone/pi_agent_rust) | [bloodborne](https://github.com/sxnzs/bloodborne) | [PiG](https://github.com/Pi-in-Go/PiG) | pi-blood |
 |---|---|---|---|---|---|---|---|
-| Version | 1.12.0 | 0.13.26 | 1.5.0 | 0.9.0 | 0.4.0 | 0.9.6 | 0.1.6-alpha |
-| Ready to type | 170 | 20 | 115 | 152 | 🏆 **9** | 19 | 13 |
-| Ready, in a terminal that answers no queries | 154 | 21 | 2,117 | 456 | 🏆 **10** | 18 | 112 |
-| Print a reply | 172 | 25 | 97 | 30 | 17 | 21 | 🏆 **13** |
-| Print a reply, project with 50 skills | 180 | 26 | 105 | 40 | 🏆 **23** | 27 | 🏆 **18** |
-| Print a reply after 2,000 messages | 187 | 39 | 164 | 630 | 🏆 **29** | 🏆 **30** | 🏆 **27** |
-| Open 2,000 messages | 253 | 163 | 138 | 198 | 🏆 **24** | 54 | 57 |
-| 20 `bash` calls | 260 | 81 | 133 | 948 | 238 | 86 | 🏆 **64** |
-| 10 reads and 10 edits | 237 | 🏆 **33** | 109 | 154 | 235 | 🏆 **30** | 🏆 **28** |
-| A command that prints 6.9 MB | 293 | 140 | 215 | 2,597 | 142 | 142 | 🏆 **132** |
-| Codemode, CPU loop | 1,613 | 350 | – | – | – | 1,947 | 🏆 **305** |
-| Codemode, 300 tool calls | 325 | 94 | – | – | – | 76 | 🏆 **55** |
-| Draw an answer of 120 kB | 159 | 301 | 559 | 1,882 | 🏆 **42** | 83 | 64 |
-| Key to screen | 0.61 | 0.32 | 🏆 **0.19** | 0.35 | 🏆 **0.19** | 0.20 | 0.45 |
-| One HTTPS request | 333 | 🏆 **141** | 219 | 169 | 163 | 🏆 **137** | 211 |
-| CPU time, streaming for 5 s | 565 | 1,171 | 187 | 🏆 **93** | 🏆 **85** | 122 | 🏆 **100** |
-| CPU time, idle for 10 s | 60 | 9 | 18 | 56 | 🏆 **0** | 🏆 **0** | 5 |
-| Wakeups, idle for 10 s | 23 | 503 | 453 | 728 | 🏆 **0** | 🏆 **0** | 43 |
-| Memory when ready, MB | 85 | 21 | 🏆 **8.3** | 27 | 8.6 | 17 | 8.6 |
-| Memory with 2,000 messages, MB | 122 | 56 | 🏆 **13** | 79 | 19 | 40 | 26 |
-| Memory of 10 open sessions, MB | 763 | 192 | 🏆 **84** | 234 | 🏆 **94** | 162 | 🏆 **84** |
+| Version | 1.12.0 | 1.4.7 | 1.5.0 | 0.9.0 | 0.5.2 | 0.9.6 | 0.1.12-alpha |
+| Ready to type | 173 | 24 | 120 | 152 | 🏆 **7** | 16 | 12 |
+| Ready, in a terminal that answers no queries | 179 | 28 | 2,123 | 452 | 🏆 **7** | 16 | 111 |
+| Print a reply | 182 | 21 | 104 | 28 | 15 | 18 | 🏆 **9.5** |
+| Print a reply, project with 50 skills | 199 | 24 | 104 | 33 | 21 | 27 | 🏆 **16** |
+| Print a reply after 2,000 messages | 205 | 37 | 169 | 642 | 🏆 **20** | 31 | 26 |
+| Open 2,000 messages | 272 | 176 | 146 | 208 | 🏆 **13** | 59 | 59 |
+| 20 `bash` calls | 265 | 84 | 139 | 1,039 | 167 | 79 | 🏆 **58** |
+| 20 `bash` calls with an extension that listens | 286 | 170 | – | 2,474 | – | 265 | 🏆 **107** |
+| 10 reads and 10 edits | 249 | 33 | 114 | 173 | 246 | 🏆 **31** | 🏆 **28** |
+| A command that prints 6.9 MB | 317 | 🏆 **141** | 216 | 2,882 | 🏆 **135** | 🏆 **142** | 🏆 **135** |
+| Codemode, CPU loop | 1,698 | 355 | – | – | – | 2,117 | 🏆 **326** |
+| Codemode, 300 tool calls | 348 | 98 | – | – | – | 68 | 🏆 **53** |
+| Draw an answer of 120 kB | 167 | 308 | 566 | 2,545 | 🏆 **33** | 80 | 49 |
+| Key to screen | 0.48 | 0.29 | 0.18 | 0.30 | 🏆 **0.13** | 0.18 | 0.34 |
+| One HTTPS request | 323 | 🏆 **126** | 203 | 163 | 🏆 **125** | 🏆 **126** | 202 |
+| CPU time, streaming for 5 s | 516 | 1,155 | 150 | 98 | 🏆 **73** | 139 | 83 |
+| CPU time, idle for 10 s | 54 | 6 | 15 | 47 | 🏆 **0** | 🏆 **0** | 4 |
+| Wakeups, idle for 10 s | 23 | 490 | 450 | 693 | 🏆 **0** | 🏆 **0** | 43 |
+| Memory when ready, MB | 85 | 21 | 8.4 | 27 | 🏆 **7.9** | 16 | 8.6 |
+| Memory with 2,000 messages, MB | 120 | 56 | 🏆 **13** | 79 | 17 | 40 | 26 |
+| Memory of 10 open sessions, MB | 867 | 211 | 85 | 268 | 🏆 **82** | 161 | 93 |
 
 Before you quote these:
 
@@ -148,23 +150,23 @@ Before you quote these:
   the HTTPS row. With a real model, most of the waiting is for the model.
 - **Short times vary.** In an earlier run, on an otherwise idle Mac, the small programs took up to twice as long, and pi
   did not: pi-blood 0.1.5-alpha was ready in 21 ms and pi in 152, a reply took 19 and 179, a reply after 2,000 messages
-  38 and 180.
-  That is why the first table gives ranges: quote the range, not its high end. In that run bloodborne was level with
-  pi-blood on both replies, and pi-rust on the one after 2,000 messages. In another run of 0.1.6-alpha, PiG was level
-  with pi-blood on the command that prints 6.9 MB.
-- **pi-blood is not the fastest at everything.** bloodborne starts, opens long sessions and draws faster, and does nothing
-  while idle. PiG does nothing while idle either, and shows keys sooner. pi-rust, bloodborne, pi_agent_rust and PiG are
-  faster over HTTPS. pi, pi-rust, rpi and PiG keep their connection for the next request, which pi-blood does not do yet.
-- **The programs differ in what they can do.** `–` means no codemode. Each ran with its default settings; codemode was
-  switched on for pi, pi-rust and PiG, and `--yolo` for pi_agent_rust, which asks before it runs a tool.
-  PiG also runs pi's TypeScript extensions, with Node.js; pi-blood does not.
-- pi is the npm package on Node.js 22. On December 27 it was about as fast on Node.js 26, and its standalone program
-  needed 741 ms for the CPU loop and 65 MB when ready. bloodborne has no release for macOS, so we built its release tag.
-- We make pi-blood and measured this ourselves, on one Mac: Apple M4, 16 GB, macOS 27.0.1, December 28, 2026. Medians of 11
+  38 and 180. That is 7.2, 9.4 and 4.7 times faster, not the 15, 19 and 8 of the table.
+- **pi-blood is not the fastest at everything.** bloodborne starts, opens and continues long sessions, draws and shows
+  keys faster, needs less CPU time while it streams and less memory, and does nothing while idle. PiG does nothing while
+  idle either, and shows keys sooner. pi-rust, bloodborne, pi_agent_rust and PiG are faster over HTTPS. pi, pi-rust, rpi
+  and PiG keep their connection for the next request, which pi-blood does not do yet.
+- **The programs differ in what they can do.** `–` means that a program has no codemode, or did not run the extension.
+  Each ran with its default settings; codemode was switched on for pi, pi-rust and PiG, and `--yolo` for pi_agent_rust,
+  which asks before it runs a tool. The extension is one of plain JavaScript that listens to seven events and changes each
+  result. PiG also runs pi's TypeScript extensions, with Node.js; pi-blood does not.
+- **Each program finds only the system's tools, Node.js and `fd`.** Other agents on a computer can cost time: bloodborne
+  asks Google's `agy`, where that is installed, for its models at each start, which took it 0.3 s here.
+- pi is the npm package on Node.js 22. In the first run it was up to 15% faster on Node.js 26, where it also did almost
+  nothing while idle (0.2 ms, 3 wakeups). Its standalone program needed 809 ms for the CPU loop and 64 MB when ready.
+- We make pi-blood and measured this ourselves, on one Mac: Apple M4, 16 GB, macOS 27.0.1, December 31, 2026. Medians of 11
   runs, 4 to 6 for streaming, drawing, idling, 10 sessions and the terminal that answers nothing.
 
-Run it yourself. The first command downloads the releases above and checks their hashes; it needs `gh`, Node.js and
-Blood 0.0.19, which builds bloodborne.
+Run it yourself. The first command downloads the releases above and checks their hashes; it needs `gh` and Node.js.
 
 ```sh
 bench/fetch.sh
